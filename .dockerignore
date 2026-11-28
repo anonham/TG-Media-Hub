@@ -21,6 +21,9 @@
 data/
 downloads/
 private/
+**/backups/
+**/backup/
+**/tg_media_hub_backup_*.tar.gz
 *.db
 *.sqlite
 *.sqlite3

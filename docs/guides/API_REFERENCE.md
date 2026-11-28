@@ -49,9 +49,9 @@
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/tasks` | 分页查询任务列表并返回全库级 `status_counts` 统计与嵌套 `progress` | `status`, `task_type`, `account_id`, `q`, `page`, `page_size` |
+| `GET` | `/api/tasks` | 分页查询任务列表并返回全库级 `status_counts` 统计与嵌套 `progress` | `status`, `task_type`, `account_id`, `query`, `page`, `limit` |
 | `POST` | `/api/tasks/batch` | 批量操作任务（暂停 / 恢复 / 重试 / 取消 / 删除） | `{ "action": "pause", "task_ids": [...] }` |
-| `POST` | `/api/tasks/precheck-access` | 任务提交前预检目标频道的可达性与管理员写权限 | `{ "channel": "-100...", "account_id": 1 }` |
+| `POST` | `/api/tasks/precheck-access` | 任务提交前预检目标频道的可达性与管理员写权限 | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
 | `DELETE` | `/api/tasks` | 清理所有已完成、已失败或已取消的历史任务 | - |
@@ -59,6 +59,8 @@
 | `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
+| `POST` | `/api/tasks/{task_id}/steady-resume` | 以稳态模式恢复任务 | - |
+| `POST` | `/api/tasks/{task_id}/skip-current` | 跳过当前项 | - |
 | `POST` | `/api/tasks/{task_id}/cancel` | 取消任务并清理对应执行上下文 | - |
 | `POST` | `/api/tasks/{task_id}/retry` | 重试失败、取消或暂停的任务（`BEGIN IMMEDIATE` 原子重置状态与重试计数）。重试下载时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `PATCH` | `/api/tasks/{task_id}/concurrency` | 运行时动态调整该任务的并发通道数与单连接在途块数 | `{ "concurrency": 8, "upload_in_flight_per_connection": 2 }` |
@@ -83,7 +85,7 @@
 | `POST` | `/api/accounts/{account_id}/challenge/cancel` | 取消指定账号挂起的登录挑战并释放临时会话 | `{ "challenge_id": "..." }` |
 | `POST` | `/api/accounts/{account_id}/refresh` | 主动探活并刷新账号有效性与 Premium 标识 | - |
 | `GET` | `/api/bots` | 查询辅助 Bot 轮询池状态与健康指标 | - |
-| `POST` | `/api/bots` | 注册新辅助 Bot Token 并进行可用性校验 | `{ "token": "8000000001:AA..." }` |
+| `POST` | `/api/bots` | 注册新辅助 Bot Token 并进行可用性校验 | `{ "bot_token": "8000000001:AA..." }` |
 | `POST` | `/api/bots/ping` | 对 Bot 池全量发起并发健康探活与网络延迟测算 | - |
 | `DELETE` | `/api/bots/{bot_id}` | 从轮询池中移除指定 Bot | 路径参数 `bot_id` |
 
@@ -111,12 +113,12 @@
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/forward/channel` | 提交云端频道消息转发任务（支持二分隔离容错与试转；源与目标解析为同一频道时，任务在执行阶段拒绝转发，防自我复制循环） | `{ "source_channel": "...", "target_channel": "...", "start_id": 1, "end_id": 200, "dry_run": false }` |
-| `POST` | `/api/forward/inspect` | 探测源与目标频道的互通性与权限状态 | `{ "source_channel": "...", "target_channel": "..." }` |
-| `POST` | `/api/forward/estimate` | 预估待转发区间与未覆盖 Gap | `{ "source_channel": "...", "target_channel": "...", "start_id": 1, "end_id": 50 }` |
-| `GET` | `/api/forward/coverage` | 查询源频道到目标频道的已转发覆盖区间账本 | `source_channel`, `target_channel` |
-| `GET` | `/api/forward/coverage/gaps` | 分析覆盖账本并返回遗漏的断档区间（Gaps） | `source_channel`, `target_channel`, `start_id`, `end_id` |
-| `GET` | `/api/forward/history` | 查询历史转发条目与去重记录 | `limit` |
+| `POST` | `/api/forward/channel` | 提交云端频道消息转发任务（支持二分隔离容错与试转；源与目标解析为同一频道时，任务在执行阶段拒绝转发，防自我复制循环） | `{ "source_chat": "...", "target_chat": "...", "start_id": 1, "end_id": 200, "dry_run": false }` |
+| `POST` | `/api/forward/inspect` | 探测源频道的可达性 | `{ "source_chat": "..." }` |
+| `POST` | `/api/forward/estimate` | 预估待转发区间与未覆盖 Gap | `{ "source_chat": "...", "target_chat": "...", "start_id": 1, "end_id": 50 }` |
+| `GET` | `/api/forward/coverage` | 查询源频道到目标频道的已转发覆盖区间账本 | `source_chat`, `target_chat`, `min_id`, `max_id` |
+| `GET` | `/api/forward/coverage/gaps` | 分析覆盖账本并返回遗漏的断档区间（Gaps） | `source_chat`, `target_chat`, `min_id`, `max_id` |
+| `GET` | `/api/forward/history` | 查询历史转发条目与去重记录 | `source_chat`, `target_chat`, `source_msg_id`, `page`, `limit` |
 | `GET` | `/api/forward/receipt/{task_id}` | 获取指定转发任务的执行回执与失败隔离报告 | 路径参数 `task_id` |
 
 ### 2.6 本地媒体发布 (`/api/publish`)
@@ -143,9 +145,9 @@
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/storage/overview` | 获取存储空间配额、可用容量（`effective_free_bytes`）与统计 | - |
 | `POST` | `/api/storage/scan` | 触发存储资产增量扫描与索引同步 | - |
-| `GET` | `/api/storage/files` | 分页浏览本地已下载媒体资产列表 | `channel`, `media_type`, `status`, `q`, `page`, `page_size` |
-| `DELETE` | `/api/storage/files` | 批量物理删除指定媒体文件（含三重守卫校验） | `{ "file_ids": [...], "paths": [...] }` |
-| `POST` | `/api/storage/delete` | 批量安全删除文件（`DELETE /api/storage/files` 兼容入口） | `{ "file_ids": [...], "paths": [...] }` |
+| `GET` | `/api/storage/files` | 分页浏览本地已下载媒体资产列表 | `kind`, `category`, `task_id`, `query`, `page`, `limit`, `offset` |
+| `DELETE` | `/api/storage/files` | 批量物理删除指定媒体文件（含三重守卫校验），也接受单个查询参数 `path` | `{ "paths": ["example.mp4"] }` |
+| `POST` | `/api/storage/delete` | 批量安全删除文件（`DELETE /api/storage/files` 兼容入口） | `{ "paths": ["example.mp4"] }` |
 | `GET` | `/api/storage/preview/{file_path}` | **HTTP 206 Range 流式在线播放预览**（需 `?ticket=<ticket>`） | 支持标准 `Range: bytes=x-y` 标头 |
 | `GET` | `/api/storage/download/{file_path}` | 浏览器下载本地媒体文件（需 `?ticket=<ticket>`） | 路径参数 `file_path` |
 | `GET` | `/api/storage/breakpoints` | 查看当前系统的在途断点碎片与元数据文件 | - |
@@ -158,25 +160,25 @@
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/presets` | 获取已保存的频道预设列表 | `preset_type` |
-| `POST` | `/api/presets` | 创建新的频道预设 | `{ "name": "...", "chat_identifier": "-100...", "preset_type": "target" }` |
-| `POST` | `/api/presets/inspect` | 探针校验目标频道标识符的可达性与元数据 | `{ "chat_identifier": "-100..." }` |
+| `GET` | `/api/presets` | 获取已保存的频道预设列表 | `type` |
+| `POST` | `/api/presets` | 创建新的频道预设 | `{ "name": "...", "channel_id": "-100...", "preset_type": "target" }` |
+| `POST` | `/api/presets/inspect` | 探针校验目标频道标识符的可达性与元数据 | `{ "channel_id": "-100..." }` |
 | `DELETE` | `/api/presets/{preset_id}` | 删除指定预设 | 路径参数 `preset_id` |
 
 ### 2.10 失败审计账本 (`/api/audit`)
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/audit/forward-skips` | 审计转发清洗跳过的重复或坏消息清单 | `task_id`, `source_channel`, `reason`, `page`, `page_size` |
-| `GET` | `/api/audit/publish-failures` | 审计发布流程中的失败记录（`publish_failures.jsonl`） | `type`, `task_id`, `chat_id`, `page`, `page_size` |
-| `GET` | `/api/audit/download-failures` | 审计下载链路中的失败记录（`download_failures.jsonl`） | `type`, `task_id`, `chat_id`, `page`, `page_size` |
+| `GET` | `/api/audit/forward-skips` | 审计转发清洗跳过的重复或坏消息清单 | `source_chat`, `target_chat`, `skip_type`, `task_id`, `page`, `limit` |
+| `GET` | `/api/audit/publish-failures` | 审计发布流程中的失败记录（`publish_failures.jsonl`） | `type`, `task_id`, `chat_id`, `page`, `limit` |
+| `GET` | `/api/audit/download-failures` | 审计下载链路中的失败记录（`download_failures.jsonl`） | `type`, `task_id`, `chat_id`, `page`, `limit` |
 
 ### 2.11 系统运行日志与监控 (`/api/logs` & `/metrics`)
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/logs/system` | 获取服务端内存环形缓冲区运行日志 | `limit=100`, `level` |
-| `GET` | `/api/logs/tasks/{task_id}` | 获取指定任务的执行日志 | 路径参数 `task_id`, `limit=200` |
+| `GET` | `/api/logs/system` | 获取服务端内存环形缓冲区运行日志 | `limit`, `level`, `query` |
+| `GET` | `/api/logs/tasks/{task_id}` | 获取指定任务的执行日志 | `after_seq`, `limit`, `level`, `query` |
 | `GET` | `/metrics` | 输出 Prometheus 格式的实时性能与任务统计指标 | - |
 
 ### 2.12 系统设置中心 (`/api/settings`)
@@ -241,5 +243,5 @@
 ## 4. 错误响应格式 (Error Responses)
 
 系统保持 FastAPI 原生错误响应约定：
-- **业务与鉴权异常（`400` / `401` / `403` / `404` / `409` / `429` / `500`）**：返回标准 `{"detail": "具体错误原因描述"}`；
+- **业务与鉴权异常（`400` / `401` / `403` / `404` / `409` / `429` / `500`）**：普通错误的 `detail` 为文本，下载冲突的 `detail` 是含 `code` 和 `message` 的对象；准入门禁也可能返回顶层 `error_code`；
 - **请求体校验失败（`422 Unprocessable Entity`）**：返回 Pydantic 标准字段级校验错误列表 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}`。

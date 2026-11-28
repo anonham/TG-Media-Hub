@@ -62,7 +62,7 @@ mindmap
 面向 QA 工程师、代码贡献者与长期维护者：
 
 - 🧪 [**端到端全链路验证与验收指南 (E2E_GUIDE.md)**](testing/E2E_GUIDE.md)
-  *统一的四层 E2E 质量保证体系（R 层 CI 门禁 / A 层 Playwright UI / L 层 Live Harness / H 层人工感官体验）、实机冒烟步骤、73 条全量回归用例真源矩阵与 E2E 捕获取证指引。*
+  *统一的四层 E2E 质量保证体系（R 层 CI 门禁 / A 层 Playwright UI / L 层 Live Harness / H 层人工感官体验）、实机冒烟步骤、分场景验收清单与 E2E 捕获取证指引。*
 - 💻 [**开发者与贡献者指南 (CONTRIBUTING.md)**](../CONTRIBUTING.md)
   *本地研发环境搭建、测试沙箱零副作用红线、分层依赖与 Python 编码规范、Baseline-Only 数据库规范及 PR 提交前五连门禁清单。*
 - 🗺️ [**项目全局路线图 (ROADMAP.md)**](../ROADMAP.md)

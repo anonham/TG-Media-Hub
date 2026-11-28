@@ -70,7 +70,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ffmpeg && \
     groupadd -g 10001 appuser && \
     useradd -u 10001 -g appuser -s /bin/bash -m appuser && \
-    dpkg --purge --force-all perl-base || true && \
+    (dpkg --purge --force-all perl-base || true) && \
     rm -rf /usr/local/lib/python3.12/site-packages/pip* \
            /usr/local/lib/python3.12/site-packages/setuptools* \
            /usr/local/lib/python3.12/site-packages/wheel* \

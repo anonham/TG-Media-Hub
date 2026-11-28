@@ -184,12 +184,18 @@ docker compose up -d --build
 
 - 镜像为 3 阶段 Multi-Stage 构建：Node 24 Alpine 编译前端 → python:3.12-slim 编译 C 扩展 → 最终镜像剥离全部编译链与 Node（`Dockerfile`）。最终体积基于 python:3.12-slim，具体大小以 `docker images` 实测为准。
 - 默认端口映射绑定宿主回环 `127.0.0.1:8500:8500`，不对局域网裸露；如需外部访问请自行修改 `docker-compose.yml` 的 `ports` 左侧并评估暴露风险（`docker-compose.yml`）。
-- **容器内端口固定为 8500**（`EXPOSE 8500` 与容器健康检查均硬编码，`Dockerfile`、`docker-compose.yml`），Docker 场景请保持 `PORT=8500`；更换对外端口只调整 `ports` 左侧。
+- **容器内端口固定为 8500**（`EXPOSE 8500` 与容器健康检查均硬编码，`Dockerfile`、`docker-compose.yml`），Compose 使用 `.env` 的 `PORT` 配置宿主机端口。
 - 持久化卷：`tg-media-hub_data` → `/app/data`（SQLite + `.session` 会话文件 + `.pikpak` 凭据 + 上传断点元数据 + 日志），`tg-media-hub_downloads` → `/app/downloads`（`docker-compose.yml`）。
 - 新建 `.session` 会话文件默认统一收拢落盘于 `data/` 沙箱目录（容器内随 `tg-media-hub_data` 持久卷保存）；跨机迁移与备份规范详见 [DEPLOYMENT.md](docs/guides/DEPLOYMENT.md) 与 [TROUBLESHOOTING.md](docs/guides/TROUBLESHOOTING.md)。
 - 容器以非特权用户 `appuser`（UID/GID 10001）运行并启用 `no-new-privileges`（`Dockerfile`、`docker-compose.yml`）。
 
 ### 方式二：本地开发部署
+
+从项目根目录执行。先复制配置，再填写 `TG_API_ID`、`TG_API_HASH`、`TG_BOT_TOKENS` 和首次绑定所需的 `TG_BOOTSTRAP_TOKEN`。
+
+```bash
+cp .env.example .env
+```
 
 ```bash
 # 1. 前端构建（产物输出至 ../static，vite.config.js）
@@ -213,7 +219,7 @@ uv run python run.py
 
 Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 仅在本机直连模式开放。公网部署可凭 `X-API-Key` 程序化拉取 `/openapi.json`。通过前置门禁后，匿名公网文档请求返回 `404`。
 
-除标注外，以下路由在配置 `API_KEY` 后均要求 `X-API-Key` + `X-2FA-Token` 双凭据（挂载关系见 `app/api/__init__.py`）：
+状态查询公开；Key 校验与 Web 2FA 登录使用 `X-API-Key`，受限期原生登录使用部署者引导认证。正常业务路由在配置 `API_KEY` 后均要求 `X-API-Key` + `X-2FA-Token` 双凭据（挂载关系见 `app/api/__init__.py`）：
 
 | 路由前缀 | 模块职责 | 核心端点 |
 | :--- | :--- | :--- |
@@ -259,7 +265,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | 变量名 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `HOST` | ❌ | `127.0.0.1` | 本机监听地址，官方 Compose 在容器内显式设为 `0.0.0.0` |
-| `PORT`（或 `TG_PORT`） | ❌ | `8500` | Web 端口。本地启动被占用时自动顺延（最多 +20）；**Docker 场景保持 8500**（容器健康检查硬编码，见上文） |
+| `PORT`（或 `TG_PORT`） | ❌ | `8500` | Web 端口。本地启动被占用时自动顺延（最多 +20）；**Compose 中此变量设置宿主机端口**（容器健康检查硬编码，见上文） |
 | `TG_BOOTSTRAP_TOKEN` | 首绑或恢复 | 空 | 部署者引导密钥，使用独立的高熵随机值，仅在默认账号待验证时使用 |
 | `API_KEY` | ❌ | 空 | 控制台访问口令。仅绑定 `127.0.0.1`/`::1` 的本机直跑且留空时免认证；容器/公网/反代入口必须配置强随机值，否则控制台整体锁定并提示配置（历史别名 `TG_API_KEY` 已移除，残留且未设 `API_KEY` 时启动直接报错要求改名） |
 | `CONSOLE_REQUIRE_API_KEY` | 公网反代 | `false` | 设为 `true` 对整个实例禁用本机豁免。官方 Compose 已启用 |

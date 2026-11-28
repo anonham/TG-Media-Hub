@@ -14,10 +14,24 @@
   3. 当服务端检测到同一个 `AuthKey` 在极短时间内从两个不同的公网 IP 发送序列号冲突的加密报文时，立即触发 `AUTH_KEY_DUPLICATED` 并将该 `AuthKey` **永久注销（Revoke）**。
 
 ### 1.2 恢复与规范操作
-1. **清理失效的旧 Session 文件并重启**：
+1. 从账号配置确认失效会话在数据卷中的准确文件名，先按部署指南备份。停机后将该文件及 SQLite 配套文件移到同一卷内的私有隔离目录。以下命令要求填写单个文件名。
    ```bash
-   docker exec tg-media-hub bash -c "rm -f /app/data/*.session* /app/*.session*"
-   docker compose up -d
+   (
+     set -eu
+     session='请替换为实际文件名.session'
+     docker compose stop tg-media-hub
+     docker run --rm -e SESSION="$session" -v tg-media-hub_data:/data alpine sh -ec '
+       cd /data
+       case "$SESSION" in */*|.session) exit 1 ;; *.session) ;; *) exit 1 ;; esac
+       test -f "$SESSION"
+       dir=$(mktemp -d /data/quarantine.XXXXXXXX)
+       for suffix in "" -journal -wal -shm; do
+         file="./$SESSION$suffix"
+         if test -f "$file"; then mv "$file" "$dir/"; fi
+       done
+     '
+     docker compose start tg-media-hub
+   )
    ```
 2. **重新获取验证码登录**：访问 Web 控制台，重新输入手机号和验证码生成全新的 `AuthKey`。
 3. **铁律**：同一 `.session` 迁移切换时，必须先在旧节点执行 `docker compose down` 确认停机后，再启动新节点；若需双端同时在线，请分别执行独立验证码登录生成各自的 Session。

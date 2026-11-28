@@ -181,28 +181,40 @@ server {
 > [!WARNING]
 > SQLite 会话与 `.session` 凭证具有最高账号权限。系统启动时会自动将 `data/` 下所有 `.session` 加固为 `0600` 权限，严禁赋予外部不可信用户读取权限。
 
-### 4.2 全量数据与多账号 Session 无损备份与跨机迁移
-利用临时 Alpine 容器直接以只读模式挂载命名卷 `tg-media-hub_data` 即可在线快照打包，**无需停止正在运行的生产容器**：
+### 4.2 数据卷冷备份与跨机恢复
+
+先等待在途任务停稳，并停止所有写入该卷的服务。以下 Bash 命令在仓库同级创建私有备份目录。数据卷包含数据库、账号会话及网盘凭据；下载媒体在另一个卷，按需单独备份。
 
 ```bash
-# 1. 在源 VPS 宿主机当前目录下生成带时间戳的备份压缩包 (含 tg_service.db 与全部 Userbot/Bot session)
-docker run --rm \
-  -v tg-media-hub_data:/data:ro \
-  -v "$(pwd):/backup" \
-  alpine tar czf /backup/tg_media_hub_backup_$(date +%Y%m%d_%H%M%S).tar.gz -C /data .
+(
+  set -eu
+  umask 077
+  backup_dir="$(cd .. && pwd)/tg-media-hub-backups"
+  mkdir -p "$backup_dir"
+  archive="$(mktemp "$backup_dir/.pending.XXXXXXXX")"
+  docker compose stop tg-media-hub
+  trap 'docker compose start tg-media-hub' EXIT
+  docker run --rm -v tg-media-hub_data:/data:ro alpine tar czf - -C /data . > "$archive"
+  mv "$archive" "$backup_dir/tg_media_hub_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
+)
 ```
 
-在新服务器还原并自动修正 `appuser (UID 10001)` 属主权限：
-```bash
-# 1. 在新 VPS 创建空命名卷并解压还原，同时修复 UID 10001 与 0600 权限
-docker volume create tg-media-hub_data
-docker run --rm \
-  -v tg-media-hub_data:/data \
-  -v "$(pwd):/backup" \
-  alpine sh -c "tar xzf /backup/tg_media_hub_backup_*.tar.gz -C /data && chown -R 10001:10001 /data && chmod 600 /data/*.session /data/*.db"
+迁移时先停止源机服务，再把选定的归档安全传输至目标机。在目标机部署目录执行下面的命令，填写一个具体归档路径。恢复仅适用于空数据卷；恢复失败时保留现场，检查归档后再启动。
 
-# 2. 启动新服务器容器（务必先在旧 VPS 执行 docker compose down 防止跨 IP 冲突！）
-docker compose up -d
+```bash
+(
+  set -eu
+  archive=/path/to/tg_media_hub_backup_YYYYMMDD_HHMMSS.tar.gz
+  test -f "$archive"
+  docker compose stop tg-media-hub
+  docker volume create tg-media-hub_data
+  docker run --rm -i -v tg-media-hub_data:/data alpine sh -ec '
+    test -z "$(ls -A /data)"
+    tar xzf - -C /data
+    chown -R 10001:10001 /data
+  ' < "$archive"
+  docker compose up -d
+)
 ```
 
 ---
@@ -216,11 +228,8 @@ docker compose up -d
    docker compose up -d --build
    docker image prune -f
    ```
-2. **彻底销毁挂载卷并从零重构 (Clean Rebuild)**（仅在需要清空所有历史库与 Session 时使用）：
-   ```bash
-   docker compose down -v
-   docker compose up -d --build --force-recreate
-   ```
+2. **重置数据库和账号会话**：先验证冷备份，再执行 `docker compose down`，仅删除 `docker volume rm tg-media-hub_data`，然后执行 `docker compose up -d`。重新启动后需要重新绑定账号。
+3. **清空已下载媒体**：停止并移除容器后，只有在明确要永久删除全部下载文件时才执行 `docker volume rm tg-media-hub_downloads`。普通升级保留两个卷。
 
 直接使用 ASGI 服务器启动 `app.main:app` 时，应用也会在启动阶段校验 Telegram 凭证并锁定数据目录。停机时，应用完成清理后再释放锁。
 

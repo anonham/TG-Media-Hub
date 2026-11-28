@@ -13,6 +13,7 @@ services:
     environment:
       # 容器内监听虚拟网卡，并显式应用公网入口认证策略。宿主机端口映射仍绑定回环。
       HOST: "0.0.0.0"
+      PORT: "8500"
       CONSOLE_REQUIRE_API_KEY: "true"
       # 显式声明固化语义 (env_file 已加载 .env): CLI 凭据目录必须落在 /app/data 命名卷, Token 仅透传不落盘
       PIKPAK_DIR: /app/data/.pikpak
@@ -20,7 +21,7 @@ services:
       PIKPAK_TOKEN: ${PIKPAK_TOKEN:-}
     ports:
       # 安全加固：收紧端口绑定为本地 Loopback (127.0.0.1)，防止未授权全网裸露
-      - "127.0.0.1:${PORT:-8500}:${PORT:-8500}"
+      - "127.0.0.1:${PORT:-8500}:8500"
     volumes:
       # 持久化卷 1: SQLite 数据库、系统日志与 Session 密钥文件 (/app/data)
       - tg_data:/app/data

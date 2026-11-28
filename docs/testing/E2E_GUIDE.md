@@ -1,26 +1,26 @@
 # 🧪 TG-Media-Hub 端到端验证与验收指南 (E2E Testing Guide)
 
-本文档面向测试工程师、系统实施人员与开源贡献者，是 TG-Media-Hub 的**统一端到端（E2E）质量保证全景指南**。它兼顾了基于真实账号的**实机人工快速冒烟**与覆盖系统深度重构的**全量自动化用例矩阵真源**。
+本文档面向测试工程师、系统实施人员与开源贡献者，是 TG-Media-Hub 的**统一端到端（E2E）质量保证全景指南**。它兼顾了基于真实账号的**实机人工快速冒烟**与覆盖系统深度重构的**分场景验收清单**。
 
 ---
 
 ## 0. 测试体系全景 (Four-Tier Testing System)
 
-为避免低效冗长的人工回归，系统自 2026-10 起全面采用**四层 E2E 治理体系**。所有 70+ 条历史回归用例均已归入对应层级：
+为避免低效冗长的人工回归，系统自 2026-10 起全面采用**四层 E2E 治理体系**。下面按执行环境列出各层职责：
 
 ```mermaid
 graph TD
     subgraph CI["自动化门禁 (CI Gate)"]
-        R["Tier R: 退役/单元集成测试 (39 条)<br/>• pytest & vitest 覆盖<br/>• 阻断 CI，提交即跑"]
+        R["Tier R: 退役/单元集成测试<br/>• pytest & vitest 覆盖<br/>• 阻断 CI，提交即跑"]
     end
 
     subgraph Auto["专职 E2E 自动化套件 (手动触发)"]
-        A["Tier A: Agent-UI / Playwright (14 条)<br/>• tests/e2e_ui/ 异步驱动<br/>• E2E_UI=1 触发，页面与交互断言"]
-        L["Tier L: 真链路 Live Harness (21 条)<br/>• tests/e2e_live/ 真实网络<br/>• E2E_LIVE=1 触发，三通道对账"]
+        A["Tier A: Agent-UI / Playwright<br/>• tests/e2e_ui/ 异步驱动<br/>• E2E_UI=1 触发，页面与交互断言"]
+        L["Tier L: 真链路 Live Harness<br/>• tests/e2e_live/ 真实网络<br/>• E2E_LIVE=1 触发，三通道对账"]
     end
 
     subgraph Manual["实机人工层 (按需/发版前)"]
-        H["Tier H: 主观感官体验 (3 项 + 4 大核心流)<br/>• 三端秒开、切点音画同步、转码听感<br/>• 生产/实机环境可用性快速冒烟"]
+        H["Tier H: 主观感官体验<br/>• 三端秒开、切点音画同步、转码听感<br/>• 生产/实机环境可用性快速冒烟"]
     end
 ```
 
@@ -87,8 +87,7 @@ E2E_UI=1 uv run pytest tests/e2e_ui/test_ui_core.py -v
 拉起真服务器进程 + scratch 隔离 `DATA_DIR` + 断言三通道（REST / DB / Telethon 客户端）。**默认 skip，绝不进 CI**。
 ```bash
 # 执行前务必先停止本地正在运行的 tg_service，避免 session 锁冲突
-set E2E_LIVE=1
-uv run pytest tests/e2e_live -q --tb=short
+E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 ```
 
 ### 2.3 测试沙箱隔离红线
@@ -96,22 +95,22 @@ uv run pytest tests/e2e_live -q --tb=short
 
 ---
 
-## 3. 全量 E2E 用例真源矩阵 (Comprehensive Case Matrix)
+## 3. 分场景验收清单
 
-本矩阵是系统全量 73 条回归用例的规格定义与处置真源（SSoT）。
+下表列出选定场景与测试入口。R、A、L 表示执行方式，实际通过或跳过以对应运行的 pytest 报告为准。H 需要实机记录，“待验证”表示尚未确认对应的可执行断言。
 
 ### 模块 A：切片策略配置全链路 (`E2E-CFG`)
 | 编号 | 优先级 | 目标与场景 | 处置 | 覆盖与判定依据 |
 | :--- | :---: | :--- | :---: | :--- |
-| `E2E-CFG-01` | P0 | 前端策略选择器动态显隐 | **A** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-12) |
-| `E2E-CFG-02` | P0 | 提交载荷契约与非 split 过滤 | **A** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-12) |
+| `E2E-CFG-01` | P0 | 前端策略选择器动态显隐 | **待验证** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-12)，目前固定跳过 |
+| `E2E-CFG-02` | P0 | 提交载荷契约与非 split 过滤 | **待验证** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-12)，目前固定跳过 |
 | `E2E-CFG-03` | P1 | 后端非法策略枚举拦截 (422) | **R** | `tests\api\test_pikpak_api.py::test_schema_validation_422` |
 | `E2E-CFG-04` | P0 | 参数持久化与调度器透传 | **R** | `tests\api\test_pikpak_api.py` + `tests/services/test_task_strategies.py` |
 | `E2E-CFG-05` | P1 | 任务级策略覆盖全局设置不回写 | **R** | `tests/services/test_task_strategies.py` |
 | `E2E-CFG-06` | P1 | 缺省策略回落与数据库自愈 | **R** | `tests\api\test_settings_api.py::test_pikpak_default_split_strategy_database_self_healing` |
 | `E2E-CFG-07` | P1 | 设置中心热生效（新任务生效/旧任务锁定） | **R** | `tests\api\test_settings_api.py` + `tests/services/test_task_strategies.py` |
 | `E2E-CFG-08` | P2 | 设置项非法值双端拦截 (400) | **R** | `tests\api\test_settings_api.py` |
-| `E2E-CFG-09` | P2 | 环境变量非法值启动期快速失败 | **L** | `tests/e2e_live/test_00_preflight.py` (E2E-LIVE-01) |
+| `E2E-CFG-09` | P2 | 环境变量非法值启动期快速失败 | **待验证** | 待补充能验证此场景的断言及运行记录 |
 | `E2E-CFG-10` | P1 | `raw` 硬切策略生成 `.part001` 二进制形态 | **L** | `tests/e2e_live/` (E2E-LIVE-11) |
 
 ### 模块 B：VSSE 零重编码主通道 (`E2E-VSSE`)
@@ -119,35 +118,35 @@ uv run pytest tests/e2e_live -q --tb=short
 | :--- | :---: | :--- | :---: | :--- |
 | `E2E-VSSE-01` | P0 | 标准 faststart MP4 主通道全流程（零 ffmpeg） | **L** | `tests/e2e_live/` (E2E-LIVE-07)；日志断言 `🚀 VSSE 分卷发布成功` |
 | `E2E-VSSE-02` | P0 | rear-moov（moov 后置）先拉尾部两遍解析 | **L** | `tests/e2e_live/` (E2E-LIVE-08) |
-| `E2E-VSSE-03` | P0 | 非标 box 布局熔断降级至 fMP4 | **L** | `tests/e2e_live/` (E2E-LIVE-09)；断言 `⚡ [CIRCUIT BREAKER]` |
+| `E2E-VSSE-03` | P0 | 非标 box 布局熔断降级至 fMP4 | **待验证** | 待补充能验证此场景的断言及运行记录 |
 | `E2E-VSSE-04` | P0 | DTS/AC3 音频 pre-flight 自动路由至 fMP4 | **L** | `tests/e2e_live/` (E2E-LIVE-10) |
-| `E2E-VSSE-05` | P1 | 非白名单视频编码降级路由 | **R** | `tests/core/test_vsse_envelope.py` |
+| `E2E-VSSE-05` | P1 | 非白名单视频编码降级路由 | **待验证** | 待补充能验证此场景的断言及运行记录 |
 | `E2E-VSSE-06` | P0 | 分卷独立可播性与三端拖动 | **H** | 承接为 H-01 实机感官体验 |
 | `E2E-VSSE-07` | P0 | 切点音画同步与帧级连续性 | **H** | 承接为 H-02 实机感官体验 |
-| `E2E-VSSE-08` | P2 | 分卷封面继承与元数据提取 | **L** | `tests/e2e_live/` (E2E-LIVE-07) |
-| `E2E-VSSE-09` | P1 | 512KB 分块缓存失效自愈重拉 | **R** | `tests/core/test_vsse_envelope.py` |
-| `E2E-VSSE-10` | P1 | VSSE 内存预算红线（增量 < 15MB） | **L** | `tests/e2e_live/` (E2E-LIVE-07) |
+| `E2E-VSSE-08` | P2 | 分卷封面继承与元数据提取 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-VSSE-09` | P1 | 512KB 分块缓存失效自愈重拉 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-VSSE-10` | P1 | VSSE 内存预算红线（增量 < 15MB） | **待验证** | 待补充能验证此场景的断言及运行记录 |
 
 ### 模块 C：fMP4 全能保底通道 (`E2E-FMP4`)
 | 编号 | 优先级 | 目标与场景 | 处置 | 覆盖与判定依据 |
 | :--- | :---: | :--- | :---: | :--- |
 | `E2E-FMP4-01` | P0 | MKV + AC3 音轨转码全流程 | **L** | `tests/e2e_live/` (E2E-LIVE-10)；音质听感承接为 H-03 |
-| `E2E-FMP4-02` | P0 | 尾块前瞻保护（防止末卷 < 512KB 触发 Telegram 报错） | **R** | `tests/core/test_fmp4_split_pipeline.py` |
-| `E2E-FMP4-03` | P0 | 分卷中途失败时的孤儿消息原子回滚 | **L** | `tests/e2e_live/` (E2E-LIVE-13)；断言 `✅ 已成功清理孤儿消息` |
-| `E2E-FMP4-04` | P1 | 动态重规划（体积超限自动增容分卷数） | **L** | `tests/e2e_live/` (E2E-LIVE-12)；断言 `🔄 动态重规划分卷数由` |
-| `E2E-FMP4-05` | P1 | Telegram FloodWait 退避与重试 | **L** | `tests/e2e_live/` (E2E-LIVE-15) |
-| `E2E-FMP4-06` | P1 | 全局 FFmpeg 并发硬上限保护 | **R** | `tests/core/test_fmp4_split_pipeline.py` |
-| `E2E-FMP4-07` | P2 | CDN 直链 Range 预检失败快速报错 | **R** | `tests/core/test_paged_range_proxy.py` |
-| `E2E-FMP4-08` | P1 | 直链过期 JIT 自动换链刷新 | **L** | `tests/e2e_live/` (E2E-LIVE-16) |
-| `E2E-FMP4-09` | P1 | VP8 等不可转码格式降级至 raw | **R** | `tests/core/test_fmp4_split_pipeline.py` |
+| `E2E-FMP4-02` | P0 | 尾块前瞻保护（防止末卷 < 512KB 触发 Telegram 报错） | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-03` | P0 | 分卷中途失败时的孤儿消息原子回滚 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-04` | P1 | 动态重规划（体积超限自动增容分卷数） | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-05` | P1 | Telegram FloodWait 退避与重试 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-06` | P1 | 全局 FFmpeg 并发硬上限保护 | **L** | `tests/e2e_live/test_02_split_channels.py` (E2E-LIVE-12) |
+| `E2E-FMP4-07` | P2 | CDN 直链 Range 预检失败快速报错 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-08` | P1 | 直链过期 JIT 自动换链刷新 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-FMP4-09` | P1 | VP8 等不可转码格式降级至 raw | **待验证** | 待补充能验证此场景的断言及运行记录 |
 
 ### 模块 D~I：业务核心、调度策略与发布语义
 | 模块与编号 | 优先级 | 目标场景 | 处置 | 覆盖与判定依据 |
 | :--- | :---: | :--- | :---: | :--- |
 | **`E2E-TASK-01`** | P0 | 双量纲进度（条目数 + 字节数）单调推进 | **A** | `tests/e2e_ui/test_ui_tasks.py` (E2E-UI-02) |
-| **`E2E-TASK-04`** | P0 | 任务操作全矩阵（暂停/恢复/重试/取消） | **R** | `tests\api\test_tasks_api.py` + `tests/core/test_task_concurrency.py` |
-| **`E2E-TASK-05`** | P1 | 外键强约束与账号解绑级联阻断 | **R** | `tests/db/test_repository_accounts.py` |
-| **`E2E-TASK-06`** | P1 | FloodWait 倒计时横幅响应式展示 | **A** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-04) |
+| **`E2E-TASK-04`** | P0 | 任务操作全矩阵（暂停/恢复/重试/取消） | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| **`E2E-TASK-05`** | P1 | 外键强约束与账号解绑级联阻断 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| **`E2E-TASK-06`** | P1 | FloodWait 倒计时横幅响应式展示 | **待验证** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-04)，目前固定跳过 |
 | **`E2E-TASK-07`** | P2 | 任务日志终端关键词过滤与导出契约 | **A** | `tests/e2e_ui/test_ui_tasks.py` (E2E-UI-08) |
 | **`E2E-STRAT-01~05`** | P0 | 五类任务策略执行器冒烟 | **R** | `tests/services/test_task_strategies.py` + `tests/e2e_live/test_01_five_types.py` |
 | **`E2E-STRAT-06`** | P0 | 进程重启恢复与断点续跑 | **L** | `tests/e2e_live/test_05_resilience.py` |
@@ -155,9 +154,9 @@ uv run pytest tests/e2e_live -q --tb=short
 | **`E2E-PUB-01`** | P1 | 发布失败自动原位发送 ⏳ 占位海报卡 | **L** | `tests/e2e_live/` (E2E-LIVE-14) |
 | **`E2E-PUB-02`** | P1 | 占位卡原地 Edit 编辑自愈（消息 ID 保持不变） | **L** | `tests/e2e_live/` (E2E-LIVE-14) |
 | **`E2E-PUB-04`** | P1 | PikPak 结构化归档保留目录层级 | **L** | `tests/e2e_live/` (E2E-LIVE-19) |
-| **`E2E-MISC-01`** | P1 | 会话路径严格归一至 `DATA_DIR` | **R** | `tests/core/test_sandbox.py` |
+| **`E2E-MISC-01`** | P1 | 会话路径严格归一至 `DATA_DIR` | **L** | `tests/e2e_live/test_05_resilience.py` (E2E-LIVE-20) |
 | **`E2E-FLOW-01`** | P0 | 4.5GB 超限大文件全链路真实发布 | **L/H** | `tests/e2e_live/` + H-01/H-02 |
-| **`E2E-FLOW-03`** | P1 | 真实断网恢复韧性 | **L** | `tests/e2e_live/test_05_resilience.py` (E2E-LIVE-18) |
+| **`E2E-FLOW-03`** | P1 | 真实断网恢复韧性 | **H** | LIVE-18 固定跳过，断网恢复由实机验收 |
 
 ---
 

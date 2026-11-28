@@ -22,6 +22,8 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -55,12 +57,41 @@ def _save_manifest_atomic_sync(manifest_path: str, manifest: dict) -> None:
     os.replace(tmp, manifest_path)
 
 
-def _file_size_sync(path: str) -> int:
-    return os.path.getsize(path)
+def _mirror_directory(root: str, name: str) -> Path:
+    if (
+        name in ("", ".", "..")
+        or PureWindowsPath(name).name != name
+        or ":" in name
+        or PureWindowsPath(name).is_reserved()
+    ):
+        raise ValueError("invalid mirror filename")
+    out_dir = Path(root) / "tg_mirror"
+    out_dir.mkdir(exist_ok=True)
+    if out_dir.resolve() != Path(root).resolve() / "tg_mirror":
+        raise ValueError("mirror directory escapes capture root")
+
+    return out_dir
 
 
-def _file_exists_sync(path: str) -> bool:
-    return os.path.exists(path)
+def _publish_download(downloaded, staging: str, out_dir: Path) -> tuple[str, int, str]:
+    actual = Path(downloaded)
+    if actual.resolve().parent != Path(staging).resolve() or actual.is_symlink():
+        raise ValueError("unexpected download destination")
+    size = actual.stat().st_size
+    if not size:
+        raise ValueError("downloaded file empty")
+    digest = _sha256_file(str(actual))
+    os.replace(actual, out_dir / actual.name)
+    return actual.name, size, digest
+
+
+async def _download_part(msg, root: str, name: str) -> tuple[str, int, str]:
+    out_dir = await asyncio.to_thread(_mirror_directory, root, name)
+    with tempfile.TemporaryDirectory(dir=out_dir) as staging:
+        downloaded = await msg.download_media(file=os.path.join(staging, name))
+        if downloaded is None:
+            raise ValueError("download_media returned None")
+        return await asyncio.to_thread(_publish_download, downloaded, staging, out_dir)
 
 
 async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3) -> dict:
@@ -95,29 +126,14 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
             entry.update(status="skipped", error="rolled_back: message physically deleted (E3)")
             continue
 
+        entry.update(msg_id=msg_id, path="", size_bytes=0, document_size=0, sha256="")
         for attempt in range(max_flood_retries):
             try:
                 msg = await client.get_messages(chat_id, ids=msg_id)
                 if msg is None or getattr(msg, "media", None) is None:
                     entry.update(status="failed", error="message missing (suspected rollback, E3)")
                     break
-                out_dir = os.path.join(root, "tg_mirror")
-                os.makedirs(out_dir, exist_ok=True)
-                out_path = os.path.join(out_dir, name)
-                downloaded_path = await msg.download_media(file=out_path)
-                if downloaded_path is not None:
-                    actual_path = os.fspath(downloaded_path)
-                elif _file_exists_sync(out_path):
-                    actual_path = out_path
-                else:
-                    entry.update(status="failed", error="download_media returned None")
-                    print(f"  ❌ {name}: download_media returned None")
-                    break
-                actual_name = os.path.basename(actual_path)
-                size = _file_size_sync(actual_path)
-                if size == 0:
-                    entry.update(status="failed", error="downloaded file empty")
-                    break
+                actual_name, size, digest = await _download_part(msg, root, name)
                 document = getattr(msg, "document", None)
                 doc_size = int(getattr(document, "size", 0) or 0)
                 entry.update(
@@ -125,7 +141,7 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
                     path="tg_mirror/" + actual_name,
                     size_bytes=size,
                     document_size=doc_size,
-                    sha256=_sha256_file(actual_path),
+                    sha256=digest,
                     status="ok",
                     error="",
                 )

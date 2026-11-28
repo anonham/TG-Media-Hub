@@ -45,3 +45,13 @@ def test_import_guards_detect_db_imports(
             api_layering.test_api_file_does_not_import_db_directly(path)
     else:
         api_layering.test_api_file_does_not_import_db_directly(path)
+
+
+def test_relative_db_primitive_imports(tmp_path, monkeypatch):
+    from scripts import lint_standards
+
+    path = tmp_path / "app/services/example.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("from ..db.database import get_db")
+    monkeypatch.setattr(lint_standards, "REPO_ROOT", tmp_path)
+    assert any("get_db" in error for error in lint_standards.check_layering_boundaries())

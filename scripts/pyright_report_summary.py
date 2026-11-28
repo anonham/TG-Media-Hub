@@ -29,7 +29,9 @@ def _load_report(report_path: Path) -> tuple[dict, dict]:
     summary = doc.get("summary")
     if not isinstance(summary, dict) or "errorCount" not in summary:
         raise ValueError("报告内容残缺, 缺少 summary 或 errorCount 字段")
-    if int(summary.get("filesAnalyzed") or 0) <= 0:
+    if type(summary["errorCount"]) is not int or summary["errorCount"] < 0:
+        raise ValueError("errorCount 必须是非负整数")
+    if type(summary.get("filesAnalyzed")) is not int or summary["filesAnalyzed"] <= 0:
         raise ValueError("basedpyright 未分析任何文件 (filesAnalyzed == 0)，疑似工具执行异常")
     return doc, summary
 
@@ -74,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         for rule, count in by_rule[severity].most_common():
             print(f"{count:5d}  {rule}")
 
-    error_count = int(summary.get("errorCount", 0))
+    error_count = summary["errorCount"]
     if error_count > 0:
         print(f"\n❌ basedpyright 错误阻断门禁失败: 发现 {error_count} 处类型错误！")
         return 1

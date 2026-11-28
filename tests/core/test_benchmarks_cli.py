@@ -148,3 +148,35 @@ async def test_latency_measurement_retains_only_measured_results():
     samples = await mod._measure_async_latencies(run_once, warmup=1, iterations=2, results=results)
     assert len(samples) == 2
     assert results == [10.0, 20.0]
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_tcp_benchmark_retries_short_read_or_exits_nonzero(monkeypatch, tmp_path, succeeds):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    with patch.object(sys, "stdout", MagicMock()), patch.object(sys, "stderr", MagicMock()):
+        mod = _load_module("scripts/benchmarks/bench_true_multi_tcp.py", "bench_tcp")
+    payloads = [b"a", b"abc"] if succeeds else [b"a"] * 3
+    call = AsyncMock(side_effect=[SimpleNamespace(bytes=data) for data in payloads])
+    manager = SimpleNamespace(initialize=AsyncMock(), disconnect=AsyncMock(), userbot=SimpleNamespace(_call=call))
+    sender = SimpleNamespace(disconnect=AsyncMock())
+    monkeypatch.setattr(mod, "client_manager", manager)
+    monkeypatch.setattr(mod, "MTProtoSender", type(sender))
+    monkeypatch.setattr(mod, "create_independent_sender", AsyncMock(return_value=sender))
+    monkeypatch.setattr(mod, "get_input_location", lambda _: (1, object()))
+    monkeypatch.setattr(
+        mod.DownloaderService, "resolve_message_from_link", AsyncMock(return_value=(1, SimpleNamespace(media=object())))
+    )
+    monkeypatch.setattr(mod.DownloaderService, "get_file_name_and_size", lambda _: ("media", 3))
+    monkeypatch.setattr(mod.settings, "DOWNLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(mod.asyncio, "sleep", AsyncMock())
+    if succeeds:
+        await mod.benchmark_true_multi_tcp(num_senders=1)
+        assert await mod.asyncio.to_thread((tmp_path / "test_multi_tcp.mp4").read_bytes) == b"abc"
+    else:
+        with pytest.raises(SystemExit, match="short read"):
+            await mod.benchmark_true_multi_tcp(num_senders=1)
+    assert call.await_count == len(payloads)
+    sender.disconnect.assert_awaited_once()
+    manager.disconnect.assert_awaited_once()

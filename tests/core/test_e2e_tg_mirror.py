@@ -28,7 +28,7 @@ class _FakeMessage:
         self._payload = payload
 
     async def download_media(self, file=None):
-        safe_write_bytes(file, self._payload)
+        return safe_write_bytes(file, self._payload)
 
 
 class _FakeClient:
@@ -143,6 +143,7 @@ async def test_mirror_uses_download_media_returned_path_and_handles_none(tmp_pat
         "tg_mirror": [],
     }
     manifest_path = _write_manifest(str(tmp_path), manifest)
+    safe_write_bytes(str(tmp_path / "tg_mirror" / "missing.mp4"), b"old download")
     client = _FakeClient({11: _RenamedMessage(), 22: _NoneMessage()})
 
     await mod.mirror_manifest(manifest_path, client)
@@ -152,3 +153,12 @@ async def test_mirror_uses_download_media_returned_path_and_handles_none(tmp_pat
     assert entries["noext"]["sha256"] == hashlib.sha256(payload).hexdigest()
     assert entries["missing.mp4"]["status"] == "failed"
     assert "None" in entries["missing.mp4"]["error"]
+
+
+@pytest.mark.parametrize("name", ["../outside.mp4", "/outside.mp4", r"C:\outside.mp4", ".."])
+async def test_mirror_rejects_nonlocal_part_names(tmp_path, name):
+    mod = _load_mirror_module()
+    path = _write_manifest(str(tmp_path), {"parts": [{"part_name": name, "status": "sent", "msg_id": 1}]})
+    result = await mod.mirror_manifest(path, _FakeClient({1: _FakeMessage(b"new", 3)}))
+    assert result["tg_mirror"][0]["status"] == "failed"
+    assert not (tmp_path / "outside.mp4").exists()

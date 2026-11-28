@@ -8,7 +8,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 # 允许从任意工作目录直接运行：将仓库根加入模块搜索路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -65,6 +65,12 @@ def _safe_request(
         raise SystemExit(f"拒绝向非内网地址发请求: {host} -> {ip}")
 
     req_headers = dict(headers or {})
+    for env_key, header in (("BENCH_API_KEY", "X-API-Key"), ("BENCH_2FA_TOKEN", "X-2FA-Token")):
+        credential = os.getenv(env_key)
+        if credential:
+            if parts.scheme == "http" and not ip.is_loopback:
+                raise SystemExit("传送测速凭据到非回环地址需要 HTTPS")
+            req_headers[header] = credential
     if parts.scheme == "http":
         # HTTP 场景直接连接已校验 IP 并保留 Host 头，彻底消除 DNS 重绑定窗口
         port_suffix = f":{parts.port}" if parts.port else ""
@@ -85,14 +91,18 @@ def check_server_health(server_url: str | None = None) -> bool:
             _safe_request("/api/tasks", server_url=server_url), timeout=3
         ) as resp:  # nosemgrep -- 仅允许 http(s) 内网目标，已固定 IP 并禁用重定向
             return resp.status == 200
-    except Exception:
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise SystemExit(f"测速认证失败 (HTTP {exc.code})，请检查 BENCH_API_KEY 和 BENCH_2FA_TOKEN") from None
+        return False
+    except urllib.error.URLError:
         return False
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench_runner.py",
-        description="TG-Media-Hub Web API 下载端到端速度测试工具 (需先启动 Web 服务)",
+        description="TG-Media-Hub Web API 下载端到端速度测试工具 (受保护实例使用 BENCH_API_KEY 和 BENCH_2FA_TOKEN)",
     )
     parser.add_argument(
         "--server-url",
@@ -107,19 +117,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_task_logs(task_path: str, server_url: str, after_seq: int) -> int:
+    while True:
+        request = _safe_request(f"{task_path}/logs?after_seq={after_seq}", server_url=server_url)
+        with _OPENER.open(request, timeout=5) as response:
+            page = json.load(response)
+        for entry in page["logs"]:
+            print(f"  [日志 {entry['time']}] {entry['message']}")
+        cursor = page["last_seq"]
+        if not page.get("has_more") or cursor <= after_seq:
+            return cursor
+        after_seq = cursor
+
+
 def run_benchmark(server_url: str | None = None, link: str | None = None):
     target_server = server_url or SERVER_URL
     target_link = link or TEST_LINK
     print("🔍 正在检查 Web 服务联通性...")
     if not check_server_health(server_url=target_server):
         msg = f"无法连接到 Web 服务 ({target_server})，请确认服务已通过 `python run.py` 启动。"
-        print(f"❌ {msg}")
-        return
+        raise SystemExit(msg)
 
     print(f"📡 正在向 Web 服务提交下载测试链接: {target_link}")
     req = _safe_request(
         "/api/download/link",
-        data=json.dumps({"links": target_link}).encode("utf-8"),
+        data=json.dumps({"links": target_link, "force": True}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         server_url=target_server,
     )
@@ -130,45 +152,43 @@ def run_benchmark(server_url: str | None = None, link: str | None = None):
             task_id = data["task_id"]
             print(f"✅ 任务成功创建! 任务 ID: {task_id}")
     except Exception as e:
-        print(f"❌ 提交任务失败: {e}")
-        return
+        raise SystemExit(f"提交任务失败: {e}") from e
 
     print("⏱️ 开始监控传输进度与网速...")
-    last_log_count = 0
+    task_path = "/api/tasks/" + quote(task_id, safe="")
+    after_seq = 0
     start_time = time.time()
 
     while time.time() - start_time < 60:
         time.sleep(1)
         try:
             with _OPENER.open(
-                _safe_request("/api/tasks", server_url=target_server), timeout=5
+                _safe_request(task_path, server_url=target_server), timeout=5
             ) as resp:  # nosemgrep -- 请求经 _safe_request 白名单校验且禁用重定向
-                tasks = json.loads(resp.read().decode("utf-8"))
-                current_task = next((t for t in tasks if t["id"] == task_id), None)
-                if not current_task:
-                    continue
+                current_task = json.load(resp)
+                metrics = current_task.get("progress") or {}
 
                 status = current_task.get("status")
-                speed = current_task.get("speed_mb_s", 0.0)
-                progress = current_task.get("progress_bytes", 0)
-                total = current_task.get("total_bytes", 0)
-                item = current_task.get("current_item", "")
-                logs = current_task.get("logs", [])
-
-                # 打印最新增日志
-                if len(logs) > last_log_count:
-                    for l in logs[last_log_count:]:
-                        print(f"  [日志 {l.get('time')}] {l.get('msg')}")
-                    last_log_count = len(logs)
+                speed = metrics.get("speed_mb_s", 0.0)
+                progress = metrics.get("processed_bytes", 0)
+                total = metrics.get("total_bytes", 0)
+                item = metrics.get("current_item", "")
+                after_seq = _print_task_logs(task_path, target_server, after_seq)
 
                 if status == "running":
                     percent = (progress / total * 100) if total > 0 else 0
                     print(f"⚡ [传输中] 进度: {percent:.1f}% | 速率: {speed:.2f} MB/s | 处理文件: {item}")
-                elif status in ("completed", "failed", "cancelled"):
+                elif status in ("failed", "cancelled"):
+                    raise SystemExit(f"下载任务终态: {status}")
+                elif status == "completed":
                     print(f"\n🎉 任务已结束! 终态: {status}")
                     break
-        except Exception as e:
-            print(f"⚠️ 查询任务状态异常: {e}")
+        except urllib.error.HTTPError as exc:
+            raise SystemExit(f"查询任务失败 (HTTP {exc.code})") from exc
+        except urllib.error.URLError as exc:
+            print(f"⚠️ 查询任务状态异常: {exc}")
+    else:
+        raise SystemExit("监测时间内任务未完成")
 
     # 校验物理下载文件
     downloads_dir = "./downloads"

@@ -36,47 +36,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
 async def run_multi_account_download(link: str = DEFAULT_LINK):
     print("[INIT] Initializing Telegram Engine (Userbot + 4 Bots)...", flush=True)
     await client_manager.initialize()
+    try:
+        all_clients = client_manager.get_all_clients()
+        print(
+            f"[CLIENTS] Active clients in pool: {len(all_clients)} (Userbot + {len(client_manager.bots)} Bots)",
+            flush=True,
+        )
 
-    all_clients = client_manager.get_all_clients()
-    print(
-        f"[CLIENTS] Active clients in pool: {len(all_clients)} (Userbot + {len(client_manager.bots)} Bots)", flush=True
-    )
+        print(f"[LINK] Resolving link: {link}", flush=True)
 
-    print(f"[LINK] Resolving link: {link}", flush=True)
+        chat_id, msg = await DownloaderService.resolve_message_from_link(client_manager.userbot, link)
+        if not msg or not msg.media:
+            print("[ERROR] Message or media not found!", flush=True)
+            raise SystemExit(1)
 
-    chat_id, msg = await DownloaderService.resolve_message_from_link(client_manager.userbot, link)
-    if not msg or not msg.media:
-        print("[ERROR] Message or media not found!", flush=True)
+        file_name, total_bytes = DownloaderService.get_file_name_and_size(msg)
+        print(f"[MEDIA] File: {file_name} ({total_bytes / (1024 * 1024):.2f} MB)", flush=True)
+
+        start_time = time.time()
+        last_print = start_time
+
+        def progress_cb(current, total, speed, eta, name, concurrency=0, dc_id=0, concurrency_total=0):
+            nonlocal last_print
+            now = time.time()
+            if now - last_print >= 0.5 or current == total:
+                percent = (current / total * 100) if total > 0 else 0
+                print(
+                    f"[PROGRESS] {percent:.1f}% | {current / (1024 * 1024):.2f}/{total / (1024 * 1024):.2f} MB | Speed: {speed:.2f} MB/s | Workers: {concurrency}",
+                    flush=True,
+                )
+                last_print = now
+
+        out_path = await DownloaderService.download_single_message(
+            client=all_clients, chat_id=chat_id, message=msg, progress_callback=progress_cb, benchmark=True
+        )
+
+        size = await asyncio.to_thread(os.path.getsize, out_path) if out_path else 0
+        if size <= 0 or (total_bytes and size != total_bytes):
+            raise SystemExit("下载未完整完成，无法计算吞吐量")
+
+        elapsed = time.time() - start_time
+        actual_speed = (size / (1024 * 1024)) / elapsed if elapsed > 0 else 0
+        print(f"\n[FINISHED] Download completed in {elapsed:.2f}s! Average Speed: {actual_speed:.2f} MB/s", flush=True)
+        print(f"[OUTPUT] File: {out_path}", flush=True)
+    finally:
         await client_manager.disconnect()
-        return
-
-    file_name, total_bytes = DownloaderService.get_file_name_and_size(msg)
-    print(f"[MEDIA] File: {file_name} ({total_bytes / (1024 * 1024):.2f} MB)", flush=True)
-
-    start_time = time.time()
-    last_print = start_time
-
-    def progress_cb(current, total, speed, eta, name, concurrency=0, dc_id=0):
-        nonlocal last_print
-        now = time.time()
-        if now - last_print >= 0.5 or current == total:
-            percent = (current / total * 100) if total > 0 else 0
-            print(
-                f"[PROGRESS] {percent:.1f}% | {current / (1024 * 1024):.2f}/{total / (1024 * 1024):.2f} MB | Speed: {speed:.2f} MB/s | Workers: {concurrency}",
-                flush=True,
-            )
-            last_print = now
-
-    out_path = await DownloaderService.download_single_message(
-        client=all_clients, chat_id=chat_id, message=msg, progress_callback=progress_cb
-    )
-
-    elapsed = time.time() - start_time
-    actual_speed = (total_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0
-    print(f"\n[FINISHED] Download completed in {elapsed:.2f}s! Average Speed: {actual_speed:.2f} MB/s", flush=True)
-    print(f"[OUTPUT] File: {out_path}", flush=True)
-
-    await client_manager.disconnect()
 
 
 if __name__ == "__main__":

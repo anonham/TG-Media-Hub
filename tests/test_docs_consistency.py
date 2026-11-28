@@ -212,7 +212,7 @@ def test_g3_docs_api_endpoints_exist_in_openapi():
             route = m.group(0)
             if route in openapi_paths:
                 continue
-            is_prefix = any(p.startswith(route) for p in openapi_paths)
+            is_prefix = any(p.startswith(route.rstrip("/") + "/") for p in openapi_paths)
             if not is_prefix and route not in openapi_paths:
                 errors.append(f"{rel_path}: Route '{route}' is neither a real path nor a registered prefix")
 

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import time
 from collections.abc import Callable
 from typing import Any
@@ -221,6 +222,8 @@ class DownloaderService:
         origin_msg_id: int | None = None,
         force: bool = False,
         origin_grouped_id: str | int | None = None,
+        *,
+        benchmark: bool = False,
     ) -> str | None:
         """使用 FastTelethon 多并发下载单条消息的媒体文件，支持断点续传、防重校验与源元数据保护"""
         if not message or not message.media:
@@ -288,11 +291,14 @@ class DownloaderService:
         def _build_save_path() -> str:
             # 输出路径含频道规范化标识: 两个频道可能存在同 ID + 同名媒体, 纯 {msg_id}_{name}
             # 布局会让它们共享同一输出与 .part/.meta 断点 (互相覆盖/续传错位)
-            return os.path.join(settings.DOWNLOAD_DIR, f"{str_chat_id}_{msg_id}_{safe_file_name}")
+            directory = settings.DOWNLOAD_DIR
+            if benchmark:
+                directory = tempfile.mkdtemp(prefix="benchmark-", dir=directory)
+            return os.path.join(directory, f"{str_chat_id}_{msg_id}_{safe_file_name}")
 
         # 数据库防重检查 (严格基于源频道与源消息 ID); 含磁盘 stat 与可能的失效行 DELETE, 移入线程避免阻塞循环
         downloaded_path = None
-        if not force or task_id:
+        if not benchmark and (not force or task_id):
             try:
                 # 强制任务续跑时，只复用本任务已成功落盘的文件。
                 downloaded_path = await asyncio.to_thread(
@@ -451,6 +457,9 @@ class DownloaderService:
                         file_size_mb=round(total_bytes / (1024 * 1024), 2) if total_bytes else None,
                     )
                     return None
+                # 测速成品保存在本次独立目录，保留用户原有的下载历史与断点。
+                if benchmark:
+                    return final_path
                 grouped_id = origin_grouped_id if origin_msg_id is not None else getattr(message, "grouped_id", None)
                 # 流式计算成品 SHA-256 (1MB 分块, 恒定内存); 线程池执行避免大文件哈希阻塞事件循环
                 file_hash = await asyncio.to_thread(sha256_of_file, final_path)

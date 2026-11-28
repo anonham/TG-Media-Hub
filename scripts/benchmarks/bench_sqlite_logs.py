@@ -92,7 +92,7 @@ def run_append_log_benchmark(*, seeded_rows: int = 100_000, samples: int = 100) 
                 TaskQueueRepository.append_log(task_id, f"perf {i}")
                 durations_ms.append((time.perf_counter() - t0) * 1000.0)
 
-            logs, last_seq, _ = TaskQueueRepository.get_task_logs(task_id, after_seq=seeded_rows)
+            logs, last_seq, _ = TaskQueueRepository.get_task_logs(task_id, after_seq=seeded_rows, limit=samples + 1)
             if last_seq != seeded_rows + 1 + samples or len(logs) != samples + 1:
                 raise AssertionError(f"Unexpected log sequence state: last_seq={last_seq}, len={len(logs)}")
 

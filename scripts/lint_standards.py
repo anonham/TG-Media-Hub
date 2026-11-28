@@ -262,6 +262,17 @@ def check_test_awareness_absence() -> list[str]:
     return errors
 
 
+def _import_module(node: ast.ImportFrom, py_file: Path) -> str:
+    module = node.module or ""
+    if node.level:
+        parts = py_file.relative_to(REPO_ROOT).parts[:-1]
+        if node.level > len(parts):
+            return ""
+        base_pkg = ".".join(parts[: len(parts) - node.level + 1])
+        module = f"{base_pkg}.{module}" if module else base_pkg
+    return module
+
+
 def check_layering_boundaries() -> list[str]:
     """检查严格单向分层架构边界: app/api -> app/services -> app/core -> app/db。
     1. app/db/ 严禁 import app.core / app.services / app.api;
@@ -294,13 +305,7 @@ def check_layering_boundaries() -> list[str]:
                             rel = py_file.relative_to(REPO_ROOT)
                             errors.append(f"{rel}:{node.lineno}: 分层违规 (`app/{layer_dir}` 禁止导入 `{alias.name}`)")
                 elif isinstance(node, ast.ImportFrom):
-                    module = node.module or ""
-                    if node.level:
-                        parts = py_file.relative_to(REPO_ROOT).parts[:-1]
-                        if node.level > len(parts):
-                            continue
-                        base_pkg = ".".join(parts[: len(parts) - node.level + 1])
-                        module = f"{base_pkg}.{module}" if module else base_pkg
+                    module = _import_module(node, py_file)
                     imports = [module, *(f"{module}.{alias.name}" for alias in node.names)]
                     for imported in imports:
                         if any(imported == p or imported.startswith(p + ".") for p in forbidden_prefixes):
@@ -324,7 +329,7 @@ def check_layering_boundaries() -> list[str]:
             except SyntaxError:
                 continue
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module == "app.db.database":
+                if isinstance(node, ast.ImportFrom) and _import_module(node, py_file) == "app.db.database":
                     for alias in node.names:
                         if alias.name in ("get_db", "db_cursor", "db_immediate_tx"):
                             rel = py_file.relative_to(REPO_ROOT)

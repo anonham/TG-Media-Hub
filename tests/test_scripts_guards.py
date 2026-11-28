@@ -261,6 +261,82 @@ def test_bench_https_pins_connection_and_preserves_tls_hostname():
     context.wrap_socket.assert_called_once_with(sock, server_hostname="internal.example")
 
 
+@pytest.mark.parametrize("value", [False, -1, 0.9, "0", None])
+def test_pyright_rejects_malformed_error_count(tmp_path, value):
+    mod = _load_script("scripts/pyright_report_summary.py", "pyright_invalid_count")
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps({"summary": {"filesAnalyzed": 1, "errorCount": value}}))
+    assert mod.main(["pyright_report_summary.py", str(path)]) == 1
+
+
+def test_gitleaks_fixture_allowlist_requires_exact_secret_and_file(tmp_path):
+    import secrets
+    import shutil
+
+    cli = shutil.which("gitleaks")
+    if cli is None:
+        pytest.skip("requires Gitleaks CLI")
+    fixture = "abcdef0123456789" + "abcdef"
+    path = tmp_path / "tests" / "db" / "test_foreign_keys_closure.py"
+    path.parent.mkdir(parents=True)
+
+    def scan(value):
+        path.write_text(f'api_key = "{value}"', encoding="utf-8")
+        return subprocess.run(
+            [cli, "dir", "--redact", "--config", str(REPO_ROOT / ".gitleaks.toml"), "."],
+            cwd=tmp_path,
+            capture_output=True,
+        ).returncode
+
+    assert scan(fixture) == 0
+    assert scan(fixture + secrets.token_hex(16)) == 1
+    path.unlink()
+    path = tmp_path / "nested" / path.relative_to(tmp_path)
+    path.parent.mkdir(parents=True)
+    assert scan(fixture) == 1
+
+
+def test_web_benchmark_uses_credentials_progress_and_incremental_logs(monkeypatch, capsys):
+    from io import BytesIO
+
+    mod = _load_script("scripts/benchmarks/bench_runner.py", "bench_api")
+    monkeypatch.setenv("BENCH_API_KEY", "fixture-key")
+    monkeypatch.setenv("BENCH_2FA_TOKEN", "fixture-session")
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
+    requests = []
+    responses = iter(
+        [
+            [],
+            {"task_id": "abc"},
+            {"status": "running", "progress": {"processed_bytes": 1, "total_bytes": 2, "speed_mb_s": 3}},
+            {"logs": [{"time": "now", "message": "working"}], "last_seq": 5},
+            {"status": "completed"},
+            {"logs": [], "last_seq": 5},
+        ]
+    )
+
+    def serve(request, timeout):
+        headers = dict((k.lower(), v) for k, v in request.header_items())
+        assert headers["x-api-key"] == "fixture-key" and headers["x-2fa-token"] == "fixture-session"
+        requests.append(request.selector)
+        response = BytesIO(json.dumps(next(responses)).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(mod._OPENER, "open", serve)
+    mod.run_benchmark(server_url="http://127.0.0.1:8500")
+    assert requests == [
+        "/api/tasks",
+        "/api/download/link",
+        "/api/tasks/abc",
+        "/api/tasks/abc/logs?after_seq=0",
+        "/api/tasks/abc",
+        "/api/tasks/abc/logs?after_seq=5",
+    ]
+    output = capsys.readouterr().out
+    assert "50.0%" in output and "3.00 MB/s" in output and "working" in output
+
+
 def test_gitleaks_workflow_detects_merge_only_secret(tmp_path):
     import re
     import secrets

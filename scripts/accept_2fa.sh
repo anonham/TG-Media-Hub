@@ -7,7 +7,7 @@
 #
 # 可选开关:
 #   TOKEN=<已签发的2FA token>   追加"重启后端后旧 token 仍有效"检查 (步骤 5)
-#   RATE_LIMIT_TEST=1           追加"限流按真实 IP 区分"检查 (步骤 6,
+#   RATE_LIMIT_TEST=1           单独运行"限流按真实 IP 区分"检查 (步骤 6,
 #                               需以 RATE_LIMIT_PER_MINUTE=3 启动后端)
 #
 # 步骤 (对应实施计划测试章节):
@@ -57,6 +57,8 @@ then
   exit 1
 fi
 
+BASE_URL="${BASE_URL%/}"
+
 code_of() { curl -s "${CURL_TIMEOUT_OPTS[@]}" -o /dev/null -w '%{http_code}' "$@"; }
 
 check() { # check <期望码> <描述> <curl参数...>
@@ -69,6 +71,22 @@ check() { # check <期望码> <描述> <curl参数...>
 extract_json_str() { # extract_json_str <json> <字段>
   printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
 }
+
+if [ "${RATE_LIMIT_TEST:-0}" = "1" ]; then
+  note "== 步骤 6: 限流按 X-Forwarded-For 真实 IP 独立计数 (需 RATE_LIMIT_PER_MINUTE=3) =="
+  ip_a=203.0.113.10
+  ip_b=203.0.113.20
+  ok=1
+  for i in 1 2 3; do
+    got=$(code_of -H "X-Forwarded-For: $ip_a" "$BASE_URL/api/auth/status")
+    [ "$got" = "200" ] || { ok=0; break; }
+  done
+  [ "$ok" = "1" ] && pass "IP $ip_a 前 3 次请求均 200" || fail "IP $ip_a 前 3 次出现非 200"
+  check 429 "IP $ip_a 第 4 次触发限流" -H "X-Forwarded-For: $ip_a" "$BASE_URL/api/auth/status"
+  check 200 "IP $ip_b 不受 $ip_a 计数影响" -H "X-Forwarded-For: $ip_b" "$BASE_URL/api/auth/status"
+  [ "$FAIL" = "0" ]
+  exit $?
+fi
 
 if [ -z "$API_KEY" ]; then
   note "错误: 请通过环境变量 API_KEY 提供控制台访问口令 (后端未配置 API_KEY 时无需本脚本)"
@@ -133,22 +151,6 @@ if [ -n "${TOKEN:-}" ]; then
     -H "X-2FA-Token: $TOKEN" "$BASE_URL/api/tasks"
 else
   note "-- 跳过步骤 5 (重启持久性): 重启后端后执行 TOKEN=<token> $0 复验 --"
-fi
-
-if [ "${RATE_LIMIT_TEST:-0}" = "1" ]; then
-  note "== 步骤 6: 限流按 X-Forwarded-For 真实 IP 独立计数 (需 RATE_LIMIT_PER_MINUTE=3) =="
-  ip_a=203.0.113.10
-  ip_b=203.0.113.20
-  ok=1
-  for i in 1 2 3; do
-    got=$(code_of -H "X-Forwarded-For: $ip_a" "$BASE_URL/api/auth/status")
-    [ "$got" = "200" ] || { ok=0; break; }
-  done
-  [ "$ok" = "1" ] && pass "IP $ip_a 前 3 次请求均 200" || fail "IP $ip_a 前 3 次出现非 200"
-  check 429 "IP $ip_a 第 4 次触发限流" -H "X-Forwarded-For: $ip_a" "$BASE_URL/api/auth/status"
-  check 200 "IP $ip_b 不受 $ip_a 计数影响" -H "X-Forwarded-For: $ip_b" "$BASE_URL/api/auth/status"
-else
-  note "-- 跳过步骤 6 (真实 IP 限流): 以 RATE_LIMIT_PER_MINUTE=3 启动后端后加 RATE_LIMIT_TEST=1 --"
 fi
 
 note ""

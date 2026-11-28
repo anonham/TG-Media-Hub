@@ -4,23 +4,52 @@
 [extend]
 useDefault = true
 
-# 单元测试固定假密钥与文档示例 (无真实凭据)
-[[allowlists]]
-description = "测试夹具固定假密钥与文档示例 (无真实凭据)"
-regexTarget = "match"
+# 对默认 generic-api-key 的单条检测结果应用例外，让同一文件的其他值继续参与扫描。
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "固定示例 docs/guides/DEPLOYMENT.md"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?docs[/\\]guides[/\\]DEPLOYMENT\.md$''']
 regexes = [
-  '''abcdef0123456789abcdef''',
-  '''unit_test_api_key_0123456789abcdef''',
-  '''standalone_secret_0123456789abcdef''',
-  '''secret_ws_0123456789abcdef''',
-  '''0123456789abcdef0123456789abcdef''',
+  '''^abcdef0123456789abcdef0123456789$''',
 ]
 
-[[allowlists]]
+[[rules.allowlists]]
+description = "固定示例 tests/db/test_foreign_keys_closure.py"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]db[/\\]test_foreign_keys_closure\.py$''']
+regexes = [
+  '''^abcdef0123456789abcdef$''',
+]
+
+[[rules.allowlists]]
+description = "固定示例 tests/api/test_auth_api.py"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]api[/\\]test_auth_api\.py$''']
+regexes = [
+  '''^unit_test_api_key_0123456789abcdef$''',
+  '''^standalone_secret_0123456789abcdef$''',
+  '''^secret_ws_0123456789abcdef$''',
+]
+
+[[rules.allowlists]]
+description = "固定示例 tests/api/test_default_userbot_bootstrap.py"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]api[/\\]test_default_userbot_bootstrap\.py$''']
+regexes = [
+  '''^0123456789abcdef0123456789abcdef$''',
+]
+
+[[rules.allowlists]]
 description = "登录挑战和运行环境测试向 monkeypatch 注入的固定假 Key"
 condition = "AND"
 regexTarget = "secret"
-paths = ['''(?:^|[/\\])tests[/\\](?:services[/\\]test_telegram_login_challenges|core[/\\]test_runtime_infrastructure)\.py$''']
+paths = ['''^(?:\.[/\\])?tests[/\\](?:services[/\\]test_telegram_login_challenges|core[/\\]test_runtime_infrastructure)\.py$''']
 regexes = [
   '''^test_api_key_123456$''',
   '''^k_rate_test_123456$''',

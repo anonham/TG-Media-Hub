@@ -106,7 +106,7 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
     if not msg or not msg.media:
         print("[ERROR] Message/media not found!", flush=True)
         await client_manager.disconnect()
-        return
+        raise SystemExit(1)
 
     file_name, total_bytes = DownloaderService.get_file_name_and_size(msg)
     print(f"[MEDIA] File: {file_name} ({total_bytes / (1024 * 1024):.2f} MB)", flush=True)
@@ -115,7 +115,7 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
     if input_location is None:
         print("[ERROR] Unable to resolve InputFileLocation for message media!", flush=True)
         await client_manager.disconnect()
-        return
+        raise SystemExit(1)
     if dc_id is None:
         document = getattr(msg.media, "document", None)
         dc_id = getattr(document, "dc_id", None) or client.session.dc_id
@@ -132,7 +132,7 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
     if not senders:
         print("[ERROR] Failed to create any independent senders!", flush=True)
         await client_manager.disconnect()
-        return
+        raise SystemExit(1)
 
     print(f"[DOWNLOAD] Starting multi-socket parallel download with {len(senders)} TCP connections...", flush=True)
 
@@ -168,6 +168,8 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
                 res = await asyncio.wait_for(client._call(sender, req), timeout=12.0)
                 data = res.bytes
                 expected_len = min(chunk_size, total_bytes - offset)
+                if len(data) < expected_len:
+                    raise OSError(f"short read at {offset}: {len(data)} of {expected_len} bytes")
                 valid_data = data[:expected_len]
 
                 async with lock:
@@ -207,16 +209,7 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
     finally:
         out_file.close()
 
-    if fatal_error:
-        print(f"\n❌ [ABORTED] Download aborted after {max_retries} retries: {fatal_error[0]}", flush=True)
-    else:
-        elapsed = time.time() - start_time
-        avg_speed = (total_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0
-        print(
-            f"\n🚀 [FINISHED] Downloaded {total_bytes / (1024 * 1024):.2f} MB in {elapsed:.2f}s! Average Speed: {avg_speed:.2f} MB/s",
-            flush=True,
-        )
-
+    elapsed = time.time() - start_time
     for s in senders:
         try:
             await s.disconnect()
@@ -224,6 +217,12 @@ async def benchmark_true_multi_tcp(link: str = DEFAULT_LINK, num_senders: int = 
             logging.debug("Failed to disconnect independent sender cleanly: %s", e)
 
     await client_manager.disconnect()
+    if fatal_error:
+        raise SystemExit(f"下载失败，分块重试已耗尽: {fatal_error[0]}")
+    if downloaded != total_bytes:
+        raise SystemExit(f"下载不完整: {downloaded}/{total_bytes}")
+    avg_speed = (downloaded / (1024 * 1024)) / elapsed if elapsed > 0 else 0
+    print(f"[FINISHED] Downloaded {downloaded} bytes in {elapsed:.2f}s! Average Speed: {avg_speed:.2f} MB/s")
 
 
 if __name__ == "__main__":

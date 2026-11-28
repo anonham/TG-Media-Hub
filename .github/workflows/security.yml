@@ -57,6 +57,10 @@ jobs:
             ./gitleaks git -v --redact --log-opts="--all -m" .
           fi
 
+      - name: Verify Gitleaks history and fixture exceptions
+        run: |
+          PATH="$PWD:$PATH" pipx run --spec pytest==9.1.1 pytest --noconftest -c /dev/null tests/test_scripts_guards.py -k gitleaks
+
   # 2. 综合 SAST 静态代码分析 (Semgrep)
   semgrep:
     name: Semgrep (Code SAST)

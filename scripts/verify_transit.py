@@ -59,9 +59,7 @@ async def main() -> int:
     print(f" • 诊断总结结论: {report.get('message', '-')}")
     print(f" • 中转群组 ID  : {report.get('transit_chat_id') or '未配置'}")
     print(f" • 群组解析标题: {report.get('transit_chat_title') or '-'}")
-    print(
-        f" • 主 Userbot 连通: {'✅ 正常 (具备进群与管理权限)' if report.get('userbot_accessible') else '❌ 无权访问或离线'}"
-    )
+    print(f" • 主 Userbot 连通: {'✅ 群组可访问' if report.get('userbot_accessible') else '❌ 无权访问或离线'}")
 
     # 4. 输出 Bot 令牌池矩阵
     bots = report.get("bots_status", [])
@@ -97,7 +95,7 @@ async def main() -> int:
         print(f"\n{BOLD}{YELLOW}【排障与修复指引】{RESET}")
         for idx, issue in enumerate(issues, 1):
             print(f" {idx}. {issue}")
-    else:
+    elif status == "healthy":
         print(
             f"\n{GREEN}🎉 恭喜！中转群配置完全健康，下载私密频道未限制的大文件将自动获得 10~20 条管道借壳满血并发加速！{RESET}"
         )

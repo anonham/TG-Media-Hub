@@ -51,7 +51,7 @@
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/tasks` | 省略 `page` 时返回任务数组。提供 `page` 时返回分页对象，含 `items` 与全库级 `status_counts`，任务项包含嵌套 `progress` | `status`, `task_type`, `account_id`, `query`, `page`, `limit` |
 | `POST` | `/api/tasks/batch` | 批量操作任务（暂停 / 恢复 / 重试 / 取消 / 删除） | `{ "action": "pause", "task_ids": [...] }` |
-| `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。发布写权限由 `POST /api/publish/inspect` 检查 | `{ "chat_identifier": "-100...", "account_id": 1 }` |
+| `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。本地目录发布的写权限由 `POST /api/publish/inspect` 检查，PikPak 发布使用 `POST /api/pikpak/inspect` | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
 | `DELETE` | `/api/tasks` | 清理所有已完成、已失败或已取消的历史任务 | - |

@@ -1,5 +1,6 @@
 services:
   tg-media-hub:
+    image: "${COMPOSE_PROJECT_NAME:-tg-media-hub}-tg-media-hub:local"
     # Dockerfile 内置 linux/amd64 的 PikPak CLI。
     platform: linux/amd64
     build:

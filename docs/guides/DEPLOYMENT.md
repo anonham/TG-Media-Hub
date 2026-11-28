@@ -10,7 +10,7 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 ### 1.1 准备环境与配置文件
 
-1. 确认已安装 Docker 24+ 与 Docker Compose v2+。镜像包含 amd64 的 PikPak CLI，Compose 固定使用 `linux/amd64`。ARM Linux 主机需要可用的 amd64 仿真。
+1. 确认已安装 Docker 24+ 与 Docker Compose 2.17.0+。镜像包含 amd64 的 PikPak CLI，Compose 固定使用 `linux/amd64`。ARM Linux 主机需要可用的 amd64 仿真。
 2. 获取项目代码（公开仓库直接 HTTPS 克隆即可）：
    ```bash
    git clone https://github.com/anonham/TG-Media-Hub tg-media-hub

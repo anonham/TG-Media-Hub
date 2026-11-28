@@ -59,7 +59,7 @@ uv run pytest -q -n auto -m "not benchmark"
   - `uv run python scripts/lint_standards.py`
   - `uv run python scripts/lint_bare_except.py`
   - `uv run python scripts/verify_docs_consistency.py`
-  - `uvx bandit -r app/ -ll`
+  - `uv run --locked bandit -r app/ -ll`
 - [ ] 前端改动时五连门禁全量通过：
   - `cd frontend && pnpm run openapi-ts && pnpm run lint && pnpm run format:check && pnpm run typecheck && pnpm run test && pnpm run build`
 - [ ] README 与技术文档同步: API 变更更新「API 接口索引」, 环境变量变更更新「环境变量配置说明」; 文档中的可验证声明 (默认值/路径/上限) 须能在代码中找到出处

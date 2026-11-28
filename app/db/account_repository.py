@@ -117,7 +117,7 @@ class AccountRepository:
             params.append(dc_id)
         params.append(account_id)
         with db_cursor(commit=True) as cursor:
-            cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE id = ?", tuple(params))  # nosec B608  # Fixed column assignments; all values are bound.
 
     @staticmethod
     def update_device_fingerprint(
@@ -228,7 +228,7 @@ class AccountRepository:
 
             where_clause = "id = ? AND is_active = 1" + (" AND is_default = 1" if require_default else "")
             params.append(account_id)
-            cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE {where_clause}", tuple(params))
+            cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE {where_clause}", tuple(params))  # nosec B608  # Fixed column assignments and predicate; all values are bound.
             if cursor.rowcount != 1:
                 raise ValueError("账号状态已变更，无法提交登录结果")
 
@@ -293,7 +293,7 @@ class AccountRepository:
                     if cursor.fetchone() is None:
                         return None
                     cursor.execute("UPDATE tg_accounts SET is_default = 0")
-                cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE id = ?", tuple(params))
+                cursor.execute(f"UPDATE tg_accounts SET {', '.join(updates)} WHERE id = ?", tuple(params))  # nosec B608  # Column names come from field_values; all values are bound.
         except sqlite3.IntegrityError as e:
             target_name = account_name or str(account_id)
             raise ValueError(f"账号代号 '{target_name}' 已存在，禁止重名") from e
@@ -377,7 +377,7 @@ class BotRepository:
             params.append(dc_id)
         params.append(bot_id)
         with db_cursor(commit=True) as cursor:
-            cursor.execute(f"UPDATE tg_bots SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            cursor.execute(f"UPDATE tg_bots SET {', '.join(updates)} WHERE id = ?", tuple(params))  # nosec B608  # Fixed column assignments; all values are bound.
 
     @staticmethod
     def mark_flood_wait(bot_id: int, wait_seconds: int):
@@ -402,7 +402,7 @@ class BotRepository:
             params.append(1 if is_active else 0)
         params.append(bot_id)
         with db_cursor(commit=True) as cursor:
-            cursor.execute(f"UPDATE tg_bots SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            cursor.execute(f"UPDATE tg_bots SET {', '.join(updates)} WHERE id = ?", tuple(params))  # nosec B608  # Fixed column assignments; all values are bound.
         return BotRepository.get_by_id(bot_id)
 
     @staticmethod

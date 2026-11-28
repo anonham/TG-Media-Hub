@@ -7,6 +7,7 @@
 - 原 test_download_resume_coroutine: 下载暂停/恢复协程生命周期契约
 - 原 test_multi_userbot_download: 多 Userbot 协同并行下载、分片竞争与负载均衡"""
 
+import asyncio
 import os
 import threading
 import time
@@ -217,7 +218,7 @@ async def test_reused_album_completion_preserves_original_history(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_forced_download_replaces_history_with_normalized_origin_and_task_id(monkeypatch):
+async def test_forced_download_replaces_history_with_normalized_origin_and_task_id(monkeypatch, tmp_path):
     target = Path(settings.DOWNLOAD_DIR) / "example_7_media.bin"
     target.write_bytes(b"old")
     DownloadHistoryRepository.record("example", 7, None, target.name, str(target), 3, task_id="first-task")
@@ -237,6 +238,23 @@ async def test_forced_download_replaces_history_with_normalized_origin_and_task_
     origin = {"origin_chat_id": "@ExAmPle", "origin_msg_id": 7, "origin_grouped_id": 42}
     assert await DownloaderService.download_single_message(telegram, "transit", media, **origin) == str(target)
     transfer.assert_not_awaited()
+
+    partial = target.with_suffix(".bin.part")
+    partial.write_bytes(b"old partial")
+    with pytest.raises(ValueError, match="cannot be associated with a task"):
+        await DownloaderService.download_single_message(
+            telegram, "transit", media, task_id="force-task", benchmark_dir=str(tmp_path), **origin
+        )
+    transfer.assert_not_awaited()
+    measured = await DownloaderService.download_single_message(
+        telegram, "transit", media, benchmark_dir=str(tmp_path), **origin
+    )
+    assert Path(measured).parent == tmp_path
+    assert await asyncio.to_thread(Path(measured).read_bytes) == b"new file"
+    assert target.read_bytes() == b"old"
+    assert partial.read_bytes() == b"old partial"
+    assert DownloadHistoryRepository.get_valid_download_record("example", 7)["file_path"] == str(target)
+    transfer.reset_mock()
 
     actual = await DownloaderService.download_single_message(
         telegram, "transit", media, task_id="force-task", force=True, **origin

@@ -317,19 +317,7 @@ class StorageService:
 
         hashes = {_norm(r[0]): r[1] for r in DownloadHistoryRepository.get_hashes_map()}
 
-        where_clauses = []
-        params: list[Any] = []
-
-        if task_id:
-            where_clauses.append("task_id = ?")
-            params.append(task_id)
-
-        if query:
-            where_clauses.append("path LIKE ?")
-            params.append(f"%{query}%")
-
-        where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-        rows = StorageRegistryRepository.query_files(where_sql=where_sql, params=tuple(params))
+        rows = StorageRegistryRepository.query_files(task_id=task_id, query=query)
 
         download_root = Path(os.path.abspath(settings.DOWNLOAD_DIR))
         items = []

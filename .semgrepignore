@@ -1,0 +1,3 @@
+# Exclude tests and performance fixtures from SAST. Operational scripts stay in scope.
+tests/
+scripts/benchmarks/

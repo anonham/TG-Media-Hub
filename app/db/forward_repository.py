@@ -80,7 +80,7 @@ class ForwardLedgerRepository:
                 return row[0] == str(account_id)
             # 旧覆盖区间没有账号信息，不能将其归入首个尝试恢复的账号。
             for table in ("forward_history", "forward_skips", "forward_coverage"):
-                if cursor.execute(f"SELECT 1 FROM {table} WHERE source_chat = ? LIMIT 1", (source,)).fetchone():
+                if cursor.execute(f"SELECT 1 FROM {table} WHERE source_chat = ? LIMIT 1", (source,)).fetchone():  # nosec B608  # Table name comes from the fixed tuple; chat value is bound.
                     return False
             cursor.execute(
                 "INSERT INTO system_settings (key, value, category, updated_at) VALUES (?, ?, 'internal', ?)",
@@ -101,13 +101,13 @@ class ForwardLedgerRepository:
         done: set[int] = set()
         with db_cursor() as cursor:
             cursor.execute(
-                f"SELECT source_msg_id FROM forward_history "
+                f"SELECT source_msg_id FROM forward_history "  # nosec B608  # IN list contains only generated placeholders.
                 f"WHERE source_chat = ? AND target_chat = ? AND source_msg_id IN ({placeholders})",
                 [str(source_chat), str(target_chat)] + id_list,
             )
             done.update(r[0] for r in cursor.fetchall())
             cursor.execute(
-                f"SELECT msg_id FROM forward_skips "
+                f"SELECT msg_id FROM forward_skips "  # nosec B608  # IN list contains only generated placeholders.
                 f"WHERE source_chat = ? AND msg_id IN ({placeholders}) "
                 f"AND ((target_chat IS NULL AND skip_type != 'bad_id') OR target_chat = ?)",
                 [str(source_chat)] + id_list + [str(target_chat)],
@@ -352,11 +352,11 @@ class ForwardLedgerRepository:
 
             where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-            cursor.execute(f"SELECT COUNT(*) FROM forward_skips{where_sql}", tuple(params))
+            cursor.execute(f"SELECT COUNT(*) FROM forward_skips{where_sql}", tuple(params))  # nosec B608  # Predicates are fixed SQL fragments; filters are bound.
             total_count = cursor.fetchone()[0]
 
             offset = max(0, (page - 1) * limit)
-            query_sql = f"SELECT * FROM forward_skips{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
+            query_sql = f"SELECT * FROM forward_skips{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"  # nosec B608  # Predicates are fixed SQL fragments; filters are bound.
             exec_params = list(params)
             exec_params.extend([limit, offset])
             cursor.execute(query_sql, tuple(exec_params))

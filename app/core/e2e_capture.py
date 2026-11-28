@@ -8,7 +8,7 @@ E1-E9, 详见 docs/testing/E2E_GUIDE.md §5.1):
   VSSE 探测/上传读流是稀疏的, fMP4 流不经过 Python 字节层);
 - E2 parts/<part_name>: 上传流内 tee (VSSE: TeeChunkProvider 装饰 envelope
   provider; fMP4: 伴随 _enqueue_chunk 的 capture_sink), 证明"上传的就是这些字节";
-- E3 tg_mirror/<part_name>: 离线脚本 scripts/e2e_tg_mirror.py 回下载。
+- E3 tg_mirror/<part_key>/<filename>: 离线脚本 scripts/e2e_tg_mirror.py 回下载。
 
 设计要点:
 - 一切以 manifest.json 为锚 (运行时写入 + 脚本回写, 原子写; 三方解耦);

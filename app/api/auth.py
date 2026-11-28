@@ -236,10 +236,12 @@ def resolve_bootstrap_credential(request: Request) -> str | None:
         return None
     cookie_token = request.cookies.get(BOOTSTRAP_COOKIE_NAME)
     if cookie_token and validate_bootstrap_session_token(cookie_token):
-        return f"cookie:{cookie_token.strip()}"
+        # 已验证的首绑凭据仅用于服务端身份绑定。
+        return f"cookie:{cookie_token.strip()}"  # nosemgrep: python.flask.security.audit.directly-returned-format-string.directly-returned-format-string
     header_token = request.headers.get("x-bootstrap-token")
     if header_token is not None and verify_bootstrap_header_token(request, header_token, expected_token):
-        return f"header:{header_token.strip()}"
+        # 已验证的首绑凭据仅用于服务端身份绑定。
+        return f"header:{header_token.strip()}"  # nosemgrep: python.flask.security.audit.directly-returned-format-string.directly-returned-format-string
     return None
 
 

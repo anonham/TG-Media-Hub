@@ -1,5 +1,7 @@
 services:
   tg-media-hub:
+    # Dockerfile 内置 linux/amd64 的 PikPak CLI。
+    platform: linux/amd64
     build:
       context: .
       dockerfile: Dockerfile

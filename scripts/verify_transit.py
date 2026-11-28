@@ -25,6 +25,12 @@ BOLD = "\033[1m"
 RESET = "\033[0m"
 
 
+def _userbot_access_label(report: dict) -> str:
+    if report.get("status") == "unconfigured":
+        return "➖ 未检查（未配置中转群）"
+    return "✅ 群组可访问" if report.get("userbot_accessible") else "❌ 无权访问或离线"
+
+
 async def main() -> int:
     print(f"\n{BOLD}{CYAN}==============================================================={RESET}")
     print(f"{BOLD}{CYAN}   [tg-media-hub] Telegram 静默中转群借壳加速健康度诊断看板   {RESET}")
@@ -59,7 +65,7 @@ async def main() -> int:
     print(f" • 诊断总结结论: {report.get('message', '-')}")
     print(f" • 中转群组 ID  : {report.get('transit_chat_id') or '未配置'}")
     print(f" • 群组解析标题: {report.get('transit_chat_title') or '-'}")
-    print(f" • 主 Userbot 连通: {'✅ 群组可访问' if report.get('userbot_accessible') else '❌ 无权访问或离线'}")
+    print(f" • 主 Userbot 连通: {_userbot_access_label(report)}")
 
     # 4. 输出 Bot 令牌池矩阵
     bots = report.get("bots_status", [])

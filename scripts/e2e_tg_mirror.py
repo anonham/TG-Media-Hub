@@ -65,33 +65,54 @@ def _mirror_directory(root: str, name: str) -> Path:
         or PureWindowsPath(name).is_reserved()
     ):
         raise ValueError("invalid mirror filename")
-    out_dir = Path(root) / "tg_mirror"
-    out_dir.mkdir(exist_ok=True)
-    if out_dir.resolve() != Path(root).resolve() / "tg_mirror":
+    mirror_root = Path(root).resolve() / "tg_mirror"
+    part_key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    out_dir = mirror_root / part_key
+    if out_dir.resolve() != out_dir:
         raise ValueError("mirror directory escapes capture root")
-
+    out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir
 
 
-def _publish_download(downloaded, staging: str, out_dir: Path) -> tuple[str, int, str]:
+def _publish_download(downloaded, staging: str, out_dir: Path, document_size: int) -> tuple[Path, int, str]:
     actual = Path(downloaded)
     if actual.resolve().parent != Path(staging).resolve() or actual.is_symlink():
         raise ValueError("unexpected download destination")
     size = actual.stat().st_size
     if not size:
         raise ValueError("downloaded file empty")
+    if document_size and size != document_size:
+        raise ValueError(f"download size mismatch: expected {document_size}, got {size}")
     digest = _sha256_file(str(actual))
-    os.replace(actual, out_dir / actual.name)
-    return actual.name, size, digest
+    target = out_dir / actual.name
+    os.replace(actual, target)
+    return target, size, digest
 
 
-async def _download_part(msg, root: str, name: str) -> tuple[str, int, str]:
+async def _download_part(msg, root: str, name: str, document_size: int) -> tuple[str, int, str]:
     out_dir = await asyncio.to_thread(_mirror_directory, root, name)
     with tempfile.TemporaryDirectory(dir=out_dir) as staging:
         downloaded = await msg.download_media(file=os.path.join(staging, name))
         if downloaded is None:
             raise ValueError("download_media returned None")
-        return await asyncio.to_thread(_publish_download, downloaded, staging, out_dir)
+        path, size, digest = await asyncio.to_thread(_publish_download, downloaded, staging, out_dir, document_size)
+        return path.relative_to(out_dir.parents[1]).as_posix(), size, digest
+
+
+def _record_download_failure(entry: dict, root: str, msg_id: int, error: str) -> None:
+    error = error[:_ERROR_MAX_LEN]
+    if entry.get("status") == "ok" and entry.get("msg_id") == msg_id and entry.get("path") and entry.get("sha256"):
+        try:
+            mirror_root = Path(root).resolve() / "tg_mirror"
+            path = (Path(root) / entry["path"]).resolve()
+            if path.is_relative_to(mirror_root) and _sha256_file(str(path)) == entry["sha256"]:
+                entry["last_attempt_error"] = error
+                return
+        except (OSError, RuntimeError, ValueError):
+            # 缺失或无法校验的旧证据不能沿用。
+            pass
+    entry.pop("last_attempt_error", None)
+    entry.update(msg_id=msg_id, path="", size_bytes=0, document_size=0, sha256="", status="failed", error=error)
 
 
 async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3) -> dict:
@@ -123,22 +144,25 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
         if part.get("status") != "sent" or not msg_id:
             continue  # failed/discarded 无对应消息
         if rolled_back:
+            entry.pop("last_attempt_error", None)
             entry.update(status="skipped", error="rolled_back: message physically deleted (E3)")
             continue
 
-        entry.update(msg_id=msg_id, path="", size_bytes=0, document_size=0, sha256="")
         for attempt in range(max_flood_retries):
             try:
                 msg = await client.get_messages(chat_id, ids=msg_id)
                 if msg is None or getattr(msg, "media", None) is None:
-                    entry.update(status="failed", error="message missing (suspected rollback, E3)")
+                    await asyncio.to_thread(
+                        _record_download_failure, entry, root, msg_id, "message missing (suspected rollback, E3)"
+                    )
                     break
-                actual_name, size, digest = await _download_part(msg, root, name)
                 document = getattr(msg, "document", None)
                 doc_size = int(getattr(document, "size", 0) or 0)
+                relative_path, size, digest = await _download_part(msg, root, name, doc_size)
+                entry.pop("last_attempt_error", None)
                 entry.update(
                     msg_id=msg_id,
-                    path="tg_mirror/" + actual_name,
+                    path=relative_path,
                     size_bytes=size,
                     document_size=doc_size,
                     sha256=digest,
@@ -155,7 +179,7 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
                     print(f"  ⏳ FloodWait {wait_sec}s, 重试 {attempt + 1}/{max_flood_retries}")
                     await asyncio.sleep(wait_sec + 1)
                     continue
-                entry.update(status="failed", error=str(e)[:_ERROR_MAX_LEN])
+                await asyncio.to_thread(_record_download_failure, entry, root, msg_id, str(e))
                 print(f"  ❌ {name}: {e}")
                 break
 
@@ -203,8 +227,10 @@ async def _amain(args) -> int:
                 print(f"  ❌ manifest 读取/回下载异常 ({manifest_path}): {exc}")
                 any_fail = True
                 continue
-            statuses = [m.get("status") for m in manifest.get("tg_mirror", [])]
-            any_fail = any_fail or any(s == "failed" for s in statuses)
+            any_fail = any_fail or any(
+                entry.get("status") == "failed" or "last_attempt_error" in entry
+                for entry in manifest.get("tg_mirror", [])
+            )
     finally:
         await client.disconnect()
     return 1 if any_fail else 0

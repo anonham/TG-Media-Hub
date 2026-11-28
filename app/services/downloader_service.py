@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import stat
-import tempfile
 import time
 from collections.abc import Callable
 from typing import Any
@@ -223,9 +222,12 @@ class DownloaderService:
         force: bool = False,
         origin_grouped_id: str | int | None = None,
         *,
-        benchmark: bool = False,
+        benchmark_dir: str | None = None,
     ) -> str | None:
-        """使用 FastTelethon 多并发下载单条消息的媒体文件，支持断点续传、防重校验与源元数据保护"""
+        """下载单条媒体；测速目录由调用方创建和清理，测速不参与任务断点与历史。"""
+        benchmark = benchmark_dir is not None
+        if benchmark and task_id is not None:
+            raise ValueError("benchmark downloads cannot be associated with a task")
         if not message or not message.media:
             if task_id:
                 await TaskQueueRepository.append_log_async(
@@ -291,9 +293,7 @@ class DownloaderService:
         def _build_save_path() -> str:
             # 输出路径含频道规范化标识: 两个频道可能存在同 ID + 同名媒体, 纯 {msg_id}_{name}
             # 布局会让它们共享同一输出与 .part/.meta 断点 (互相覆盖/续传错位)
-            directory = settings.DOWNLOAD_DIR
-            if benchmark:
-                directory = tempfile.mkdtemp(prefix="benchmark-", dir=directory)
+            directory = benchmark_dir if benchmark_dir is not None else settings.DOWNLOAD_DIR
             return os.path.join(directory, f"{str_chat_id}_{msg_id}_{safe_file_name}")
 
         # 数据库防重检查 (严格基于源频道与源消息 ID); 含磁盘 stat 与可能的失效行 DELETE, 移入线程避免阻塞循环
@@ -457,7 +457,7 @@ class DownloaderService:
                         file_size_mb=round(total_bytes / (1024 * 1024), 2) if total_bytes else None,
                     )
                     return None
-                # 测速成品保存在本次独立目录，保留用户原有的下载历史与断点。
+                # 由测速调用方管理临时文件，跳过常规下载历史与断点登记。
                 if benchmark:
                     return final_path
                 grouped_id = origin_grouped_id if origin_msg_id is not None else getattr(message, "grouped_id", None)

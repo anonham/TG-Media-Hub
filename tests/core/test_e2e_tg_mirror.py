@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import types
+from pathlib import Path
 
 import pytest
 
@@ -74,8 +75,8 @@ async def test_mirror_ok_missing_and_skipped_parts():
     assert ok_entry["status"] == "ok"
     assert ok_entry["sha256"] == hashlib.sha256(payload).hexdigest()
     assert ok_entry["document_size"] == len(payload)
-    assert ok_entry["path"] == "tg_mirror/a.part001.mp4"
-    with open(os.path.join(root, "tg_mirror", "a.part001.mp4"), "rb") as f:
+    assert Path(ok_entry["path"]).name == "a.part001.mp4"
+    with open(os.path.join(root, ok_entry["path"]), "rb") as f:
         assert f.read() == payload
     assert entries["a.part002.mp4"]["status"] == "pending"  # 非 sent 不回下载
     missing = entries["a.part003.mp4"]
@@ -105,7 +106,7 @@ async def test_mirror_rolled_back_marks_skipped():
     entry = reloaded["tg_mirror"][0]
     assert entry["status"] == "skipped"
     assert "rolled_back" in entry["error"]
-    assert not os.path.exists(os.path.join(root, "tg_mirror", "a.part001.mp4"))
+    assert not list(Path(root).glob("tg_mirror/**/*.mp4"))
 
 
 @pytest.mark.asyncio
@@ -149,7 +150,7 @@ async def test_mirror_uses_download_media_returned_path_and_handles_none(tmp_pat
     await mod.mirror_manifest(manifest_path, client)
     entries = {m["part_name"]: m for m in json.loads((tmp_path / "manifest.json").read_text())["tg_mirror"]}
     assert entries["noext"]["status"] == "ok"
-    assert entries["noext"]["path"] == "tg_mirror/noext.mp4"
+    assert Path(entries["noext"]["path"]).name == "noext.mp4"
     assert entries["noext"]["sha256"] == hashlib.sha256(payload).hexdigest()
     assert entries["missing.mp4"]["status"] == "failed"
     assert "None" in entries["missing.mp4"]["error"]
@@ -162,3 +163,39 @@ async def test_mirror_rejects_nonlocal_part_names(tmp_path, name):
     result = await mod.mirror_manifest(path, _FakeClient({1: _FakeMessage(b"new", 3)}))
     assert result["tg_mirror"][0]["status"] == "failed"
     assert not (tmp_path / "outside.mp4").exists()
+
+
+@pytest.mark.asyncio
+async def test_mirror_disambiguates_paths_and_preserves_verified_evidence_on_failed_refresh(tmp_path):
+    mod = _load_mirror_module()
+    manifest = {
+        "target_chat_id": -1009000000010,
+        "parts": [
+            {"part_name": name, "msg_id": msg_id, "status": "sent"}
+            for msg_id, name in ((11, "noext"), (22, "noext.mp4"))
+        ],
+    }
+    manifest_path = _write_manifest(str(tmp_path), manifest)
+
+    class _ExtensionlessMessage(_FakeMessage):
+        async def download_media(self, file=None):
+            return await super().download_media(file + ".mp4")
+
+    client = _FakeClient({11: _ExtensionlessMessage(b"first", 5), 22: _FakeMessage(b"second", 6)})
+    first, second = (await mod.mirror_manifest(manifest_path, client))["tg_mirror"]
+    assert first["path"] != second["path"]
+    assert (tmp_path / first["path"]).read_bytes() == b"first"
+    assert (tmp_path / second["path"]).read_bytes() == b"second"
+
+    client = _FakeClient({11: _ExtensionlessMessage(b"short", 10), 22: _FakeMessage(b"second", 6)})
+    first_after, _ = (await mod.mirror_manifest(manifest_path, client))["tg_mirror"]
+    assert "size mismatch" in first_after.pop("last_attempt_error")
+    assert first_after == first
+    assert (tmp_path / first["path"]).read_bytes() == b"first"
+
+    client = _FakeClient({11: _ExtensionlessMessage(b"replacement", 11), 22: _FakeMessage(b"second", 6)})
+    replaced, _ = (await mod.mirror_manifest(manifest_path, client))["tg_mirror"]
+    assert replaced["path"] == first["path"]
+    assert replaced["status"] == "ok"
+    assert "last_attempt_error" not in replaced
+    assert (tmp_path / replaced["path"]).read_bytes() == b"replacement"

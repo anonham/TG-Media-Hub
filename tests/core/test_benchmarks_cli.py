@@ -180,3 +180,61 @@ async def test_tcp_benchmark_retries_short_read_or_exits_nonzero(monkeypatch, tm
     assert call.await_count == len(payloads)
     sender.disconnect.assert_awaited_once()
     manager.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("script", "entry_point"),
+    [("bench_download_speed", "main"), ("bench_multi_client_speed", "run_multi_account_download")],
+)
+@pytest.mark.parametrize("outcome", ["success", "short", "cancelled", "init_failed"])
+async def test_download_benchmark_cleans_temporary_files_and_connections(
+    monkeypatch, tmp_path, script, entry_point, outcome
+):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    with patch.object(sys, "stdout", MagicMock()), patch.object(sys, "stderr", MagicMock()):
+        mod = _load_module(f"scripts/benchmarks/{script}.py", script)
+
+    manager = SimpleNamespace(
+        initialize=AsyncMock(),
+        disconnect=AsyncMock(),
+        userbot=object(),
+        bots=[],
+        get_all_clients=lambda: [object()],
+    )
+    monkeypatch.setattr(mod, "client_manager", manager)
+    monkeypatch.setattr(mod.settings, "DOWNLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        mod.DownloaderService, "resolve_message_from_link", AsyncMock(return_value=(1, SimpleNamespace(media=object())))
+    )
+    monkeypatch.setattr(mod.DownloaderService, "get_file_name_and_size", lambda _: ("media", 3))
+
+    async def fake_download(*, benchmark_dir, **kwargs):
+        output = Path(benchmark_dir) / "media"
+        assert output.parent.parent == tmp_path
+        if outcome == "cancelled":
+            output.with_suffix(".part").write_bytes(b"a")
+            raise asyncio.CancelledError
+        output.write_bytes(b"abc" if outcome == "success" else b"a")
+        return str(output)
+
+    transfer = AsyncMock(side_effect=fake_download)
+    monkeypatch.setattr(mod.DownloaderService, "download_single_message", transfer)
+    run_benchmark = getattr(mod, entry_point)
+    if outcome == "success":
+        await run_benchmark()
+    elif outcome == "short":
+        with pytest.raises(SystemExit, match="下载未完整完成"):
+            await run_benchmark()
+    elif outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await run_benchmark()
+    else:
+        manager.initialize.side_effect = RuntimeError("partial startup")
+        with pytest.raises(RuntimeError, match="partial startup"):
+            await run_benchmark()
+        transfer.assert_not_awaited()
+    manager.disconnect.assert_awaited_once()
+    assert not list(tmp_path.iterdir())

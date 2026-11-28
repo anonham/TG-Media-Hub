@@ -10,7 +10,7 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 ### 1.1 准备环境与配置文件
 
-1. 确认已安装 Docker 24+ 与 Docker Compose v2+；
+1. 确认已安装 Docker 24+ 与 Docker Compose v2+。镜像包含 amd64 的 PikPak CLI，Compose 固定使用 `linux/amd64`。ARM Linux 主机需要可用的 amd64 仿真。
 2. 获取项目代码（公开仓库直接 HTTPS 克隆即可）：
    ```bash
    git clone https://github.com/anonham/TG-Media-Hub tg-media-hub
@@ -51,14 +51,14 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 | 操作需求 | 对应执行命令 |
 | :--- | :--- |
-| **构建并后台启动/更新服务** | `docker compose up -d --build` |
+| **构建并后台启动服务** | `docker compose up -d --build`（升级见第 5 节） |
 | **修改 `.env` 后重新注入生效** | `docker compose up -d` *(切勿用 `restart`，`restart` 不会重读 `.env`)* |
 | **查看容器健康状态与端口** | `docker compose ps` |
 | **查看实时滚动日志 (后 50 行)** | `docker compose logs -f --tail=50 tg-media-hub` |
 | **安全停止并退出容器** | `docker compose down` |
 | **进入容器内部终端排查** | `docker exec -it tg-media-hub /bin/bash` |
 | **查看容器资源占用 (CPU/内存)** | `docker stats tg-media-hub` |
-| **清理废弃旧镜像层释放磁盘** | `docker image prune -f` |
+| **清理废弃旧镜像层释放磁盘** | 升级验证通过并确认保留回滚标签后，运行 `docker image prune -f` |
 
 ---
 
@@ -222,11 +222,32 @@ server {
 ## 5. 代码平滑升级、动态热扩容与优雅停机
 
 ### 5.1 代码热更新与镜像版本管理
-1. **拉取远程更新并无损重建**：
+1. **保留回滚镜像后升级**：先完成第 4 节冷备份，再记录当前容器的镜像。用同一个 Compose 项目和配置执行以下命令。
    ```bash
-   git pull
-   docker compose up -d --build
-   docker image prune -f
+   (
+     set -eu
+     container=$(docker compose ps -aq tg-media-hub)
+     test -n "$container"
+     old_image=$(docker inspect --format '{{.Image}}' "$container")
+     rollback_image="tg-media-hub-rollback:$(date -u +%Y%m%dT%H%M%SZ)"
+     docker image tag "$old_image" "$rollback_image"
+     printf '回滚镜像：%s\n' "$rollback_image"
+
+     git pull --ff-only
+     docker compose up -d --build --wait --wait-timeout 180
+   )
+   ```
+   确认新容器健康、控制台和必要的业务检查通过后，再运行 `docker image prune -f`。保留输出的回滚标签。
+
+   若新容器未通过验证，先确认旧镜像与当前数据兼容。如需恢复旧版配置或数据，按第 4 节使用升级前的冷备份。将下面的标签替换为刚才记录的值，用旧镜像重新启动：
+   ```bash
+   (
+     set -eu
+     rollback_image=tg-media-hub-rollback:YYYYMMDDTHHMMSSZ
+     compose_image=$(docker compose config --images tg-media-hub)
+     docker image tag "$rollback_image" "$compose_image"
+     docker compose up -d --no-build --pull never --wait --wait-timeout 180
+   )
    ```
 2. **重置数据库和账号会话**：先验证冷备份，再执行 `docker compose down`，仅删除 `docker volume rm tg-media-hub_data`，然后执行 `docker compose up -d`。重新启动后需要重新绑定账号。
 3. **清空已下载媒体**：停止并移除容器后，只有在明确要永久删除全部下载文件时才执行 `docker volume rm tg-media-hub_downloads`。普通升级保留两个卷。
@@ -242,7 +263,7 @@ server {
 系统在收到 `SIGINT`/`SIGTERM` 时按严格顺序收割：
 1. 向活跃任务发出让位安全暂停（`paused`）通知并保留断点；
 2. 调度器收割存活任务协程（预算 `GRACEFUL_STOP_TIMEOUT` 默认 10s，加 5s 兜底 cancel）；
-3. 排空专用 DB 写线程池（`drain_db_write_pool`），确保未决进度全部落盘；
+3. 等待专用 DB 写线程池（`drain_db_write_pool`）最多 3 秒。超时后取消尚未开始的写入，再等待在途写入；
 4. 执行最终 SQLite WAL 检查点刷盘并断开所有客户端。
 
 `docker-compose.yml` 已配置 `stop_grace_period: 30s`（大于 Uvicorn 优雅停机预算 18s），避免 Docker 默认 10 秒 `SIGKILL` 腰斩 WAL 刷盘。若使用 `docker stop` 手动停止容器，请指定 `-t 30`：

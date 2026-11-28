@@ -183,8 +183,8 @@ class PublishHistoryRepository:
                         task_id = excluded.task_id"""
                 )
                 cursor.execute(
+                    "INSERT INTO publish_history "  # nosec B608  # Literal conflict action; inputs are bound.
                     f"""
-                    INSERT INTO publish_history
                     (target_chat_id, file_path, file_size, file_hash, published_at,
                      source_type, remote_file_id, tg_message_id, task_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -205,8 +205,8 @@ class PublishHistoryRepository:
                         task_id = excluded.task_id"""
                 )
                 cursor.execute(
+                    "INSERT INTO publish_history "  # nosec B608  # Literal conflict action; inputs are bound.
                     f"""
-                    INSERT INTO publish_history
                     (target_chat_id, file_path, file_size, file_hash, published_at,
                      source_type, remote_file_id, tg_message_id, task_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -486,7 +486,7 @@ class PlaceholderSlotRepository:
                 params.extend(norm_to_orig.keys())
                 placeholders = ",".join("?" * len(norm_to_orig))
                 cursor.execute(
-                    f"SELECT file_path || '|' || file_size AS identity_key, state FROM placeholder_slots "
+                    f"SELECT file_path || '|' || file_size AS identity_key, state FROM placeholder_slots "  # nosec B608  # IN list contains only generated placeholders.
                     f"WHERE target_chat_id = ? AND (file_path || '|' || file_size) IN ({placeholders})",
                     params,
                 )
@@ -503,7 +503,7 @@ class PlaceholderSlotRepository:
         复用), 清除一切终态 (published/lost/failed_terminal/flipped)。返回删除行数。"""
         with db_cursor(commit=True) as cursor:
             cursor.execute(
-                f"DELETE FROM placeholder_slots WHERE task_id = ? AND {SLOT_ACTIVE_STATES_SQL}",
+                f"DELETE FROM placeholder_slots WHERE task_id = ? AND {SLOT_ACTIVE_STATES_SQL}",  # nosec B608  # Interpolates a module constant; task ID is bound.
                 (task_id,),
             )
             removed = cursor.rowcount

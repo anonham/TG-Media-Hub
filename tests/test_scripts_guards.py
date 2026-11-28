@@ -447,3 +447,33 @@ def test_lint_standards_allows_core_repository_imports(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "REPO_ROOT", tmp_path)
 
     assert mod.check_layering_boundaries() == []
+
+
+@pytest.mark.parametrize(
+    ("status", "accessible", "expected"),
+    [
+        ("unconfigured", False, "未检查"),
+        ("partially_healthy", True, "群组可访问"),
+        ("degraded", False, "无权访问或离线"),
+    ],
+)
+async def test_transit_health_distinguishes_unconfigured_from_failed_probe(
+    monkeypatch, capsys, status, accessible, expected
+):
+    from unittest.mock import AsyncMock
+
+    mod = _load_script("scripts/verify_transit.py", "verify_transit_health_guard")
+    monkeypatch.setattr(mod, "init_db", lambda: None)
+    monkeypatch.setattr(
+        mod, "client_manager", types.SimpleNamespace(initialize=AsyncMock(), disconnect_all=AsyncMock())
+    )
+    monkeypatch.setattr(
+        mod.TransitBridgeService,
+        "verify_transit_group_health",
+        AsyncMock(return_value={"status": status, "userbot_accessible": accessible, "message": "诊断结果"}),
+    )
+    assert await mod.main() == 0
+    output = capsys.readouterr().out
+    assert expected in output
+    assert "诊断结果" in output
+    assert "配置完全健康" not in output

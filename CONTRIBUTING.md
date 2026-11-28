@@ -53,13 +53,13 @@ uv run pytest -q -n auto -m "not benchmark"
 
 - [ ] 后端测试与规范守卫全量通过：
   - `uv run pytest -q -n auto -m "not benchmark"`
-  - `uv run ruff check .`
+  - `uv run python scripts/lint_ratchet.py`
   - `uv run ruff format --check .`
   - `uv run mypy`
   - `uv run python scripts/lint_standards.py`
   - `uv run python scripts/lint_bare_except.py`
   - `uv run python scripts/verify_docs_consistency.py`
-  - `uv run bandit -r app/ -ll -s B608`
+  - `uvx bandit -r app/ -ll`
 - [ ] 前端改动时五连门禁全量通过：
   - `cd frontend && pnpm run openapi-ts && pnpm run lint && pnpm run format:check && pnpm run typecheck && pnpm run test && pnpm run build`
 - [ ] README 与技术文档同步: API 变更更新「API 接口索引」, 环境变量变更更新「环境变量配置说明」; 文档中的可验证声明 (默认值/路径/上限) 须能在代码中找到出处

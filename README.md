@@ -19,7 +19,7 @@
 
 基于 **FastAPI + Telethon + FastTelethon 多通道并行传输 + SQLite DB-First + WebSocket** 构建的 Telegram 媒体辅助中心：受限内容下载、本地媒体发布、**PikPak 云端零落地流式搬运**、**超限大文件流式可播切片与音画对齐**、**媒体占位卡与原地编辑自愈**、云端转发搬运、多账号调度与存储治理一体化。
 
-**English summary**: tg-media-hub is a self-hosted Telegram media workbench. A FastAPI backend (Telethon + FastTelethon, 16 parallel chunk connections by default) drives multi-account scheduling (a pool of bot tokens plus multiple userbot sessions), restricted-content downloads with chunk-level resumable transfer (`.part/.meta/.upload.meta`), zero-disk PikPak cloud streaming relay, playable stream splitting with AV sync, placeholder cards with in-place edit healing, cloud-side message forwarding with bisect-based fault isolation and a coverage ledger, local folder publishing with a 4-bot round-robin / userbot split, a storage quota engine, an audit ledger, and a Vue 3 + Pinia + Naive UI SPA (light-card visual system, Web 2FA + API-Key auth, WebSocket live progress). Deployable via a 3-stage Dockerfile + docker-compose. For personal, ToS-compliant use only.
+**English summary**: tg-media-hub is a self-hosted Telegram media workbench. A FastAPI backend (Telethon + FastTelethon, 8 parallel chunk connections by default) drives multi-account scheduling (a pool of bot tokens plus multiple userbot sessions), restricted-content downloads with chunk-level resumable transfer (`.part/.meta/.upload.meta`), zero-disk PikPak cloud streaming relay, playable stream splitting with AV sync, placeholder cards with in-place edit healing, cloud-side message forwarding with bisect-based fault isolation and a coverage ledger, local folder publishing with a 4-bot round-robin / userbot split, a storage quota engine, an audit ledger, and a Vue 3 + Pinia + Naive UI SPA (light-card visual system, Web 2FA + API-Key auth, WebSocket live progress). Deployable via a 3-stage Dockerfile + docker-compose. For personal, ToS-compliant use only.
 
 ---
 
@@ -98,7 +98,7 @@ flowchart TB
 - **数据库级防重**：按「源频道 ID + 消息 ID」去重，重复提交自动跳过（`app/services/downloader_service.py`）；成品落库前流式计算 SHA-256（1MB 分块，`app/core/hash_utils.py`、`app/services/downloader_service.py`）。
 
 ### FastTelethon 分块断点续传
-- **16 通道并发**：默认 16 条独立 MTProto Sender 通道分块拉取（`PARALLEL_CONNECTIONS`，`app/config.py`；下载引擎 `app/core/fast_telethon/` 子包），支持多 Client（主 Userbot + Bot 池）各持专属凭证联合下载，无权访问的 Client 被自动剔除（`app/services/downloader_service.py`）。
+- **8 通道并发**：默认 8 条独立 MTProto Sender 通道分块拉取（`DOWNLOAD_PARALLEL_CONNECTIONS`，`app/config.py`；下载引擎 `app/core/fast_telethon/` 子包），支持多 Client（主 Userbot + Bot 池）各持专属凭证联合下载，无权访问的 Client 被自动剔除（`app/services/downloader_service.py`）。
 - **下载断点 `.part/.meta`**：分块完成位图持久化到 `.meta`，中断后仅补齐缺失分块；分块覆盖率不足时抛出 `DownloadIncompleteError` 拒绝伪装成功（`app/core/fast_telethon/download_engine.py`）。
 - **上传断点 `.upload.meta`**：上传分块断点持久化，内置 2 小时 TTL 过期自愈（服务端临时分块超时后自动丢弃旧断点全量重传）与 `force_fresh` 强制重传（`app/core/fast_telethon/breakpoints.py`）。
 - **多 Userbot 联合下载开关**：`ENABLE_MULTI_USERBOT_DOWNLOAD` 控制下载时是否组装多客户端联合通道（`app/api/download.py`）。
@@ -180,6 +180,8 @@ cp .env.example .env # 填写 Telegram 凭证（见下方环境变量表）
 docker compose up -d --build
 ```
 
+容器目前使用 `linux/amd64`，ARM Linux 主机需可用的 amd64 仿真才能运行。
+
 浏览器打开 `http://localhost:8500`。`API_KEY` 留空时仍可用部署者引导密钥完成首次绑定。要使用控制台业务，请在 `.env` 配置强随机 `API_KEY`，执行 `docker compose up -d` 重新注入配置。
 
 - 镜像为 3 阶段 Multi-Stage 构建：Node 24 Alpine 编译前端 → python:3.12-slim 编译 C 扩展 → 最终镜像剥离全部编译链与 Node（`Dockerfile`）。最终体积基于 python:3.12-slim，具体大小以 `docker images` 实测为准。
@@ -219,7 +221,7 @@ uv run python run.py
 
 Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 仅在本机直连模式开放。公网部署可凭 `X-API-Key` 程序化拉取 `/openapi.json`。通过前置门禁后，匿名公网文档请求返回 `404`。
 
-状态查询公开；Key 校验与 Web 2FA 登录使用 `X-API-Key`，受限期原生登录使用部署者引导认证。正常业务路由在配置 `API_KEY` 后均要求 `X-API-Key` + `X-2FA-Token` 双凭据（挂载关系见 `app/api/__init__.py`）：
+`GET /api/auth/status` 公开。默认 Userbot 准入前，`GET /api/telegram/status` 提供受限引导状态。准入后若配置了 `API_KEY`，该接口需要 `X-API-Key`。Key 校验与 Web 2FA 登录也使用 `X-API-Key`，受限期原生登录使用部署者引导认证。正常业务路由在配置 `API_KEY` 后均要求 `X-API-Key` + `X-2FA-Token` 双凭据（挂载关系见 `app/api/__init__.py`）：
 
 | 路由前缀 | 模块职责 | 核心端点 |
 | :--- | :--- | :--- |
@@ -265,7 +267,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | 变量名 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `HOST` | ❌ | `127.0.0.1` | 本机监听地址，官方 Compose 在容器内显式设为 `0.0.0.0` |
-| `PORT`（或 `TG_PORT`） | ❌ | `8500` | Web 端口。本地启动被占用时自动顺延（最多 +20）；**Compose 中此变量设置宿主机端口**（容器健康检查硬编码，见上文） |
+| `PORT`（或 `TG_PORT`） | ❌ | `8500` | Web 端口。本地启动被占用时自动顺延（最多 +20）；**Compose 的宿主机端口只读 `PORT`**，容器内固定为 8500。本地启动优先读取 `PORT`，其次为 `TG_PORT` |
 | `TG_BOOTSTRAP_TOKEN` | 首绑或恢复 | 空 | 部署者引导密钥，使用独立的高熵随机值，仅在默认账号待验证时使用 |
 | `API_KEY` | ❌ | 空 | 控制台访问口令。仅绑定 `127.0.0.1`/`::1` 的本机直跑且留空时免认证；容器/公网/反代入口必须配置强随机值，否则控制台整体锁定并提示配置（历史别名 `TG_API_KEY` 已移除，残留且未设 `API_KEY` 时启动直接报错要求改名） |
 | `CONSOLE_REQUIRE_API_KEY` | 公网反代 | `false` | 设为 `true` 对整个实例禁用本机豁免。官方 Compose 已启用 |

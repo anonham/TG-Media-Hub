@@ -14,25 +14,71 @@
   3. 当服务端检测到同一个 `AuthKey` 在极短时间内从两个不同的公网 IP 发送序列号冲突的加密报文时，立即触发 `AUTH_KEY_DUPLICATED` 并将该 `AuthKey` **永久注销（Revoke）**。
 
 ### 1.2 恢复与规范操作
-1. 从账号配置确认失效会话在数据卷中的准确文件名，先按部署指南备份。停机后将该文件及 SQLite 配套文件移到同一卷内的私有隔离目录。以下命令要求填写单个文件名。
+1. 从账号配置确认失效会话在数据卷中的准确文件名，先按部署指南备份。以下命令先验证文件及辅助容器，再停机隔离该会话及 SQLite 配套文件。
    ```bash
    (
      set -eu
      session='请替换为实际文件名.session'
+
+     quarantine() {
+       docker run --rm -e SESSION="$session" -e QUARANTINE="${dir:-}" \
+         -v tg-media-hub_data:/data alpine sh -ec '
+         cd /data
+         case "$SESSION" in */*|.session) exit 1 ;; *.session) ;; *) exit 1 ;; esac
+
+         case "$1" in
+           preflight)
+             for suffix in "" -journal -wal -shm; do
+               file="./$SESSION$suffix"
+               test ! -L "$file"
+               if test -e "$file"; then test -f "$file"; fi
+             done
+             test -f "./$SESSION"
+             mktemp -d ./quarantine.XXXXXXXX
+             ;;
+           move)
+             rollback() {
+               for suffix in "" -journal -wal -shm; do
+                 file="./$SESSION$suffix"
+                 if test -f "$QUARANTINE/$file"; then
+                   test ! -e "$file" && mv "$QUARANTINE/$file" "$file" || return 1
+                 fi
+               done
+             }
+             trap "rollback" EXIT
+             for suffix in "" -journal -wal -shm; do
+               file="./$SESSION$suffix"
+               if test -f "$file"; then mv "$file" "$QUARANTINE/"; fi
+             done
+             test -f "$QUARANTINE/$SESSION"
+             trap - EXIT
+             ;;
+           restored)
+             test -f "./$SESSION"
+             test -d "$QUARANTINE"
+             contents=$(ls -A "$QUARANTINE")
+             test -z "$contents"
+             ;;
+         esac
+       ' sh "$1"
+     }
+
+     dir=$(quarantine preflight)
      docker compose stop tg-media-hub
-     docker run --rm -e SESSION="$session" -v tg-media-hub_data:/data alpine sh -ec '
-       cd /data
-       case "$SESSION" in */*|.session) exit 1 ;; *.session) ;; *) exit 1 ;; esac
-       test -f "$SESSION"
-       dir=$(mktemp -d /data/quarantine.XXXXXXXX)
-       for suffix in "" -journal -wal -shm; do
-         file="./$SESSION$suffix"
-         if test -f "$file"; then mv "$file" "$dir/"; fi
-       done
-     '
+     if quarantine move; then
+       printf '会话已隔离到数据卷中的 %s\n' "$dir"
+     elif quarantine restored; then
+       docker compose start tg-media-hub
+       printf '隔离失败，原文件保留或已回滚，服务已恢复。\n' >&2
+       exit 1
+     else
+       printf '隔离失败，服务保持停止。检查数据卷根目录和 %s 后再启动。\n' "$dir" >&2
+       exit 1
+     fi
      docker compose start tg-media-hub
    )
    ```
+   若无法确认回滚，检查数据卷根目录和输出的隔离目录。确认主文件及原有 `-journal`、`-wal`、`-shm` 在同一目录，再运行 `docker compose start tg-media-hub`。
 2. **重新获取验证码登录**：访问 Web 控制台，重新输入手机号和验证码生成全新的 `AuthKey`。
 3. **铁律**：同一 `.session` 迁移切换时，必须先在旧节点执行 `docker compose down` 确认停机后，再启动新节点；若需双端同时在线，请分别执行独立验证码登录生成各自的 Session。
 
@@ -45,7 +91,7 @@
 2. **风控挂载维度**：Telegram 的写操作（如 `messages.forwardMessages` / `sendMedia`）限频挂载在 **用户账号 (User ID) 与目标频道** 维度，单纯更换 `.session` 文件无法绕过服务端配额。
 
 ### 2.2 系统自愈机制与排障准则
-- **内置冷却隔离与故障转移**：`ClientManager` 与自适应节流器（`AdaptivePacer`）捕获 `FloodWaitError` 后，会自动将该客户端置入冷却隔离（休眠 `e.seconds + 2` 秒），并将后续流量自动切换至健康备用 Userbot 或辅助 Bot 轮询池；
+- **云端转发的冷却与重试**：遇到 `FloodWaitError` 时，转发任务会等待 `e.seconds + 2` 秒，再用当前 Userbot 重试原批次。`AdaptivePacer` 会调长后续请求的间隔。下载和发布的账号池调度由各自的任务流程处理。
 - **切勿强行杀容器重试**：遭遇 `FloodWait` 时**绝对不要重启容器强行重发**，静待控制台倒计时横幅归零即可自动恢复，防止风控升级为 24 小时封禁；
 - **调优建议**：配置 4 个以上辅助 Bot Token 分担小文件与借壳中转负载；在发布设置中将 `delay_seconds` 调至 `1.5s ~ 3.0s`；
 - **本地 0-RPC 清洗免风控**：云端转发的 `MessagePureFilter.is_forwardable` 过滤属于纯本地内存计算（0 RPC），绝不消耗 Telegram API 配额。

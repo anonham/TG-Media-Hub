@@ -218,7 +218,7 @@ async def test_reused_album_completion_preserves_original_history(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_forced_download_replaces_history_with_normalized_origin_and_task_id(monkeypatch):
+async def test_forced_download_replaces_history_with_normalized_origin_and_task_id(monkeypatch, tmp_path):
     target = Path(settings.DOWNLOAD_DIR) / "example_7_media.bin"
     target.write_bytes(b"old")
     DownloadHistoryRepository.record("example", 7, None, target.name, str(target), 3, task_id="first-task")
@@ -241,8 +241,15 @@ async def test_forced_download_replaces_history_with_normalized_origin_and_task_
 
     partial = target.with_suffix(".bin.part")
     partial.write_bytes(b"old partial")
-    measured = await DownloaderService.download_single_message(telegram, "transit", media, benchmark=True, **origin)
-    assert Path(measured).parent != target.parent
+    with pytest.raises(ValueError, match="cannot be associated with a task"):
+        await DownloaderService.download_single_message(
+            telegram, "transit", media, task_id="force-task", benchmark_dir=str(tmp_path), **origin
+        )
+    transfer.assert_not_awaited()
+    measured = await DownloaderService.download_single_message(
+        telegram, "transit", media, benchmark_dir=str(tmp_path), **origin
+    )
+    assert Path(measured).parent == tmp_path
     assert await asyncio.to_thread(Path(measured).read_bytes) == b"new file"
     assert target.read_bytes() == b"old"
     assert partial.read_bytes() == b"old partial"

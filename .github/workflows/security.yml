@@ -91,8 +91,8 @@ jobs:
         run: pip install bandit
 
       - name: Run Bandit
-        # -r app/ 扫描应用源码; -ll 仅报告中高危风险; -s B608 排除动态 SQL 占位符字符串误报
-        run: bandit -r app/ -ll -s B608
+        # 扫描应用源码并报告中高风险。已核实的占位符误报只在对应语句处注明。
+        run: bandit -r app/ -ll
 
   # 4. 依赖项已知漏洞分析 (pip-audit + pnpm audit)
   dependency-audit:

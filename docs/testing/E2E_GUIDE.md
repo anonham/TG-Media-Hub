@@ -65,6 +65,8 @@ graph TD
 - **H-05 公网控制台锁定矩阵**：公网入口无 `API_KEY` 时业务页面呈现锁定屏且 WebSocket 断开（1008）；配置 `API_KEY` 并携带凭证后全链路放通；`CONSOLE_REQUIRE_API_KEY=false` 时本机回环直连保持免认证，`CONSOLE_REQUIRE_API_KEY=true` 时回环请求同样执行公网认证/锁定策略；回环反代漏转发头时按公网处理（锁定）；仅残留 `TG_API_KEY` 而未配置 `API_KEY` 时启动快速失败并提示改名，两者并存时启动放通并输出弃用告警。
 - **H-06 移动端真机巡检**：真手机浏览器（视口 ≤768px）巡检任务中心移动卡片流、批量操作栏最后任务可达、创建流三 Tab、详情抽屉高度受控（约 88dvh）与刘海屏 safe-area。
 - **H-07 封面与准入目检**：真 Telegram 客户端确认视频消息携带封面；全黑片源封面回退占位海报而非黑帧；透明图无白底伪影；存储页 `.m4v` 出现在媒体预览；发布提交前修改目标文件夹被门禁拦截。
+- **H-08 断网恢复（LIVE-18）**：在隔离的测试实例和专用频道启动一条能观察到切片与发送阶段的分卷发布任务。分别在切片、发送阶段切断测试实例出网约 30 秒，恢复后等待该阶段重新推进再继续。记录任务 ID、断网与重连日志、进度恢复和最终成功状态。用只读客户端核对测试频道，每个预期分卷恰有一条成功消息。
+- **Web 2FA 实机验收**：`scripts/accept_2fa.sh` 的发码模式在隔离实例和专用测试账号上运行。同一实例按客户端 IP 保存待验证挑战，再次发码会更新该挑战。
 
 ---
 
@@ -110,7 +112,7 @@ E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 | `E2E-CFG-06` | P1 | 缺省策略回落与数据库自愈 | **R** | `tests\api\test_settings_api.py::test_pikpak_default_split_strategy_database_self_healing` |
 | `E2E-CFG-07` | P1 | 设置中心热生效（新任务生效/旧任务锁定） | **R** | `tests\api\test_settings_api.py` + `tests/services/test_task_strategies.py` |
 | `E2E-CFG-08` | P2 | 设置项非法值双端拦截 (400) | **R** | `tests\api\test_settings_api.py` |
-| `E2E-CFG-09` | P2 | 环境变量非法值启动期快速失败 | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-CFG-09` | P2 | 非法 `SPLIT_STRATEGY` 启动期快速失败 | **L** | `tests/e2e_live/test_00_preflight.py::test_invalid_split_strategy_fails_fast`，需 `E2E_LIVE=1` 且禁用 xdist，验证非零退出和允许值提示 |
 | `E2E-CFG-10` | P1 | `raw` 硬切策略生成 `.part001` 二进制形态 | **L** | `tests/e2e_live/` (E2E-LIVE-11) |
 
 ### 模块 B：VSSE 零重编码主通道 (`E2E-VSSE`)
@@ -156,7 +158,7 @@ E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 | **`E2E-PUB-04`** | P1 | PikPak 结构化归档保留目录层级 | **L** | `tests/e2e_live/` (E2E-LIVE-19) |
 | **`E2E-MISC-01`** | P1 | 会话路径严格归一至 `DATA_DIR` | **L** | `tests/e2e_live/test_05_resilience.py` (E2E-LIVE-20) |
 | **`E2E-FLOW-01`** | P0 | 4.5GB 超限大文件全链路真实发布 | **L/H** | `tests/e2e_live/` + H-01/H-02 |
-| **`E2E-FLOW-03`** | P1 | 真实断网恢复韧性 | **H** | LIVE-18 固定跳过，断网恢复由实机验收 |
+| **`E2E-FLOW-03`** | P1 | 真实断网恢复韧性 | **H** | LIVE-18 自动化占位跳过，执行上方 H-08 的两阶段实机验收 |
 
 ---
 

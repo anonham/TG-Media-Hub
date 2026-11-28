@@ -27,7 +27,7 @@
 | `GET` | `/api/auth/status` | 查询 API Key 启用状态与受限引导准入状态（公开免鉴权，不返回手机号或业务数据） | - |
 | `GET` | `/api/auth/verify` | 校验 `X-API-Key` 请求头有效性 | 请求头 `X-API-Key` |
 | `POST` | `/api/auth/media-ticket` | 签发 60s TTL 短时效票据（供媒体流与 `/ws/progress` 握手使用） | 请求头 `X-API-Key` + `X-2FA-Token` |
-| `GET` | `/api/telegram/status` | 查询 Telegram 客户端就绪态、受限引导状态与 Userbot 能力 | `probe_premium=false` 只读已知 Premium 档位，不发起探测 |
+| `GET` | `/api/telegram/status` | 查询 Telegram 客户端就绪态、受限引导状态与 Userbot 能力。默认 Userbot 准入后，若配置了 `API_KEY`，须携带 `X-API-Key` | `probe_premium=false` 只读已知 Premium 档位，不发起探测 |
 | `POST` | `/api/telegram/bootstrap/auth` | 受限期校验部署者 `TG_BOOTSTRAP_TOKEN` 并签发短期 `HttpOnly` 引导 Cookie | 请求头 `X-Bootstrap-Token` |
 | `POST` | `/api/telegram/bootstrap/logout` | 清除部署者引导会话与浏览器挑战上下文 Cookie | - |
 | `POST` | `/api/telegram/web-2fa/send` | 向绑定的主 Userbot「收藏夹」发送 6 位 Web 登录验证码（独立限流 5 次/分） | - |
@@ -49,9 +49,9 @@
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/tasks` | 分页查询任务列表并返回全库级 `status_counts` 统计与嵌套 `progress` | `status`, `task_type`, `account_id`, `query`, `page`, `limit` |
+| `GET` | `/api/tasks` | 省略 `page` 时返回任务数组。提供 `page` 时返回分页对象，含 `items` 与全库级 `status_counts`，任务项包含嵌套 `progress` | `status`, `task_type`, `account_id`, `query`, `page`, `limit` |
 | `POST` | `/api/tasks/batch` | 批量操作任务（暂停 / 恢复 / 重试 / 取消 / 删除） | `{ "action": "pause", "task_ids": [...] }` |
-| `POST` | `/api/tasks/precheck-access` | 任务提交前预检目标频道的可达性与管理员写权限 | `{ "chat_identifier": "-100...", "account_id": 1 }` |
+| `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。发布写权限由 `POST /api/publish/inspect` 检查 | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
 | `DELETE` | `/api/tasks` | 清理所有已完成、已失败或已取消的历史任务 | - |
@@ -60,7 +60,7 @@
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `POST` | `/api/tasks/{task_id}/steady-resume` | 以稳态模式恢复任务 | - |
-| `POST` | `/api/tasks/{task_id}/skip-current` | 跳过当前项 | - |
+| `POST` | `/api/tasks/{task_id}/skip-current` | 跳过当前项或指定文件 | 可选 JSON，例 `{ "file_id": "file-id", "reason": "手动跳过" }` |
 | `POST` | `/api/tasks/{task_id}/cancel` | 取消任务并清理对应执行上下文 | - |
 | `POST` | `/api/tasks/{task_id}/retry` | 重试失败、取消或暂停的任务（`BEGIN IMMEDIATE` 原子重置状态与重试计数）。重试下载时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `PATCH` | `/api/tasks/{task_id}/concurrency` | 运行时动态调整该任务的并发通道数与单连接在途块数 | `{ "concurrency": 8, "upload_in_flight_per_connection": 2 }` |

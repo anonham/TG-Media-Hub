@@ -91,7 +91,7 @@ def _fetch_log_watermarks(cursor, task_ids: list[str] | None = None) -> dict[str
             return {}
         placeholders = ",".join("?" for _ in task_ids)
         cursor.execute(
-            f"SELECT task_id, COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS last_seq "
+            f"SELECT task_id, COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS last_seq "  # nosec B608  # IN list contains only generated placeholders.
             f"FROM task_logs WHERE task_id IN ({placeholders}) GROUP BY task_id",
             tuple(task_ids),
         )
@@ -122,14 +122,14 @@ def _cascade_task_cleanup(cursor, task_ids: list[str]) -> None:
     forward_skips / storage_registry 置空 task_id; 占位槽: 排除式保留可行动态
     (排除口径 SLOT_ACTIVE_STATES_SQL 单源于 publish_repository)。"""
     placeholders = ",".join("?" * len(task_ids))
-    cursor.execute(f"DELETE FROM task_logs WHERE task_id IN ({placeholders})", task_ids)
-    cursor.execute(f"DELETE FROM download_breakpoints WHERE task_id IN ({placeholders})", task_ids)
-    cursor.execute(f"UPDATE forward_history SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)
-    cursor.execute(f"UPDATE forward_skips SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)
-    cursor.execute(f"UPDATE storage_registry SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)
-    cursor.execute(f"UPDATE publish_history SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)
+    cursor.execute(f"DELETE FROM task_logs WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
+    cursor.execute(f"DELETE FROM download_breakpoints WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
+    cursor.execute(f"UPDATE forward_history SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
+    cursor.execute(f"UPDATE forward_skips SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
+    cursor.execute(f"UPDATE storage_registry SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
+    cursor.execute(f"UPDATE publish_history SET task_id = NULL WHERE task_id IN ({placeholders})", task_ids)  # nosec B608  # IN list contains only generated placeholders.
     cursor.execute(
-        f"DELETE FROM placeholder_slots WHERE task_id IN ({placeholders}) AND {SLOT_ACTIVE_STATES_SQL}",
+        f"DELETE FROM placeholder_slots WHERE task_id IN ({placeholders}) AND {SLOT_ACTIVE_STATES_SQL}",  # nosec B608  # Uses only generated placeholders and a fixed state predicate.
         task_ids,
     )
 
@@ -138,8 +138,8 @@ def _preserve_completed_download_history(cursor: sqlite3.Cursor, task_ids: list[
     """任务行删除前，保留相册成员所属任务已完成的证据。"""
     placeholders = ",".join("?" for _ in task_ids)
     cursor.execute(
+        "UPDATE download_history SET task_completed = 1 "  # nosec B608  # IN list contains only placeholders.
         f"""
-        UPDATE download_history SET task_completed = 1
         WHERE grouped_id IS NOT NULL AND task_id IN (
             SELECT id FROM task_queue WHERE id IN ({placeholders}) AND status = 'completed'
         )
@@ -463,7 +463,7 @@ class TaskQueueRepository:
         with db_immediate_tx() as cursor:
             # 读改写与 UPDATE 同事务
             cursor.execute(
-                f"SELECT task_type, params_json, retry_count, status FROM task_queue WHERE id = ?{where_extra}",
+                f"SELECT task_type, params_json, retry_count, status FROM task_queue WHERE id = ?{where_extra}",  # nosec B608  # Predicate uses only fixed SQL and generated placeholders.
                 (task_id, *params_val),
             )
             row = cursor.fetchone()
@@ -523,7 +523,7 @@ class TaskQueueRepository:
                     error_detail = ?,
                     updated_at = ?
                 WHERE id = ?{where_extra}
-            """
+            """  # nosec B608  # Predicate uses only fixed SQL and generated placeholders.
             cursor.execute(
                 update_sql, (new_params_json, target_retry, next_retry_at, error_detail, now, task_id, *params_val)
             )
@@ -584,7 +584,7 @@ class TaskQueueRepository:
         # The ownership guard is acquired only after SQLite grants the write transaction, and spans its commit.
         with ExitStack() as guard_stack, db_immediate_tx() as cursor:
             cursor.execute(
-                f"SELECT task_type, params_json FROM task_queue WHERE id = ? AND status IN ({placeholders}) "
+                f"SELECT task_type, params_json FROM task_queue WHERE id = ? AND status IN ({placeholders}) "  # nosec B608  # IN list contains only generated placeholders.
                 "AND (? IS NULL OR updated_at = ?)",
                 (task_id, *expected_statuses, expected_updated_at, expected_updated_at),
             )
@@ -704,7 +704,7 @@ class TaskQueueRepository:
             params.append(concurrency_total)
         params.append(task_id)
         with db_cursor(commit=True) as cursor:
-            cursor.execute(f"UPDATE task_queue SET {assignments} WHERE id = ?", tuple(params))
+            cursor.execute(f"UPDATE task_queue SET {assignments} WHERE id = ?", tuple(params))  # nosec B608  # Assignments are a fixed list of columns; all values are bound.
 
     @staticmethod
     def merge_params(task_id: str, patch: dict, *, reset_retry_count: bool = False):
@@ -999,8 +999,10 @@ class TaskQueueRepository:
             params_val.append(expected_updated_at)
         completing = status == "completed"
         with db_immediate_tx() if completing else db_cursor(commit=True) as cursor:
+            # The predicate uses fixed SQL and generated placeholders.
             cursor.execute(
-                f"UPDATE task_queue SET status = ?, updated_at = ? WHERE id = ?{where_extra}", tuple(params_val)
+                f"UPDATE task_queue SET status = ?, updated_at = ? WHERE id = ?{where_extra}",  # nosec B608
+                tuple(params_val),
             )
             affected = cursor.rowcount > 0
             if affected and completing:
@@ -1139,12 +1141,12 @@ class TaskQueueRepository:
                 params.append(f"%{query}%")
             where_sql = " AND ".join(where_clauses)
             cursor.execute(
-                f"SELECT seq, time, level, message, created_at FROM task_logs WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
+                f"SELECT seq, time, level, message, created_at FROM task_logs WHERE {where_sql} ORDER BY seq ASC LIMIT ?",  # nosec B608  # Predicates are fixed SQL fragments; filters are bound.
                 tuple(params + [int(limit)]),
             )
             rows = [dict(r) for r in cursor.fetchall()]
             last_seq = rows[-1]["seq"] if rows else int(after_seq)
-            cursor.execute(f"SELECT 1 FROM task_logs WHERE {where_sql} AND seq > ? LIMIT 1", tuple(params + [last_seq]))
+            cursor.execute(f"SELECT 1 FROM task_logs WHERE {where_sql} AND seq > ? LIMIT 1", tuple(params + [last_seq]))  # nosec B608  # Predicates are fixed SQL fragments; filters are bound.
             has_more = cursor.fetchone() is not None
 
         return rows, last_seq, has_more
@@ -1183,7 +1185,7 @@ class TaskQueueRepository:
             if allowed_statuses is not None:
                 placeholders = ",".join(["?"] * len(allowed_statuses))
                 cursor.execute(
-                    f"DELETE FROM task_queue WHERE id = ? AND status IN ({placeholders})",
+                    f"DELETE FROM task_queue WHERE id = ? AND status IN ({placeholders})",  # nosec B608  # IN list contains only generated placeholders.
                     [task_id] + list(allowed_statuses),
                 )
             else:
@@ -1206,7 +1208,7 @@ class TaskQueueRepository:
                 _cascade_task_cleanup(cursor, batch)
                 placeholders = ",".join(["?"] * len(batch))
                 cursor.execute(
-                    f"DELETE FROM task_queue WHERE id IN ({placeholders}) "
+                    f"DELETE FROM task_queue WHERE id IN ({placeholders}) "  # nosec B608  # IN list contains only generated placeholders.
                     "AND status IN ('completed', 'cancelled', 'failed')",
                     batch,
                 )
@@ -1282,13 +1284,13 @@ class TaskQueueRepository:
             where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
             # 查询符合条件的总记录数
-            cursor.execute(f"SELECT COUNT(*) FROM task_queue{where_sql}", tuple(params))
+            cursor.execute(f"SELECT COUNT(*) FROM task_queue{where_sql}", tuple(params))  # nosec B608  # Predicates are fixed SQL fragments; filters are bound.
             total_count = cursor.fetchone()[0]
 
             # 分页查询 (状态优先级阶梯 + 活跃任务 FIFO 入库升序 + 终态任务最近优先倒序,
             # 排序口径单点: TASK_QUEUE_ORDER_SQL 与 get_all 共用)
             offset = max(0, (page - 1) * limit)
-            query_sql = f"SELECT * FROM task_queue{where_sql} {TASK_QUEUE_ORDER_SQL} LIMIT ? OFFSET ?"
+            query_sql = f"SELECT * FROM task_queue{where_sql} {TASK_QUEUE_ORDER_SQL} LIMIT ? OFFSET ?"  # nosec B608  # Uses fixed predicates and order; filters are bound.
             exec_params = list(params)
             exec_params.extend([limit, offset])
             cursor.execute(query_sql, tuple(exec_params))
@@ -1342,7 +1344,7 @@ class TaskQueueRepository:
         采用多状态优先级与活跃任务 FIFO 动态排序，防止长耗时 running 任务被历史已完成挤出
         (排序/水位/收尾口径单点: TASK_QUEUE_ORDER_SQL + _fetch_log_watermarks + _finalize_task_rows)"""
         with db_cursor() as cursor:
-            cursor.execute(f"SELECT * FROM task_queue {TASK_QUEUE_ORDER_SQL} LIMIT ?", (limit,))
+            cursor.execute(f"SELECT * FROM task_queue {TASK_QUEUE_ORDER_SQL} LIMIT ?", (limit,))  # nosec B608  # Order clause is a module constant; limit is bound.
             rows = [dict(r) for r in cursor.fetchall()]
             stats = _fetch_log_watermarks(cursor, [r["id"] for r in rows])
         return _finalize_task_rows(rows, stats)
@@ -1354,7 +1356,7 @@ class TaskQueueRepository:
             return []
         placeholders = ",".join("?" for _ in statuses)
         with db_cursor() as cursor:
-            cursor.execute(f"SELECT id FROM task_queue WHERE status IN ({placeholders})", tuple(statuses))
+            cursor.execute(f"SELECT id FROM task_queue WHERE status IN ({placeholders})", tuple(statuses))  # nosec B608  # IN list contains only generated placeholders.
             return [r["id"] for r in cursor.fetchall()]
 
     @staticmethod
@@ -1395,7 +1397,7 @@ class TaskQueueRepository:
         placeholders = ",".join("?" for _ in statuses)
         with db_cursor() as cursor:
             cursor.execute(
-                f"SELECT id, task_type, status FROM task_queue WHERE status IN ({placeholders})",
+                f"SELECT id, task_type, status FROM task_queue WHERE status IN ({placeholders})",  # nosec B608  # IN list contains only generated placeholders.
                 tuple(statuses),
             )
             return [dict(r) for r in cursor.fetchall()]

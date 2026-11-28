@@ -45,7 +45,7 @@ flowchart TD
 SQLite 在默认模式下并发写入容易触发 `sqlite3.OperationalError: database is locked`。系统结合 WAL 模式、线程本地连接缓存（`_CachedSQLiteConnection`，配置 `PRAGMA busy_timeout = 5000` 与 `PRAGMA synchronous = NORMAL`）以及按场景分级的 **三层写机制** 消除锁冲突：
 1. **常规单语句仓储写入 (`db_cursor(commit=True)`)**：各领域仓储（`TaskQueueRepository` 的 `*_async` 包装方法、`PublishHistoryRepository`、`AccountRepository` 等）通过 `asyncio.to_thread` 在工作线程中复用线程本地连接执行单语句原子提交；
 2. **多语句/跨表独占事务 (`db_immediate_tx()`)**：涉及状态竞态守卫、任务重试重置（`reset_task_for_retry`）、级联清理（`_cascade_task_cleanup`）与转发账本批量落库的操作，显式开启 `BEGIN IMMEDIATE` 事务，在事务伊始即获取写锁，杜绝读锁升级死锁与数据撕裂；
-3. **高频非阻塞进度写池 (`submit_db_write()`)**：`app/db/write_pool.py` 维护专用的单线程执行器 `ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-write")`，专供 `fast_telethon` 子包（`download_engine.py`/`upload_engine.py`）心跳进度、`executor_progress.py` 节流进度与 `filtering.py` 占位卡键合并等高频 fire-and-forget 写操作顺序排队落盘，绝不阻塞主事件循环或抢占业务线程池。服务关停时通过 `drain_db_write_pool(timeout=3.0)` 确保在途进度全部落盘。
+3. **高频非阻塞进度写池 (`submit_db_write()`)**：`app/db/write_pool.py` 维护专用的单线程执行器 `ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-write")`，专供 `fast_telethon` 子包（`download_engine.py`/`upload_engine.py`）心跳进度、`executor_progress.py` 节流进度与 `filtering.py` 占位卡键合并等高频 fire-and-forget 写操作顺序排队落盘，绝不阻塞主事件循环或抢占业务线程池。服务关停时通过 `drain_db_write_pool(timeout=3.0)` 尽量排空队列。超时后取消尚未开始的写入，再等待在途写入。
 
 ### 2.2 WAL 定时检查点与体积监控机制
 在高频日志记录与大规模文件发布期间，WAL 文件会持续增长。系统在 `app/db/database.py` 中实现了定时检查点与体积监控：

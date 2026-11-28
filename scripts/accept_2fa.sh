@@ -4,6 +4,7 @@
 #
 # 用法:
 #   BASE_URL=http://127.0.0.1:8500 API_KEY=YourKey ./scripts/accept_2fa.sh
+#   仅在隔离实例和专用测试账号运行发码验收；发码会更新同一客户端 IP 的待验证挑战。
 #
 # 可选开关:
 #   TOKEN=<已签发的2FA token>   追加"重启后端后旧 token 仍有效"检查 (步骤 5)

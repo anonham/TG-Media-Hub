@@ -1,4 +1,3 @@
-# Semgrep ignore file
-# Exclude tests and helper/benchmark scripts from SAST static analysis
+# Exclude tests and performance fixtures from SAST. Operational scripts stay in scope.
 tests/
-scripts/
+scripts/benchmarks/

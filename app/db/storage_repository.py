@@ -152,12 +152,24 @@ class StorageRegistryRepository:
             return [dict(r) for r in cursor.fetchall()]
 
     @staticmethod
-    def query_files(where_sql: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        """按条件聚合查询已登记文件列表"""
+    def query_files(*, task_id: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
+        """按任务或文件名查询已登记文件列表。"""
+        where_clauses = []
+        params: list[Any] = []
+
+        if task_id:
+            where_clauses.append("task_id = ?")
+            params.append(task_id)
+
+        if query:
+            where_clauses.append("path LIKE ?")
+            params.append(f"%{query}%")
+
+        where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
         with db_cursor() as cursor:
             cursor.execute(
-                f"SELECT path, kind, size, mtime, paired, channel, task_id FROM storage_registry{where_sql} ORDER BY size DESC",
-                params,
+                f"SELECT path, kind, size, mtime, paired, channel, task_id FROM storage_registry{where_sql} ORDER BY size DESC",  # nosec B608  # Fixed predicates with bound values.
+                tuple(params),
             )
             return [dict(r) for r in cursor.fetchall()]
 

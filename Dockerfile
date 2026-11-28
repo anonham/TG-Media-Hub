@@ -32,6 +32,12 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /build
 
+# 本阶段内置 amd64 CLI，直接构建时也拒绝生成不兼容的镜像。
+RUN if [ "$(dpkg --print-architecture)" != amd64 ]; then \
+        echo "TG-Media-Hub currently supports linux/amd64. Build with --platform=linux/amd64." >&2; \
+        exit 1; \
+    fi
+
 # 安装 C 编译器与 libffi 头文件（用于 Telethon 的 cryptg C 加速扩展）
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \

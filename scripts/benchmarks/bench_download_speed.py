@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import sys
+import tempfile
 import time
 
 if sys.platform == "win32":
@@ -12,6 +13,7 @@ if sys.platform == "win32":
 # 允许从任意工作目录直接运行：将仓库根加入模块搜索路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from app.config import settings
 from app.core.client_manager import client_manager
 from app.services.downloader_service import DownloaderService
 
@@ -36,8 +38,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 async def main(link: str = DEFAULT_LINK):
     print("[INIT] Initializing Telegram Engine...", flush=True)
-    await client_manager.initialize()
     try:
+        await client_manager.initialize()
         print(f"[LINK] Resolving message link: {link}", flush=True)
         chat_id, msg = await DownloaderService.resolve_message_from_link(client_manager.userbot, link)
         if not msg or not msg.media:
@@ -61,22 +63,24 @@ async def main(link: str = DEFAULT_LINK):
                 )
                 last_print = now
 
-        out_path = await DownloaderService.download_single_message(
-            client=client_manager.userbot,
-            chat_id=chat_id,
-            message=msg,
-            progress_callback=progress_callback,
-            benchmark=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="benchmark-", dir=settings.DOWNLOAD_DIR) as benchmark_dir:
+            out_path = await DownloaderService.download_single_message(
+                client=client_manager.userbot,
+                chat_id=chat_id,
+                message=msg,
+                progress_callback=progress_callback,
+                benchmark_dir=benchmark_dir,
+            )
 
-        size = await asyncio.to_thread(os.path.getsize, out_path) if out_path else 0
-        if size <= 0 or (total_bytes and size != total_bytes):
-            raise SystemExit("下载未完整完成，无法计算吞吐量")
+            size = await asyncio.to_thread(os.path.getsize, out_path) if out_path else 0
+            if size <= 0 or (total_bytes and size != total_bytes):
+                raise SystemExit("下载未完整完成，无法计算吞吐量")
 
-        elapsed = time.time() - start_time
-        actual_speed = (size / (1024 * 1024)) / elapsed if elapsed > 0 else 0
-        print(f"\n[FINISHED] Download completed in {elapsed:.2f}s! Average Speed: {actual_speed:.2f} MB/s", flush=True)
-        print(f"[OUTPUT] File: {out_path}", flush=True)
+            elapsed = time.time() - start_time
+            actual_speed = (size / (1024 * 1024)) / elapsed if elapsed > 0 else 0
+            print(
+                f"\n[FINISHED] Download completed in {elapsed:.2f}s! Average Speed: {actual_speed:.2f} MB/s", flush=True
+            )
     finally:
         await client_manager.disconnect()
 

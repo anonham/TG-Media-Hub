@@ -1,16 +1,19 @@
 name: Docker Build & Publish Pipeline
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
-# 同一 Ref 的新手动运行取消仍在执行的旧构建
+# 串行发布所有版本标签；分支的手动构建使用独立队列。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && 'release-tags' || github.ref }}
+  queue: max
 
 jobs:
   docker:
@@ -43,14 +46,14 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=ref,event=branch
-            type=ref,event=tag
+            type=ref,event=branch,enable=${{ github.ref_name != 'latest' }}
+            type=ref,event=tag,enable=${{ github.ref_name != 'latest' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
         with:
           context: .
@@ -62,3 +65,25 @@ jobs:
           # 使用 GitHub Actions 缓存层加速多阶段构建 (node-builder, python-builder, apt)
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Promote the highest stable release to latest
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          LC_ALL: C
+        run: |
+          # Release tags use vMAJOR.MINOR.PATCH, optionally with build metadata.
+          number='(0|[1-9][0-9]*)'
+          stable="^v${number}[.]${number}[.]${number}([+][A-Za-z0-9-]+([.][A-Za-z0-9-]+)*)?$"
+          [[ "$GITHUB_REF_NAME" =~ $stable ]] || exit 0
+
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')
+          # Ignore build metadata for precedence; use the full tag to break ties.
+          highest=$(awk -v stable="$stable" '$0 ~ stable {split($0, v, /[+]/); print v[1], $0}' <<< "$tags" |
+            sort -k1,1V -k2,2 | tail -n 1 | cut -d ' ' -f 2)
+          if [[ "$GITHUB_REF_NAME" == "$highest" ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "${IMAGE,,}:latest" "${IMAGE,,}@${DIGEST}"
+          fi

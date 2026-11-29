@@ -2,7 +2,7 @@
 # 阶段 1: 前端独立构建阶段 (Frontend Builder)
 # 职责: 基于轻量 Node.js Alpine 编译产出 Vue 3 SPA 静态资源 (Node 24 + pnpm 11 链路)
 # ==============================================================================
-FROM node:24-alpine AS frontend-builder
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS frontend-builder
 
 WORKDIR /build/frontend
 

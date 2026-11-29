@@ -28,8 +28,8 @@ FROM dhi.io/alpine-base:3.24-dev@sha256:ab3130d401f94092d65c15d38566fbffdba1b4fe
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
-WORKDIR /build/ffmpeg
-
+ARG DAV1D_VERSION=1.5.5
+ARG DAV1D_SHA256=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
 ARG FFMPEG_VERSION=8.1.3
 ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 
@@ -39,6 +39,7 @@ RUN apk add --no-cache \
     gcc \
     linux-headers \
     make \
+    meson \
     musl-dev \
     nasm \
     openssl-dev \
@@ -49,6 +50,26 @@ RUN apk add --no-cache \
     zlib-dev \
     zlib-static
 
+# 静态编译官方 dav1d（BSD-2-Clause，兼容 LGPLv3），供 FFmpeg 软解本地 AV1 视频抽帧
+WORKDIR /build/dav1d
+ADD https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz /build/dav1d/dav1d.tar.xz
+RUN echo "${DAV1D_SHA256}  dav1d.tar.xz" | sha256sum -c - \
+    && tar -xJf dav1d.tar.xz --strip-components=1 \
+    && rm -f dav1d.tar.xz \
+    && meson setup build \
+        --prefix=/usr \
+        --libdir=lib \
+        --buildtype=release \
+        --default-library=static \
+        -Denable_tools=false \
+        -Denable_tests=false \
+        -Denable_examples=false \
+        -Denable_docs=false \
+    && meson compile -C build \
+    && meson install -C build \
+    && pkg-config --static --exists dav1d
+
+WORKDIR /build/ffmpeg
 ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz /build/ffmpeg/ffmpeg.tar.xz
 
 RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
@@ -64,6 +85,7 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
         --enable-version3 \
         --enable-openssl \
         --enable-zlib \
+        --enable-libdav1d \
         --disable-everything \
         --disable-autodetect \
         --disable-debug \
@@ -75,7 +97,7 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
         --enable-protocol=file,pipe,http,https,tcp,udp,tls,httpproxy,crypto,data \
         --enable-demuxer=mov,matroska,mpegts,flv,avi,ogg,asf,mp3,aac,flac,wav,mjpeg,image2 \
         --enable-muxer=mp4,mov,mjpeg,null \
-        --enable-decoder=h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,wmv3,vc1,theora,flv,h263,mjpeg,png,webp,gif,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,mp1,opus,vorbis,flac,alac,wmav1,wmav2,wmapro,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_u8,pcm_alaw,pcm_mulaw \
+        --enable-decoder=h264,hevc,libdav1d,vp8,vp9,mpeg4,mpeg2video,mpeg1video,wmv3,vc1,theora,flv,h263,mjpeg,png,webp,gif,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,mp1,opus,vorbis,flac,alac,wmav1,wmav2,wmapro,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_u8,pcm_alaw,pcm_mulaw \
         --enable-encoder=aac,mjpeg \
         --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mpegaudio,aac,aac_latm,ac3,dca,opus,vorbis,flac,mjpeg,mlp \
         --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,dump_extra,null \
@@ -84,6 +106,7 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
     && make install \
     && strip --strip-all /out/bin/ffmpeg /out/bin/ffprobe \
     && /out/bin/ffmpeg -hide_banner -h muxer=mp4 | grep -q "min_frag_duration" \
+    && /out/bin/ffmpeg -hide_banner -decoders | grep -q "libdav1d" \
     && /out/bin/ffprobe -version >/dev/null
 
 

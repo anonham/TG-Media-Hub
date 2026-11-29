@@ -1,7 +1,7 @@
 services:
   tg-media-hub:
     # 默认直接拉取 GHCR 预构建镜像（可用 TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0 锁定版本）；
-    # 如需从本地源码构建，执行 docker compose up -d --build。
+    # 如需从本地源码构建，先执行 docker login dhi.io 认证，再运行 docker compose up -d --build。
     image: "${TG_MEDIA_HUB_IMAGE:-ghcr.io/anonham/tg-media-hub:latest}"
     pull_policy: missing
     # Dockerfile 内置 linux/amd64 的 PikPak CLI。

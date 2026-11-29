@@ -34,7 +34,7 @@ mindmap
 - 🚀 [**生产部署与容器日常运维指南 (DEPLOYMENT.md)**](guides/DEPLOYMENT.md)
   *涵盖 Docker Compose 容器化编排、裸机部署、Caddy/Nginx HTTPS 反向代理、非 Root 命名卷无损备份还原、代码平滑热更新与四段式优雅停机。*
 - 🛠️ [**生产故障排查与风控应对手册 (TROUBLESHOOTING.md)**](guides/TROUBLESHOOTING.md)
-  *涵盖 MTProto Session 跨 IP 冲突（`AUTH_KEY_DUPLICATED`）恢复、Telegram `FloodWait` 冷却熔断、私有频道 `access_hash` 全量同步、容器 `UID 10001` 权限修复及低配 VPS 防爆调优。*
+  *涵盖 MTProto Session 跨 IP 冲突（`AUTH_KEY_DUPLICATED`）恢复、Telegram `FloodWait` 冷却熔断、私有频道 `access_hash` 全量同步、容器 `UID 65532` 权限修复及低配 VPS 防爆调优。*
 - ⚙️ [**系统全量环境变量配置手册 (CONFIGURATION.md)**](guides/CONFIGURATION.md)
   *完整梳理 30+ 项环境变量配置（Telegram 凭据、网络并发、发布门限、PikPak 云端参数、数据库治理等）、默认值与配置优先级避坑。*
 - 📡 [**全量 API 与通信协议参考手册 (API_REFERENCE.md)**](guides/API_REFERENCE.md)

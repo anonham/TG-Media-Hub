@@ -71,7 +71,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # 附带 SLSA v1 Provenance (max) 与 SPDX SBOM 供应链证明，满足 Docker Scout 策略合规
-          provenance: mode=max
+          provenance: mode=max,version=v1
           sbom: true
           # 使用 GitHub Actions 缓存层加速多阶段构建 (frontend-builder, ffmpeg-builder, python-builder)
           cache-from: type=gha

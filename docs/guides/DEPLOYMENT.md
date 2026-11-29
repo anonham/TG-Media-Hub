@@ -63,12 +63,12 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 | 操作需求 | 对应执行命令 |
 | :--- | :--- |
 | **拉取 GHCR 预构建镜像并后台启动（推荐）** | `docker compose pull && docker compose up -d` |
-| **从本地源码构建并后台启动** | `docker compose up -d --build`（升级见第 5 节） |
+| **从本地源码构建并后台启动** | 先执行 `docker login dhi.io` 认证，再运行 `docker compose up -d --build`（升级见第 5 节） |
 | **修改 `.env` 后重新注入生效** | `docker compose up -d` *(切勿用 `restart`，`restart` 不会重读 `.env`)* |
 | **查看容器健康状态与端口** | `docker compose ps` |
 | **查看实时滚动日志 (后 50 行)** | `docker compose logs -f --tail=50 tg-media-hub` |
 | **安全停止并退出容器** | `docker compose down` |
-| **进入容器内部终端排查** | `docker exec -it tg-media-hub /bin/bash` |
+| **容器内 Python 诊断 / 数据卷排查** | Distroless 镜像无 shell；执行诊断用 `docker exec -it tg-media-hub python -c "..."`（示例见 `TROUBLESHOOTING.md` §5.2），排查卷文件用临时辅助容器 `docker run --rm -it -v tg-media-hub_data:/data:ro alpine sh` |
 | **查看容器资源占用 (CPU/内存)** | `docker stats tg-media-hub` |
 | **清理废弃旧镜像层释放磁盘** | 升级验证通过并确认保留回滚标签后，运行 `docker image prune -f` |
 
@@ -82,7 +82,7 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 - **操作系统**：Linux (推荐) 或 Windows 10/11
 - **Python**：3.12+ (推荐使用 `uv` 自动管理 `.venv`)
 - **Node.js**：24+ 与 pnpm 11+ (如需自行从源码重新编译前端)
-- **FFmpeg（裸机部署按需安装）**：FFmpeg 5.0+。`fmp4_pipe_uploader.py` 的全能保底分卷切片与封面自适应抽帧依赖 FFmpeg。**官方 Docker 镜像（`Dockerfile` 第三阶段）已内置预装 `ffmpeg` 与 `pikpak` CLI 二进制，开箱即用无需额外修改**；仅在裸机直接部署且需启用 fMP4 切片/抽帧时，需确保宿主机 `ffmpeg` 命令在 `PATH` 中可用。
+- **FFmpeg（裸机部署按需安装）**：FFmpeg 5.0+。`fmp4_pipe_uploader.py` 的全能保底分卷切片与封面自适应抽帧依赖 FFmpeg。**官方 Docker 镜像（`Dockerfile` 第四阶段最终运行镜像）已内置预装静态编译的 `ffmpeg`/`ffprobe` 与 `pikpak` CLI 二进制，开箱即用无需额外修改**；仅在裸机直接部署且需启用 fMP4 切片/抽帧时，需确保宿主机 `ffmpeg` 命令在 `PATH` 中可用。
 
 ### 2.2 部署步骤
 
@@ -181,7 +181,7 @@ server {
 
 ### 4.1 非 Root 安全容器与命名卷 (`Named Volume`) 设计
 - **DevSecOps 权限隔离**：运行镜像基于 DHI Distroless (`dhi.io/python:3.12-alpine3.24`)，默认以非特权用户 `nonroot`（`UID/GID = 65532`）运行，无 shell / 包管理器，应用代码对运行期只读，并启用 `no-new-privileges:true`；
-- **为何推荐命名卷而非宿主机路径直挂**：在 Linux / WSL2 下直接挂载 `./data:/app/data` 会继承宿主机 UID（通常为 `1000` 或 `0`），导致容器内 `UID 65532` 写入报 `PermissionError`。采用命名卷（`tg-media-hub_data:/app/data`）可由 Docker 自动初始化属主权限，且在 WSL2 下直接驻留于 Linux `ext4` 虚拟磁盘，避免跨 NTFS 边界的 SQLite I/O 损耗；若从早期 `appuser`（`UID 10001`）镜像升级，停机后执行 `docker run --rm -v tg-media-hub_data:/data -v tg-media-hub_downloads:/downloads alpine chown -R 65532:65532 /data /downloads` 即可完成一次性属主迁移；
+- **为何推荐命名卷而非宿主机路径直挂**：在 Linux / WSL2 下直接挂载 `./data:/app/data` 会继承宿主机 UID（通常为 `1000` 或 `0`），导致容器内 `UID 65532` 写入报 `PermissionError`。采用命名卷（`tg-media-hub_data:/app/data`）可由 Docker 自动初始化属主权限，且在 WSL2 下直接驻留于 Linux `ext4` 虚拟磁盘，避免跨 NTFS 边界的 SQLite I/O 损耗；若从早期 `appuser`（`UID 10001`）镜像升级，停机后分别执行 `docker run --rm -v tg-media-hub_data:/data alpine chown -R 65532:65532 /data` 与 `docker run --rm -v tg-media-hub_downloads:/downloads alpine chown -R 65532:65532 /downloads` 即可完成一次性属主迁移（升级与回滚指引见第 5.1 节）；
 - **持久化目录矩阵**：
 
 | 挂载卷 / 宿主机路径 | 容器内路径 | 描述 | 备份建议 |
@@ -223,6 +223,7 @@ server {
   docker run --rm -i -v tg-media-hub_data:/data alpine sh -ec '
     test -z "$(ls -A /data)"
     tar xzf - -C /data
+    # DHI 新版运行用户为 65532:65532；若恢复给早期 appuser 旧版镜像，请改为 10001:10001
     chown -R 65532:65532 /data
   ' < "$archive"
   docker compose up -d
@@ -246,20 +247,28 @@ server {
      printf '回滚镜像：%s\n' "$rollback_image"
 
      git pull --ff-only
-     # 如需从源码重建，改为执行 docker compose up -d --build --wait --wait-timeout 180。
+     # 如需从源码重建，先执行 docker login dhi.io 认证，再改为执行 docker compose up -d --build --wait --wait-timeout 180。
      compose_image=$(docker compose config --images tg-media-hub)
      docker pull --platform linux/amd64 "$compose_image"
+     # 若当前运行的是早期 appuser (UID 10001) 旧版镜像，在拉起新版前需先停机并一次性迁移两个命名卷属主：
+     #   docker compose stop tg-media-hub
+     #   docker run --rm -v tg-media-hub_data:/data alpine chown -R 65532:65532 /data
+     #   docker run --rm -v tg-media-hub_downloads:/downloads alpine chown -R 65532:65532 /downloads
      docker compose up -d --no-build --pull never --wait --wait-timeout 180
    )
    ```
    确认新容器健康、控制台和必要的业务检查通过后，再运行 `docker image prune -f`。保留输出的回滚标签。
 
-   若新容器未通过验证，先确认旧镜像与当前数据兼容。如需恢复旧版配置或数据，按第 4 节使用升级前的冷备份。将下面的标签替换为刚才记录的值，用旧镜像重新启动：
+   若新容器未通过验证，先确认旧镜像与当前数据兼容。如需恢复旧版配置或数据，按第 4 节使用升级前的冷备份（恢复给早期 `UID 10001` 旧版镜像时，将恢复命令中的属主改为 `10001:10001`）。若此前已执行过跨 UID 迁移且需回滚至早期 `appuser`（`UID 10001`）镜像，请先停机将两个命名卷属主切回 `10001:10001`，再将下面的标签替换为刚才记录的值，用旧镜像重新启动：
    ```bash
    (
      set -eu
      rollback_image=tg-media-hub-rollback:YYYYMMDDTHHMMSSZ
      compose_image=$(docker compose config --images tg-media-hub)
+     # 若回滚目标是早期 appuser (UID 10001) 镜像且已迁移过卷属主，先取消下面三行注释：
+     # docker compose stop tg-media-hub
+     # docker run --rm -v tg-media-hub_data:/data alpine chown -R 10001:10001 /data
+     # docker run --rm -v tg-media-hub_downloads:/downloads alpine chown -R 10001:10001 /downloads
      docker image tag "$rollback_image" "$compose_image"
      docker compose up -d --no-build --pull never --wait --wait-timeout 180
    )

@@ -22,6 +22,7 @@ export default defineConfig({
     exclude: [...configDefaults.exclude, 'e2e/**'],
     coverage: {
       provider: 'v8',
+      include: ['src/**/*.{ts,vue}'],
       reporter: ['text', 'lcov'],
     },
   },

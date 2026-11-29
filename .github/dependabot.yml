@@ -1,5 +1,12 @@
 version: 2
 
+registries:
+  docker-hardened-images:
+    type: docker-registry
+    url: https://dhi.io
+    username: ${{secrets.DOCKERHUB_USERNAME}}
+    password: ${{secrets.DOCKERHUB_TOKEN}}
+
 updates:
   # 1. Python dependencies managed by uv (pyproject.toml + uv.lock)
   - package-ecosystem: "uv"
@@ -9,6 +16,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
@@ -33,6 +42,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
@@ -50,15 +61,18 @@ updates:
           - "patch"
 
   # 3. Docker base images and digests (Dockerfile)
-  # Note: dhi.io images may require configuring a `registries` entry backed by
-  # Dependabot secrets (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN) in repository settings.
+  # Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN as Dependabot secrets.
   - package-ecosystem: "docker"
     directory: "/"
+    registries:
+      - docker-hardened-images
     schedule:
       interval: "weekly"
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
@@ -76,6 +90,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"

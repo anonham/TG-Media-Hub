@@ -199,7 +199,7 @@ jobs:
 
       - name: 5. 单测与构建门禁 (vitest & vite build)
         working-directory: frontend
-        run: pnpm run test -- --coverage && pnpm run build
+        run: pnpm run test --coverage && pnpm run build
 
       - name: Upload frontend coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5

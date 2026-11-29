@@ -116,3 +116,13 @@ pnpm-debug.log*
 .eslintcache
 static/
 
+# AI / Coding Agent files
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.claude/
+.codex/
+.cursor/
+.gemini/
+.agent/
+

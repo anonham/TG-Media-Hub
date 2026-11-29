@@ -7,6 +7,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED.svg?logo=docker&logoColor=white)](https://www.docker.com/)
 ![CI](https://github.com/anonham/TG-Media-Hub/actions/workflows/security.yml/badge.svg)
 ![Tests](https://github.com/anonham/TG-Media-Hub/actions/workflows/test.yml/badge.svg)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/anonham/TG-Media-Hub/badge)](https://scorecard.dev/viewer/?uri=github.com/anonham/TG-Media-Hub)
 
 > ⚠️ **免责声明与合规提示（务必先读）**
 >

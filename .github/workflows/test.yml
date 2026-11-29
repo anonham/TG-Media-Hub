@@ -108,6 +108,14 @@ jobs:
           path: coverage.xml
           retention-days: 14
 
+      - name: Upload backend coverage to Codecov
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          flags: backend
+          fail_ci_if_error: false
+
   # 3. basedpyright 交叉验证与错误阻断门禁
   # 第二类型检查器门禁 —— 对 app/core/pipeline 实施 0 error 严格阻断 (不设 continue-on-error),
   # 并在 summary 中输出 warning 分布工件供持续治理。
@@ -191,7 +199,15 @@ jobs:
 
       - name: 5. 单测与构建门禁 (vitest & vite build)
         working-directory: frontend
-        run: pnpm run test && pnpm run build
+        run: pnpm run test --coverage && pnpm run build
+
+      - name: Upload frontend coverage to Codecov
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: frontend/coverage/lcov.info
+          flags: frontend
+          fail_ci_if_error: false
 
       - name: Upload frontend static artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

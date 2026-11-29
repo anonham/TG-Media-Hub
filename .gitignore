@@ -116,3 +116,17 @@ pnpm-debug.log*
 .eslintcache
 static/
 
+# AI / Coding Agent files
+.github/copilot-instructions.md
+.github/instructions/
+.github/agents/
+.github/prompts/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.claude/
+.codex/
+.cursor/
+.gemini/
+.agent/
+

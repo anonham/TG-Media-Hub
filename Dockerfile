@@ -110,6 +110,8 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
     && /out/bin/ffprobe -version >/dev/null
 
 
+FROM dhi.io/uv:0-alpine3.24@sha256:7860e0d0b60e12f6e06752bd9736efe44ae97921aaee459191301b8ecee2ac7f AS uv-binaries
+
 # ==============================================================================
 # 阶段 3: Python 扩展依赖与资产构建阶段 (Python Builder)
 # 职责: 基于 DHI Python 3.12 Alpine 3.24 构建 Python 依赖、校验 PikPak CLI 并预编译字节码
@@ -118,7 +120,7 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
 FROM dhi.io/python:3.12-alpine3.24-dev@sha256:3407d3457703122ba38603c4eb081d07395f66ca1b0293ef1e6b8b3491ca421c AS python-builder
 
 # 注入 DHI 加固版 uv 二进制工具
-COPY --from=dhi.io/uv:0-alpine3.24@sha256:7860e0d0b60e12f6e06752bd9736efe44ae97921aaee459191301b8ecee2ac7f /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
+COPY --from=uv-binaries /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 

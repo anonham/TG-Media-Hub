@@ -20,5 +20,11 @@ export default defineConfig({
   test: {
     environment: 'happy-dom',
     exclude: [...configDefaults.exclude, 'e2e/**'],
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.{ts,vue}'],
+      exclude: ['src/api/gen/**'],
+      reporter: ['text', 'lcov'],
+    },
   },
 })

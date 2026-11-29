@@ -29,7 +29,12 @@ def _collect_manifest_paths(args) -> list:
         print(f"[e2e-compare] 任务目录不存在: {root}")
         sys.exit(2)
     found = []
-    for entry in sorted(os.listdir(root)):
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError as e:
+        print(f"[e2e-compare] 无法读取任务目录 {root}: {e}")
+        sys.exit(2)
+    for entry in entries:
         m = os.path.join(root, entry, "manifest.json")
         if os.path.isfile(m):
             found.append(m)

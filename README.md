@@ -188,12 +188,12 @@ docker compose pull && docker compose up -d
 
 浏览器打开 `http://localhost:8500`。`API_KEY` 留空时仍可用部署者引导密钥完成首次绑定。要使用控制台业务，请在 `.env` 配置强随机 `API_KEY`，执行 `docker compose up -d` 重新注入配置。
 
-- 镜像为 3 阶段 Multi-Stage 构建：Node 24 Alpine 编译前端 → python:3.12-slim 编译 C 扩展 → 最终镜像剥离全部编译链与 Node（`Dockerfile`）。最终体积基于 python:3.12-slim，具体大小以 `docker images` 实测为准。
+- 镜像为 4 阶段 Multi-Stage 加固构建：DHI Node 24 Alpine 编译前端 → DHI Alpine 静态编译最小化 LGPLv3 FFmpeg/FFprobe → DHI Python 3.12 Alpine 构建扩展与字节码 → 最终运行于 DHI Distroless `dhi.io/python:3.12-alpine3.24`（无 shell、无包管理器、零编译链残留，`Dockerfile`）。具体大小以 `docker images` 实测为准。
 - 默认端口映射绑定宿主回环 `127.0.0.1:8500:8500`，不对局域网裸露；如需外部访问请自行修改 `docker-compose.yml` 的 `ports` 左侧并评估暴露风险（`docker-compose.yml`）。
 - **容器内端口固定为 8500**（`EXPOSE 8500` 与容器健康检查均硬编码，`Dockerfile`、`docker-compose.yml`），Compose 使用 `.env` 的 `PORT` 配置宿主机端口。
 - 持久化卷：`tg-media-hub_data` → `/app/data`（SQLite + `.session` 会话文件 + `.pikpak` 凭据 + 上传断点元数据 + 日志），`tg-media-hub_downloads` → `/app/downloads`（`docker-compose.yml`）。
 - 新建 `.session` 会话文件默认统一收拢落盘于 `data/` 沙箱目录（容器内随 `tg-media-hub_data` 持久卷保存）；跨机迁移与备份规范详见 [DEPLOYMENT.md](docs/guides/DEPLOYMENT.md) 与 [TROUBLESHOOTING.md](docs/guides/TROUBLESHOOTING.md)。
-- 容器以非特权用户 `appuser`（UID/GID 10001）运行并启用 `no-new-privileges`（`Dockerfile`、`docker-compose.yml`）。
+- 容器以 DHI 默认非特权用户 `nonroot`（UID/GID 65532）运行并启用 `no-new-privileges`（`Dockerfile`、`docker-compose.yml`）；若从旧版 `appuser`（UID 10001）升级，请按 [DEPLOYMENT.md](docs/guides/DEPLOYMENT.md) 对存量卷执行一次属主迁移。
 
 ### 方式二：本地开发部署
 
@@ -413,7 +413,7 @@ tg-media-hub/
 ├── .github/workflows/ # CI 流水线（test.yml 全栈硬门禁 + security.yml 六道安全门）
 ├── .env.example # 环境变量模板（与 app/config.py 双向对齐）
 ├── docker-compose.yml
-├── Dockerfile # 3 阶段 Multi-Stage 构建（内置 FFmpeg 与 pikpak CLI）
+├── Dockerfile # 4 阶段 Multi-Stage 加固构建（DHI Distroless + 静态精简 FFmpeg 与 pikpak CLI）
 ├── pyproject.toml # PEP 621 项目元数据、依赖声明与 pytest/ruff/mypy 配置
 ├── uv.lock # 跨平台精准依赖锁定树
 ├── run.py # 启动入口（CLI 参数/端口探测/单实例锁/可信代理校验）
@@ -425,14 +425,14 @@ tg-media-hub/
 ## 🔒 安全工程与部署加固
 
 - **CI 六道安全门**（`.github/workflows/security.yml`）：Gitleaks 密钥扫描、Semgrep SAST（security-audit/secrets/owasp-top-ten/python 规则集）、Bandit Python 专项扫描、pip-audit + pnpm audit 依赖漏洞审计（pnpm 门槛 high）、Hadolint Dockerfile 规范检查。主分支 push/PR 均触发。
-- **非特权容器**：`appuser`（UID/GID 10001）运行 + `no-new-privileges:true` + 健康检查用 Python 标准库（无 curl 依赖）（`Dockerfile`、`docker-compose.yml`）。
+- **非特权 Distroless 容器**：基于 DHI `dhi.io/python:3.12-alpine3.24` 以 `nonroot`（UID/GID 65532）运行 + `no-new-privileges:true` + 无 shell/无包管理器 + exec 形式 Python 标准库健康检查（`Dockerfile`、`docker-compose.yml`），镜像构建附带 SLSA v1 Provenance 与 SPDX SBOM 证明（`.github/workflows/docker-publish.yml`）。
 - **敏感文件 0600 加固**：启动时对 SQLite 数据库与全部 `.session` 文件执行 POSIX 0600（非 Windows 环境）（`app/main.py`、`app/config.py`）。
 - **路径沙箱**：存储端点仅允许 `downloads/` 内路径（`app/services/storage_service.py`）；发布源目录拦截 `..` 逃逸、系统敏感目录、凭据目录（`.ssh/.gnupg/.aws/.git` 等）与工程自身根目录（防扫描 `.session/.env`）（`app/api/publish.py`）。
 - **SQL 参数绑定**：数据层全部使用占位符参数查询，无字符串拼接 SQL。
 - **单实例部署保护**：本服务设计为单进程单实例（`run.py` 内核级文件锁 `data/tg_service.lock`），严防多进程多实例并发导致 SQLite 锁冲突与 Telegram Session 抢占，请勿多开。
 - **本机免认证边界与公网锁定**：本机豁免要求回环绑定、数字回环对端、无反代转发标记，且未启用 `CONSOLE_REQUIRE_API_KEY`。绑定 `0.0.0.0` 时，空 Key 连本机回环请求也会锁定。公网反代即使绑定回环也须启用 `CONSOLE_REQUIRE_API_KEY=true`，并设置强随机 `API_KEY`。 [部署与升级方式](docs/guides/DEPLOYMENT.md)
 - **Prometheus 监控端点保护**：`/metrics` 为受保护入口 —— 配置 `API_KEY` 后抓取器须携带 `X-API-Key` 请求头（无需 2FA）；本机免认证模式仅放行本机直连；默认 Userbot 未准入期间禁止暴露。在反向代理部署时，仍建议通过 Nginx/Caddy 配置仅允许内网 Prometheus 抓取器所在 IP 访问 `/metrics`，禁止向外部公网直接暴露系统负载与状态指标。
-- **镜像体积**：最终镜像基于 `python:3.12-slim` 并剥离编译链（`Dockerfile`）；具体体积请以 `docker images` 实测为准，本文档不作承诺。
+- **镜像体积**：最终镜像基于 DHI `dhi.io/python:3.12-alpine3.24` 搭配静态精简 FFmpeg 并剥离全部编译链（`Dockerfile`）；具体体积请以 `docker images` 实测为准，本文档不作承诺。
 
 ---
 

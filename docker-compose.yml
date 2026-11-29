@@ -34,10 +34,10 @@ services:
       # 持久化卷 2: 本地下载与转存媒体暂存目录 (/app/downloads)
       - tg_downloads:/app/downloads
     security_opt:
-      # 安全加固：禁止容器内进程提权，配合非特权 appuser (UID 10001)
+      # 安全加固：禁止容器内进程提权，配合 DHI 非特权用户 nonroot (UID/GID 65532)
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8500/\")'"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8500/')"]
       interval: 30s
       timeout: 5s
       retries: 3

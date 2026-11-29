@@ -180,8 +180,8 @@ server {
 ## 4. 容器安全隔离、命名卷备份与跨机迁移
 
 ### 4.1 非 Root 安全容器与命名卷 (`Named Volume`) 设计
-- **DevSecOps 权限隔离**：`Dockerfile` 内创建了专用无特权用户 `appuser`（`UID/GID = 10001`）并启用 `no-new-privileges:true`；
-- **为何推荐命名卷而非宿主机路径直挂**：在 Linux / WSL2 下直接挂载 `./data:/app/data` 会继承宿主机 UID（通常为 `1000` 或 `0`），导致容器内 `UID 10001` 写入报 `PermissionError`。采用命名卷（`tg-media-hub_data:/app/data`）可由 Docker 自动初始化属主权限，且在 WSL2 下直接驻留于 Linux `ext4` 虚拟磁盘，避免跨 NTFS 边界的 SQLite I/O 损耗；
+- **DevSecOps 权限隔离**：运行镜像基于 DHI Distroless (`dhi.io/python:3.12-alpine3.24`)，默认以非特权用户 `nonroot`（`UID/GID = 65532`）运行，无 shell / 包管理器，应用代码对运行期只读，并启用 `no-new-privileges:true`；
+- **为何推荐命名卷而非宿主机路径直挂**：在 Linux / WSL2 下直接挂载 `./data:/app/data` 会继承宿主机 UID（通常为 `1000` 或 `0`），导致容器内 `UID 65532` 写入报 `PermissionError`。采用命名卷（`tg-media-hub_data:/app/data`）可由 Docker 自动初始化属主权限，且在 WSL2 下直接驻留于 Linux `ext4` 虚拟磁盘，避免跨 NTFS 边界的 SQLite I/O 损耗；若从早期 `appuser`（`UID 10001`）镜像升级，停机后执行 `docker run --rm -v tg-media-hub_data:/data -v tg-media-hub_downloads:/downloads alpine chown -R 65532:65532 /data /downloads` 即可完成一次性属主迁移；
 - **持久化目录矩阵**：
 
 | 挂载卷 / 宿主机路径 | 容器内路径 | 描述 | 备份建议 |
@@ -223,7 +223,7 @@ server {
   docker run --rm -i -v tg-media-hub_data:/data alpine sh -ec '
     test -z "$(ls -A /data)"
     tar xzf - -C /data
-    chown -R 10001:10001 /data
+    chown -R 65532:65532 /data
   ' < "$archive"
   docker compose up -d
 )

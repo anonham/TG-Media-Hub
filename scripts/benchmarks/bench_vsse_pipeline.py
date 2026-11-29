@@ -376,7 +376,7 @@ async def run_circuit_breaker_benchmark(*, warmup: int, iterations: int) -> Vsse
         audio_codec="aac",
         source_type="pikpak",
     )
-    header_bytes = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2mp41\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
+    header_bytes = DEFAULT_FTYP_BOX + b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
     mock_provider = _MemoryHeaderChunkProvider(item.item_id, item.name, file_size, header_bytes)
     ctx = PublishContext(
         task_id="bench_cb",
@@ -406,7 +406,9 @@ async def run_circuit_breaker_benchmark(*, warmup: int, iterations: int) -> Vsse
                 return_value=TransportOutcome(message_ids=[901], speed_mb_s=15.0),
             ),
         ):
-            return await engine.send_item(item, ctx)
+            outcome = await engine.send_item(item, ctx)
+            assert outcome.message_ids == [901]
+            return outcome
 
     prev_disable = logging.root.manager.disable
     logging.disable(logging.CRITICAL)

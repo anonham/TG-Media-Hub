@@ -40,7 +40,7 @@ from app.core.pipeline.engines.pikpak.fmp4 import probe_fmp4_media
 from app.core.pipeline.engines.pikpak.vsse import probe_vsse_envelope
 from app.core.pipeline.models import PublishItem, TransportOutcome
 from app.core.vsse_audio_sidecar import SidecarAudioBundle
-from app.core.vsse_provider import VsseVolumePlan
+from app.core.vsse_provider import DEFAULT_FTYP_BOX, VsseVolumePlan
 from tests.pipeline.test_vsse_engine_contract import (
     MemorySyntheticChunkProvider,
     _build_test_mp4_header,
@@ -697,17 +697,18 @@ async def test_probe_fmp4_media_handles_missing_stss_without_oom():
 
 
 # -----------------------------------------------------------------------------
-# Test 9: Circuit breaker corrupt moov passthrough pinned head only
+# Test 9: Circuit breaker passes the pinned head and corrupt moov to fMP4
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_vsse_circuit_breaker_corrupt_moov_passthrough_pinned_head_only():
-    """验证当 MP4 moov 损坏解析失败时，熔断降级仅透传 head_bytes L0 缓存且 probed_metadata 为 None。"""
+async def test_vsse_circuit_breaker_corrupt_moov_passthrough_pinned_regions():
+    """moov 解析失败时，降级通道收到已定位的 moov 和前置字节，元数据为空。"""
     mock_link_fn = AsyncMock(return_value=["https://cdn.example.com/corrupt_moov.mp4"])
     engine = PikPakStreamTransportEngine(link_provider=mock_link_fn)
 
     file_size = 3000 * 1024 * 1024
     # 破坏性 moov 盒子
-    header_bytes = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2mp41\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
+    corrupt_moov = b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
+    header_bytes = DEFAULT_FTYP_BOX + corrupt_moov
     mock_provider = MemorySyntheticChunkProvider(
         file_id="fid_corrupt_moov",
         file_name="corrupt_moov.mp4",
@@ -740,11 +741,7 @@ async def test_vsse_circuit_breaker_corrupt_moov_passthrough_pinned_head_only():
         _, call_kwargs = mock_fmp4.call_args
 
         assert call_kwargs.get("probed_metadata") is None
-        pinned_reg = call_kwargs.get("pinned_regions")
-        assert pinned_reg is not None
-        assert len(pinned_reg) == 1
-        assert pinned_reg[0][0] == 0
-        assert pinned_reg[0][1] == header_bytes
+        assert call_kwargs["pinned_regions"] == [(0, DEFAULT_FTYP_BOX), (len(DEFAULT_FTYP_BOX), corrupt_moov)]
 
 
 # -----------------------------------------------------------------------------

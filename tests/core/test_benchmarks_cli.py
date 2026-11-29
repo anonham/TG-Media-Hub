@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -115,6 +116,15 @@ def test_bench_vsse_pipeline_cli_json_and_file(capsys, tmp_path):
     file_entry = json.loads(out_file.read_text(encoding="utf-8"))[0]
     assert file_entry["name"] == "vsse_streaming_50mib_o1"
     assert file_entry["sla_peak_mib"] == 5.0
+
+
+async def test_circuit_breaker_benchmark_parses_corrupt_moov():
+    from app.core.iso_bmff import box_parser
+
+    mod = _load_module("scripts/benchmarks/bench_vsse_pipeline.py", "bench_vsse_corrupt_moov")
+    with patch.object(box_parser, "parse_moov", wraps=box_parser.parse_moov) as parse:
+        await mod.run_circuit_breaker_benchmark(warmup=0, iterations=1)
+    parse.assert_called_with(b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD")
 
 
 @pytest.mark.parametrize(

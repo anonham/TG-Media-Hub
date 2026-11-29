@@ -23,6 +23,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.{ts,vue}'],
+      exclude: ['src/api/gen/**'],
       reporter: ['text', 'lcov'],
     },
   },

@@ -173,12 +173,16 @@ flowchart TB
 
 ### 方式一：Docker Compose 部署（推荐）
 
+**使用 GHCR 预构建镜像（免本地编译，最快）：**
+
 ```bash
 git clone https://github.com/anonham/TG-Media-Hub tg-media-hub
 cd tg-media-hub
 cp .env.example .env # 填写 Telegram 凭证（见下方环境变量表）
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
+
+> 预构建镜像地址：`ghcr.io/anonham/tg-media-hub:latest`（也可用 `TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0 docker compose up -d` 锁定特定版本）。如需从本地源码自行构建，执行 `docker compose up -d --build`。
 
 容器目前使用 `linux/amd64`，ARM Linux 主机需可用的 amd64 仿真才能运行。
 

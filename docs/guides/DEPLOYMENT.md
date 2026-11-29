@@ -60,7 +60,8 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 | 操作需求 | 对应执行命令 |
 | :--- | :--- |
-| **构建并后台启动服务** | `docker compose up -d --build`（升级见第 5 节） |
+| **拉取 GHCR 预构建镜像并后台启动（推荐）** | `docker compose pull && docker compose up -d`（锁定版本：`TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0 docker compose up -d`） |
+| **从本地源码构建并后台启动** | `docker compose up -d --build`（升级见第 5 节） |
 | **修改 `.env` 后重新注入生效** | `docker compose up -d` *(切勿用 `restart`，`restart` 不会重读 `.env`)* |
 | **查看容器健康状态与端口** | `docker compose ps` |
 | **查看实时滚动日志 (后 50 行)** | `docker compose logs -f --tail=50 tg-media-hub` |
@@ -242,8 +243,9 @@ server {
      docker image tag "$old_image" "$rollback_image"
      printf '回滚镜像：%s\n' "$rollback_image"
 
-     git pull --ff-only
-     docker compose up -d --build --wait --wait-timeout 180
+     # 使用 GHCR 预构建镜像升级（如需本地源码重编，替换为 git pull --ff-only && docker compose up -d --build --wait --wait-timeout 180）
+     docker compose pull
+     docker compose up -d --wait --wait-timeout 180
    )
    ```
    确认新容器健康、控制台和必要的业务检查通过后，再运行 `docker image prune -f`。保留输出的回滚标签。

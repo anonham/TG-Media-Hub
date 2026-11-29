@@ -58,9 +58,11 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 ### 1.2 启动与常用运维指令速查
 
+默认使用 `ghcr.io/anonham/tg-media-hub:latest`。如需锁定版本，先在 `.env` 中添加或修改 `TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0`，再执行拉取与启动命令。后续 Compose 命令会沿用该设置；升级到另一个固定版本时，先修改该值。
+
 | 操作需求 | 对应执行命令 |
 | :--- | :--- |
-| **拉取 GHCR 预构建镜像并后台启动（推荐）** | `docker compose pull && docker compose up -d`（锁定版本：`TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0 docker compose up -d`） |
+| **拉取 GHCR 预构建镜像并后台启动（推荐）** | `docker compose pull && docker compose up -d` |
 | **从本地源码构建并后台启动** | `docker compose up -d --build`（升级见第 5 节） |
 | **修改 `.env` 后重新注入生效** | `docker compose up -d` *(切勿用 `restart`，`restart` 不会重读 `.env`)* |
 | **查看容器健康状态与端口** | `docker compose ps` |
@@ -232,7 +234,7 @@ server {
 ## 5. 代码平滑升级、动态热扩容与优雅停机
 
 ### 5.1 代码热更新与镜像版本管理
-1. **保留回滚镜像后升级**：先完成第 4 节冷备份，再记录当前容器的镜像。用同一个 Compose 项目和配置执行以下命令。
+1. **保留回滚镜像后升级**：先完成第 4 节冷备份，再记录当前容器的镜像。用同一个 Compose 项目和配置执行以下命令。保留现有 `.env`；若本地修改与上游冲突，先合并配置再继续。
    ```bash
    (
      set -eu
@@ -243,9 +245,11 @@ server {
      docker image tag "$old_image" "$rollback_image"
      printf '回滚镜像：%s\n' "$rollback_image"
 
-     # 使用 GHCR 预构建镜像升级（如需本地源码重编，替换为 git pull --ff-only && docker compose up -d --build --wait --wait-timeout 180）
-     docker compose pull
-     docker compose up -d --wait --wait-timeout 180
+     git pull --ff-only
+     # 如需从源码重建，改为执行 docker compose up -d --build --wait --wait-timeout 180。
+     compose_image=$(docker compose config --images tg-media-hub)
+     docker pull --platform linux/amd64 "$compose_image"
+     docker compose up -d --no-build --pull never --wait --wait-timeout 180
    )
    ```
    确认新容器健康、控制台和必要的业务检查通过后，再运行 `docker image prune -f`。保留输出的回滚标签。

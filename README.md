@@ -182,7 +182,7 @@ cp .env.example .env # 填写 Telegram 凭证（见下方环境变量表）
 docker compose pull && docker compose up -d
 ```
 
-> 预构建镜像地址：`ghcr.io/anonham/tg-media-hub:latest`（也可用 `TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0 docker compose up -d` 锁定特定版本）。如需从本地源码自行构建，执行 `docker compose up -d --build`。
+> 预构建镜像地址：`ghcr.io/anonham/tg-media-hub:latest`。如需锁定版本，先在 `.env` 中添加或修改 `TG_MEDIA_HUB_IMAGE=ghcr.io/anonham/tg-media-hub:v0.9.0`，再执行上述拉取与启动命令；后续 Compose 命令会沿用该设置。如需从本地源码自行构建，执行 `docker compose up -d --build`。
 
 容器目前使用 `linux/amd64`，ARM Linux 主机需可用的 amd64 仿真才能运行。
 

@@ -23,13 +23,9 @@ updates:
       prefix: "chore"
       include: "scope"
     groups:
-      python-production:
-        dependency-type: "production"
-        update-types:
-          - "minor"
-          - "patch"
-      python-development:
-        dependency-type: "development"
+      python-dependencies:
+        patterns:
+          - "*"
         update-types:
           - "minor"
           - "patch"

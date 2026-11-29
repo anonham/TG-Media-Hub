@@ -117,6 +117,10 @@ pnpm-debug.log*
 static/
 
 # AI / Coding Agent files
+.github/copilot-instructions.md
+.github/instructions/
+.github/agents/
+.github/prompts/
 AGENTS.md
 CLAUDE.md
 GEMINI.md

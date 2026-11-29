@@ -150,16 +150,16 @@ asyncio.run(sync_and_check())
 
 ## 5. 容器权限、`docker cp` 注入与环境变量排查
 
-### 5.1 使用 `docker cp` 手动注入 Session 的权限陷阱 (`UID 10001`)
-Docker 容器根路径 `/app` 属于临时层（重建即丢），所有 `.session` 必须存放在持久卷目录 `/app/data/` 下。此外，`docker cp` 从宿主机拷入的文件默认继承 `root (UID 0)` 属主，会导致容器内无特权用户 `appuser (UID 10001)` 无法写入 SQLite Session 而报错。**注入后必须修正属主与权限**：
+### 5.1 使用 `docker cp` 手动注入 Session 的权限陷阱 (`UID 65532`)
+Docker 容器根路径 `/app` 属于临时层（重建即丢），所有 `.session` 必须存放在持久卷目录 `/app/data/` 下。此外，`docker cp` 从宿主机拷入的文件默认继承 `root (UID 0)` 属主，会导致容器内无特权用户 `nonroot (UID 65532)` 无法写入 SQLite Session 而报错。由于 DHI Distroless 镜像不含 `chown`/`chmod` 工具，**注入后需通过临时辅助容器修正属主与权限**：
 
 ```bash
 # 1. 拷贝至持久化 data 目录
 docker cp my_userbot.session tg-media-hub:/app/data/userbot_session.session
 
-# 2. 修正为 appuser (UID 10001) 属主与 0600 权限
-docker exec -u 0 tg-media-hub chown appuser:appuser /app/data/userbot_session.session
-docker exec -u 0 tg-media-hub chmod 600 /app/data/userbot_session.session
+# 2. 通过一次性 alpine 辅助容器修正为 nonroot (UID 65532) 属主与 0600 权限
+docker run --rm -v tg-media-hub_data:/data alpine sh -c \
+  'chown 65532:65532 /data/userbot_session.session && chmod 600 /data/userbot_session.session'
 
 # 3. 重启生效
 docker compose restart

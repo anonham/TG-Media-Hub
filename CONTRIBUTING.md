@@ -11,8 +11,8 @@
 
 | 组件 | 要求 |
 | :--- | :--- |
-| Python | 3.12+ (Docker 镜像使用 3.12, `python:3.12-slim`) |
-| Node.js | 24+ (前端构建; Docker 构建阶段为 `node:24-alpine`) |
+| Python | 3.12+ (Docker 镜像使用 3.12, `dhi.io/python:3.12-alpine3.24`) |
+| Node.js | 24+ (前端构建; Docker 构建阶段为 `dhi.io/node:24-alpine3.24-dev`) |
 | Telegram 凭证 | API ID / API Hash ([my.telegram.org](https://my.telegram.org) 申请) 与至少 1 个 Bot Token |
 
 ```bash

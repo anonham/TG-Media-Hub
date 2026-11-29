@@ -31,7 +31,7 @@
 - **可信反代白名单**: `TRUSTED_PROXIES` 限制哪些代理可提供 `X-Forwarded-For`，显式拒绝设为 `*` (`run.py`)。来源头用于识别客户端 IP 和限流。本机豁免要求数字回环对端，存在转发标记即取消豁免。
 - **SQL 参数绑定**: 数据层全部使用占位符参数查询, 无字符串拼接 SQL (`app/db/`)。
 - **路径沙箱**: 发布源目录拦截 `..` 逃逸、系统敏感目录与凭据目录 (`app/api/publish.py`); 存储端点仅允许 `downloads/` 内路径 (`app/services/storage_service.py`)。
-- **非特权容器**: `appuser` (UID/GID 10001) 运行并启用 `no-new-privileges` (`Dockerfile`、`docker-compose.yml`)。
+- **非特权 Distroless 容器**: 基于 Docker Hardened Images (`dhi.io/python:3.12-alpine3.24`) 以 `nonroot` (UID/GID 65532) 运行，无 shell / 无包管理器并启用 `no-new-privileges`，CI 发布附带 SLSA v1 Provenance 与 SPDX SBOM (`Dockerfile`、`docker-compose.yml`、`.github/workflows/docker-publish.yml`)。
 - **CI 六道安全门**: Gitleaks / Semgrep / Bandit / pip-audit / pnpm audit / Hadolint (`.github/workflows/security.yml`)。
 
 ## 不受理范围

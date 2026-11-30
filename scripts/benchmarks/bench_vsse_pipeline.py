@@ -376,7 +376,7 @@ async def run_circuit_breaker_benchmark(*, warmup: int, iterations: int) -> Vsse
         audio_codec="aac",
         source_type="pikpak",
     )
-    header_bytes = DEFAULT_FTYP_BOX + b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
+    header_bytes = DEFAULT_FTYP_BOX + b"\x00\x00\x00\x1emoovCORRUPTED_MOOV_PAYLOAD"
     mock_provider = _MemoryHeaderChunkProvider(item.item_id, item.name, file_size, header_bytes)
     ctx = PublishContext(
         task_id="bench_cb",

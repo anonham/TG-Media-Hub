@@ -707,7 +707,7 @@ async def test_vsse_circuit_breaker_corrupt_moov_passthrough_pinned_regions():
 
     file_size = 3000 * 1024 * 1024
     # 破坏性 moov 盒子
-    corrupt_moov = b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD"
+    corrupt_moov = b"\x00\x00\x00\x1emoovCORRUPTED_MOOV_PAYLOAD"
     header_bytes = DEFAULT_FTYP_BOX + corrupt_moov
     mock_provider = MemorySyntheticChunkProvider(
         file_id="fid_corrupt_moov",

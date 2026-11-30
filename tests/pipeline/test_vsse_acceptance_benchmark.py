@@ -930,7 +930,7 @@ async def test_benchmark_circuit_breaker_latency_and_correctness_corrupt_moov():
         item_id="fid_corrupt_moov",
         file_name="corrupt.mp4",
         cdn_url="https://cdn.example.com/corrupt_moov.mp4",
-        header_bytes=DEFAULT_FTYP_BOX + b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD",
+        header_bytes=DEFAULT_FTYP_BOX + b"\x00\x00\x00\x1emoovCORRUPTED_MOOV_PAYLOAD",
         expected_msg_id=901,
     )
 

@@ -124,7 +124,7 @@ async def test_circuit_breaker_benchmark_parses_corrupt_moov():
     mod = _load_module("scripts/benchmarks/bench_vsse_pipeline.py", "bench_vsse_corrupt_moov")
     with patch.object(box_parser, "parse_moov", wraps=box_parser.parse_moov) as parse:
         await mod.run_circuit_breaker_benchmark(warmup=0, iterations=1)
-    parse.assert_called_with(b"\x00\x00\x01\x00moovCORRUPTED_MOOV_PAYLOAD")
+    parse.assert_called_with(b"\x00\x00\x00\x1emoovCORRUPTED_MOOV_PAYLOAD")
 
 
 @pytest.mark.parametrize(

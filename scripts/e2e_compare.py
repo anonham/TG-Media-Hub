@@ -15,10 +15,20 @@ scripts/e2e_compare.py — E2E 捕获证据离线对比 CLI (计划 D5, 断言 A
 import os
 import sys
 
+from pydantic import ValidationError
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.config import settings
 from app.core.e2e_compare import run_compare
+
+
+def _format_validation_error(err: ValidationError) -> str:
+    parts = []
+    for item in err.errors(include_input=False, include_url=False):
+        loc = ".".join(str(seg) for seg in item["loc"]) or "<root>"
+        parts.append(f"{loc} [{item['type']}]: {item['msg']}")
+    return "; ".join(parts)
 
 
 def _collect_manifest_paths(args) -> list:
@@ -59,6 +69,10 @@ def main() -> None:
         print(f"\n[e2e-compare] 比对: {manifest_path}")
         try:
             _manifest, report, ok = run_compare(manifest_path)
+        except ValidationError as e:
+            print(f"  ❌ manifest 结构校验失败: {_format_validation_error(e)}")
+            any_io_error = True
+            continue
         except (OSError, ValueError, KeyError) as e:
             print(f"  ❌ manifest 读取/解析异常: {e}")
             any_io_error = True

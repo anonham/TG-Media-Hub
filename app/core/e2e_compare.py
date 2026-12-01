@@ -24,7 +24,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Required, TypedDict
 
-from pydantic import FiniteFloat, StrictBool, TypeAdapter
+from pydantic import FiniteFloat, TypeAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,10 @@ class _Plan(TypedDict, total=False):
 
 
 class _SentAttributes(TypedDict, total=False):
+    duration: FiniteFloat | None
+    w: int | None
+    h: int | None
+    supports_streaming: bool
     actual_dur: FiniteFloat | None
 
 
@@ -64,7 +68,7 @@ class _Part(_EvidenceFile, total=False):
 
 class _CompareManifest(TypedDict, total=False):
     parts: Required[list[_Part]]
-    rolled_back: StrictBool
+    rolled_back: bool
     source: _EvidenceFile | None
     tg_mirror: list[_Mirror]
     compare: dict
@@ -365,8 +369,8 @@ def run_compare(manifest_path: str, write_report: bool = True) -> tuple[dict, Co
     """
     with open(manifest_path, encoding="utf-8") as f:
         manifest = json.load(f)
-    # 仅校验比对所需的结构，回写原始字典以保留全部捕获元数据。
-    _MANIFEST_ADAPTER.validate_python(manifest)
+    # 仅严格校验比对所需的结构，回写原始字典以保留全部捕获元数据。
+    _MANIFEST_ADAPTER.validate_python(manifest, strict=True)
     root = os.path.dirname(os.path.abspath(manifest_path))
 
     report = compare_manifest(manifest, root)

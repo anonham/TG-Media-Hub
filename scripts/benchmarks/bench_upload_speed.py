@@ -54,8 +54,7 @@ async def run_single_benchmark(
     client: Any, account_label: str, file_path: str, concurrency: int, in_flight: int, max_mb: float = 0.0
 ) -> dict[str, Any]:
     file_size = _get_file_size_sync(file_path)
-    file_size_mb = file_size / (1024 * 1024)
-    target_bytes = int(max_mb * 1024 * 1024) if max_mb > 0 else 0
+    target_bytes = max(1, int(max_mb * 1024 * 1024)) if max_mb > 0 else 0
 
     setting_tag = f"{concurrency}C * {in_flight}InFlight"
     logger.info("=========================================================================")
@@ -64,7 +63,7 @@ async def run_single_benchmark(
         "⚙️ 参数: 并发连接=%d, 单连接在途=%d, 目标窗口=%.2f MB",
         concurrency,
         in_flight,
-        max_mb if max_mb > 0 else file_size_mb,
+        max_mb if max_mb > 0 else file_size / (1024 * 1024),
     )
     logger.info("=========================================================================")
 
@@ -72,23 +71,18 @@ async def run_single_benchmark(
     last_print = start_time
     peak_speed = 0.0
     speed_samples = []
-    last_current_bytes = 0
-    stop_triggered = False
+    metrics_out: dict[str, Any] = {"confirmed_bytes": 0}
     reported_dc = 0
 
     def progress_callback(current, total, speed, eta, workers, dc_id, workers_total=0):
-        nonlocal last_print, peak_speed, last_current_bytes, stop_triggered, reported_dc
+        nonlocal last_print, peak_speed, reported_dc
         now = time.time()
-        last_current_bytes = current
         reported_dc = dc_id
         peak_speed = max(peak_speed, speed)
         if speed > 0:
             speed_samples.append(speed)
 
-        if target_bytes > 0 and current >= target_bytes:
-            stop_triggered = True
-
-        if now - last_print >= 0.5 or current == total or stop_triggered:
+        if now - last_print >= 0.5 or current == total:
             percent = (current / total * 100) if total > 0 else 0
             cur_mb = current / (1024 * 1024)
             tot_mb = total / (1024 * 1024)
@@ -103,10 +97,9 @@ async def run_single_benchmark(
             )
             last_print = now
 
-    def check_cancelled():
-        return stop_triggered
+    def sample_complete() -> bool:
+        return 0 < target_bytes < file_size and metrics_out["confirmed_bytes"] >= target_bytes
 
-    metrics_out: dict[str, Any] = {}
     try:
         try:
             await upload_file_parallel(
@@ -117,17 +110,19 @@ async def run_single_benchmark(
                 get_concurrency=lambda: concurrency,
                 in_flight_per_connection=in_flight,
                 get_in_flight_per_connection=lambda: in_flight,
-                is_cancelled=check_cancelled,
+                is_cancelled=sample_complete,
                 force_fresh=True,  # 每次测试均全新传输，杜绝历史缓存干扰
                 metrics_out=metrics_out,
             )
-        except (UploadCancelledError, asyncio.CancelledError):
-            if not stop_triggered:
+        except UploadCancelledError:
+            if not sample_complete():
                 raise
     except Exception as e:
         print()
         error_type = type(e).__name__
-        logger.error("❌ [%s] 测试过程中异常: %s", setting_tag, error_type)
+        logger.error(
+            "❌ [%s] 测试过程中异常: %s | 已确认 %d 字节", setting_tag, error_type, metrics_out["confirmed_bytes"]
+        )
         return {
             "setting": setting_tag,
             "concurrency": concurrency,
@@ -142,25 +137,18 @@ async def run_single_benchmark(
             "rtt_p90": 0.0,
             "rtt_tp95": 0.0,
             "rtt_tp99": 0.0,
-            "uploaded_mb": last_current_bytes / (1024 * 1024),
+            "uploaded_mb": metrics_out["confirmed_bytes"] / (1024 * 1024),
             "elapsed_s": time.time() - start_time,
             "dc_id": reported_dc,
         }
 
     print()  # 换行
     elapsed = max(time.time() - start_time, 0.001)
-    actual_uploaded_mb = last_current_bytes / (1024 * 1024)
+    actual_uploaded_mb = metrics_out["confirmed_bytes"] / (1024 * 1024)
     avg_speed = actual_uploaded_mb / elapsed
 
-    valid_spds = [s for s in speed_samples if s > 0.0]
-    valley_speed = min(valid_spds) if valid_spds else 0.0
-
-    p50 = 0.0
-    p90 = 0.0
-    if speed_samples:
-        sorted_spds = sorted(speed_samples)
-        p50 = sorted_spds[len(sorted_spds) // 2]
-        p90 = sorted_spds[int(len(sorted_spds) * 0.9)]
+    sorted_spds = sorted(speed_samples) or [0.0]
+    p90 = sorted_spds[int(len(sorted_spds) * 0.9)]
 
     rtt_p50 = metrics_out.get("rtt_p50", 0.0)
     rtt_p90 = metrics_out.get("rtt_p90", 0.0)
@@ -168,14 +156,15 @@ async def run_single_benchmark(
     rtt_tp99 = metrics_out.get("rtt_tp99", 0.0)
 
     logger.info(
-        "🏁 [%s] 阶段测试完成: 上传 %.2f MB | 耗时: %.2fs | "
+        "🏁 [%s] 阶段测试完成: 已确认 %d 字节 (%.2f MiB) | 耗时: %.2fs | "
         "速度(均/谷/峰/P90): %.2f / %.2f / %.2f / %.2f MB/s | "
         "RTT长尾(P50/P90/TP95/TP99): %.0f / %.0f / %.0f / %.0f ms",
         setting_tag,
+        metrics_out["confirmed_bytes"],
         actual_uploaded_mb,
         elapsed,
         avg_speed,
-        valley_speed,
+        sorted_spds[0],
         peak_speed,
         p90,
         rtt_p50,
@@ -190,9 +179,9 @@ async def run_single_benchmark(
         "in_flight": in_flight,
         "error": None,
         "avg_speed": avg_speed,
-        "valley_speed": valley_speed,
+        "valley_speed": sorted_spds[0],
         "peak_speed": peak_speed,
-        "p50": p50,
+        "p50": sorted_spds[len(sorted_spds) // 2],
         "p90": p90,
         "rtt_p50": rtt_p50,
         "rtt_p90": rtt_p90,
@@ -210,7 +199,7 @@ def _parse_setting_tuples(args) -> list[tuple[int, int]]:
     if raw_settings is None and args.concurrency is None and args.in_flight is None:
         raw_settings = "4*1,6*1,8*1,8*2"
 
-    if not raw_settings:
+    if raw_settings is None:
         return [
             (
                 args.concurrency if args.concurrency is not None else 6,
@@ -228,6 +217,8 @@ def _parse_setting_tuples(args) -> list[tuple[int, int]]:
             setting_tuples.append((int(parts[0]), int(parts[1])))
         else:
             setting_tuples.append((int(token), 1))
+    if not setting_tuples:
+        raise ValueError("--settings 至少需要一组配置")
     return setting_tuples
 
 
@@ -238,7 +229,11 @@ async def main_async(args) -> int:
         return 1
 
     file_size_mb = raw_size / (1024 * 1024)
-    setting_tuples = _parse_setting_tuples(args)
+    try:
+        setting_tuples = _parse_setting_tuples(args)
+    except ValueError:
+        logger.error("❌ --settings 至少需要一组有效配置，例如 '4*1,8*2'")
+        return 2
     results: list[dict[str, Any]] = []
     try:
         logger.info("🚀 正在初始化 Telegram 连接池...")
@@ -322,7 +317,13 @@ def main() -> int:
         default=None,
         help="单次测试单连接在途分块数 (当未指定 --settings 时生效，默认: 1)",
     )
-    parser.add_argument("--max-mb", "-m", type=float, default=50.0, help="每轮测试上传的样本窗口兆字节数 (默认: 50MB)")
+    parser.add_argument(
+        "--max-mb",
+        "-m",
+        type=float,
+        default=50.0,
+        help="每轮已确认的样本大小 (默认 50 MiB)。达到目标后停止发送新分块，整块确认及已在途的请求可能使实测值超过目标。",
+    )
     args = parser.parse_args()
 
     handler = logging.StreamHandler()

@@ -22,12 +22,59 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
+from typing import Required, TypedDict
+
+from pydantic import FiniteFloat, TypeAdapter
 
 logger = logging.getLogger(__name__)
 
 _HASH_CHUNK = 1024 * 1024  # 流式比对/哈希块 (不做全文件 hash 于 A2, 哈希除外)
 A3_DURATION_TOLERANCE = 0.02  # ±2%: ffprobe 时长 vs plan.duration_sec
 A3_SUM_TOLERANCE = 0.01  # ±1%: Σ 各卷时长 vs 最终卷 end_sec
+
+
+class _EvidenceFile(TypedDict, total=False):
+    path: str | None
+    status: str
+
+
+class _Mirror(_EvidenceFile, total=False):
+    part_name: str
+    document_size: int | None
+
+
+class _Plan(TypedDict, total=False):
+    duration_sec: FiniteFloat | None
+    end_sec: FiniteFloat | None
+
+
+class _SentAttributes(TypedDict, total=False):
+    duration: FiniteFloat | None
+    w: int | None
+    h: int | None
+    supports_streaming: bool
+    actual_dur: FiniteFloat | None
+
+
+class _Part(_EvidenceFile, total=False):
+    part_name: str
+    channel: str | None
+    header_len: int | None
+    envelope_start: int | None
+    envelope_length: int | None
+    plan: _Plan | None
+    sent_attributes: _SentAttributes | None
+
+
+class _CompareManifest(TypedDict, total=False):
+    parts: Required[list[_Part]]
+    rolled_back: bool
+    source: _EvidenceFile | None
+    tg_mirror: list[_Mirror]
+    compare: dict
+
+
+_MANIFEST_ADAPTER = TypeAdapter(_CompareManifest)
 
 
 @dataclass
@@ -322,6 +369,8 @@ def run_compare(manifest_path: str, write_report: bool = True) -> tuple[dict, Co
     """
     with open(manifest_path, encoding="utf-8") as f:
         manifest = json.load(f)
+    # 仅严格校验比对所需的结构，回写原始字典以保留全部捕获元数据。
+    _MANIFEST_ADAPTER.validate_python(manifest, strict=True)
     root = os.path.dirname(os.path.abspath(manifest_path))
 
     report = compare_manifest(manifest, root)

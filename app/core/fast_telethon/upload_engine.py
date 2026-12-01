@@ -46,7 +46,17 @@ async def _upload_small_file_direct(
     chunk_provider: BaseChunkProvider | None,
     meta_path: str | None,
     progress_callback: Callable[[int, int, float, float, int, int, int], None] | None,
+    metrics_out: dict[str, Any] | None,
+    is_cancelled: Callable[[], bool] | None,
+    is_paused: Callable[[], bool] | None,
 ) -> types.InputFile | types.InputFileBig:
+    def part_uploaded(current: int, total: int) -> None:
+        if metrics_out is not None:
+            metrics_out["confirmed_bytes"] = current
+        if progress_callback:
+            progress_callback(current, total, 0.0, 0.0, 1, primary_client.session.dc_id, 1)
+        _raise_if_upload_signal(is_cancelled, is_paused)
+
     if chunk_provider is not None:
         if not meta_path:
             raise ValueError("Provider 模式必须显式注入 meta_path (沙箱化断点元数据路径)")
@@ -54,15 +64,11 @@ async def _upload_small_file_direct(
         return await primary_client.upload_file(
             io.BytesIO(fast_data),
             file_name=file_name,
-            progress_callback=lambda c, t: (
-                progress_callback(c, t, 0.0, 0.0, 1, primary_client.session.dc_id, 1) if progress_callback else None
-            ),
+            progress_callback=part_uploaded,
         )
     return await primary_client.upload_file(
         file_path,
-        progress_callback=lambda c, t: (
-            progress_callback(c, t, 0.0, 0.0, 1, primary_client.session.dc_id, 1) if progress_callback else None
-        ),
+        progress_callback=part_uploaded,
     )
 
 
@@ -150,6 +156,7 @@ class _UploadSessionState:
         pending_part_ids: list[int],
         completed_parts: set[int],
         already_uploaded_bytes: int,
+        metrics_out: dict[str, Any] | None,
         meta_file_path: str,
         file_descriptor: Any,
         chunk_provider: BaseChunkProvider | None,
@@ -172,7 +179,7 @@ class _UploadSessionState:
         self.num_chunks = num_chunks
         self.pending_part_ids = pending_part_ids
         self.completed_parts = completed_parts
-        self.uploaded_bytes = already_uploaded_bytes
+        self.metrics_out = metrics_out
         self.tracker = SpeedTracker(total_bytes, initial_bytes=already_uploaded_bytes)
         self.meta_file_path = meta_file_path
         self.file_descriptor = file_descriptor
@@ -263,7 +270,7 @@ class _UploadSessionState:
             if self.progress_callback:
                 try:
                     self.progress_callback(
-                        self.uploaded_bytes,
+                        self.tracker.current_bytes,
                         self.total_bytes,
                         self.tracker.speed,
                         self.tracker.eta,
@@ -299,29 +306,24 @@ class _UploadSessionState:
 
     async def release_resources(self) -> None:
         self.stop_event.set()
-        if self.prefetch_task and not self.prefetch_task.done():
-            self.prefetch_task.cancel()
-            with suppress(Exception, asyncio.CancelledError):
-                await self.prefetch_task
-
-        prefetch._drain_async_queue_nowait(self.prefetch_queue)
-        prefetch._drain_async_queue_nowait(self.retry_queue)
-        if self.ring_buffer is not None:
-            self.ring_buffer.clear()
-
-        if self.file_descriptor is not None and not self.file_descriptor.closed:
-            with suppress(Exception):
-                self.file_descriptor.close()
-
         self.heartbeat_active = False
-        if self.heartbeat_task is not None:
-            self.heartbeat_task.cancel()
-            with suppress(Exception, asyncio.CancelledError):
-                await self.heartbeat_task
-
-        await self._close_all_worker_senders()
-        with suppress(Exception):
-            await self.meta_saver.flush()
+        tasks = [task for task in (self.prefetch_task, self.heartbeat_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        try:
+            # Consume child cancellations while letting cancellation of the caller propagate.
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            prefetch._drain_async_queue_nowait(self.prefetch_queue)
+            prefetch._drain_async_queue_nowait(self.retry_queue)
+            if self.ring_buffer is not None:
+                self.ring_buffer.clear()
+            if self.file_descriptor is not None and not self.file_descriptor.closed:
+                with suppress(Exception):
+                    self.file_descriptor.close()
+            await self._close_all_worker_senders()
+            with suppress(Exception):
+                await self.meta_saver.flush()
 
     async def run_prefetch_producer(self) -> None:
         """预读生产者委托 (本地磁盘预读 / Provider 并发拉流 + 保序提交均由 prefetcher 承载)。"""
@@ -337,8 +339,9 @@ class _UploadSessionState:
     def _record_part_uploaded(self, part_id: int, chunk_len: int, read_ms: float, rpc_ms: float) -> None:
         if part_id not in self.completed_parts:
             self.completed_parts.add(part_id)
-            self.uploaded_bytes += chunk_len
-            self.tracker.update(self.uploaded_bytes)
+            self.tracker.update(self.tracker.current_bytes + chunk_len)
+            if self.metrics_out is not None:
+                self.metrics_out["confirmed_bytes"] = self.tracker.current_bytes
         self.total_read_wait_ms += read_ms
         self.total_rpc_wait_ms += rpc_ms
         self.rpc_latencies.append(rpc_ms)
@@ -691,7 +694,7 @@ class _UploadSessionState:
                 if existing_task is None or existing_task.done():
                     active_worker_tasks[wid] = asyncio.create_task(self.run_worker(wid))
 
-    async def supervise_workers(self, initial_concurrency: int, metrics_out: dict[str, Any] | None) -> None:
+    async def supervise_workers(self, initial_concurrency: int) -> None:
         self.prefetch_task = asyncio.create_task(self.run_prefetch_producer())
         active_worker_tasks: dict[int, asyncio.Task] = {
             i: asyncio.create_task(self.run_worker(i)) for i in range(initial_concurrency)
@@ -715,10 +718,12 @@ class _UploadSessionState:
                 else:
                     await asyncio.sleep(0.5)
         finally:
-            await self._cancel_and_drain_in_flight(active_worker_tasks)
-            await self.release_resources()
+            try:
+                await self._cancel_and_drain_in_flight(active_worker_tasks)
+            finally:
+                await self.release_resources()
             _populate_upload_metrics_out(
-                metrics_out, self.rpc_latencies, self.chunk_retry_count, self.sender_reconnect_count
+                self.metrics_out, self.rpc_latencies, self.chunk_retry_count, self.sender_reconnect_count
             )
 
     def log_completion_diagnostics(self) -> None:
@@ -811,7 +816,10 @@ async def upload_file_parallel(
     支持单连接多在途请求管线化 (Pipelining，支持 1-4 个在途请求填满 BDP)，
     支持传输过程中动态调整并发数与在途数 (实时扩缩通道与流水线深度，无需重启)，
     支持断点续传 (.upload.meta 持久化)，内置分块 TTL 时效过期自愈与 force_fresh 全量重传机制。
+    metrics_out["confirmed_bytes"] 随不重复的分块确认实时更新，包含已恢复的断点字节。
     """
+    if metrics_out is not None:
+        metrics_out["confirmed_bytes"] = 0
     if chunk_provider is not None:
         total_bytes = int(chunk_provider.total_bytes)
         file_name = chunk_provider.file_name
@@ -856,8 +864,19 @@ async def upload_file_parallel(
     if total_bytes <= 512 * 1024:
         _raise_if_upload_signal(is_cancelled, is_paused)
         result = await _upload_small_file_direct(
-            primary_client, file_path, file_name, total_bytes, chunk_provider, meta_path, progress_callback
+            primary_client,
+            file_path,
+            file_name,
+            total_bytes,
+            chunk_provider,
+            meta_path,
+            progress_callback,
+            metrics_out,
+            is_cancelled,
+            is_paused,
         )
+        if metrics_out is not None:
+            metrics_out["confirmed_bytes"] = total_bytes
         _raise_if_upload_signal(is_cancelled, is_paused)
         return result
 
@@ -882,6 +901,8 @@ async def upload_file_parallel(
     )
 
     already_uploaded_bytes = sum(min(chunk_size, total_bytes - pid * chunk_size) for pid in completed_parts)
+    if metrics_out is not None:
+        metrics_out["confirmed_bytes"] = already_uploaded_bytes
     pending_part_ids = [pid for pid in range(num_chunks) if pid not in completed_parts]
 
     if not pending_part_ids and len(completed_parts) == num_chunks:
@@ -904,6 +925,7 @@ async def upload_file_parallel(
         pending_part_ids=pending_part_ids,
         completed_parts=completed_parts,
         already_uploaded_bytes=already_uploaded_bytes,
+        metrics_out=metrics_out,
         meta_file_path=meta_file_path,
         file_descriptor=file_descriptor,
         chunk_provider=chunk_provider,
@@ -924,5 +946,5 @@ async def upload_file_parallel(
         await session.release_resources()
         raise
 
-    await session.supervise_workers(initial_concurrency, metrics_out)
+    await session.supervise_workers(initial_concurrency)
     return _finalize_upload_or_raise(session)

@@ -48,10 +48,9 @@ def scan_file(file_path: str, parse_errors: list[tuple[str, Exception]] | None =
         return violations
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler):
-            if is_bare_suppression(node):
-                exc_type = ast.unparse(node.type) if node.type else "<bare except>"
-                violations.append((file_path, node.lineno, exc_type))
+        if isinstance(node, ast.ExceptHandler) and is_bare_suppression(node):
+            exc_type = ast.unparse(node.type) if node.type else "<bare except>"
+            violations.append((file_path, node.lineno, exc_type))
     return violations
 
 

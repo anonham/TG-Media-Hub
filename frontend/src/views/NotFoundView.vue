@@ -3,9 +3,7 @@
     <div class="notfound-card glass-card">
       <div class="notfound-code font-mono">404</div>
       <h3>页面不存在</h3>
-      <p>
-        请求的路径 <code class="notfound-path font-mono">{{ route.fullPath }}</code> 没有对应的控制台视图
-      </p>
+      <p>请求的路径 <code class="notfound-path font-mono">{{ route.fullPath }}</code> 没有对应的控制台视图</p>
       <div class="notfound-actions">
         <n-button type="primary" secondary @click="router.replace('/dashboard')"> 返回仪表盘 </n-button>
         <n-button quaternary @click="router.back()"> 返回上一页 </n-button>

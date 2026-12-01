@@ -48,9 +48,7 @@
             <div v-if="probeResult.is_accessible" class="probe-details">
               <div class="probe-row">
                 <span class="probe-label">频道名称:</span>
-                <span class="probe-val"
-                  ><b>{{ probeResult.channel_title }}</b></span
-                >
+                <span class="probe-val"><b>{{ probeResult.channel_title }}</b></span>
               </div>
               <div class="probe-row">
                 <span class="probe-label">标准 ID:</span>
@@ -111,9 +109,7 @@
             <div v-for="item in filteredPresets" :key="item.id" class="preset-item-card">
               <div class="preset-item-info">
                 <div class="preset-item-header">
-                  <span class="preset-name"
-                    ><b>{{ item.name }}</b></span
-                  >
+                  <span class="preset-name"><b>{{ item.name }}</b></span>
                   <span class="badge" :class="item.preset_type === 'source' ? 'badge-info' : 'badge-primary'">
                     {{ item.preset_type === 'source' ? '📥 源频道' : '🎯 目标频道' }}
                   </span>

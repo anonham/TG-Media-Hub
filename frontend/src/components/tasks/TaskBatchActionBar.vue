@@ -2,9 +2,7 @@
   <transition name="slide-up">
     <div v-if="selectedCount > 0" ref="barElement" class="batch-action-floating-bar glass-card">
       <div class="batch-bar-left">
-        <span class="selected-count-badge">
-          已勾选 <b>{{ selectedCount }}</b> 个任务
-        </span>
+        <span class="selected-count-badge"> 已勾选 <b>{{ selectedCount }}</b> 个任务 </span>
         <n-button text size="tiny" @click="$emit('clear')" class="clear-select-btn"> 取消全选 </n-button>
       </div>
 

@@ -87,9 +87,7 @@
               <div class="cat-icon">📸</div>
               <div class="cat-content">
                 <div class="cat-name">图片相册</div>
-                <div class="cat-val">
-                  <b>{{ inspectResult.images?.count || 0 }}</b> 张
-                </div>
+                <div class="cat-val"><b>{{ inspectResult.images?.count || 0 }}</b> 张</div>
                 <div class="cat-sub">{{ inspectResult.images?.size_mb || 0 }} MiB</div>
               </div>
             </div>
@@ -98,9 +96,7 @@
               <div class="cat-icon">🎬</div>
               <div class="cat-content">
                 <div class="cat-name">视频文件</div>
-                <div class="cat-val">
-                  <b>{{ inspectResult.videos?.count || 0 }}</b> 个
-                </div>
+                <div class="cat-val"><b>{{ inspectResult.videos?.count || 0 }}</b> 个</div>
                 <div class="cat-sub">{{ inspectResult.videos?.size_mb || 0 }} MiB</div>
               </div>
             </div>
@@ -109,9 +105,7 @@
               <div class="cat-icon">🎵</div>
               <div class="cat-content">
                 <div class="cat-name">原生音频</div>
-                <div class="cat-val">
-                  <b>{{ inspectResult.audios?.count || 0 }}</b> 首
-                </div>
+                <div class="cat-val"><b>{{ inspectResult.audios?.count || 0 }}</b> 首</div>
                 <div class="cat-sub">{{ inspectResult.audios?.size_mb || 0 }} MiB</div>
               </div>
             </div>
@@ -120,9 +114,7 @@
               <div class="cat-icon">📦</div>
               <div class="cat-content">
                 <div class="cat-name">媒体总容量</div>
-                <div class="cat-val">
-                  <b>{{ inspectResult.total_media_size_gb || 0 }}</b> GiB
-                </div>
+                <div class="cat-val"><b>{{ inspectResult.total_media_size_gb || 0 }}</b> GiB</div>
                 <div class="cat-sub">共 {{ inspectResult.total_media_files || 0 }} 个媒体</div>
               </div>
             </div>

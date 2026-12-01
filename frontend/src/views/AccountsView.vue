@@ -271,9 +271,7 @@
       style="width: 90%; max-width: 520px"
     >
       <div class="login-modal-content">
-        <p class="login-tip">
-          当前正在授权账号：<b>{{ currentLoginAccount?.account_name }}</b>
-        </p>
+        <p class="login-tip">当前正在授权账号：<b>{{ currentLoginAccount?.account_name }}</b></p>
 
         <TelegramChallengePanel
           mode="account"

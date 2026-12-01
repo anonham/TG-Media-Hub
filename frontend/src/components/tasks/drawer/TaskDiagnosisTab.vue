@@ -7,12 +7,8 @@
           <span class="box-title">覆盖区间条 (CoverageBar)</span>
         </div>
         <div class="forward-info-subline font-mono">
-          <span
-            >源频道: <b>{{ task.params?.source_chat || '-' }}</b></span
-          >
-          <span
-            >目标: <b>{{ task.params?.target_chat || '-' }}</b></span
-          >
+          <span>源频道: <b>{{ task.params?.source_chat || '-' }}</b></span>
+          <span>目标: <b>{{ task.params?.target_chat || '-' }}</b></span>
         </div>
         <CoverageBar
           v-if="forwardCoverageData"
@@ -298,12 +294,8 @@
             👤 <b>Userbot 自动接管</b>: 大于 30 MiB 媒体文件自动提升为由 Userbot 直发，支持突破
             {{ STANDARD_LIMIT_LABEL }} / {{ PREMIUM_LIMIT_LABEL }} 限制。
           </div>
-          <div class="diag-bullet font-mono">
-            📁 目标发布目录: <b>{{ task.params?.folder_path || '-' }}</b>
-          </div>
-          <div class="diag-bullet font-mono">
-            🎯 目标频道: <b>{{ task.params?.target_channel || '-' }}</b>
-          </div>
+          <div class="diag-bullet font-mono">📁 目标发布目录: <b>{{ task.params?.folder_path || '-' }}</b></div>
+          <div class="diag-bullet font-mono">🎯 目标频道: <b>{{ task.params?.target_channel || '-' }}</b></div>
         </div>
       </div>
     </template>

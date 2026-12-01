@@ -157,9 +157,7 @@
               <div class="inspect-header-row">
                 <div class="inspect-title-group">
                   <span class="inspect-main-title">📊 <b>频道消息范围预检报告</b></span>
-                  <span class="inspect-channel-name"
-                    ><b>{{ rangeInspectResult.channel_title }}</b></span
-                  >
+                  <span class="inspect-channel-name"><b>{{ rangeInspectResult.channel_title }}</b></span>
                   <span class="badge" :class="rangeInspectResult.is_accessible ? 'badge-success' : 'badge-error'">
                     {{ rangeInspectResult.is_accessible ? '连通正常' : '访问失败' }}
                   </span>
@@ -181,9 +179,7 @@
                     <div class="stat-icon">🎬</div>
                     <div class="stat-info">
                       <div class="stat-label">视频资源</div>
-                      <div class="stat-value">
-                        <b>{{ rangeInspectResult.videos_count }}</b> 个
-                      </div>
+                      <div class="stat-value"><b>{{ rangeInspectResult.videos_count }}</b> 个</div>
                     </div>
                   </div>
 
@@ -191,9 +187,7 @@
                     <div class="stat-icon">📸</div>
                     <div class="stat-info">
                       <div class="stat-label">图片相册</div>
-                      <div class="stat-value">
-                        <b>{{ rangeInspectResult.photos_count }}</b> 张
-                      </div>
+                      <div class="stat-value"><b>{{ rangeInspectResult.photos_count }}</b> 张</div>
                     </div>
                   </div>
 
@@ -201,9 +195,7 @@
                     <div class="stat-icon">🎵</div>
                     <div class="stat-info">
                       <div class="stat-label">音频音乐</div>
-                      <div class="stat-value">
-                        <b>{{ rangeInspectResult.audios_count }}</b> 首
-                      </div>
+                      <div class="stat-value"><b>{{ rangeInspectResult.audios_count }}</b> 首</div>
                     </div>
                   </div>
 
@@ -211,9 +203,7 @@
                     <div class="stat-icon">📄</div>
                     <div class="stat-info">
                       <div class="stat-label">文档/其他</div>
-                      <div class="stat-value">
-                        <b>{{ rangeInspectResult.documents_count }}</b> 个
-                      </div>
+                      <div class="stat-value"><b>{{ rangeInspectResult.documents_count }}</b> 个</div>
                     </div>
                   </div>
                 </div>

@@ -141,6 +141,123 @@ def test_e2e_compare_exits_two_on_manifest_io_error(tmp_path):
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        [],
+        {},
+        {"parts": {}},
+        {"parts": ["p1"]},
+        {"parts": [], "source": []},
+        {"parts": [], "tg_mirror": [None]},
+        {"parts": [], "compare": None},
+        {"parts": [{"plan": []}]},
+        {"parts": [{"sent_attributes": []}]},
+        {"parts": [{"sent_attributes": {"duration": "40"}}]},
+        {"parts": [{"sent_attributes": {"duration": True}}]},
+        {"parts": [{"sent_attributes": {"w": "1920"}}]},
+        {"parts": [{"sent_attributes": {"h": True}}]},
+        {"parts": [{"sent_attributes": {"h": 10.5}}]},
+        {"parts": [{"sent_attributes": {"supports_streaming": "true"}}]},
+        {"parts": [{"sent_attributes": {"supports_streaming": 1}}]},
+        {"parts": [{"sent_attributes": {"supports_streaming": None}}]},
+        {"parts": [{"header_len": "12"}]},
+        {"parts": [{"path": 12}]},
+        {"parts": [], "rolled_back": "false"},
+    ],
+)
+def test_e2e_compare_exits_two_on_invalid_manifest_shape(tmp_path, manifest):
+    mod = _load_script("scripts/e2e_compare.py", "e2e_compare_shape")
+    path = tmp_path / "manifest.json"
+    original = json.dumps(manifest)
+    path.write_text(original, encoding="utf-8")
+    with patch.object(sys, "argv", ["e2e_compare.py", "--manifest", str(path)]), pytest.raises(SystemExit) as exc_info:
+        mod.main()
+    assert exc_info.value.code == 2
+    assert path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_e2e_compare_validation_error_omits_rejected_values(tmp_path, capsys):
+    mod = _load_script("scripts/e2e_compare.py", "e2e_compare_redact")
+    path = tmp_path / "manifest.json"
+    sentinel = "SENSITIVE_BAD_VALUE_TOKEN"
+    path.write_text(json.dumps({"parts": [{"sent_attributes": {"duration": sentinel}}]}), encoding="utf-8")
+    with patch.object(sys, "argv", ["e2e_compare.py", "--manifest", str(path)]), pytest.raises(SystemExit) as exc_info:
+        mod.main()
+    assert exc_info.value.code == 2
+    output = capsys.readouterr().out
+    assert "parts.0.sent_attributes.duration" in output
+    assert "float_type" in output
+    assert sentinel not in output
+
+
+def test_e2e_compare_accepts_subsecond_float_sent_duration(tmp_path):
+    mod = _load_script("scripts/e2e_compare.py", "e2e_compare_subsec")
+    path = tmp_path / "manifest.json"
+    manifest = {
+        "rolled_back": True,
+        "parts": [
+            {
+                "part_name": "p1.mp4",
+                "status": "sent",
+                "channel": "fmp4",
+                "plan": {"duration_sec": 0.5, "end_sec": 0.5},
+                "sent_attributes": {
+                    "duration": 0.5,
+                    "w": 1920,
+                    "h": 1080,
+                    "supports_streaming": True,
+                    "actual_dur": 0.5,
+                },
+            }
+        ],
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with patch.object(sys, "argv", ["e2e_compare.py", "--manifest", str(path)]), pytest.raises(SystemExit) as exc_info:
+        mod.main()
+    assert exc_info.value.code == 0
+
+
+def test_e2e_compare_task_continues_after_invalid_manifest(tmp_path):
+    mod = _load_script("scripts/e2e_compare.py", "e2e_compare_mixed_task")
+    root = tmp_path / "task1"
+    invalid = root / "a" / "manifest.json"
+    valid = root / "b" / "manifest.json"
+    invalid.parent.mkdir(parents=True)
+    valid.parent.mkdir()
+    invalid.write_text("null", encoding="utf-8")
+    valid.write_text(json.dumps({"parts": [], "item_id": "keep-me"}), encoding="utf-8")
+    with (
+        patch.object(mod.settings, "E2E_CAPTURE_DIR", str(tmp_path)),
+        patch.object(sys, "argv", ["e2e_compare.py", "--task", root.name]),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        mod.main()
+    assert exc_info.value.code == 2
+    compared = json.loads(valid.read_text(encoding="utf-8"))
+    assert compared["item_id"] == "keep-me"
+    assert compared["compare"]["status"] == "done"
+
+
+@pytest.mark.parametrize("error", [PermissionError("access denied"), FileNotFoundError("directory removed")])
+def test_e2e_compare_exits_two_on_task_scan_error(tmp_path, capsys, error):
+    mod = _load_script("scripts/e2e_compare.py", "e2e_compare_task")
+    root = tmp_path / "task1"
+    root.mkdir()
+    with (
+        patch.object(mod.settings, "E2E_CAPTURE_DIR", str(tmp_path)),
+        patch.object(mod.os, "listdir", side_effect=error),
+        patch.object(sys, "argv", ["e2e_compare.py", "--task", root.name]),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        mod.main()
+    assert exc_info.value.code == 2
+    output = capsys.readouterr().out
+    assert str(root) in output
+    assert str(error) in output
+
+
 @pytest.mark.parametrize("counts", [None, [], {"E": -1}, {"E": True}, {"E": 1.5}, {"E": "1"}])
 @pytest.mark.parametrize("update", [False, True])
 def test_lint_ratchet_rejects_invalid_nested_baseline_without_overwrite(tmp_path, counts, update):

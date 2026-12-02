@@ -19,6 +19,8 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def check_docs_symbols() -> list[str]:
@@ -115,26 +117,9 @@ def check_concurrency_contracts() -> list[str]:
 
 def check_configuration_doc_parity() -> list[str]:
     """检查 CONFIGURATION.md 与代码默认值及变量完备性的一致性。"""
-    errors = []
-    cfg_doc = REPO_ROOT / "docs" / "guides" / "CONFIGURATION.md"
-    if cfg_doc.exists():
-        content = cfg_doc.read_text(encoding="utf-8", errors="ignore")
-        # 1. 必须注明 UPLOAD_PARALLEL_CONNECTIONS 默认值为 2
-        m = re.search(r"`UPLOAD_PARALLEL_CONNECTIONS`\s*\|\s*`int`\s*\|\s*否\s*\|\s*`(\d+)`", content)
-        if m:
-            val = m.group(1)
-            if val != "2":
-                errors.append(f"docs/guides/CONFIGURATION.md: UPLOAD_PARALLEL_CONNECTIONS 默认值应为 2, 实得 {val}")
-        # 2. 必须注明 PIKPAK_PREFETCH_CONCURRENCY 默认值为 3
-        m_pre = re.search(r"`PIKPAK_PREFETCH_CONCURRENCY`\s*\|\s*`int`\s*\|\s*否\s*\|\s*`(\d+)`", content)
-        if m_pre:
-            val_pre = m_pre.group(1)
-            if val_pre != "3":
-                errors.append(f"docs/guides/CONFIGURATION.md: PIKPAK_PREFETCH_CONCURRENCY 默认值应为 3, 实得 {val_pre}")
-        # 3. 检查 TASK_LOGS_RETENTION_PER_TASK 已收录
-        if "TASK_LOGS_RETENTION_PER_TASK" not in content:
-            errors.append("docs/guides/CONFIGURATION.md: 漏列环境变量 'TASK_LOGS_RETENTION_PER_TASK'")
-    return errors
+    from scripts.configuration_defaults import check_configuration_doc_parity as check_defaults
+
+    return check_defaults(REPO_ROOT)
 
 
 def check_upload_limit_precision() -> list[str]:

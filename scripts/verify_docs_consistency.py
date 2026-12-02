@@ -5,13 +5,14 @@ Verifies that:
 1. No 'file.py:line' references exist in docs/.
 2. All /api/... routes documented exist in the actual FastAPI application.
 3. No dead internal links exist.
-4. Key environment variables in CONFIGURATION.md exist in app/config.py or .env.example.
+4. Configuration reference rows match implementation defaults.
 """
 
 import argparse
 import os
 import re
 import sys
+from pathlib import Path
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -175,7 +176,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None):
     build_arg_parser().parse_args(argv)
-    docs_dir = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "docs"))
+    docs_dir = os.path.join(PROJECT_ROOT, "docs")
     print(f"Scanning documentation in {docs_dir}...")
 
     all_errors = []
@@ -207,6 +208,15 @@ def main(argv: list[str] | None = None):
             print("  -", err)
     else:
         print("✅ All internal markdown links in docs/ are valid.")
+
+    from scripts.configuration_defaults import check_configuration_doc_parity
+
+    default_errors = check_configuration_doc_parity(Path(PROJECT_ROOT))
+    all_errors.extend(default_errors)
+    for err in default_errors:
+        print("  -", err)
+    if not default_errors:
+        print("✅ Documented configuration defaults match their definitions.")
 
     if all_errors:
         print(f"\nTotal errors found: {len(all_errors)}")

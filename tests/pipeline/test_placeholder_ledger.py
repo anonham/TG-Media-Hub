@@ -621,10 +621,36 @@ def test_cas_failed_terminal_revival_oq5():
     Slots.mark_failed_terminal(slot, "重试耗尽")
     assert Slots.get_by_identity("-100123", "/tv/e03.mkv", 3072)["state"] == "failed_terminal"
 
-    assert Slots.cas_acquire_edit("-100123", "/tv/e03.mkv", 3072)
+    assert Slots.cas_acquire_edit("-100123", "/tv/e03.mkv", 3072, task_id="t1")
     Slots.mark_published(slot, real_msg_id=1234)
     row = Slots.get_by_identity("-100123", "/tv/e03.mkv", 3072)
     assert row["state"] == "published" and row["real_msg_id"] == 1234
+
+
+def test_cas_acquire_edit_without_task_id_preserves_owned_failed_terminal():
+    task_id = "t_owner"
+    TaskQueueRepository.create(task_id, "publish_folder", {"target_channel": "-100123"})
+    slot = _mk(task_id, path="/tv/owned.mkv", size=4096)
+    assert Slots.mark_failed_terminal(slot, "重试耗尽")
+
+    assert not Slots.cas_acquire_edit("-100123", "/tv/owned.mkv", 4096)
+    row = Slots.get_by_id(slot)
+    assert row["state"] == "failed_terminal"
+    assert row["task_id"] == task_id
+
+
+def test_cas_acquire_edit_with_empty_task_id_preserves_failed_terminal():
+    terminal_slot = _mk("", path="/tv/taskless_failed.mkv", size=4096)
+    assert Slots.mark_failed_terminal(terminal_slot, "重试耗尽")
+
+    assert not Slots.cas_acquire_edit("-100123", "/tv/taskless_failed.mkv", 4096, task_id="")
+    row = Slots.get_by_id(terminal_slot)
+    assert row["state"] == "failed_terminal"
+    assert row["task_id"] == ""
+
+    sent_slot = _mk("", path="/tv/taskless_sent.mkv", size=4096)
+    assert Slots.cas_acquire_edit("-100123", "/tv/taskless_sent.mkv", 4096, task_id="")
+    assert Slots.get_by_id(sent_slot)["state"] == "editing"
 
 
 def test_increment_fail_atomic():

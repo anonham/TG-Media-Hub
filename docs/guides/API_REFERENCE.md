@@ -68,6 +68,14 @@
 | `POST` | `/api/tasks/{task_id}/concurrency` | 动态调整任务并发参数（`PATCH` 兼容别名） | `{ "concurrency": 8, "upload_in_flight_per_connection": 2 }` |
 | `GET` | `/api/tasks/{task_id}/logs` | 基于自增 `seq` 游标拉取增量执行日志 | `after_seq=0`, `limit=200` |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8667107976d4d1bd5c70cd0a45c4279fc5a4866c57132ddd82ea165e2f30e3f0 -->
+
+跳过文件时，建议将预览返回的 `updated_at` 作为 `expected_updated_at` 提交。该字段可选；省略或传入 `null` 时，不会检查任务是否自预览后发生变化。提供非空版本时，若它与服务端读取的当前任务版本不一致，返回 HTTP `409`。无论是否提供版本，服务端仍会检查处理请求期间的任务状态和版本，并在检测到变更时返回 `409`。
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### 2.3 账号连接池与辅助 Bot 管理 (`/api/accounts` & `/api/bots`)
 
 | 方法 | 路径 | 描述 | 关键参数 / 载荷 |

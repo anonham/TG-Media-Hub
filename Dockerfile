@@ -45,6 +45,7 @@ RUN apk add --no-cache \
     openssl-dev \
     openssl-libs-static \
     pkgconf \
+    samurai \
     tar \
     xz \
     zlib-dev \
@@ -105,8 +106,8 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
     && make -j"$(nproc)" \
     && make install \
     && strip --strip-all /out/bin/ffmpeg /out/bin/ffprobe \
-    && /out/bin/ffmpeg -hide_banner -h muxer=mp4 | grep -q "min_frag_duration" \
-    && /out/bin/ffmpeg -hide_banner -decoders | grep -q "libdav1d" \
+    && /out/bin/ffmpeg -hide_banner -h muxer=mp4 | grep -F "min_frag_duration" >/dev/null \
+    && /out/bin/ffmpeg -hide_banner -decoders | grep -F "libdav1d" >/dev/null \
     && /out/bin/ffprobe -version >/dev/null
 
 

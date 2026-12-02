@@ -337,6 +337,7 @@ const taskStore = useTaskStore()
 const router = useRouter()
 const isActionRunning = ref(false)
 const skipPromptPending = ref(false)
+let skipPromptSeq = 0
 const currentTime = ref(Date.now() / 1000)
 let timer: ReturnType<typeof setInterval> | null = null
 
@@ -348,6 +349,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   diagnosisRequestSeq += 1
+  skipPromptSeq += 1
   if (timer) clearInterval(timer)
 })
 
@@ -383,15 +385,16 @@ async function handleNormalResume() {
 async function handlePromptSkipCurrent() {
   if (skipPromptPending.value || isActionRunning.value || props.task.status === 'running') return
   const targetTaskId = props.task.id
-  const seq = diagnosisRequestSeq
+  const promptSeq = ++skipPromptSeq
   skipPromptPending.value = true
   let candidate
   try {
     candidate = (await tasksApi.getSkipCandidate(targetTaskId)).data
   } catch (err) {
-    if (seq === diagnosisRequestSeq) message.warning(errDetail(err))
+    if (promptSeq === skipPromptSeq) message.warning(errDetail(err))
   }
-  if (!candidate || seq !== diagnosisRequestSeq) {
+  if (promptSeq !== skipPromptSeq) return
+  if (!candidate) {
     skipPromptPending.value = false
     return
   }
@@ -414,7 +417,7 @@ async function handlePromptSkipCurrent() {
       }
     },
     onAfterLeave: () => {
-      skipPromptPending.value = false
+      if (promptSeq === skipPromptSeq) skipPromptPending.value = false
     },
   })
 }
@@ -585,6 +588,8 @@ watch(
   () => {
     diagnosisRequestSeq += 1
     relatedFilesRequestSeq += 1
+    skipPromptSeq += 1
+    skipPromptPending.value = false
     loadingCoverage.value = false
     loadingRelatedFiles.value = false
     forwardCoverageData.value = null

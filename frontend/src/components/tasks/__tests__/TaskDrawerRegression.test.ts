@@ -112,6 +112,51 @@ describe('Task components drawer and batch regressions', () => {
     wrapper.unmount()
   })
 
+  it('resets skip pending state on task switch and prevents stale lookup from clearing a newer lookup', async () => {
+    const firstPreview = deferred<{ data: { file_id: string; file_name: string; updated_at: number } }>()
+    const secondPreview = deferred<{ data: { file_id: string; file_name: string; updated_at: number } }>()
+    vi.mocked(tasksApi.getSkipCandidate)
+      .mockReturnValueOnce(firstPreview.promise as never)
+      .mockReturnValueOnce(secondPreview.promise as never)
+    vi.mocked(dialog.warning).mockReturnValue({ loading: false } as ReturnType<typeof dialog.warning>)
+
+    const task1 = { ...makeTask('task-1', 'pikpak_publish'), status: 'paused' }
+    const task2 = { ...makeTask('task-2', 'pikpak_publish'), status: 'paused' }
+    const wrapper = mount(TaskDiagnosisTab, { props: { task: task1 } })
+    const getSkipButton = () => wrapper.findAll('button').find((btn) => btn.text().includes('跳过当前文件'))!
+
+    await getSkipButton().trigger('click')
+    expect(getSkipButton().attributes('disabled')).toBeDefined()
+    expect(tasksApi.getSkipCandidate).toHaveBeenCalledExactlyOnceWith('task-1')
+
+    await wrapper.setProps({ task: task2 })
+    expect(getSkipButton().attributes('disabled')).toBeUndefined()
+
+    await getSkipButton().trigger('click')
+    expect(getSkipButton().attributes('disabled')).toBeDefined()
+    expect(tasksApi.getSkipCandidate).toHaveBeenNthCalledWith(2, 'task-2')
+
+    firstPreview.resolve({ data: { file_id: 'f1', file_name: 'first.mp4', updated_at: 1000.125 } })
+    await flushPromises()
+    expect(dialog.warning).not.toHaveBeenCalled()
+    expect(getSkipButton().attributes('disabled')).toBeDefined()
+
+    await getSkipButton().trigger('click')
+    expect(tasksApi.getSkipCandidate).toHaveBeenCalledTimes(2)
+
+    secondPreview.resolve({ data: { file_id: 'f2', file_name: 'second.mp4', updated_at: 2000.25 } })
+    await flushPromises()
+    expect(dialog.warning).toHaveBeenCalledTimes(1)
+    const opts = vi.mocked(dialog.warning).mock.calls[0][0] as { content: string; onAfterLeave: () => void }
+    expect(opts.content).toContain('second.mp4')
+    expect(opts.content).toContain('f2')
+
+    opts.onAfterLeave()
+    await nextTick()
+    expect(getSkipButton().attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('ignores stale diagnosis responses', async () => {
     const files1 = deferred<{ data: unknown[] }>()
     const files2 = deferred<{ data: unknown[] }>()

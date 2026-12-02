@@ -12,6 +12,8 @@ from app.models.task import (
     PrecheckAccessResponse,
     QueuePauseResponse,
     QueueResumeResponse,
+    SkipCurrentConflictResponse,
+    SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
     TaskConcurrencyResponse,
     TaskDeleteResponse,
@@ -31,6 +33,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 _TASK_REQUEUE_CONFLICT: dict[int | str, dict[str, Any]] = {
     409: {"model": TaskRetryConflictResponse, "description": "任务状态冲突或已有活跃的相同下载任务"}
+}
+_TASK_SKIP_CONFLICT: dict[int | str, dict[str, Any]] = {
+    409: {"model": SkipCurrentConflictResponse, "description": "任务版本、状态或文件发布回执冲突"}
 }
 
 
@@ -127,8 +132,14 @@ async def steady_resume_task(task_id: str):
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
 
 
-@router.post("/{task_id}/skip-current", response_model=TaskActionResponse)
-async def skip_current_file(task_id: str, req: SkipCurrentFileRequest | None = None):
+@router.get("/{task_id}/skip-current", response_model=SkipCurrentFileCandidate, responses=_TASK_SKIP_CONFLICT)
+async def get_skip_candidate(task_id: str):
+    """读取首个尚无发布回执的文件及任务版本，供操作员确认。"""
+    return await TaskLifecycleService.get_skip_candidate(task_id)
+
+
+@router.post("/{task_id}/skip-current", response_model=TaskActionResponse, responses=_TASK_SKIP_CONFLICT)
+async def skip_current_file(task_id: str, req: SkipCurrentFileRequest):
     """[Milestone 4] 跳过当前异常文件并在目标频道留置 ⏳ 待回填占位卡，支持继续处理后续文件"""
     return await TaskLifecycleService.skip_current_file(task_id, req=req)
 

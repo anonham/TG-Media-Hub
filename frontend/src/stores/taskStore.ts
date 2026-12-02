@@ -262,16 +262,21 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
-  async function skipCurrentFile(taskId: string, fileId?: string | null, reason?: string) {
+  async function skipCurrentFile(taskId: string, fileId: string, expectedUpdatedAt: number) {
     try {
-      const res = await tasksApi.skipCurrent(taskId, { file_id: fileId, reason })
+      const res = await tasksApi.skipCurrent(taskId, { file_id: fileId, expected_updated_at: expectedUpdatedAt })
       const data = (res.data || {}) as { message?: string }
       message.success(data.message || '已跳过当前文件并留置占位卡')
       await refreshAfterAction()
-      return true
+      return 'skipped' as const
     } catch (err) {
+      if (isAxiosError(err) && err.response?.status === 409) {
+        message.warning(errDetail(err))
+        await refreshAfterAction()
+        return 'conflict' as const
+      }
       message.error(`跳过文件失败: ${errDetail(err)}`)
-      return false
+      return 'failed' as const
     }
   }
 

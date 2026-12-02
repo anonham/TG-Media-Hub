@@ -14,6 +14,19 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+it('sends the confirmed skip target and version, and refreshes on conflict', async () => {
+  setActivePinia(createPinia())
+  const detail = '文件已发布或已跳过'
+  const error = Object.assign(new AxiosError('Conflict'), { response: { status: 409, data: { detail } } })
+  const post = vi.spyOn(tasksApi, 'skipCurrent').mockRejectedValueOnce(error)
+  const refresh = vi.spyOn(tasksApi, 'list').mockResolvedValue({ data: [] } as never)
+  expect(await useTaskStore().skipCurrentFile('task-1', 'f1', 1000.125)).toBe('conflict')
+  expect(post).toHaveBeenCalledExactlyOnceWith('task-1', { file_id: 'f1', expected_updated_at: 1000.125 })
+  expect(message.warning).toHaveBeenCalledWith(detail)
+  expect(message.error).not.toHaveBeenCalled()
+  expect(refresh).toHaveBeenCalledTimes(1)
+})
+
 it('passes the download conflict through without a generic submission error', async () => {
   setActivePinia(createPinia())
   const detail = {

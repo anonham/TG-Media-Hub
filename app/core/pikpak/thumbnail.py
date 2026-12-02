@@ -23,7 +23,6 @@ from app.core.thumbnail_image import (
     THUMBNAIL_MAX_DIM,
     THUMBNAIL_PASSTHROUGH_MAX_BYTES,
     is_near_black_image,
-    load_normalized_placeholder_poster,
     make_named_thumbnail_stream,
     normalize_thumbnail_bytes,
 )
@@ -36,14 +35,18 @@ THUMBNAIL_TIMEOUT_S = 10.0
 # 封面响应体硬上限 (CWE-400 防御: 防止异常大响应耗尽内存)
 THUMBNAIL_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB
 
-# FFmpeg 抽帧硬超时 (原 5.0s; seek 位置后移 + 远程直链网络抖动余量, PLAYBACK_QUALITY 包2)
-FFMPEG_THUMB_TIMEOUT_S = 12.0
+# FFmpeg 抽帧硬超时 (远程直链深度 seek + 0.0s 回退预留)
+FFMPEG_THUMB_TIMEOUT_S = 24.0
+# 当主 seek > 0.25s 时为 -ss 0.0 回退强制预留的预算上限 (秒), 防止单次深度 seek 吃光全部预算
+FFMPEG_FALLBACK_RESERVE_S = 8.0
 
 # 单项封面生成总预算与阶段预算 (单调时钟, 含跨任务排队与重试)
-THUMBNAIL_TOTAL_BUDGET_S = 12.0
+THUMBNAIL_TOTAL_BUDGET_S = 28.0
 LIST_IMAGE_STAGE_BUDGET_S = 2.5
-LOOKUP_STAGE_BUDGET_S = 2.0
+LOOKUP_STAGE_BUDGET_S = 2.5
 LOOKUP_IMAGE_STAGE_BUDGET_S = 2.5
+# 直链 url_provider 独立阶段预算 (与官方封面回查 2.5s 解耦, 覆盖 CLI 冷索链耗时)
+URL_PROVIDER_STAGE_BUDGET_S = 8.0
 
 REMOTE_THUMB_CONCURRENCY = 4
 FFMPEG_THUMB_CONCURRENCY = 2
@@ -56,7 +59,7 @@ _REMOTE_SEMAPHORES: weakref.WeakValueDictionary[asyncio.AbstractEventLoop, async
 _FFMPEG_SEMAPHORES: weakref.WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakValueDictionary()
 )
-_REMOTE_REQUESTS: set[asyncio.Task[str | None]] = set()
+_REMOTE_REQUESTS: set[asyncio.Task[tuple[str | None, str]]] = set()
 
 _FFMPEG_SCALE_FILTER = (
     "scale="
@@ -327,6 +330,17 @@ async def _run_ffmpeg_once(
         return await _execute_ffmpeg_subprocess(cmd, label, deadline)
 
 
+def _compute_primary_ffmpeg_deadline(deadline: float, primary_seek: float) -> float:
+    """当主 seek > 0.25s 时为 -ss 0.0 回退预留预算, 防止远程深度 seek 吃光全部 deadline。"""
+    if primary_seek <= 0.25:
+        return deadline
+    remaining = _remaining_time(deadline)
+    if remaining <= 1.0:
+        return deadline
+    reserve = min(FFMPEG_FALLBACK_RESERVE_S, remaining * 0.4)
+    return deadline - reserve
+
+
 async def _extract_ffmpeg_with_fallback(
     input_source: str,
     label: str,
@@ -340,7 +354,8 @@ async def _extract_ffmpeg_with_fallback(
     if d is not None and primary_seek >= d:
         primary_seek = compute_thumb_seek_sec(d)
 
-    frame = await _run_ffmpeg_once(input_source, label, primary_seek, deadline=deadline)
+    primary_deadline = _compute_primary_ffmpeg_deadline(deadline, primary_seek)
+    frame = await _run_ffmpeg_once(input_source, label, primary_seek, deadline=primary_deadline)
     tried_start = frame is None
     if tried_start:
         if primary_seek <= 0.25 or _remaining_time(deadline) <= 0.5:
@@ -386,28 +401,44 @@ async def get_local_thumbnail(
     *,
     deadline_s: float = THUMBNAIL_TOTAL_BUDGET_S,
 ) -> bytes | None:
-    """从本地视频文件抽帧并规范化封面; 共享 FFmpeg 并发信号量与单调截止时间, 失败降级静态海报。"""
-    deadline = time.monotonic() + max(0.1, float(deadline_s))
+    """从本地视频文件抽帧并规范化封面; 共享 FFmpeg 并发信号量与单调截止时间, 失败返回 None (跳过封面)。"""
+    started_at = time.monotonic()
+    deadline = started_at + max(0.1, float(deadline_s))
     local_path = os.fspath(path)
+    label = Path(local_path).name
     try:
         is_file = await asyncio.wait_for(
             asyncio.to_thread(os.path.isfile, local_path),
             timeout=_remaining_time(deadline),
         )
     except TimeoutError:
-        return load_normalized_placeholder_poster()
+        logger.warning(
+            "本地视频封面提取失败，将跳过封面: name=%s reason=file_check_timeout elapsed=%.2fs",
+            label,
+            time.monotonic() - started_at,
+        )
+        return None
     if is_file:
         seek_sec = compute_thumb_seek_sec(duration_s)
         frame = await _extract_ffmpeg_with_fallback(
             local_path,
-            Path(local_path).name,
+            label,
             seek_sec=seek_sec,
             duration_s=duration_s,
             deadline=deadline,
         )
         if frame:
             return frame
-    return load_normalized_placeholder_poster()
+        reason = "ffmpeg_failed"
+    else:
+        reason = "not_a_file"
+    logger.warning(
+        "本地视频封面提取失败，将跳过封面: name=%s reason=%s elapsed=%.2fs",
+        label,
+        reason,
+        time.monotonic() - started_at,
+    )
+    return None
 
 
 async def _call_remote_provider(
@@ -415,24 +446,28 @@ async def _call_remote_provider(
     label: str,
     *,
     deadline: float,
-) -> str | None:
-    budget = min(LOOKUP_STAGE_BUDGET_S, _remaining_time(deadline))
+    stage_budget_s: float | None = None,
+) -> tuple[str | None, str]:
+    cap = LOOKUP_STAGE_BUDGET_S if stage_budget_s is None else float(stage_budget_s)
+    budget = min(cap, _remaining_time(deadline))
     if budget <= 0:
-        return None
+        return None, "budget_exhausted"
 
-    async def _request() -> str | None:
+    async def _request() -> tuple[str | None, str]:
         # On timeout, the CLI may still need to kill its process tree. Keep the slot
         # until cleanup completes, while allowing the thumbnail workflow to proceed.
         async with _get_remote_semaphore():
             try:
                 result = provider()
                 link = await result if inspect.isawaitable(result) else result
-                return link if _is_http_url(link) else None
+                if _is_http_url(link):
+                    return str(link), "ok"
+                return None, "empty"
             except Exception as exc:
                 logger.debug("%s失败 (跳过): err_type=%s", label, type(exc).__name__)
-                return None
+                return None, f"err:{type(exc).__name__}"
 
-    request = asyncio.create_task(_request())
+    request: asyncio.Task[tuple[str | None, str]] = asyncio.create_task(_request())
     _REMOTE_REQUESTS.add(request)
     request.add_done_callback(_REMOTE_REQUESTS.discard)
     try:
@@ -440,7 +475,7 @@ async def _call_remote_provider(
             return await asyncio.shield(request)
     except TimeoutError:
         logger.debug("%s超时 (跳过)", label)
-        return None
+        return None, "timeout"
     finally:
         if not request.done():
             request.cancel()
@@ -452,17 +487,34 @@ async def _try_ffmpeg_via_url_provider(
     *,
     seek_sec: float,
     deadline: float,
+    stage_notes: list[str] | None = None,
 ) -> bytes | None:
-    direct_url = await _call_remote_provider(url_provider, "获取封面抽帧直链", deadline=deadline)
-    if not direct_url or _remaining_time(deadline) <= 0:
+    t_url = time.monotonic()
+    direct_url, url_status = await _call_remote_provider(
+        url_provider,
+        "获取封面抽帧直链",
+        deadline=deadline,
+        stage_budget_s=URL_PROVIDER_STAGE_BUDGET_S,
+    )
+    if stage_notes is not None:
+        stage_notes.append(f"url={url_status}({time.monotonic() - t_url:.2f}s)")
+    if not direct_url:
         return None
-    return await extract_frame_ffmpeg(
+    if _remaining_time(deadline) <= 0:
+        if stage_notes is not None:
+            stage_notes.append("ffmpeg=budget_exhausted")
+        return None
+    t_ff = time.monotonic()
+    frame = await extract_frame_ffmpeg(
         direct_url,
         item.file_id,
         seek_sec=seek_sec,
         duration_s=item.duration_s,
         deadline=deadline,
     )
+    if not frame and stage_notes is not None:
+        stage_notes.append(f"ffmpeg=failed({time.monotonic() - t_ff:.2f}s)")
+    return frame
 
 
 async def _resolve_video_fallback(
@@ -472,12 +524,21 @@ async def _resolve_video_fallback(
     url_provider: Callable[[], Any] | None,
     thumbnail_link_provider: Callable[[str], Awaitable[str | None]] | None,
     deadline: float,
+    started_at: float,
+    list_note: str,
 ) -> bytes | None:
+    stage_notes: list[str] = [f"list={list_note}"]
     if thumbnail_link_provider is not None and _remaining_time(deadline) > 0:
-        looked_up = await _call_remote_provider(
-            lambda: thumbnail_link_provider(item.file_id), "补查官方封面链接", deadline=deadline
+        t_lookup = time.monotonic()
+        looked_up, lookup_status = await _call_remote_provider(
+            lambda: thumbnail_link_provider(item.file_id),
+            "补查官方封面链接",
+            deadline=deadline,
+            stage_budget_s=LOOKUP_STAGE_BUDGET_S,
         )
+        lookup_elapsed = time.monotonic() - t_lookup
         if looked_up and looked_up != item.thumbnail_link and _remaining_time(deadline) > 0:
+            t_img = time.monotonic()
             looked_up_thumb = await _fetch_thumbnail_url(
                 looked_up,
                 item.file_id,
@@ -486,13 +547,36 @@ async def _resolve_video_fallback(
             )
             if looked_up_thumb:
                 return looked_up_thumb
+            stage_notes.append(f"lookup=img_failed({lookup_elapsed + (time.monotonic() - t_img):.2f}s)")
+        elif looked_up and looked_up == item.thumbnail_link:
+            stage_notes.append(f"lookup=same_link({lookup_elapsed:.2f}s)")
+        else:
+            stage_notes.append(f"lookup={lookup_status}({lookup_elapsed:.2f}s)")
+    elif thumbnail_link_provider is None:
+        stage_notes.append("lookup=disabled")
+    else:
+        stage_notes.append("lookup=budget_exhausted")
 
     if url_provider is not None:
-        frame = await _try_ffmpeg_via_url_provider(item, url_provider, seek_sec=seek_sec, deadline=deadline)
+        frame = await _try_ffmpeg_via_url_provider(
+            item,
+            url_provider,
+            seek_sec=seek_sec,
+            deadline=deadline,
+            stage_notes=stage_notes,
+        )
         if frame:
             return frame
+    else:
+        stage_notes.append("url=disabled")
 
-    return load_normalized_placeholder_poster()
+    logger.warning(
+        "视频封面提取全部失败，将跳过封面: file_id=%s elapsed=%.2fs stages=[%s]",
+        item.file_id,
+        time.monotonic() - started_at,
+        ", ".join(stage_notes),
+    )
+    return None
 
 
 def make_thumb_provider(
@@ -506,7 +590,7 @@ def make_thumb_provider(
     """封面 Provider 工厂 (单调总预算 + 单生命周期结果记忆; 取消不记忆可重试)。
 
     视频链路: 有效 provided_bytes → 列表 thumbnail_link → 单次注入 thumbnail_link_provider
-    → 其图片 → FFmpeg 抽帧 → 规范化内置 placeholder_poster.jpg。
+    → 其图片 → FFmpeg 抽帧 (失败返回 None，跳过封面，不复用失败占位卡海报)。
     非视频仅尝试 provided_bytes 与列表 thumbnail_link, 缺失返回 None。
     """
     seek_sec = compute_thumb_seek_sec(getattr(item, "duration_s", None))
@@ -521,15 +605,21 @@ def make_thumb_provider(
     memoized_value: bytes | None = None
     lock: asyncio.Lock | None = None
 
-    async def _resolve(deadline: float) -> bytes | None:
+    async def _resolve(deadline: float, started_at: float) -> bytes | None:
         if provided_bytes is not None:
             normalized_provided = normalize_thumbnail_bytes(provided_bytes, max_input_bytes=THUMBNAIL_MAX_BYTES)
             if normalized_provided:
                 return normalized_provided
+        list_note = "absent"
         if _remaining_time(deadline) > 0:
+            t_list = time.monotonic()
             list_thumb = await fetch_thumbnail(item, deadline=deadline, stage_budget_s=LIST_IMAGE_STAGE_BUDGET_S)
             if list_thumb:
                 return list_thumb
+            if _is_http_url(item.thumbnail_link):
+                list_note = f"failed({time.monotonic() - t_list:.2f}s)"
+        elif _is_http_url(item.thumbnail_link):
+            list_note = "budget_exhausted"
         if not is_video:
             return None
         return await _resolve_video_fallback(
@@ -538,6 +628,8 @@ def make_thumb_provider(
             url_provider=url_provider,
             thumbnail_link_provider=thumbnail_link_provider,
             deadline=deadline,
+            started_at=started_at,
+            list_note=list_note,
         )
 
     async def _provide() -> bytes | None:
@@ -546,13 +638,20 @@ def make_thumb_provider(
             return memoized_value
         if lock is None:
             lock = asyncio.Lock()
-        deadline = time.monotonic() + max(0.0, deadline_s)
+        started_at = time.monotonic()
+        deadline = started_at + max(0.0, deadline_s)
         async with _acquire_bounded(lock, _remaining_time(deadline)) as acquired:
             if not acquired:
-                return load_normalized_placeholder_poster() if is_video else None
+                if is_video:
+                    logger.warning(
+                        "视频封面提取等待锁超时，将跳过封面: file_id=%s elapsed=%.2fs",
+                        item.file_id,
+                        time.monotonic() - started_at,
+                    )
+                return None
             if memoized:
                 return memoized_value
-            result = await _resolve(deadline)
+            result = await _resolve(deadline, started_at)
             memoized_value = result
             memoized = True
             return result
@@ -561,6 +660,7 @@ def make_thumb_provider(
 
 
 __all__ = [
+    "FFMPEG_FALLBACK_RESERVE_S",
     "FFMPEG_MAX_STDOUT_BYTES",
     "FFMPEG_THUMB_CONCURRENCY",
     "FFMPEG_THUMB_TIMEOUT_S",
@@ -574,12 +674,12 @@ __all__ = [
     "THUMBNAIL_PASSTHROUGH_MAX_BYTES",
     "THUMBNAIL_TIMEOUT_S",
     "THUMBNAIL_TOTAL_BUDGET_S",
+    "URL_PROVIDER_STAGE_BUDGET_S",
     "compute_thumb_seek_sec",
     "extract_frame_ffmpeg",
     "fetch_thumbnail",
     "get_local_thumbnail",
     "is_near_black_image",
-    "load_normalized_placeholder_poster",
     "make_named_thumbnail_stream",
     "make_thumb_provider",
     "normalize_thumbnail_bytes",

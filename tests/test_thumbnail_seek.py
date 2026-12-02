@@ -18,7 +18,10 @@ from PIL import Image
 import app.core.pikpak.thumbnail as thumbnail_mod
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.thumbnail import (
+    FFMPEG_FALLBACK_RESERVE_S,
     FFMPEG_THUMB_TIMEOUT_S,
+    THUMBNAIL_TOTAL_BUDGET_S,
+    URL_PROVIDER_STAGE_BUDGET_S,
     compute_thumb_seek_sec,
     extract_frame_ffmpeg,
     make_thumb_provider,
@@ -66,7 +69,10 @@ def test_compute_thumb_seek_sec(duration_s, expected):
 
 
 def test_thumb_timeout_constant():
-    assert FFMPEG_THUMB_TIMEOUT_S == 12.0
+    assert FFMPEG_THUMB_TIMEOUT_S == 24.0
+    assert THUMBNAIL_TOTAL_BUDGET_S == 28.0
+    assert URL_PROVIDER_STAGE_BUDGET_S == 8.0
+    assert FFMPEG_FALLBACK_RESERVE_S == 8.0
 
 
 # ---------------------------------------------------------------------------

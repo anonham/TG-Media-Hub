@@ -47,7 +47,7 @@ from app.core.redact import redact_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLI_TIMEOUT_S = 60.0
-THUMBNAIL_LOOKUP_TIMEOUT_S = 2.0
+THUMBNAIL_LOOKUP_TIMEOUT_S = 2.5
 # spawn 限流上限
 _CLI_SPAWN_LIMIT = 3
 # 强杀后的管道排水超时 (秒): taskkill 失败/超时 (suppress 吞掉) 时孙进程会孤儿化并继续

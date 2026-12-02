@@ -231,7 +231,7 @@ async def test_video_cover_on_send_path(thumb_samples, live_api, tg_reader, targ
 async def test_black_source_cover_fallback_send_and_backfill(
     thumb_samples, live_api, tg_reader, target_chat, live_cleanup, live_db
 ) -> None:
-    """E2E-LIVE-25: 全黑片源 send 路径回退占位海报 (结构断言); 原地回填 edit 路径
+    """E2E-LIVE-25: 全黑片源 send 路径跳过占位海报由 TG 默认渲染 (结构断言); 原地回填 edit 路径
     同样携带封面。
 
     Phase A: 全黑视频直发 → thumbs 结构断言 (像素亮度判别不可靠, 见下); Phase B:
@@ -253,7 +253,7 @@ async def test_black_source_cover_fallback_send_and_backfill(
     _assert_thumb_dimensions(videos[0])
     # 像素亮度判别在此通道不可靠: Telegram 会为带视频属性的消息服务端自生成预览
     # (黑片源即纯黑预览), 与发送侧附加封面无法经下载通道区分 (
-    # 离线 get_local_thumbnail(全黑片源) → 占位海报资产 ✓, 回退语义由
+    # 离线 get_local_thumbnail(全黑片源) → None, 不复用占位卡海报, 语义由
     # test_thumbnail_workflow 锁定; 此处只断言 thumbs 结构与规格)。
     brightness = _thumb_brightness(await tg_reader.download_thumb(videos[0]))
     print(f"[info] 全黑片源下载 thumb 均值 {brightness:.1f} (TG 自生成预览为 0.0)")

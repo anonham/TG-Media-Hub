@@ -88,6 +88,13 @@
       </div>
 
       <div v-else class="drawer-body" data-testid="task-detail-drawer">
+        <UnconfirmedPartsPanel
+          v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
+          :key="task.id"
+          :task-id="task.id"
+          :updated-at="task.updated_at"
+          @reconciled="taskStore.fetchTaskById"
+        />
         <n-tabs v-model:value="activeTab" type="line" animated>
           <!-- Tab 1: 实时监控看板 -->
           <n-tab-pane name="metrics">
@@ -171,6 +178,7 @@ import type { NormalizedTask } from '@/utils/taskNormalizer'
 import TaskLogTerminal from '@/components/console/TaskLogTerminal.vue'
 import TaskRealtimeMetricsTab from '@/components/tasks/drawer/TaskRealtimeMetricsTab.vue'
 import TaskParamsMetadataTab from '@/components/tasks/drawer/TaskParamsMetadataTab.vue'
+import UnconfirmedPartsPanel from '@/components/tasks/drawer/UnconfirmedPartsPanel.vue'
 import TaskDiagnosisTab from '@/components/tasks/drawer/TaskDiagnosisTab.vue'
 
 const props = withDefaults(

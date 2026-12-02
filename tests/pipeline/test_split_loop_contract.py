@@ -20,6 +20,8 @@ from app.core.pipeline.engines.pikpak.split_loop import execute_split_loop, get_
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.scheduler import UploadCancelledError, UploadPausedError
 from app.db.task_repository import TaskQueueRepository
+from app.models.task import ReconcilePartRequest
+from app.services.task_lifecycle_service import TaskLifecycleService
 
 CKPT_MODULE = "app.core.pipeline.engines.pikpak.split_loop"
 
@@ -738,3 +740,50 @@ async def test_split_loop_zero_only_delivered_checkpoint_treated_as_undelivered(
             chat_id=-100123,
         )
         assert res == {}
+
+
+@pytest.mark.parametrize("confirmed_id", [None, 333])
+async def test_reconcile_then_resume_preserves_other_receipts(confirmed_id, fast_breathing):
+    context = _make_context(breathing=fast_breathing)
+    item = _make_item()
+    params = {"target_channel": "-100123", "remote_files": [{"file_id": item.item_id}]}
+    TaskQueueRepository.create(context.task_id, "pikpak_publish", params, status="failed")
+    for index, msg_id in enumerate([111, 222, -1], start=1):
+        await TaskQueueRepository.record_part_checkpoint_async(
+            context.task_id, item.item_id, "vsse", 3, 100, index, msg_id, plan_signature="same-plan"
+        )
+
+    preview = await TaskLifecycleService.get_unconfirmed_parts(context.task_id)
+    await TaskLifecycleService.reconcile_part(
+        context.task_id,
+        ReconcilePartRequest(
+            file_id=item.item_id, part_index=3, expected_updated_at=preview.updated_at, msg_id=confirmed_id
+        ),
+    )
+    expected = {"1": 111, "2": 222}
+    if confirmed_id:
+        expected["3"] = confirmed_id
+    task = await TaskQueueRepository.get_by_id_async(context.task_id)
+    checkpoint = task["params"]["pikpak_part_checkpoints"][item.item_id]
+    assert checkpoint["delivered"] == expected
+    assert checkpoint["plan_signature"] == "same-plan"
+    assert (await TaskLifecycleService.resume_task(context.task_id))["status"] == "queued"
+
+    channel = _make_channel([[_make_plan(index, 3) for index in (1, 2, 3)]])
+    channel.get_plan_signature.return_value = "same-plan"
+    channel.stream_part = AsyncMock(return_value=(333, 500, 1.0))
+    outcome = await execute_split_loop(
+        channel=channel,
+        item=item,
+        context=context,
+        threshold=100,
+        client=MagicMock(),
+        capture_session=MagicMock(),
+        link_provider=AsyncMock(),
+        reporter=MagicMock(),
+    )
+    sent = [call.kwargs["job"].part_index for call in channel.stream_part.await_args_list]
+    assert sent == ([3] if confirmed_id is None else [])
+    assert outcome.message_ids == [111, 222, 333]
+    persisted = await TaskQueueRepository.get_by_id_async(context.task_id)
+    assert persisted["params"]["pikpak_part_checkpoints"][item.item_id]["delivered"] == {"1": 111, "2": 222, "3": 333}

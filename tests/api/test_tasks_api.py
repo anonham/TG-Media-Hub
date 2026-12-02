@@ -1469,3 +1469,36 @@ def test_retry_endpoint_clears_safe_paused_strikes_and_global_cooldown():
         assert task_scheduler.is_pikpak_in_cooldown() is False
     finally:
         TaskQueueRepository.delete(task_id)
+
+
+def test_unconfirmed_part_contract(monkeypatch):
+    task_id = "reconcile"
+    url = f"/api/tasks/{task_id}/unconfirmed-parts"
+    headers = auth_headers()
+    body = {"file_id": "file", "part_index": 2, "expected_updated_at": 0, "msg_id": None}
+    assert client.get(url, headers=headers).status_code == 404
+    assert client.post(url, json=body, headers=headers).status_code == 404
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_chat": "@target"}, status="paused")
+    for file_id, index, receipt in [("file", 1, 101), ("file", 2, -1), ("other", 2, -1)]:
+        TaskQueueRepository.record_part_checkpoint(task_id, file_id, "vsse", 2, 100, index, receipt)
+    preview = client.get(url, headers=headers).json()
+    assert preview["target_channel"] == "@target"
+    assert preview["parts"] == [
+        {"file_id": file_id, "part_index": 2, "total_parts": 2} for file_id in ("file", "other")
+    ]
+    assert client.post(url, json=body, headers=headers).status_code == 409
+    body["expected_updated_at"] = preview["updated_at"]
+    for patch_body in ({"msg_id": 0}, {"msg_id": -1}, {"msg_id": True}, {"part_index": 0}):
+        assert client.post(url, json=body | patch_body, headers=headers).status_code == 422
+    assert client.post(url, json={k: v for k, v in body.items() if k != "msg_id"}, headers=headers).status_code == 422
+    for patch_body in ({"part_index": 1}, {"file_id": "missing"}, {"msg_id": 101}):
+        assert client.post(url, json=body | patch_body, headers=headers).status_code == 409
+    with monkeypatch.context() as mp:
+        mp.setattr(task_scheduler, "is_task_running", lambda _: True)
+        assert client.post(url, json=body, headers=headers).status_code == 409
+    assert client.post(url, json=body | {"msg_id": 102}, headers=headers).status_code == 200
+    assert client.post(url, json=body, headers=headers).status_code == 409
+    assert client.get(url, headers=headers).json()["parts"] == preview["parts"][1:]
+    TaskQueueRepository.update_status(task_id, "queued")
+    body.update(file_id="other", expected_updated_at=client.get(url, headers=headers).json()["updated_at"])
+    assert client.post(url, json=body, headers=headers).status_code == 409

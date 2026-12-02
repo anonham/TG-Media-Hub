@@ -225,6 +225,31 @@ class TaskLogsIncrementalResponse(BaseModel):
     has_more: bool
 
 
+class UnconfirmedPart(BaseModel):
+    file_id: str
+    part_index: int
+    total_parts: int
+
+
+class UnconfirmedPartsResponse(BaseModel):
+    target_channel: str
+    updated_at: float
+    parts: list[UnconfirmedPart]
+
+
+class ReconcilePartRequest(BaseModel):
+    file_id: str = Field(min_length=1)
+    part_index: int = Field(gt=0, strict=True)
+    expected_updated_at: float = Field(allow_inf_nan=False)
+    msg_id: int | None = Field(
+        ...,
+        gt=0,
+        le=2147483647,
+        strict=True,
+        description="人工核对目标频道后的结果：未送达须显式传 null，已送达须提供消息 ID",
+    )
+
+
 class SkipCurrentFileCandidate(BaseModel):
     file_id: str
     file_name: str

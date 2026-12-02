@@ -4866,6 +4866,46 @@
         "title": "QueueResumeResponse",
         "type": "object"
       },
+      "ReconcilePartRequest": {
+        "properties": {
+          "expected_updated_at": {
+            "title": "Expected Updated At",
+            "type": "number"
+          },
+          "file_id": {
+            "minLength": 1,
+            "title": "File Id",
+            "type": "string"
+          },
+          "msg_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "人工核对目标频道后的结果：未送达须显式传 null，已送达须提供消息 ID",
+            "title": "Msg Id"
+          },
+          "part_index": {
+            "exclusiveMinimum": 0.0,
+            "title": "Part Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_id",
+          "part_index",
+          "expected_updated_at",
+          "msg_id"
+        ],
+        "title": "ReconcilePartRequest",
+        "type": "object"
+      },
       "SkipCurrentConflictResponse": {
         "properties": {
           "detail": {
@@ -6280,6 +6320,55 @@
           "rel_path"
         ],
         "title": "UnavailableFileInfo",
+        "type": "object"
+      },
+      "UnconfirmedPart": {
+        "properties": {
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "part_index": {
+            "title": "Part Index",
+            "type": "integer"
+          },
+          "total_parts": {
+            "title": "Total Parts",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_id",
+          "part_index",
+          "total_parts"
+        ],
+        "title": "UnconfirmedPart",
+        "type": "object"
+      },
+      "UnconfirmedPartsResponse": {
+        "properties": {
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/UnconfirmedPart"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
+          "target_channel": {
+            "title": "Target Channel",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "number"
+          }
+        },
+        "required": [
+          "target_channel",
+          "updated_at",
+          "parts"
+        ],
+        "title": "UnconfirmedPartsResponse",
         "type": "object"
       },
       "UpdateTaskConcurrencyRequest": {
@@ -11006,6 +11095,122 @@
           }
         ],
         "summary": "Steady Resume Task",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/unconfirmed-parts": {
+      "get": {
+        "description": "列出目标频道中需要人工核对的分卷及当前任务版本。",
+        "operationId": "get_unconfirmed_parts_api_tasks__task_id__unconfirmed_parts_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnconfirmedPartsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Get Unconfirmed Parts",
+        "tags": [
+          "Tasks"
+        ]
+      },
+      "post": {
+        "description": "按照人工核对结果清除单卷哨兵或登记已送达消息。",
+        "operationId": "reconcile_part_api_tasks__task_id__unconfirmed_parts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcilePartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentConflictResponse"
+                }
+              }
+            },
+            "description": "任务状态、版本或分卷回执冲突"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Reconcile Part",
         "tags": [
           "Tasks"
         ]

@@ -178,7 +178,8 @@ async def _upload_single_part(
     context: PublishContext,
     prior_bytes: int,
     meta_path: str,
-    thumb_bytes: bytes | None,
+    thumb_bytes: bytes | None = None,
+    thumb_provider: Callable[[], Awaitable[bytes | None]] | None = None,
 ) -> Any:
     """单 Part 上传 + 发送 (2 次尝试; FILE_PARTS_INVALID 自愈: 清失效断点后全量重传)。"""
     sliced_provider = scp_mod.SlicedChunkProvider(
@@ -190,6 +191,8 @@ async def _upload_single_part(
     )
     concurrency_kwargs = _raw_upload_concurrency_kwargs(item, context)
     sent = None
+    resolved_thumb_bytes = thumb_bytes
+    thumb_resolved = thumb_bytes is not None
     for attempt in range(2):
         try:
             uploaded_media = await ft_mod.upload_file_parallel(
@@ -214,7 +217,17 @@ async def _upload_single_part(
                 meta_path=meta_path,
                 **concurrency_kwargs,
             )
-            send_kwargs = _build_raw_send_kwargs(item, part, len(parts), thumb_bytes)
+            if not thumb_resolved and part.part_index == 1 and thumb_provider is not None:
+                try:
+                    resolved_thumb_bytes = await thumb_provider()
+                except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+                    raise
+                except Exception as th_err:
+                    logger.debug("Raw 提取封面失败 (非致命): %s", type(th_err).__name__)
+                    resolved_thumb_bytes = None
+                thumb_resolved = True
+            _raise_if_control_signal(context)
+            send_kwargs = _build_raw_send_kwargs(item, part, len(parts), resolved_thumb_bytes)
             threshold = context.video_split_threshold_bytes or ss_mod.derive_split_threshold(context.is_premium)
             receipt = partial(
                 engine._store.record_part_checkpoint,
@@ -333,17 +346,7 @@ async def upload_parts(
 
         # 空 task_id 兜底命名还原旧基线 "pikpak-direct" (孤儿 GC 前缀兼容)
         meta_path = get_meta_path(context.task_id or "pikpak-direct", item.item_id, part.part_index)
-        thumb_bytes = None
-        if part.part_index == 1 and thumb_provider is not None:
-            try:
-                thumb_bytes = await thumb_provider()
-            except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
-                raise
-            except Exception as th_err:
-                logger.debug("Raw 提取封面失败 (非致命): %s", type(th_err).__name__)
-                thumb_bytes = None
-            _raise_if_control_signal(context)
-
+        # 首卷上传完成后再获取封面，可复用上传期间最后一次取得的直链。
         sent = await _upload_single_part(
             engine,
             client,
@@ -354,7 +357,7 @@ async def upload_parts(
             context=context,
             prior_bytes=prior_bytes,
             meta_path=meta_path,
-            thumb_bytes=thumb_bytes,
+            thumb_provider=thumb_provider if part.part_index == 1 else None,
         )
         last_message_id = max(
             last_message_id,

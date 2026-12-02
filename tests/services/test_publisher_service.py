@@ -1301,7 +1301,7 @@ async def test_cancel_midway_no_record(publisher_env):
     threshold = derive_split_threshold(False)
 
     def is_cancelled():
-        return len(publisher_env.engine_calls) >= 1
+        return publisher_env.client.send_file.await_count >= 1
 
     with pytest.raises(UploadCancelledError):
         await _publish(publisher_env, [_make_item(size_bytes=threshold * 2 + 10)], is_cancelled=is_cancelled)
@@ -1617,11 +1617,9 @@ async def test_auto_cleanup_modes_and_ordering(publisher_env, monkeypatch):
 
 
 async def test_thumbnail_injection_and_content_type_reject(publisher_env, cover_jpeg):
-    """有效封面首卷注入，缺链和非图片响应使用静态海报，后续卷无封面。"""
+    """有效封面首卷注入，缺链和非图片响应跳过封面（不复用失败占位卡海报），后续卷无封面。"""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
-
-    from app.core.thumbnail_image import load_normalized_placeholder_poster
 
     payload = cover_jpeg
     served = {"ct": "image/jpeg"}
@@ -1651,22 +1649,20 @@ async def test_thumbnail_injection_and_content_type_reject(publisher_env, cover_
         assert "thumb" not in send_calls[1].kwargs
         assert "thumb" not in send_calls[2].kwargs
 
-        # 2) text/html 拒绝作为封面，回落到静态海报
+        # 2) text/html 拒绝作为封面，跳过 thumb（不附加占位海报）
         publisher_env.client.send_file.reset_mock()
         publisher_env.engine_calls.clear()
         served["ct"] = "text/html"
         res = await _publish(publisher_env, [_make_item(file_id="F2", thumbnail_link=thumb_url)])
         assert res.published_count == 1
-        thumb = publisher_env.client.send_file.await_args.kwargs["thumb"]
-        assert thumb.getvalue() == load_normalized_placeholder_poster()
+        assert "thumb" not in publisher_env.client.send_file.await_args.kwargs
 
-        # 3) thumbnail_link 缺失、补查和抽帧均无结果，回落到静态海报
+        # 3) thumbnail_link 缺失、补查和抽帧均无结果，跳过 thumb（不附加占位海报）
         publisher_env.client.send_file.reset_mock()
         publisher_env.engine_calls.clear()
         res = await _publish(publisher_env, [_make_item(file_id="F3")])
         assert res.published_count == 1
-        thumb = publisher_env.client.send_file.await_args.kwargs["thumb"]
-        assert thumb.getvalue() == load_normalized_placeholder_poster()
+        assert "thumb" not in publisher_env.client.send_file.await_args.kwargs
     finally:
         await server.close()
 

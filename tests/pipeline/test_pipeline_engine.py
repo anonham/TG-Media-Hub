@@ -4267,7 +4267,7 @@ async def test_local_album_flood_wait_persists_earlier_segment_and_raises_retrya
 
 @pytest.mark.asyncio
 async def test_raw_part1_thumbnail_failure_is_non_fatal():
-    """Raw 首卷封面提取超时或失败不阻断上传."""
+    """Raw 首卷封面提取超时或失败不阻断上传与发送 (发生在 upload_file_parallel 之后)."""
     from types import SimpleNamespace
 
     from app.core.pipeline.engines.pikpak import single as pik_single
@@ -4275,14 +4275,29 @@ async def test_raw_part1_thumbnail_failure_is_non_fatal():
     engine = MagicMock()
     engine._store = MagicMock()
     engine._store.clear_part_checkpoint = AsyncMock()
-    part = SimpleNamespace(part_index=1, start=0, length=100, end=99)
+    part = SimpleNamespace(part_index=1, offset=0, start=0, length=100, end=99)
     item = PublishItem(item_id="F1", name="v.mp4", size_bytes=100, source_type="pikpak")
     ctx = PublishContext(task_id="", target_chat_id=-1001)
-    provider = MagicMock(download_speed_mb_s=1.0)
+    provider = MagicMock(download_speed_mb_s=1.0, total_bytes=100)
 
-    m_thumb = AsyncMock(side_effect=RuntimeError("thumb boom"))
+    events: list[str] = []
+
+    async def fake_upload(*_args, **_kwargs):
+        events.append("upload")
+        return MagicMock(name="uploaded")
+
+    async def failing_thumb():
+        events.append("thumb")
+        raise RuntimeError("thumb boom")
+
+    async def fake_send(*_args, **kwargs):
+        events.append("send")
+        assert "thumb" not in kwargs
+        return MagicMock(id=777)
+
     with (
-        patch.object(pik_single, "_upload_single_part", new_callable=AsyncMock, return_value=MagicMock(id=777)),
+        patch.object(pik_single.ft_mod, "upload_file_parallel", side_effect=fake_upload),
+        patch.object(pik_single, "send_volume_file", side_effect=fake_send),
         patch.object(pik_single, "_absorb_part_delivery", new_callable=AsyncMock, return_value=777),
     ):
         msg_id, _ = await pik_single.upload_parts(
@@ -4292,10 +4307,116 @@ async def test_raw_part1_thumbnail_failure_is_non_fatal():
             item=item,
             parts=[part],
             context=ctx,
-            thumb_provider=m_thumb,
+            thumb_provider=failing_thumb,
         )
     assert msg_id == 777
-    m_thumb.assert_awaited_once()
+    assert events == ["upload", "thumb", "send"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "control_error"), [("is_paused", UploadPausedError), ("is_cancelled", UploadCancelledError)]
+)
+@pytest.mark.asyncio
+async def test_raw_part1_control_signal_during_thumbnail_prevents_send(flag, control_error):
+    from types import SimpleNamespace
+
+    from app.core.pipeline.engines.pikpak import single as pik_single
+
+    ctx = PublishContext(task_id="", target_chat_id=-1001)
+    item = PublishItem(item_id="F1", name="v.mp4", size_bytes=100, source_type="pikpak")
+    part = SimpleNamespace(part_index=1, offset=0, length=100)
+    provider = MagicMock(download_speed_mb_s=1.0, total_bytes=100)
+    client = AsyncMock()
+
+    async def thumbnail_then_signal() -> None:
+        setattr(ctx, flag, lambda: True)
+
+    with (
+        patch.object(pik_single.ft_mod, "upload_file_parallel", new_callable=AsyncMock) as upload,
+        pytest.raises(control_error),
+    ):
+        await pik_single.upload_parts(
+            MagicMock(),
+            client,
+            provider=provider,
+            item=item,
+            parts=[part],
+            context=ctx,
+            thumb_provider=thumbnail_then_signal,
+        )
+
+    upload.assert_awaited_once()
+    client.send_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_raw_single_item_fetches_thumb_after_upload_reusing_current_url(cover_jpeg) -> None:
+    """Raw 首卷取封面时复用上传期间刷新的直链。"""
+    from types import SimpleNamespace
+
+    from app.core.pipeline.engines.pikpak import single as pik_single
+
+    events: list[str] = []
+    captured_thumb_urls: list[str] = []
+    link_calls: list[list[str]] = []
+
+    async def fake_link_provider(ids: list[str]) -> list[str]:
+        link_calls.append(list(ids))
+        return [f"https://cdn.test/fresh/{ids[0]}?n={len(link_calls)}"]
+
+    def fake_make_thumb(_item: PublishItem, *, url_provider=None):
+        async def _provide() -> bytes | None:
+            events.append("thumb")
+            assert url_provider is not None
+            captured_thumb_urls.append(await url_provider())
+            return cover_jpeg
+
+        return _provide
+
+    async def fake_upload(_client, _path, **kwargs):
+        events.append("upload")
+        sliced = kwargs["chunk_provider"]
+        speed_provider = sliced._inner
+        inner = speed_provider._inner
+        _, generation = await inner._fetch_url()
+        await inner._refresh_url(generation)
+        return MagicMock(name="uploaded_media")
+
+    sent_kwargs: dict = {}
+
+    async def fake_send(_client, _chat_id, _media, **kwargs):
+        events.append("send")
+        sent_kwargs.update(kwargs)
+        return MagicMock(id=889)
+
+    engine = MagicMock()
+    engine._link_provider = fake_link_provider
+    engine._make_thumb_provider = fake_make_thumb
+    engine._store = MagicMock()
+    ctx = PublishContext(task_id="", target_chat_id=-1006, account_display="Userbot")
+    # 已有元数据 → 不触发 _maybe_enrich_pikpak_video_metadata 预索链
+    item = PublishItem(
+        item_id="fid_reuse",
+        name="v.mp4",
+        size_bytes=100,
+        duration_s=10.0,
+        width=1280,
+        height=720,
+        source_type="pikpak",
+    )
+    part = SimpleNamespace(part_index=1, offset=0, length=100)
+
+    with (
+        patch.object(pik_single.ft_mod, "upload_file_parallel", side_effect=fake_upload),
+        patch.object(pik_single, "send_volume_file", side_effect=fake_send),
+    ):
+        out = await pik_single.publish_single_item(engine, AsyncMock(), item, [part], ctx)
+
+    assert out.message_ids == [889]
+    assert events == ["upload", "thumb", "send"]
+    assert captured_thumb_urls == ["https://cdn.test/fresh/fid_reuse?n=2"]
+    assert link_calls == [["fid_reuse"], ["fid_reuse"]]
+    assert sent_kwargs["thumb"].getvalue() == cover_jpeg
 
 
 @pytest.mark.asyncio

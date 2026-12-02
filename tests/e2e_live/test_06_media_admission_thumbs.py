@@ -231,12 +231,9 @@ async def test_video_cover_on_send_path(thumb_samples, live_api, tg_reader, targ
 async def test_black_source_cover_fallback_send_and_backfill(
     thumb_samples, live_api, tg_reader, target_chat, live_cleanup, live_db
 ) -> None:
-    """E2E-LIVE-25: 全黑片源 send 路径回退占位海报 (结构断言); 原地回填 edit 路径
-    同样携带封面。
+    """E2E-LIVE-25 覆盖全黑视频直发和失败卡原地回填。
 
-    Phase A: 全黑视频直发 → thumbs 结构断言 (像素亮度判别不可靠, 见下); Phase B:
-    事件锚定源丢失 → 失败卡 → 复活重试 → 原消息 ID 原地编辑为正式视频且携带封面
-    (editMessageMedia 路径)。
+    全黑视频直发允许 Telegram 省略预览。另一段视频在重试后应将原失败卡编辑为带封面的视频。
     """
     # ---- Phase A: send 路径回退 ----
     folder = _make_run_folder(live_cleanup, "thumbs_black")
@@ -250,13 +247,11 @@ async def test_black_source_cover_fallback_send_and_backfill(
     )
     videos = [m for m in msgs if is_video_message(m)]
     assert len(videos) == 1, f"应恰 1 条视频消息, 实得 {len(videos)}"
-    _assert_thumb_dimensions(videos[0])
-    # 像素亮度判别在此通道不可靠: Telegram 会为带视频属性的消息服务端自生成预览
-    # (黑片源即纯黑预览), 与发送侧附加封面无法经下载通道区分 (
-    # 离线 get_local_thumbnail(全黑片源) → 占位海报资产 ✓, 回退语义由
-    # test_thumbnail_workflow 锁定; 此处只断言 thumbs 结构与规格)。
-    brightness = _thumb_brightness(await tg_reader.download_thumb(videos[0]))
-    print(f"[info] 全黑片源下载 thumb 均值 {brightness:.1f} (TG 自生成预览为 0.0)")
+    # Telegram 可以为视频生成预览。只有返回可下载规格时才读取预览。
+    thumbs = getattr(videos[0].video, "thumbs", None) or []
+    if any(getattr(thumb, "w", None) and getattr(thumb, "h", None) for thumb in thumbs):
+        brightness = _thumb_brightness(await tg_reader.download_thumb(videos[0]))
+        print(f"[info] 全黑片源下载 thumb 均值 {brightness:.1f}")
     hist_a = db_readonly.fetch_one(
         live_db,
         "SELECT tg_message_id FROM publish_history WHERE file_path = ? AND file_size = ?",
@@ -296,7 +291,7 @@ async def test_black_source_cover_fallback_send_and_backfill(
     assert backfilled is not None and is_video_message(backfilled), f"原消息 {card_id} 应已被原地编辑为正式视频"
     _assert_thumb_dimensions(backfilled)
     brightness_b = _thumb_brightness(await tg_reader.download_thumb(backfilled))
-    print(f"[info] 回填消息下载 thumb 均值 {brightness_b:.1f} (结构断言为主, 理由见 Phase A)")
+    print(f"[info] 回填消息下载 thumb 均值 {brightness_b:.1f}")
     slot = db_readonly.fetch_one(
         live_db,
         "SELECT state, real_msg_id FROM placeholder_slots WHERE task_id = ? AND slot_kind = 'backfillable'",

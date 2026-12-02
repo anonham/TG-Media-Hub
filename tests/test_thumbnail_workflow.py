@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -139,7 +140,7 @@ def test_cover_resizes_before_exif_orientation(monkeypatch):
     assert result.getexif().get(274, 1) == 1
 
 
-async def test_local_cover_file_check_timeout_uses_poster_without_ffmpeg(monkeypatch):
+async def test_local_cover_file_check_timeout_returns_none_without_ffmpeg(monkeypatch, caplog):
     async def stalled_check(*_args):
         await asyncio.Future()
 
@@ -147,11 +148,13 @@ async def test_local_cover_file_check_timeout_uses_poster_without_ffmpeg(monkeyp
     monkeypatch.setattr(thumbnail.asyncio, "to_thread", stalled_check)
     monkeypatch.setattr(thumbnail, "_extract_ffmpeg_with_fallback", extract)
 
-    async with asyncio.timeout(2):
-        result = await thumbnail.get_local_thumbnail("clip.mp4", deadline_s=0.1)
+    with caplog.at_level("WARNING", logger="app.core.pikpak.thumbnail"):
+        async with asyncio.timeout(2):
+            result = await thumbnail.get_local_thumbnail("clip.mp4", deadline_s=0.1)
 
-    assert result and result == thumbnail.load_normalized_placeholder_poster()
+    assert result is None
     extract.assert_not_called()
+    assert any("file_check_timeout" in r.message for r in caplog.records)
 
 
 async def test_local_cover_file_check_propagates_cancellation(monkeypatch):
@@ -210,16 +213,18 @@ async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed):
             release.set()
 
 
-async def test_valid_bytes_short_circuit_and_missing_video_uses_poster():
+async def test_valid_bytes_short_circuit_and_missing_video_returns_none(caplog):
     lookup = AsyncMock(return_value=None)
     supplied = _image_bytes("orange")
     provider = thumbnail.make_thumb_provider(_item(), thumbnail_link_provider=lookup, provided_bytes=supplied)
     assert _assert_jpeg(await provider()).getpixel((100, 75))[0] > 200
     lookup.assert_not_called()
 
-    provider = thumbnail.make_thumb_provider(_item(), thumbnail_link_provider=lookup, provided_bytes=b"broken")
-    assert await provider() == thumbnail.load_normalized_placeholder_poster()
+    with caplog.at_level("WARNING", logger="app.core.pikpak.thumbnail"):
+        provider = thumbnail.make_thumb_provider(_item(), thumbnail_link_provider=lookup, provided_bytes=b"broken")
+        assert await provider() is None
     lookup.assert_awaited_once_with("cover-file")
+    assert any("file_id=cover-file" in r.message and "stages=[" in r.message for r in caplog.records)
 
     lookup.reset_mock()
     provider = thumbnail.make_thumb_provider(
@@ -282,7 +287,9 @@ async def test_failed_seek_then_black_start_tries_unused_alternate(monkeypatch, 
 
     assert result == cover_jpeg
     assert [call.args[2] for call in frame.await_args_list] == [primary, 0.0, alternate]
-    assert all(call.kwargs["deadline"] == deadline for call in frame.await_args_list)
+    deadlines = [call.kwargs["deadline"] for call in frame.await_args_list]
+    assert deadlines[0] < deadline
+    assert deadlines[1:] == [deadline, deadline]
 
 
 async def test_failed_seek_then_black_start_skips_alternate_without_budget(monkeypatch):
@@ -410,17 +417,82 @@ async def test_black_intro_retries_within_remaining_budget(tmp_path):
     assert image.getpixel((160, 80))[0] > 200
 
 
-async def test_ffmpeg_queue_expiry_leaves_slots_and_skips_spawn(monkeypatch):
+async def test_ffmpeg_queue_expiry_leaves_slots_and_skips_spawn(monkeypatch, caplog):
     semaphore = asyncio.Semaphore(0)
     monkeypatch.setattr(thumbnail, "_get_ffmpeg_semaphore", lambda: semaphore)
     spawn = AsyncMock()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    provider = thumbnail.make_thumb_provider(
-        _item(), url_provider=lambda: "https://cdn.example.test/clip.mp4", deadline_s=0.1
-    )
-    assert await provider() == thumbnail.load_normalized_placeholder_poster()
+    secret_url = "https://cdn.example.test/clip.mp4?token=secret-should-never-log"
+    provider = thumbnail.make_thumb_provider(_item(), url_provider=lambda: secret_url, deadline_s=0.1)
+    with caplog.at_level("WARNING", logger="app.core.pikpak.thumbnail"):
+        assert await provider() is None
     spawn.assert_not_called()
     assert semaphore.locked()
+    assert any("file_id=cover-file" in r.message for r in caplog.records)
+    assert all("secret-should-never-log" not in r.message and "https://" not in r.message for r in caplog.records)
+
+
+async def test_url_provider_uses_dedicated_budget_independent_of_lookup_budget(monkeypatch, cover_jpeg):
+    """直链 url_provider 走独立 URL_PROVIDER_STAGE_BUDGET_S，不受 LOOKUP_STAGE_BUDGET_S 限制。"""
+    monkeypatch.setattr(thumbnail, "LOOKUP_STAGE_BUDGET_S", 0.05)
+    monkeypatch.setattr(thumbnail, "URL_PROVIDER_STAGE_BUDGET_S", 0.5)
+
+    async def slow_url_provider():
+        await asyncio.sleep(0.15)
+        return "https://cdn.example.test/clip.mp4"
+
+    extract = AsyncMock(return_value=cover_jpeg)
+    monkeypatch.setattr(thumbnail, "extract_frame_ffmpeg", extract)
+
+    provider = thumbnail.make_thumb_provider(
+        _item(),
+        url_provider=slow_url_provider,
+        thumbnail_link_provider=AsyncMock(return_value=None),
+        deadline_s=2.0,
+    )
+    assert await provider() == cover_jpeg
+    extract.assert_awaited_once()
+
+
+async def test_primary_ffmpeg_timeout_still_falls_back_to_start_frame(monkeypatch, cover_jpeg):
+    """主 seek 用完自己的预算后，片头回退仍可使用剩余时间。"""
+    now = 100.0
+    total_deadline = 110.0
+    seen_attempts: list[tuple[float, float]] = []
+
+    async def fake_run_once(_src, _label, seek_sec, *, deadline):
+        nonlocal now
+        seen_attempts.append((seek_sec, deadline))
+        if seek_sec > 0.25:
+            now = deadline
+            return None
+        return cover_jpeg
+
+    monkeypatch.setattr(thumbnail, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(thumbnail, "_run_ffmpeg_once", fake_run_once)
+
+    result = await thumbnail._extract_ffmpeg_with_fallback(
+        "https://cdn.example.test/clip.mp4",
+        "cover-file",
+        seek_sec=5.0,
+        duration_s=None,
+        deadline=total_deadline,
+    )
+    assert result == cover_jpeg
+    assert seen_attempts == [(5.0, 106.0), (0.0, total_deadline)]
+
+
+@pytest.mark.parametrize(("deadline", "expected_deadline"), [(None, 124.0), (128.0, 124.0), (112.0, 112.0)])
+async def test_ffmpeg_stage_respects_both_deadlines(monkeypatch, deadline, expected_deadline):
+    monkeypatch.setattr(thumbnail, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    extract = AsyncMock(return_value=None)
+    monkeypatch.setattr(thumbnail, "_extract_ffmpeg_with_fallback", extract)
+
+    await thumbnail.extract_frame_ffmpeg("https://cdn.example.test/clip.mp4", "cover-file", deadline=deadline)
+
+    extract.assert_awaited_once_with(
+        "https://cdn.example.test/clip.mp4", "cover-file", seek_sec=5.0, duration_s=None, deadline=expected_deadline
+    )
 
 
 @pytest.mark.parametrize("cancel", [False, True])

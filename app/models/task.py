@@ -225,6 +225,17 @@ class TaskLogsIncrementalResponse(BaseModel):
     has_more: bool
 
 
+class SkipCurrentFileCandidate(BaseModel):
+    file_id: str
+    file_name: str
+    updated_at: float = Field(description="读取候选文件时的任务版本")
+
+
 class SkipCurrentFileRequest(BaseModel):
-    file_id: str | None = Field(None, description="拟跳过的特定远端文件 ID (可选，缺省时自动识别当前正在处理的文件)")
+    file_id: str = Field(min_length=1, pattern=r"\S", description="已确认要跳过的文件 ID")
+    expected_updated_at: float | None = Field(None, allow_inf_nan=False, description="确认目标时读取的任务版本")
     reason: str | None = Field("用户手动跳过", description="跳过原因说明")
+
+
+class SkipCurrentConflictResponse(BaseModel):
+    detail: str

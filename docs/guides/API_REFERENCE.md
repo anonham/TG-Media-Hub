@@ -60,7 +60,8 @@
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `POST` | `/api/tasks/{task_id}/steady-resume` | 以稳态模式恢复任务 | - |
-| `POST` | `/api/tasks/{task_id}/skip-current` | 跳过当前项或指定文件 | 可选 JSON，例 `{ "file_id": "file-id", "reason": "手动跳过" }` |
+| `GET` | `/api/tasks/{task_id}/skip-current` | 预览首个未发布文件 | 返回 `file_id`、`file_name` 与任务版本 `updated_at`，供确认使用 |
+| `POST` | `/api/tasks/{task_id}/skip-current` | 跳过指定文件 | `file_id` 必填。例 `{ "file_id": "file-id", "expected_updated_at": 1700000000.25, "reason": "手动跳过" }`。版本可选。任务版本过期、状态冲突或文件已发布／已跳过时返回 409 |
 | `POST` | `/api/tasks/{task_id}/cancel` | 取消任务并清理对应执行上下文 | - |
 | `POST` | `/api/tasks/{task_id}/retry` | 重试失败、取消或暂停的任务（`BEGIN IMMEDIATE` 原子重置状态与重试计数）。重试下载时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `PATCH` | `/api/tasks/{task_id}/concurrency` | 运行时动态调整该任务的并发通道数与单连接在途块数 | `{ "concurrency": 8, "upload_in_flight_per_connection": 2 }` |

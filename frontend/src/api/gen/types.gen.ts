@@ -3206,15 +3206,51 @@ export type QueueResumeResponse = {
 };
 
 /**
+ * SkipCurrentConflictResponse
+ */
+export type SkipCurrentConflictResponse = {
+    /**
+     * Detail
+     */
+    detail: string;
+};
+
+/**
+ * SkipCurrentFileCandidate
+ */
+export type SkipCurrentFileCandidate = {
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * File Name
+     */
+    file_name: string;
+    /**
+     * Updated At
+     *
+     * 读取候选文件时的任务版本
+     */
+    updated_at: number;
+};
+
+/**
  * SkipCurrentFileRequest
  */
 export type SkipCurrentFileRequest = {
     /**
+     * Expected Updated At
+     *
+     * 确认目标时读取的任务版本
+     */
+    expected_updated_at?: number | null;
+    /**
      * File Id
      *
-     * 拟跳过的特定远端文件 ID (可选，缺省时自动识别当前正在处理的文件)
+     * 已确认要跳过的文件 ID
      */
-    file_id?: string | null;
+    file_id: string;
     /**
      * Reason
      *
@@ -6543,11 +6579,42 @@ export type RetryTaskApiTasksTaskIdRetryPostResponses = {
 
 export type RetryTaskApiTasksTaskIdRetryPostResponse = RetryTaskApiTasksTaskIdRetryPostResponses[keyof RetryTaskApiTasksTaskIdRetryPostResponses];
 
-export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostData = {
+export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetData = {
+    body?: never;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/skip-current';
+};
+
+export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetErrors = {
     /**
-     * Req
+     * 任务版本、状态或文件发布回执冲突
      */
-    body?: SkipCurrentFileRequest | null;
+    409: SkipCurrentConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetError = GetSkipCandidateApiTasksTaskIdSkipCurrentGetErrors[keyof GetSkipCandidateApiTasksTaskIdSkipCurrentGetErrors];
+
+export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: SkipCurrentFileCandidate;
+};
+
+export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetResponse = GetSkipCandidateApiTasksTaskIdSkipCurrentGetResponses[keyof GetSkipCandidateApiTasksTaskIdSkipCurrentGetResponses];
+
+export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostData = {
+    body: SkipCurrentFileRequest;
     path: {
         /**
          * Task Id
@@ -6559,6 +6626,10 @@ export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostData = {
 };
 
 export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostErrors = {
+    /**
+     * 任务版本、状态或文件发布回执冲突
+     */
+    409: SkipCurrentConflictResponse;
     /**
      * Validation Error
      */

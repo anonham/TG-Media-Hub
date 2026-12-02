@@ -4866,19 +4866,63 @@
         "title": "QueueResumeResponse",
         "type": "object"
       },
-      "SkipCurrentFileRequest": {
+      "SkipCurrentConflictResponse": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "SkipCurrentConflictResponse",
+        "type": "object"
+      },
+      "SkipCurrentFileCandidate": {
         "properties": {
           "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "file_name": {
+            "title": "File Name",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "读取候选文件时的任务版本",
+            "title": "Updated At",
+            "type": "number"
+          }
+        },
+        "required": [
+          "file_id",
+          "file_name",
+          "updated_at"
+        ],
+        "title": "SkipCurrentFileCandidate",
+        "type": "object"
+      },
+      "SkipCurrentFileRequest": {
+        "properties": {
+          "expected_updated_at": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "number"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "拟跳过的特定远端文件 ID (可选，缺省时自动识别当前正在处理的文件)",
-            "title": "File Id"
+            "description": "确认目标时读取的任务版本",
+            "title": "Expected Updated At"
+          },
+          "file_id": {
+            "description": "已确认要跳过的文件 ID",
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "File Id",
+            "type": "string"
           },
           "reason": {
             "anyOf": [
@@ -4894,6 +4938,9 @@
             "title": "Reason"
           }
         },
+        "required": [
+          "file_id"
+        ],
         "title": "SkipCurrentFileRequest",
         "type": "object"
       },
@@ -10780,6 +10827,63 @@
       }
     },
     "/api/tasks/{task_id}/skip-current": {
+      "get": {
+        "description": "读取首个尚无发布回执的文件及任务版本，供操作员确认。",
+        "operationId": "get_skip_candidate_api_tasks__task_id__skip_current_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentFileCandidate"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentConflictResponse"
+                }
+              }
+            },
+            "description": "任务版本、状态或文件发布回执冲突"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Get Skip Candidate",
+        "tags": [
+          "Tasks"
+        ]
+      },
       "post": {
         "description": "[Milestone 4] 跳过当前异常文件并在目标频道留置 ⏳ 待回填占位卡，支持继续处理后续文件",
         "operationId": "skip_current_file_api_tasks__task_id__skip_current_post",
@@ -10798,18 +10902,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/SkipCurrentFileRequest"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Req"
+                "$ref": "#/components/schemas/SkipCurrentFileRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -10821,6 +10918,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentConflictResponse"
+                }
+              }
+            },
+            "description": "任务版本、状态或文件发布回执冲突"
           },
           "422": {
             "content": {

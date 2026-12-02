@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -38,6 +39,7 @@ from app.models.task import (
     PrecheckAccessRequest,
     PrecheckAccessResponse,
     QueueResumeConflict,
+    SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
     UpdateTaskConcurrencyRequest,
 )
@@ -171,39 +173,57 @@ async def _apply_pikpak_resume_mode(
     await TaskQueueRepository.set_error_detail_async(task_id, "")
 
 
-def _locate_skip_candidate(
-    remote_files: list[Any],
-    target_fid: str | None,
-    target_chat_id: str,
-    source_type: str,
-) -> dict[str, Any]:
-    current_file: dict[str, Any] | None = None
-    if target_fid:
-        for rf in remote_files:
-            fid = rf.get("file_id") if isinstance(rf, dict) else getattr(rf, "file_id", None)
-            if str(fid) == str(target_fid):
-                current_file = rf if isinstance(rf, dict) else dict(rf.__dict__)
-                break
-        if not current_file:
-            raise HTTPException(status_code=400, detail=f"未在任务待发布清单中找到指定文件 ID: {target_fid}")
-        if PublishHistoryRepository.is_published(
-            target_chat_id, "", 0, source_type=source_type, remote_file_id=str(target_fid)
+async def _load_skippable_task(task_id: str, expected_updated_at: float | None = None) -> dict[str, Any]:
+    task = await TaskQueueRepository.get_by_id_async(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if expected_updated_at is not None and task["updated_at"] != expected_updated_at:
+        raise HTTPException(status_code=409, detail="任务在确认跳过后已变更，请刷新并重新确认文件")
+    status = task["status"]
+    if status == "running" or task_scheduler.is_task_running(task_id):
+        raise HTTPException(status_code=409, detail="当前任务正在运行中，请先暂停任务后再执行跳过当前文件操作")
+    if status not in ("paused", "failed", "queued", "cancelled"):
+        raise HTTPException(status_code=409, detail=f"当前状态 {status} 的任务不支持跳过文件操作")
+    return task
+
+
+@dataclass(frozen=True)
+class _SkipTarget:
+    file_id: str
+    file_name: str
+    file_size: int
+    slot_identity: str
+    target_chat_id: str
+    source_type: str
+
+
+def _locate_skip_candidate(task: dict[str, Any], target_fid: str | None) -> _SkipTarget:
+    params = task.get("params") or {}
+    channel = params.get("target_channel") or params.get("target_chat")
+    if not channel:
+        raise HTTPException(status_code=400, detail="任务未配置目标频道，无法执行跳过与占位卡留置")
+    chat_id = str(parse_chat_identifier(channel))
+    source_type = "pikpak" if task["task_type"] == "pikpak_publish" else "local"
+    for item in params.get("remote_files") or []:
+        if not isinstance(item, dict) or item.get("is_dir"):
+            continue
+        fid = str(item.get("file_id") or "")
+        if not fid.strip() or (target_fid is not None and fid != target_fid):
+            continue
+        name = str(item.get("file_name") or item.get("name") or fid)
+        size = int(item.get("file_size_bytes") or item.get("size_bytes") or item.get("file_size") or 0)
+        parent = item.get("parent_folder_id") or item.get("parent_id") or ""
+        identity = f"pikpak://{parent}/{name}" if source_type == "pikpak" else name
+        if not PublishHistoryRepository.is_published(
+            chat_id, identity, size, source_type=source_type, remote_file_id=fid
         ):
-            raise HTTPException(status_code=400, detail=f"文件 ID [{target_fid}] 已发布完成或已跳过，无需重复跳过")
+            return _SkipTarget(fid, name, size, identity, chat_id, source_type)
+        if target_fid is not None:
+            raise HTTPException(status_code=409, detail=f"文件 ID [{fid}] 已发布完成或已跳过，无需重复跳过")
 
-    if not current_file and remote_files:
-        for rf in remote_files:
-            rf_dict = rf if isinstance(rf, dict) else dict(rf.__dict__)
-            fid = rf_dict.get("file_id")
-            if fid and not PublishHistoryRepository.is_published(
-                target_chat_id, "", 0, source_type=source_type, remote_file_id=str(fid)
-            ):
-                current_file = rf_dict
-                break
-
-    if not current_file:
-        raise HTTPException(status_code=400, detail="未在任务待发布清单中找到可跳过的未完成文件")
-    return current_file
+    if target_fid is not None:
+        raise HTTPException(status_code=400, detail=f"未在任务待发布清单中找到指定文件 ID: {target_fid}")
+    raise HTTPException(status_code=409, detail="未在任务待发布清单中找到可跳过的未完成文件")
 
 
 async def _ensure_skip_placeholder_slot(
@@ -693,44 +713,22 @@ class TaskLifecycleService:
         return {"status": "queued", "message": feedback_msg, "queued_first": not has_capacity}
 
     @staticmethod
-    async def skip_current_file(task_id: str, req: SkipCurrentFileRequest | None = None) -> TaskActionResponse:
-        task = await TaskQueueRepository.get_by_id_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="任务不存在")
-
-        status = str(task.get("status") or "")
-        if status == "running" or task_scheduler.is_task_running(task_id):
-            raise HTTPException(status_code=409, detail="当前任务正在运行中，请先暂停任务后再执行跳过当前文件操作")
-        if status not in ("paused", "failed", "queued", "cancelled"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前状态 {status} 的任务不支持跳过文件操作 (仅暂停中/已失败/排队中任务支持)",
-            )
-        expected_version = task.get("updated_at")
-
-        task_type = str(task.get("task_type") or "")
-        params = task.get("params") or {}
-        target_channel = params.get("target_channel") or params.get("target_chat")
-        if not target_channel:
-            raise HTTPException(status_code=400, detail="任务未配置目标频道，无法执行跳过与占位卡留置")
-
-        target_chat_id = str(parse_chat_identifier(target_channel))
-        source_type = "pikpak" if task_type == "pikpak_publish" else "local"
-        current_file = _locate_skip_candidate(
-            params.get("remote_files") or [],
-            req.file_id if req and req.file_id else None,
-            target_chat_id,
-            source_type,
+    async def get_skip_candidate(task_id: str) -> SkipCurrentFileCandidate:
+        task = await _load_skippable_task(task_id)
+        target = await asyncio.to_thread(_locate_skip_candidate, task, None)
+        return SkipCurrentFileCandidate(
+            file_id=target.file_id, file_name=target.file_name, updated_at=task["updated_at"]
         )
 
-        fid = str(current_file.get("file_id") or "")
-        file_name = str(current_file.get("file_name") or current_file.get("name") or fid)
-        file_size = int(
-            current_file.get("file_size_bytes") or current_file.get("size_bytes") or current_file.get("file_size") or 0
-        )
-        parent_folder_id = str(current_file.get("parent_folder_id") or current_file.get("parent_id") or "")
-        slot_identity = f"pikpak://{parent_folder_id}/{file_name}" if task_type == "pikpak_publish" else file_name
-        skip_reason = req.reason if req and req.reason else "用户手动跳过"
+    @staticmethod
+    async def skip_current_file(task_id: str, req: SkipCurrentFileRequest) -> TaskActionResponse:
+        task = await _load_skippable_task(task_id, req.expected_updated_at)
+        status = task["status"]
+        expected_version = task["updated_at"]
+        target = await asyncio.to_thread(_locate_skip_candidate, task, req.file_id)
+        file_name = target.file_name
+        file_size = target.file_size
+        skip_reason = req.reason or "用户手动跳过"
 
         latest = await TaskQueueRepository.get_by_id_async(task_id)
         if (
@@ -742,8 +740,9 @@ class TaskLifecycleService:
             raise HTTPException(status_code=409, detail="任务状态在跳过期间已变更，请刷新后重试")
 
         skipped_item = {
+            "file_id": target.file_id,
             "file_name": file_name,
-            "rel_path": slot_identity,
+            "rel_path": target.slot_identity,
             "file_size_bytes": file_size,
             "file_size_mb": round(file_size / (1024 * 1024), 2),
             "oversize_kind": "manual_skip",
@@ -755,15 +754,15 @@ class TaskLifecycleService:
             status,
             expected_version,
             skipped_item,
-            clear_checkpoint_fid=fid,
+            clear_checkpoint_fid=target.file_id,
             is_running_fn=task_scheduler.is_task_running,
             record_history_fn=lambda cursor: PublishHistoryRepository.record(
-                target_chat_id,
-                slot_identity,
+                target.target_chat_id,
+                target.slot_identity,
                 file_size,
                 "",
-                source_type=source_type,
-                remote_file_id=fid if fid else "",
+                source_type=target.source_type,
+                remote_file_id=target.file_id,
                 tg_message_id=0,
                 task_id=task_id,
                 transaction=cursor,
@@ -776,8 +775,8 @@ class TaskLifecycleService:
         msg_id = await _ensure_skip_placeholder_slot(
             task_id,
             task.get("account_id"),
-            target_chat_id,
-            slot_identity,
+            target.target_chat_id,
+            target.slot_identity,
             file_name,
             file_size,
             skip_reason,

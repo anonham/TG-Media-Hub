@@ -7,7 +7,7 @@ import TaskDetailDrawer from '../TaskDetailDrawer.vue'
 import TaskMetricsHeader from '../TaskMetricsHeader.vue'
 import TaskBatchActionBar from '../TaskBatchActionBar.vue'
 import { useTaskStore } from '@/stores/taskStore'
-import { forwardApi, storageApi } from '@/api'
+import { forwardApi, storageApi, tasksApi } from '@/api'
 import { dialog } from '@/utils/discreteApi'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
 
@@ -18,6 +18,7 @@ vi.mock('vue-router', () => ({
 vi.mock('@/api', () => ({
   forwardApi: { getCoverage: vi.fn(), getReceipt: vi.fn() },
   storageApi: { getFiles: vi.fn() },
+  tasksApi: { getSkipCandidate: vi.fn() },
 }))
 
 vi.mock('@/utils/discreteApi', () => ({
@@ -75,10 +76,43 @@ describe('Task components drawer and batch regressions', () => {
     vi.restoreAllMocks()
   })
 
-  it('captures skip-current taskId at dialog open and ignores stale diagnosis responses', async () => {
+  it('keeps the confirmed file and version on retry and ignores duplicate clicks', async () => {
     const taskStore = useTaskStore()
-    const skipSpy = vi.spyOn(taskStore, 'skipCurrentFile').mockResolvedValue(true as never)
+    const firstPost = deferred<'failed'>()
+    const skipSpy = vi
+      .spyOn(taskStore, 'skipCurrentFile')
+      .mockReturnValueOnce(firstPost.promise)
+      .mockResolvedValue('conflict')
+    const preview = deferred<{ data: { file_id: string; file_name: string; updated_at: number } }>()
+    vi.mocked(tasksApi.getSkipCandidate).mockReturnValueOnce(preview.promise as never)
+    vi.mocked(dialog.warning).mockReturnValue({ loading: false } as ReturnType<typeof dialog.warning>)
+    const task = { ...makeTask('task-1', 'pikpak_publish'), status: 'paused' }
+    const wrapper = mount(TaskDiagnosisTab, { props: { task } })
+    const button = wrapper.findAll('button').find((btn) => btn.text().includes('跳过当前文件'))!
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(tasksApi.getSkipCandidate).toHaveBeenCalledExactlyOnceWith('task-1')
+    preview.resolve({ data: { file_id: 'f1', file_name: 'first.mp4', updated_at: 1000.125 } })
+    await flushPromises()
+    const opts = vi.mocked(dialog.warning).mock.calls[0][0] as {
+      content: string
+      onPositiveClick: () => Promise<boolean>
+    }
+    expect(opts.content).toContain('first.mp4')
+    expect(opts.content).toContain('f1')
+    await wrapper.setProps({ task: { ...task, id: 'task-2', updated_at: 2000 } })
+    const pending = opts.onPositiveClick()
+    expect(await opts.onPositiveClick()).toBe(false)
+    expect(skipSpy).toHaveBeenCalledExactlyOnceWith('task-1', 'f1', 1000.125)
+    firstPost.resolve('failed')
+    expect(await pending).toBe(false)
+    expect(await opts.onPositiveClick()).toBe(true)
+    expect(skipSpy).toHaveBeenNthCalledWith(2, 'task-1', 'f1', 1000.125)
+    expect(tasksApi.getSkipCandidate).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
 
+  it('ignores stale diagnosis responses', async () => {
     const files1 = deferred<{ data: unknown[] }>()
     const files2 = deferred<{ data: unknown[] }>()
     vi.mocked(storageApi.getFiles)
@@ -101,18 +135,11 @@ describe('Task components drawer and batch regressions', () => {
     })
 
     const vm = wrapper.vm as unknown as {
-      handlePromptSkipCurrent: () => void
       relatedFiles: Array<{ path: string }>
       loadingRelatedFiles: boolean
     }
 
-    vm.handlePromptSkipCurrent()
     await wrapper.setProps({ task: t2 })
-
-    // Confirm skip dialog AFTER task prop changed to task-2
-    const warningOpts = vi.mocked(dialog.warning).mock.calls[0][0] as { onPositiveClick: () => Promise<void> }
-    await warningOpts.onPositiveClick()
-    expect(skipSpy).toHaveBeenCalledWith('task-1')
 
     // Resolve task-2 first, then stale task-1 later
     files2.resolve({ data: [{ path: '/t2/file.mp4' }] })

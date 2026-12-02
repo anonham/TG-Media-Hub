@@ -42,6 +42,7 @@ import {
   pauseTaskApiTasksTaskIdPausePost,
   resumeTaskApiTasksTaskIdResumePost,
   steadyResumeTaskApiTasksTaskIdSteadyResumePost,
+  getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
   retryTaskApiTasksTaskIdRetryPost,
   cancelTaskApiTasksTaskIdCancelPost,
@@ -337,10 +338,13 @@ export const tasksApi = {
       path: { task_id: taskId },
     })
   },
-  skipCurrent(taskId: string, data?: BodyOrRecord<SkipCurrentFileRequest>) {
+  getSkipCandidate(taskId: string) {
+    return getSkipCandidateApiTasksTaskIdSkipCurrentGet({ path: { task_id: taskId } })
+  },
+  skipCurrent(taskId: string, data: SkipCurrentFileRequest) {
     return skipCurrentFileApiTasksTaskIdSkipCurrentPost({
       path: { task_id: taskId },
-      body: (data || {}) as SkipCurrentFileRequest,
+      body: data,
     })
   },
   retry(taskId: string) {

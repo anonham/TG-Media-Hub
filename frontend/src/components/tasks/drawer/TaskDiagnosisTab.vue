@@ -155,7 +155,7 @@
                 type="warning"
                 size="small"
                 secondary
-                :disabled="task.status === 'running'"
+                :disabled="task.status === 'running' || skipPromptPending"
                 :loading="isActionRunning"
                 @click="handlePromptSkipCurrent"
               >
@@ -313,7 +313,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NTable, NTag } from 'naive-ui'
 import CoverageBar from '@/components/forward/CoverageBar.vue'
-import { forwardApi, storageApi } from '@/api'
+import { forwardApi, storageApi, tasksApi } from '@/api'
 import { formatBytes } from '@/utils/formatters'
 import { STANDARD_LIMIT_LABEL, PREMIUM_LIMIT_LABEL } from '@/utils/publishConstants'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
@@ -327,7 +327,8 @@ import type {
 } from '@/api/gen'
 import { getPikPakChannelHealth } from '@/utils/pikpakHealth'
 import { useTaskStore } from '@/stores/taskStore'
-import { dialog } from '@/utils/discreteApi'
+import { dialog, message } from '@/utils/discreteApi'
+import { errDetail } from '@/utils/errors'
 import { useRouter } from 'vue-router'
 
 const props = defineProps<{ task: NormalizedTask }>()
@@ -335,6 +336,7 @@ const props = defineProps<{ task: NormalizedTask }>()
 const taskStore = useTaskStore()
 const router = useRouter()
 const isActionRunning = ref(false)
+const skipPromptPending = ref(false)
 const currentTime = ref(Date.now() / 1000)
 let timer: ReturnType<typeof setInterval> | null = null
 
@@ -345,6 +347,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  diagnosisRequestSeq += 1
   if (timer) clearInterval(timer)
 })
 
@@ -377,21 +380,41 @@ async function handleNormalResume() {
   }
 }
 
-function handlePromptSkipCurrent() {
+async function handlePromptSkipCurrent() {
+  if (skipPromptPending.value || isActionRunning.value || props.task.status === 'running') return
   const targetTaskId = props.task.id
-  dialog.warning({
+  const seq = diagnosisRequestSeq
+  skipPromptPending.value = true
+  let candidate
+  try {
+    candidate = (await tasksApi.getSkipCandidate(targetTaskId)).data
+  } catch (err) {
+    if (seq === diagnosisRequestSeq) message.warning(errDetail(err))
+  }
+  if (!candidate || seq !== diagnosisRequestSeq) {
+    skipPromptPending.value = false
+    return
+  }
+  const { file_id, file_name, updated_at } = candidate
+  const prompt = dialog.warning({
     title: '跳过当前文件确认',
-    content:
-      '确定要跳过当前未完成文件吗？系统将在目标 Telegram 频道留置 ⏳ 待回填占位卡，并将该文件记入防重账本，以便流水线继续处理后续文件。',
+    content: `确定要跳过「${file_name}」（ID: ${file_id}）吗？系统将清除此文件的分卷检查点，并将它记入防重账本。`,
     positiveText: '确认跳过并留置占位卡',
     negativeText: '取消',
     onPositiveClick: async () => {
+      if (prompt.loading) return false
+      prompt.loading = true
       isActionRunning.value = true
       try {
-        await taskStore.skipCurrentFile(targetTaskId)
+        const result = await taskStore.skipCurrentFile(targetTaskId, file_id, updated_at)
+        if (result === 'failed') prompt.loading = false
+        return result !== 'failed'
       } finally {
         isActionRunning.value = false
       }
+    },
+    onAfterLeave: () => {
+      skipPromptPending.value = false
     },
   })
 }

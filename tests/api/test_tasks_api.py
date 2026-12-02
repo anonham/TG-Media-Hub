@@ -1074,7 +1074,8 @@ def test_skip_current_file_happy_path():
     try:
         with (
             patch("app.core.client_manager.client_manager.get_account", return_value=fake_acc),
-            patch("app.core.pipeline.placeholder._load_static_poster", return_value=b"fake_image_bytes"),
+            patch("app.services.task_lifecycle_service.load_static_poster", return_value=b"fake_image_bytes"),
+            patch("app.services.task_lifecycle_service.resolve_entity", AsyncMock(return_value=target_chat_id)),
         ):
             resp = client.post(
                 f"/api/tasks/{task_id}/skip-current",
@@ -1118,8 +1119,57 @@ def test_skip_current_file_happy_path():
         TaskQueueRepository.delete(task_id)
 
 
+@pytest.mark.parametrize("with_version", [True, False])
+def test_skip_current_retry_preserves_next_file_and_checkpoints(with_version):
+    channel = "-1009000000010"
+    task_id = "skip-replay"
+    url = f"/api/tasks/{task_id}/skip-current"
+    next_checkpoint = {"strategy": "raw", "current_part_id": 3, "delivered": {"1": 201, "2": 202}}
+    files = [{"file_id": fid, "name": f"{fid}.mp4"} for fid in ("published", "first", "second")]
+    PublishHistoryRepository.record(channel, "published.mp4", 0, source_type="pikpak", remote_file_id="published")
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {
+            "target_channel": channel,
+            "remote_files": files,
+            "pikpak_part_checkpoints": {"first": {"delivered": {"1": 101}}, "second": next_checkpoint},
+        },
+        status="paused",
+    )
+    headers = auth_headers()
+    initial = TaskQueueRepository.get_by_id(task_id)
+    preview = client.get(url, headers=headers)
+    assert preview.status_code == 200
+    assert preview.json() == {"file_id": "first", "file_name": "first.mp4", "updated_at": initial["updated_at"]}
+    body = {"file_id": "first"}
+    if with_version:
+        body["expected_updated_at"] = preview.json()["updated_at"]
+
+    for invalid in (None, {}, {"file_id": ""}, {"file_id": " "}, {"expected_updated_at": initial["updated_at"]}):
+        assert client.post(url, json=invalid, headers=headers).status_code == 422
+    assert client.post(url, json={"file_id": "unknown"}, headers=headers).status_code == 400
+    assert client.post(url, json={"file_id": "first", "expected_updated_at": 0}, headers=headers).status_code == 409
+    assert TaskQueueRepository.get_by_id(task_id) == initial
+
+    with patch("app.services.task_lifecycle_service._ensure_skip_placeholder_slot", new_callable=AsyncMock) as slot:
+        slot.return_value = 0
+        assert client.post(url, json=body, headers=headers).status_code == 200
+        committed = TaskQueueRepository.get_by_id(task_id)
+        assert client.post(url, json=body, headers=headers).status_code == 409
+        slot.assert_awaited_once()
+
+    assert TaskQueueRepository.get_by_id(task_id) == committed
+    assert committed["params"]["remote_files"] == files
+    assert committed["params"]["pikpak_part_checkpoints"] == {"second": next_checkpoint}
+    assert [item["file_id"] for item in committed["params"]["skipped_files"]] == ["first"]
+    assert PublishHistoryRepository.is_published(channel, "", 0, source_type="pikpak", remote_file_id="first")
+    assert not PublishHistoryRepository.is_published(channel, "", 0, source_type="pikpak", remote_file_id="second")
+    assert client.get(url, headers=headers).json()["file_id"] == "second"
+
+
 def test_skip_current_file_defensive_validations():
-    """测试跳过文件接口的防御性校验 (409 运行中, 400 终态, 404 不存在)"""
+    """运行中、终态任务返回冲突，不存在的任务返回 404。"""
     task_id = f"test_skip_val_{int(time.time() * 1000)}"
     TaskQueueRepository.create(
         task_id=task_id,
@@ -1130,16 +1180,16 @@ def test_skip_current_file_defensive_validations():
 
     try:
         # 1. 运行中任务直接跳过 -> 409 Conflict
-        resp = client.post(f"/api/tasks/{task_id}/skip-current", headers=auth_headers())
+        resp = client.post(f"/api/tasks/{task_id}/skip-current", json={"file_id": "f1"}, headers=auth_headers())
         assert resp.status_code == 409
 
-        # 2. 已完成任务 -> 400 Bad Request
+        # 2. 已完成任务 -> 409 Conflict
         TaskQueueRepository.update_status(task_id, "completed")
-        resp = client.post(f"/api/tasks/{task_id}/skip-current", headers=auth_headers())
-        assert resp.status_code == 400
+        resp = client.post(f"/api/tasks/{task_id}/skip-current", json={"file_id": "f1"}, headers=auth_headers())
+        assert resp.status_code == 409
 
         # 3. 不存在任务 -> 404 Not Found
-        resp = client.post("/api/tasks/non_existent_9999/skip-current", headers=auth_headers())
+        resp = client.post("/api/tasks/non_existent_9999/skip-current", json={"file_id": "f1"}, headers=auth_headers())
         assert resp.status_code == 404
     finally:
         TaskQueueRepository.delete(task_id)
@@ -1322,8 +1372,8 @@ def test_skip_current_file_with_parent_id():
     try:
         with (
             patch("app.core.client_manager.client_manager.get_account", return_value=fake_acc),
-            patch("app.core.pipeline.placeholder._load_static_poster", return_value=b"fake_poster"),
-            patch("app.core.entity_resolver.resolve_entity", AsyncMock(return_value=target_chat_id)),
+            patch("app.services.task_lifecycle_service.load_static_poster", return_value=b"fake_poster"),
+            patch("app.services.task_lifecycle_service.resolve_entity", AsyncMock(return_value=target_chat_id)),
         ):
             resp = client.post(
                 f"/api/tasks/{task_id}/skip-current",
@@ -1383,7 +1433,7 @@ def test_skip_current_file_rejects_already_published():
             json={"file_id": file_id},
             headers=auth_headers(),
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 409
         assert "无需重复跳过" in resp.json()["detail"]
     finally:
         TaskQueueRepository.delete(task_id)

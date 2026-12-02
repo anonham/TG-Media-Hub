@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import runpy
+import shutil
 import subprocess
 import sys
 import types
@@ -100,6 +101,116 @@ def test_verify_docs_consistency_prefix_and_markdown_links(tmp_path):
     with patch.object(mod, "PROJECT_ROOT", str(tmp_path)):
         link_errs = mod.check_markdown_links(str(docs_dir))
     assert link_errs == []
+
+
+def test_lint_bare_except_directory_walk_failure(tmp_path, monkeypatch, capfd):
+    mod = _load_script("scripts/lint_bare_except.py", "walk_failure")
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    scandir = mod.os.scandir
+
+    def deny_blocked(path):
+        if Path(path) == blocked:
+            raise PermissionError(13, "controlled traversal failure", str(blocked))
+        return scandir(path)
+
+    monkeypatch.setattr(mod, "TARGET_PATHS", [str(tmp_path)])
+    monkeypatch.setattr(mod.os, "scandir", deny_blocked)
+    with pytest.raises(SystemExit) as error:
+        mod.main([])
+    assert error.value.code == 2
+    stderr = capfd.readouterr().err
+    assert str(blocked) in stderr
+    assert "controlled traversal failure" in stderr
+
+
+@pytest.fixture
+def config_reference(tmp_path):
+    for name in (
+        "docs/guides/CONFIGURATION.md",
+        "app/config.py",
+        "tests/e2e_live/harness/env_gate.py",
+        ".env.example",
+        "Dockerfile",
+    ):
+        dest = tmp_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / name, dest)
+    return tmp_path / "docs/guides/CONFIGURATION.md"
+
+
+@pytest.mark.parametrize(
+    ("key", "replacement", "message"),
+    [
+        ("UPLOAD_PARALLEL_CONNECTIONS", "", "缺少配置行"),
+        ("PIKPAK_PREFETCH_CONCURRENCY", "| `PIKPAK_PREFETCH_CONCURRENCY` | `3` |", "格式异常"),
+        (
+            "TASK_LOGS_RETENTION_PER_TASK",
+            "| `TASK_LOGS_RETENTION_PER_TASK` | `int` | 否 | 5000 | file | text |",
+            "应为",
+        ),
+        ("HOST", "| `HOST` | `str` | 否 | `localhost` | file | text |", "应为"),
+    ],
+)
+def test_verify_docs_exits_one_for_bad_default_row(config_reference, tmp_path, key, replacement, message, capfd):
+    mod = _load_script("scripts/verify_docs_consistency.py", "bad_defaults")
+    rows = config_reference.read_text(encoding="utf-8").splitlines()
+    index = next(i for i, row in enumerate(rows) if row.startswith(f"| `{key}` |"))
+    rows[index] = replacement
+    config_reference.write_text("\n".join(rows), encoding="utf-8")
+    with patch.object(mod, "PROJECT_ROOT", str(tmp_path)), pytest.raises(SystemExit) as error:
+        mod.main([])
+    assert error.value.code == 1
+    assert any(key in line and message in line for line in capfd.readouterr().out.splitlines())
+
+
+def test_configuration_defaults_follow_code_despite_dotenv_and_process_env(config_reference, tmp_path, monkeypatch):
+    from scripts.configuration_defaults import check_configuration_doc_parity
+
+    monkeypatch.delenv("UPLOAD_PARALLEL_CONNECTIONS", raising=False)
+    (tmp_path / ".env").write_text("UPLOAD_PARALLEL_CONNECTIONS=92\n", encoding="utf-8")
+    monkeypatch.setenv("PIKPAK_PREFETCH_CONCURRENCY", "93")
+    assert check_configuration_doc_parity(tmp_path) == []
+
+    config = tmp_path / "app/config.py"
+    original = 'os.getenv("UPLOAD_PARALLEL_CONNECTIONS", "2")'
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(original, original.replace('"2"', '"7"')), encoding="utf-8"
+    )
+    errors = check_configuration_doc_parity(tmp_path)
+    assert len(errors) == 1
+    assert "UPLOAD_PARALLEL_CONNECTIONS" in errors[0] and "`7`" in errors[0]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_poster_missing_cjk_font_leaves_destination_untouched(tmp_path, existing, monkeypatch, capfd):
+    mod = _load_script("scripts/generate_placeholder_poster.py", "poster_missing_font")
+    output = tmp_path / "assets/poster.jpg"
+    if existing:
+        output.parent.mkdir()
+        output.write_bytes(b"previous poster")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(mod.os.path, "exists", lambda path: False)
+        assert mod.main(["--output", str(output)]) == 1
+    assert "CJK 字体" in capfd.readouterr().err
+    if existing:
+        assert output.read_bytes() == b"previous poster"
+    else:
+        assert not output.parent.exists()
+
+
+def test_poster_rejects_loadable_font_without_required_glyphs(tmp_path, capfd):
+    mod = _load_script("scripts/generate_placeholder_poster.py", "poster_missing_glyphs")
+    output = tmp_path / "poster.jpg"
+    # The replacement glyph and one required character both map to .notdef.
+    font = types.SimpleNamespace(getmask=lambda char: b"missing" if char in ("\uffff", "媒") else b"glyph")
+    with (
+        patch.object(mod.os.path, "exists", return_value=True),
+        patch.object(mod.ImageFont, "truetype", return_value=font),
+    ):
+        assert mod.main(["--output", str(output)]) == 1
+    assert "CJK 字体" in capfd.readouterr().err
+    assert not output.exists()
 
 
 def test_bench_upload_speed_parse_setting_tuples():

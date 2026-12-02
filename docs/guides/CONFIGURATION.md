@@ -34,7 +34,7 @@
 | `CONSOLE_REQUIRE_API_KEY` | `bool` | 公网反代 | `false` | `app/config.py` | `true` 对整个实例禁用本机豁免，回环对端和缺少来源头的反代也执行公网认证。官方 Compose 显式开启。`false`、`0`、`no` 表示关闭，其余配置值均启用 |
 | `SECRET_KEY` | `str` | 否 | `""` | `app/api/auth.py` | Web 2FA 会话 JWT (HS256) 签名密钥。留空时使用自动生成并保存到 `DATA_DIR/.web_2fa_secret` 的服务器密钥 |
 | `TRUSTED_PROXIES` | `str` | 否 | `172.16.0.0/12,127.0.0.1` | `run.py` | 可信反向代理 CIDR 白名单，用于解析 `X-Forwarded-For`。严禁设为 `*` |
-| `CORS_ORIGINS` | `str` | 否 | `http://localhost:8500,...` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔 |
+| `CORS_ORIGINS` | `str` | 否 | `http://localhost:8500,http://127.0.0.1:8500` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔 |
 | `RATE_LIMIT_PER_MINUTE` | `int` | 否 | `120` | `app/api/auth.py` | 单 IP 滑动窗口限流阈值（次/分钟），$\le 0$ 表示禁用限流 |
 
 > [!WARNING]
@@ -92,8 +92,8 @@
 | `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/core/e2e_capture.py` | E2E 捕获/取证模式：开启后为超限流式切片发布逐条目留存三份证据（源快照 / 切分产物 / TG 镜像）到 `E2E_CAPTURE_DIR`，供离线对比（`scripts/e2e_tg_mirror.py` + `scripts/e2e_compare.py`）。生产模式语义与零盘承诺完全不变；改开关需重启服务；磁盘成本约 3 倍源体积/条目，手动清理 |
 | `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/core/e2e_capture.py` | 捕获证据根目录，布局 `<task_id>/<item_id>/`（manifest.json + source/ + parts/ + tg_mirror/） |
 | `E2E_FORCE_PAGED_PROXY` | `bool` | 否 | `false` | `app/core/pipeline/engines.py` | E2E 强制分页代理：开启后 `fmp4_universal` 直连切片通道改由 `LocalPagedRangeProxy` 供流，用于真链路验证代理路径 |
-| `TEST_CHANNEL_LINK` | `str` | 否 | `https://t.me/telegram/1` | `tests/e2e_live/` / `tests/e2e_ui/` | E2E 测试专用目标频道链接（运行时不参与业务） |
-| `TEST_SAMPLE_FOLDER` | `str` | 否 | `""` | `tests/` | 本地测试专用样本目录路径（运行时不参与业务） |
+| `TEST_CHANNEL_LINK` | `str` | 否 | `None` | `tests/e2e_live/` / `tests/e2e_ui/` | E2E 测试专用目标频道链接（运行时不参与业务） |
+| `TEST_SAMPLE_FOLDER` | `str` | 否 | `None` | `tests/` | 本地测试专用样本目录路径（运行时不参与业务） |
 
 ---
 
@@ -102,7 +102,7 @@
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
 | `WAL_CHECKPOINT_INTERVAL_SECONDS` | `float` | 否 | `300.0` | `app/db/database.py` | SQLite WAL 定时主动检查点执行周期（秒，默认 5 分钟） |
-| `WAL_SIZE_WARNING_THRESHOLD_BYTES` | `int` | 否 | `52428800` (50 MiB) | `app/db/database.py` | WAL 文件积压大小告警阈值（字节，50 × 1024 × 1024 字节），超出门限记录 WARNING 日志 |
+| `WAL_SIZE_WARNING_THRESHOLD_BYTES` | `int` | 否 | `52428800` | `app/db/database.py` | WAL 文件积压大小告警阈值（字节，50 × 1024 × 1024 字节），超出门限记录 WARNING 日志 |
 | `TASK_LOGS_RETENTION_PER_TASK` | `int` | 否 | `5000` | `app/config.py` / `app/main.py` | 启动期任务日志修剪上限（每个任务最多保留最新 N 条日志，防止长周期任务日志无限膨胀） |
 
 ---

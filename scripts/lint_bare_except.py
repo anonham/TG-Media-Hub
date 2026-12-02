@@ -11,6 +11,7 @@ TG-Media-Hub 裸吞异常 (Bare Exception Suppression) AST 检查门禁脚本
 import argparse
 import ast
 import os
+import stat
 import sys
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -61,6 +62,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def main(argv: list[str] | None = None):
     build_arg_parser().parse_args(argv)
     all_violations = []
@@ -69,15 +74,23 @@ def main(argv: list[str] | None = None):
 
     for target in TARGET_PATHS:
         full_target = os.path.join(base_dir, target)
-        if os.path.isfile(full_target):
-            all_violations.extend(scan_file(full_target, parse_errors=parse_errors))
-        elif os.path.isdir(full_target):
-            for root, dirs, files in os.walk(full_target):
+        try:
+            mode = os.stat(full_target).st_mode
+            if stat.S_ISREG(mode):
+                all_violations.extend(scan_file(full_target, parse_errors=parse_errors))
+                continue
+            if not stat.S_ISDIR(mode):
+                print(f"扫描失败：目标不是目录或普通文件 {full_target}", file=sys.stderr)
+                sys.exit(2)
+            for root, dirs, files in os.walk(full_target, onerror=_raise_walk_error):
                 dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
                 for file in files:
                     if file.endswith(".py"):
                         p = os.path.join(root, file)
                         all_violations.extend(scan_file(p, parse_errors=parse_errors))
+        except OSError as exc:
+            print(f"扫描失败：无法访问 {exc.filename or full_target}: {exc.strerror or exc}", file=sys.stderr)
+            sys.exit(2)
 
     print("==================================================")
     print("AST 裸吞异常扫描报告 (Target: app/, run.py)")

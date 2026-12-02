@@ -24,7 +24,11 @@ OUT = os.path.join(
 )
 
 
-def _font(size: int):
+TITLE = "媒体补发中"
+SUBTITLE = "任务重试后将在原位刷新为正式媒体"
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont:
     cjk_candidates = (
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyhbd.ttc",
@@ -39,23 +43,14 @@ def _font(size: int):
     for candidate in cjk_candidates:
         if os.path.exists(candidate):
             try:
-                return ImageFont.truetype(candidate, size)
-            except Exception as exc:
+                font = ImageFont.truetype(candidate, size)
+                # FreeType renders unsupported characters with the font's missing glyph.
+                missing = bytes(font.getmask("\uffff"))
+                if all(bytes(font.getmask(char)) not in (b"", missing) for char in set(TITLE + SUBTITLE)):
+                    return font
+            except OSError as exc:
                 print(f"WARNING: 无法加载字体 {candidate}: {exc}", file=sys.stderr)
-                continue
-    for fallback in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",):
-        if os.path.exists(fallback):
-            try:
-                print(
-                    f"WARNING: 未找到 CJK 字体，回退至 {fallback}（中文字符可能无法正确渲染）",
-                    file=sys.stderr,
-                )
-                return ImageFont.truetype(fallback, size)
-            except Exception as exc:
-                print(f"WARNING: 无法加载回退字体 {fallback}: {exc}", file=sys.stderr)
-                continue
-    print("WARNING: 未找到可用 TrueType 字体，回退至 Pillow 默认字体（中文字符将无法渲染）", file=sys.stderr)
-    return ImageFont.load_default()
+    raise OSError("未找到能显示全部海报文字的 CJK 字体，请安装 Noto Sans CJK 或微软雅黑。")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -75,6 +70,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     out_path = args.output
+    try:
+        title_font = _font(72)
+        subtitle_font = title_font.font_variant(size=36)
+    except OSError as exc:
+        print(f"无法生成占位海报：{exc}", file=sys.stderr)
+        return 1
     img = Image.new("RGB", (W, H), BG_TOP)
     draw = ImageDraw.Draw(img)
     # 纵向微渐变背景
@@ -98,8 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     draw.rectangle([cx - bar_w - 24, cy - half_h - bar_h, cx + bar_w + 24, cy - half_h], fill=ACCENT)
     draw.rectangle([cx - bar_w - 24, cy + half_h, cx + bar_w + 24, cy + half_h + bar_h], fill=ACCENT)
     # 主文案 + 副文案
-    draw.text((cx, H * 0.68), "媒体补发中", font=_font(72), fill=FG, anchor="mm")
-    draw.text((cx, H * 0.80), "任务重试后将在原位刷新为正式媒体", font=_font(36), fill=(150, 157, 170), anchor="mm")
+    draw.text((cx, H * 0.68), TITLE, font=title_font, fill=FG, anchor="mm")
+    draw.text((cx, H * 0.80), SUBTITLE, font=subtitle_font, fill=(150, 157, 170), anchor="mm")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     quality = 88
     while quality >= 60:  # ≤40KB 硬指标, 逐级降质直至达标

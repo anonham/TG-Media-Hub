@@ -343,11 +343,11 @@ class PlaceholderSlotRepository:
     def cas_acquire_edit(target_chat_id, file_path: str, file_size: int, *, task_id: str | None = None) -> bool:
         """CAS 获取回填编辑权 (R5 独占守卫 + 同任务终态可复活; slot_kind 双过滤 —— J11):
         仅 backfillable 槽可获取 (排除 editing 防并发双写)。placeholder_sent 可跨任务复用，
-        也可省略 task_id 获取。复活 failed_terminal 必须传入槽位所属任务的 task_id。
+        task_id 省略或为空字符串时也可获取。复活 failed_terminal 必须传入槽位所属任务的非空 task_id。
         返回 True = 获得编辑权 (状态已置 editing); False = 他处持有/终态不可复活/非回填槽。"""
         now = time.time()
         with db_cursor(commit=True) as cursor:
-            if task_id is None:
+            if not task_id:
                 cursor.execute(
                     """
                     UPDATE placeholder_slots

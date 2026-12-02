@@ -639,6 +639,20 @@ def test_cas_acquire_edit_without_task_id_preserves_owned_failed_terminal():
     assert row["task_id"] == task_id
 
 
+def test_cas_acquire_edit_with_empty_task_id_preserves_failed_terminal():
+    terminal_slot = _mk("", path="/tv/taskless_failed.mkv", size=4096)
+    assert Slots.mark_failed_terminal(terminal_slot, "重试耗尽")
+
+    assert not Slots.cas_acquire_edit("-100123", "/tv/taskless_failed.mkv", 4096, task_id="")
+    row = Slots.get_by_id(terminal_slot)
+    assert row["state"] == "failed_terminal"
+    assert row["task_id"] == ""
+
+    sent_slot = _mk("", path="/tv/taskless_sent.mkv", size=4096)
+    assert Slots.cas_acquire_edit("-100123", "/tv/taskless_sent.mkv", 4096, task_id="")
+    assert Slots.get_by_id(sent_slot)["state"] == "editing"
+
+
 def test_increment_fail_atomic():
     """J6 槽复用: 原子递增失败计数, 跨运行累加"""
     slot = _mk("t1", path="/tv/e04.mkv", size=4096)

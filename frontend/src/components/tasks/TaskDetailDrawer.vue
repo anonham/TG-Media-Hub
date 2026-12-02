@@ -131,7 +131,7 @@
               <span data-testid="tab-logs">📜 流式日志终端</span>
             </template>
             <div class="tab-pane-content">
-              <TaskLogTerminal :rows="18" max-height="none" />
+              <TaskLogTerminal v-if="show" :key="task.id" :task="task" :rows="18" max-height="none" />
             </div>
           </n-tab-pane>
 
@@ -151,7 +151,7 @@
 <script setup lang="ts">
 // 任务详情抽屉主文件: 抽屉壳 + 头部任务操作 + 并发调节写入单点;
 // 四个 Tab 展示与数据内聚于 drawer/ 三子组件与 console/TaskLogTerminal。
-import { ref, computed, watch, h } from 'vue'
+import { ref, computed, watch, h, shallowReactive } from 'vue'
 import { NDrawer, NDrawerContent, NTabs, NTabPane, NTag, NButton, NSpin, NEmpty, NCheckbox } from 'naive-ui'
 import { useTaskStore } from '@/stores/taskStore'
 import { dialog } from '@/utils/discreteApi'
@@ -194,20 +194,24 @@ const loading = ref(false)
 const { isMobileViewport } = useMobileViewport(768)
 const drawerWidth = computed(() => (isMobileViewport.value ? '100%' : '680px'))
 
-// 当前选中的任务实体 (优先本地 tasks 查找，其次单任务拉取回填；严格核对 id 防止串任务)
+// 翻页或切换全局选区后仍保留当前抽屉最后一次收到的任务快照。
 const singleTaskDetail = ref<NormalizedTask | null>(null)
-const updatingConcurrency = ref(false)
+const pendingWrites = shallowReactive(new Map<string, Promise<number | undefined>>())
+const updatingConcurrency = computed(() => !!props.taskId && pendingWrites.has(props.taskId))
 let detailRequestSeq = 0
-let concurrencyUpdateSeq = 0
-let detailUpdateSeq = 0
-let appliedDetailUpdateSeq = 0
 
-const task = computed<NormalizedTask | null>(() => {
-  if (!props.taskId) return null
-  const storeTask = taskStore.tasks.find((t) => t.id === props.taskId)
-  if (storeTask) return storeTask
-  return singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null
-})
+const task = computed(() => (singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null))
+const listedTask = computed(() => taskStore.tasks.find((t) => t.id === props.taskId))
+watch(
+  () => {
+    const row = props.show && listedTask.value
+    return row ? { ...row, params: { ...row.params }, progress: { ...row.progress } } : null
+  },
+  (snapshot) => {
+    if (snapshot) singleTaskDetail.value = snapshot
+  },
+  { immediate: true },
+)
 
 const skippedFilesCount = computed(() => {
   const sf = task.value?.params?.skipped_files
@@ -225,33 +229,16 @@ const pikpakHealth = computed(() => getPikPakChannelHealth(task.value))
 
 watch(
   [() => props.taskId, () => props.show],
-  async ([newId, isShow], prev) => {
+  async ([newId, isShow]) => {
     const reqSeq = ++detailRequestSeq
-    if (prev && newId !== prev[0]) {
-      concurrencyUpdateSeq += 1
-      appliedDetailUpdateSeq = detailUpdateSeq
-      updatingConcurrency.value = false
-    }
-    if (singleTaskDetail.value && singleTaskDetail.value.id !== newId) {
-      singleTaskDetail.value = null
-    }
-    if (!newId || !isShow) {
-      loading.value = false
-      return
-    }
-    loading.value = true
+    if (singleTaskDetail.value?.id !== newId || !isShow) singleTaskDetail.value = null
+    loading.value = Boolean(newId && isShow && !listedTask.value)
+    if (!newId || !loading.value) return
     try {
-      await taskStore.selectTask(newId)
-      if (reqSeq !== detailRequestSeq || !props.show || props.taskId !== newId) return
-      if (!taskStore.tasks.some((t) => t.id === newId)) {
-        const detail = await taskStore.fetchTaskById(newId)
-        if (reqSeq !== detailRequestSeq || !props.show || props.taskId !== newId) return
-        singleTaskDetail.value = detail
-      }
+      const detail = await taskStore.fetchTaskById(newId)
+      if (reqSeq === detailRequestSeq && !task.value && detail?.id === newId) singleTaskDetail.value = detail
     } finally {
-      if (reqSeq === detailRequestSeq) {
-        loading.value = false
-      }
+      if (reqSeq === detailRequestSeq) loading.value = false
     }
   },
   { immediate: true },
@@ -260,13 +247,15 @@ watch(
 // ── 并发/在途调节 (指标与参数两 Tab 共用的写入单点) ──
 const isUploadTask = computed(() => checkUploadTask(task.value))
 
-const currentTaskConcurrency = computed(() => {
-  if (!task.value) return 16
-  const def = isUploadTask.value ? 2 : 16
+function getConcurrency(detail: NormalizedTask) {
   return Number(
-    task.value.progress.concurrency_total || task.value.params?.threads || task.value.params?.upload_concurrency || def,
+    detail.progress.concurrency_total ||
+      detail.params?.threads ||
+      detail.params?.upload_concurrency ||
+      (checkUploadTask(detail) ? 2 : 16),
   )
-})
+}
+const currentTaskConcurrency = computed(() => (task.value ? getConcurrency(task.value) : 16))
 
 const maxTaskConcurrency = computed(() => {
   if (!task.value) return 32
@@ -285,79 +274,45 @@ const stepTaskConcurrency = computed(() => {
 
 const currentTaskInFlight = computed(() => getTaskInFlight(task.value))
 
-async function handleUpdateConcurrency(newVal: number) {
-  if (!task.value || !newVal) return
-  const targetTaskId = task.value.id
-  const inFlight = currentTaskInFlight.value
-  const max = maxTaskConcurrency.value
-  const isUpload = isUploadTask.value
-  let normalized: number
-  if (isUpload) {
-    normalized = Math.max(1, Math.min(Math.round(newVal), 16))
-  } else {
-    normalized = Math.round(newVal / 4) * 4
-    normalized = Math.max(4, Math.min(normalized, max))
-  }
-  const seq = ++concurrencyUpdateSeq
-  const updateSeq = ++detailUpdateSeq
-  updatingConcurrency.value = true
-  try {
-    const success = await taskStore.updateTaskConcurrency(targetTaskId, normalized, inFlight)
-    if (
-      success &&
-      updateSeq > appliedDetailUpdateSeq &&
-      singleTaskDetail.value &&
-      singleTaskDetail.value.id === targetTaskId
-    ) {
-      appliedDetailUpdateSeq = updateSeq
-      singleTaskDetail.value.progress.concurrency_total = normalized
-      if (!singleTaskDetail.value.params) singleTaskDetail.value.params = {}
-      if (isUpload) {
-        singleTaskDetail.value.params.upload_concurrency = normalized
-      } else {
-        singleTaskDetail.value.params.threads = normalized
-      }
-      singleTaskDetail.value.params.upload_in_flight_per_connection = inFlight
+// 接口要求始终提供 concurrency。按任务串行写入，在前一笔完成后决定下一笔使用的值。
+function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number }) {
+  const initial = task.value
+  if (!initial) return
+  const session = detailRequestSeq
+  const previous = pendingWrites.get(initial.id)
+  const write = (async () => {
+    const priorConcurrency = await previous
+    const detail = session === detailRequestSeq && task.value ? task.value : initial
+    const concurrency = 'concurrency' in edit ? edit.concurrency : (priorConcurrency ?? getConcurrency(detail))
+    const inFlight = 'inFlight' in edit ? edit.inFlight : undefined
+    if (!(await taskStore.updateTaskConcurrency(initial.id, concurrency, inFlight))) return priorConcurrency
+    if (session === detailRequestSeq && task.value) {
+      const confirmed = task.value
+      confirmed.params ??= {}
+      confirmed.progress.concurrency_total = concurrency
+      confirmed.params[checkUploadTask(confirmed) ? 'upload_concurrency' : 'threads'] = concurrency
+      if (inFlight !== undefined) confirmed.params.upload_in_flight_per_connection = inFlight
     }
-  } finally {
-    if (seq === concurrencyUpdateSeq) {
-      updatingConcurrency.value = false
-    }
-  }
+    return concurrency
+  })()
+  pendingWrites.set(initial.id, write)
+  return write.finally(() => {
+    if (pendingWrites.get(initial.id) === write) pendingWrites.delete(initial.id)
+  })
 }
 
-async function handleUpdateInFlight(newVal: number) {
-  if (!task.value || !newVal) return
-  const targetTaskId = task.value.id
-  const concurrency = currentTaskConcurrency.value
-  const isUpload = isUploadTask.value
-  const val = Math.max(1, Math.min(Math.trunc(Number(newVal)), 4))
-  const seq = ++concurrencyUpdateSeq
-  const updateSeq = ++detailUpdateSeq
-  updatingConcurrency.value = true
-  try {
-    const success = await taskStore.updateTaskConcurrency(targetTaskId, concurrency, val)
-    if (
-      success &&
-      updateSeq > appliedDetailUpdateSeq &&
-      singleTaskDetail.value &&
-      singleTaskDetail.value.id === targetTaskId
-    ) {
-      appliedDetailUpdateSeq = updateSeq
-      if (!singleTaskDetail.value.params) singleTaskDetail.value.params = {}
-      singleTaskDetail.value.progress.concurrency_total = concurrency
-      if (isUpload) {
-        singleTaskDetail.value.params.upload_concurrency = concurrency
-      } else {
-        singleTaskDetail.value.params.threads = concurrency
-      }
-      singleTaskDetail.value.params.upload_in_flight_per_connection = val
-    }
-  } finally {
-    if (seq === concurrencyUpdateSeq) {
-      updatingConcurrency.value = false
-    }
-  }
+function handleUpdateConcurrency(newVal: number) {
+  if (!newVal) return
+  const step = stepTaskConcurrency.value
+  const rounded = Math.round(newVal / step) * step
+  return queueSettingsUpdate({
+    concurrency: Math.max(minTaskConcurrency.value, Math.min(rounded, maxTaskConcurrency.value)),
+  })
+}
+
+function handleUpdateInFlight(newVal: number) {
+  if (!newVal) return
+  return queueSettingsUpdate({ inFlight: Math.max(1, Math.min(Math.trunc(newVal), 4)) })
 }
 
 function handlePause() {

@@ -2,7 +2,7 @@
 // 100ms 进度微批节流缓冲、三维自适应轮询调度器、增量日志环形缓冲与顶部实时指标模型。
 // 非独立 Pinia Store —— 由 taskStore 以上下文注入方式实例化 (createTaskRealtime),
 // 任务域公共表面保持单一 Store, 消费方零感知; 本模块持有全部传输层状态与鉴权联动。
-import { ref, watch, type Ref } from 'vue'
+import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { tasksApi, authApi } from '@/api'
 import { applyTaskProgressPatch, type NormalizedTask } from '@/utils/taskNormalizer'
 import { useAccountStore } from './accountStore'
@@ -48,7 +48,10 @@ export interface TaskRealtimeHandle {
   currentLogs: Ref<TaskLogEntry[]>
   currentMetrics: Ref<TaskHeaderMetrics>
   fetchTaskLogs: (taskId: string | null, options?: { reset?: boolean }) => Promise<void>
-  fetchAllLogs: (taskId: string) => Promise<TaskLogEntry[]>
+  drawerLogs: Ref<TaskLogEntry[]>
+  setDrawerLogTask: (taskId: string | null) => void
+  reconcileDrawerLogs: () => void
+  fetchAllLogs: (taskId: string) => Promise<{ logs: TaskLogEntry[]; truncated: boolean }>
   ensureLogsUpToDate: (task: NormalizedTask) => void
   resetLogStream: () => void
   resetMetrics: () => void
@@ -57,6 +60,60 @@ export interface TaskRealtimeHandle {
   stopPolling: () => void
   scheduleNextPoll: (delayOverride?: number | null) => void
   initWebSocket: () => Promise<void>
+}
+
+function normalizeLogEntry(entry: WsFrame): TaskLogEntry {
+  const seq = entry.seq == null ? undefined : Number(entry.seq)
+  return {
+    seq: Number.isFinite(seq) ? seq : undefined,
+    time: String(entry.time || '系统'),
+    message: String(entry.message || ''),
+  }
+}
+
+// 同一任务的抽屉和全局选区共享环形缓冲。各任务独立维护 REST 游标。
+function createLogStream(taskId: string | null) {
+  const LOG_BUFFER_LIMIT = 2000
+  const currentLogs = ref<TaskLogEntry[]>([])
+  const bufferedSeqs = new Set<number>()
+
+  function trimLogBuffer() {
+    if (currentLogs.value.length > LOG_BUFFER_LIMIT) {
+      const dropped = currentLogs.value.slice(0, currentLogs.value.length - LOG_BUFFER_LIMIT)
+      for (const d of dropped) {
+        if (d.seq !== undefined) bufferedSeqs.delete(d.seq)
+      }
+      currentLogs.value = currentLogs.value.slice(-LOG_BUFFER_LIMIT)
+    }
+  }
+
+  function pushLogEntries(entries: WsFrame[]) {
+    if (!Array.isArray(entries) || entries.length === 0) return
+    const startIndex = currentLogs.value.length
+    for (const e of entries) {
+      const entry = normalizeLogEntry(e)
+      const { seq } = entry
+      if (seq !== undefined) {
+        // 双源去重: WS 实时帧与 REST 回填页按缓冲现存 seq 精确去重,
+        // 不再共用游标水位 —— 回填分页不会被实时帧的单帧推进整页拒收
+        if (bufferedSeqs.has(seq)) continue
+        bufferedSeqs.add(seq)
+      }
+      currentLogs.value.push(entry)
+    }
+    // 交错合并乱序检出: 回填页晚于更高 seq 的实时帧到达时, 恢复 seq
+    // 单调展示; 顺序到达 (WS 流常态) 零排序开销
+    if (startIndex > 0 && startIndex < currentLogs.value.length) {
+      const prevTail = currentLogs.value[startIndex - 1]
+      const firstAdded = currentLogs.value[startIndex]
+      if ((firstAdded.seq ?? Number.MAX_SAFE_INTEGER) < (prevTail.seq ?? Number.MAX_SAFE_INTEGER)) {
+        currentLogs.value.sort((a, b) => (a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER))
+      }
+    }
+    trimLogBuffer()
+  }
+
+  return { taskId, currentLogs, pushLogEntries, restCursor: 0, fetching: false }
 }
 
 const STARTUP_POLL_INTERVAL_MS = 2000
@@ -96,123 +153,82 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   let ws: WebSocket | null = null
   let isVisibilityListenerAttached = false
 
-  // ── 增量日志环形缓冲 ─────────────────────────────────────────
-  // 水位跟踪: 只拉取 seq > lastLogSeq 的差量, WS 推送与轮询兜底共用同一口径 (防重/防丢)
-  const LOG_BUFFER_LIMIT = 2000
-  const currentLogs = ref<TaskLogEntry[]>([])
-  let newestSeq = 0
-  let logsFetching = false
-  let logsTaskId: string | null = null
-  let logsGeneration = 0
-  let bufferedSeqs = new Set<number>()
-
-  function trimLogBuffer() {
-    if (currentLogs.value.length > LOG_BUFFER_LIMIT) {
-      const dropped = currentLogs.value.slice(0, currentLogs.value.length - LOG_BUFFER_LIMIT)
-      for (const d of dropped) {
-        if (d.seq !== undefined) bufferedSeqs.delete(d.seq)
-      }
-      currentLogs.value = currentLogs.value.slice(-LOG_BUFFER_LIMIT)
-    }
-  }
-
-  function pushLogEntries(entries: WsFrame[]) {
-    if (!Array.isArray(entries) || entries.length === 0) return
-    const startIndex = currentLogs.value.length
-    for (const e of entries) {
-      const rawSeq = e.seq
-      let seq: number | undefined
-      if (rawSeq !== undefined && rawSeq !== null) {
-        const seqNum = Number(rawSeq)
-        if (Number.isFinite(seqNum)) {
-          seq = seqNum
-          newestSeq = Math.max(newestSeq, seqNum)
-        }
-      }
-      if (seq !== undefined) {
-        // 双源去重: WS 实时帧与 REST 回填页按缓冲现存 seq 精确去重,
-        // 不再共用游标水位 —— 回填分页不会被实时帧的单帧推进整页拒收
-        if (bufferedSeqs.has(seq)) continue
-        bufferedSeqs.add(seq)
-      }
-      currentLogs.value.push({ seq, time: String(e.time || '系统'), message: String(e.message || '') })
-    }
-    // 交错合并乱序检出: 回填页晚于更高 seq 的实时帧到达时, 恢复 seq
-    // 单调展示; 顺序到达 (WS 流常态) 零排序开销
-    if (startIndex > 0 && startIndex < currentLogs.value.length) {
-      const prevTail = currentLogs.value[startIndex - 1]
-      const firstAdded = currentLogs.value[startIndex]
-      if ((firstAdded.seq ?? Number.MAX_SAFE_INTEGER) < (prevTail.seq ?? Number.MAX_SAFE_INTEGER)) {
-        currentLogs.value.sort((a, b) => (a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER))
-      }
-    }
-    trimLogBuffer()
-  }
-
-  function clearLogBuffer() {
-    newestSeq = 0
-    bufferedSeqs = new Set()
-    currentLogs.value = []
-  }
+  const selectedStream = shallowRef(createLogStream(null))
+  const drawerStream = shallowRef<ReturnType<typeof createLogStream> | null>(null)
+  const currentLogs = computed(() => selectedStream.value.currentLogs.value)
+  const drawerLogs = computed(() => drawerStream.value?.currentLogs.value ?? [])
 
   function resetLogStream() {
-    logsGeneration += 1
-    logsTaskId = null
-    logsFetching = false
-    clearLogBuffer()
+    selectedStream.value = createLogStream(null)
   }
 
-  async function fetchTaskLogs(taskId: string | null, { reset = false }: { reset?: boolean } = {}) {
-    if (!taskId) return
-    // 同任务防重入 (不换代际, 在途请求继续追平)
-    if (logsFetching && logsTaskId === taskId) return
-    // 请求按任务+代际隔离 —— 跨任务切换/重置使在途旧响应整体作废,
-    // 不再被全局单旗拒掉或串写他任务视图
-    const gen = ++logsGeneration
-    if (reset || logsTaskId !== taskId) {
-      logsTaskId = taskId
-      clearLogBuffer()
-    }
-    logsFetching = true
+  async function catchUp(stream: ReturnType<typeof createLogStream>) {
+    if (!stream.taskId || stream.fetching) return
+    stream.fetching = true
     try {
-      let pages = 0
-      let after = newestSeq
-      while (pages < 12) {
-        const res = await tasksApi.getLogs(taskId, after, 500)
-        if (gen !== logsGeneration) return
-        const data = (res.data || {}) as { logs?: WsFrame[]; has_more?: boolean; last_seq?: number }
-        pushLogEntries(data.logs || [])
-        pages += 1
-        // 分页进度用服务端游标推进判定 (环形缓冲满载 trim 后长度不再
-        // 增长, 旧实现的长度判定会让回填/追平每调用只拉 1 页); 游标不推进即退出防死循环
-        const nextAfter = data.last_seq ?? after
-        if (!data.has_more || nextAfter <= after) break
-        after = nextAfter
+      for (let page = 0; page < 12; page++) {
+        const after = stream.restCursor
+        const res = await tasksApi.getLogs(stream.taskId, after, 500)
+        if (stream !== selectedStream.value && stream !== drawerStream.value) return
+        const data = res.data
+        if (!data) return
+        stream.pushLogEntries(data.logs)
+        // 只有成功读到的 REST 页才能确认 last_seq 之前的记录已对账。
+        stream.restCursor = Math.max(after, data.last_seq ?? after)
+        if (!data.has_more || stream.restCursor === after) break
       }
     } catch (err) {
       console.error('增量拉取任务日志失败:', err)
     } finally {
-      if (gen === logsGeneration) logsFetching = false
+      stream.fetching = false
     }
   }
 
+  async function fetchTaskLogs(taskId: string | null, { reset = false }: { reset?: boolean } = {}) {
+    if (!taskId) return
+    if (drawerStream.value?.taskId === taskId) {
+      selectedStream.value = drawerStream.value
+    } else if (selectedStream.value.taskId !== taskId || (reset && !selectedStream.value.fetching)) {
+      selectedStream.value = createLogStream(taskId)
+    }
+    await catchUp(selectedStream.value)
+  }
+
+  function setDrawerLogTask(taskId: string | null) {
+    if (!taskId) {
+      drawerStream.value = null
+      return
+    }
+    drawerStream.value = selectedStream.value.taskId === taskId ? selectedStream.value : createLogStream(taskId)
+    void catchUp(drawerStream.value)
+  }
+
+  function reconcileDrawerLogs() {
+    const stream = drawerStream.value
+    if (!stream || stream === selectedStream.value) return
+    const task = ctx.tasks.value.find((t) => t.id === stream.taskId)
+    if (!task || (task.last_log_seq ?? 0) > stream.restCursor) void catchUp(stream)
+  }
+
   // 导出用: 分页拉取服务端全量日志 (不受环形缓冲 2000 条限制)
-  async function fetchAllLogs(taskId: string): Promise<TaskLogEntry[]> {
+  async function fetchAllLogs(taskId: string) {
     const all: TaskLogEntry[] = []
     let after = 0
     for (let i = 0; i < 200; i++) {
       const res = await tasksApi.getLogs(taskId, after, 2000)
-      const data = (res.data || {}) as { logs?: TaskLogEntry[]; has_more?: boolean; last_seq?: number }
-      all.push(...(data.logs || []))
-      if (!data.has_more) break
-      after = data.last_seq ?? 0
+      const data = res.data
+      if (!data) throw new Error('日志分页响应为空')
+      for (const entry of data.logs) all.push(normalizeLogEntry(entry))
+      if (!data.has_more) return { logs: all, truncated: false }
+      if (data.last_seq === undefined || data.last_seq <= after) break
+      after = data.last_seq
     }
-    return all
+    return { logs: all, truncated: true }
   }
 
-  // 日志差量兜底: 服务端水位超过本地已见最高 seq 时补拉 (覆盖 WS 断连期间丢失的日志)
+  // 日志差量兜底: 服务端水位超过 REST 已对账游标时补拉 (覆盖 WS 断连期间丢失的日志)
   function ensureLogsUpToDate(task: NormalizedTask) {
-    if ((task.last_log_seq || 0) > newestSeq) fetchTaskLogs(task.id)
+    if ((task.last_log_seq || 0) > selectedStream.value.restCursor) fetchTaskLogs(task.id)
   }
 
   // ── 顶部实时指标模型 ─────────────────────────────────────────
@@ -301,14 +317,15 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
     if (prev) {
       // 100ms 微批窗口内同任务多帧按字段合并 —— 嵌套 progress 逐键保留
       // 最新值, 防后帧把先帧的字段 (如 processed_bytes) 整帧顶掉
+      const progress = { ...(prev.progress as WsFrame | undefined) }
+      for (const [field, value] of Object.entries(data.progress ?? {})) {
+        if (value != null) progress[field] = value
+      }
       progressBuffer.set(key, {
         ...prev,
         ...data,
-        progress: {
-          ...(prev.progress as Record<string, unknown> | undefined),
-          ...(data.progress as Record<string, unknown> | undefined),
-        },
-      } as WsFrame)
+        progress,
+      })
     } else {
       progressBuffer.set(key, data)
     }
@@ -469,6 +486,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
     if (wsInitInFlight) return
     wsInitInFlight = true
+    const creds = currentWsCreds()
 
     try {
       // F9: WS 握手凭短时效 ticket —— 每次连接/重连先取新票, 明文
@@ -487,7 +505,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
         console.error('WS 握手取票失败:', err)
       }
       // 取票 await 期间停机 → 放弃建连
-      if (!isPolling.value) return
+      if (!isPolling.value || creds !== currentWsCreds()) return
       if (!ticket) {
         wsStatus.value = 'disconnected'
         scheduleNextPoll()
@@ -512,7 +530,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const host = window.location.host
       const wsUrl = `${protocol}//${host}/ws/progress?ticket=${encodeURIComponent(ticket)}`
-      wsHandshakeCreds = currentWsCreds()
+      wsHandshakeCreds = creds
 
       if (ws) {
         try {
@@ -528,6 +546,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       attachSocketHandlers(socket)
     } finally {
       wsInitInFlight = false
+      if (isPolling.value && creds !== currentWsCreds()) await initWebSocket()
     }
   }
 
@@ -546,7 +565,8 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       // 重连/首连后探测账号状态: 覆盖断线期间被登出的场景 (AUTHENTICATED→UNAUTHENTICATED 转变触发横幅)
       void refreshTelegramStatus({ probePremium: tgAuthStore.startupStatus?.phase !== 'initializing' })
       // 断连期间可能丢失日志推送, 按水位补拉差量
-      if (ctx.selectedTaskId.value) fetchTaskLogs(ctx.selectedTaskId.value)
+      if (ctx.selectedTaskId.value) void fetchTaskLogs(ctx.selectedTaskId.value)
+      if (drawerStream.value && drawerStream.value !== selectedStream.value) void catchUp(drawerStream.value)
       // WS 握手成功切回低频轮询调度
       scheduleNextPoll()
     }
@@ -558,11 +578,14 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
         if (data.type === 'progress') {
           handleProgressMessage(data)
         } else if (data.type === 'log') {
-          if (!ctx.selectedTaskId.value || ctx.selectedTaskId.value === data.task_id) {
+          const selectedId = selectedStream.value.taskId ?? ctx.selectedTaskId.value
+          if (!selectedId || selectedId === data.task_id) {
             // seq 水位去重: 与轮询差量补拉共用口径, 交错到达不重复不丢行
             // (服务端旧版本无 seq 字段时直接 push, 向后兼容)
-            pushLogEntries([data])
+            selectedStream.value.pushLogEntries([data])
           }
+          const drawer = drawerStream.value
+          if (drawer && drawer !== selectedStream.value && drawer.taskId === data.task_id) drawer.pushLogEntries([data])
         } else if (data.type === 'task_update') {
           if (data.task_id) {
             const taskKey = String(data.task_id)
@@ -671,6 +694,9 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   return {
     wsStatus,
     currentLogs,
+    drawerLogs,
+    setDrawerLogTask,
+    reconcileDrawerLogs,
     currentMetrics,
     fetchTaskLogs,
     fetchAllLogs,

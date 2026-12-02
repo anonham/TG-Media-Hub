@@ -50,10 +50,13 @@ export const useTaskStore = defineStore('task', () => {
   const {
     wsStatus,
     currentLogs,
+    drawerLogs,
+    setDrawerLogTask,
     currentMetrics,
     fetchTaskLogs,
     fetchAllLogs,
     ensureLogsUpToDate,
+    reconcileDrawerLogs,
     resetLogStream,
     resetMetrics,
     updateMetricsData,
@@ -139,6 +142,7 @@ export const useTaskStore = defineStore('task', () => {
         selectedTaskId.value = null
         resetMetrics()
         resetLogStream()
+        reconcileDrawerLogs()
         return
       }
 
@@ -149,6 +153,7 @@ export const useTaskStore = defineStore('task', () => {
         if (!tasksReqSeq.isCurrent(token)) return
       }
 
+      reconcileDrawerLogs()
       const activeTask = taskData.find((t) => t.id === selectedTaskId.value)
       if (activeTask) {
         ensureLogsUpToDate(activeTask)
@@ -179,11 +184,7 @@ export const useTaskStore = defineStore('task', () => {
     try {
       const res = await tasksApi.get(taskId)
       if (!res.data) return null
-      const task = normalizeTask(res.data)
-      const idx = tasks.value.findIndex((t) => t.id === taskId)
-      if (idx >= 0) tasks.value[idx] = normalizeTask({ ...tasks.value[idx], ...task })
-      else tasks.value.unshift(task)
-      return task
+      return normalizeTask(res.data)
     } catch (err) {
       console.error(`获取任务详情 ${taskId} 异常:`, err)
       return null
@@ -592,6 +593,8 @@ export const useTaskStore = defineStore('task', () => {
     // 实时通道与日志 (taskRealtime 协作模块表面)
     currentMetrics,
     currentLogs,
+    drawerLogs,
+    setDrawerLogTask,
     wsStatus,
     fetchTaskLogs,
     fetchAllLogs,

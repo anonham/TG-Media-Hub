@@ -8,8 +8,12 @@ import TaskMetricsHeader from '../TaskMetricsHeader.vue'
 import TaskBatchActionBar from '../TaskBatchActionBar.vue'
 import { useTaskStore } from '@/stores/taskStore'
 import { forwardApi, storageApi, tasksApi } from '@/api'
-import { dialog } from '@/utils/discreteApi'
+import { exportTextFile } from '@/utils/clipboard'
+import { dialog, message } from '@/utils/discreteApi'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
+
+vi.mock('@/utils/clipboard', () => ({ exportTextFile: vi.fn(), copyTextToClipboard: vi.fn() }))
+vi.mock('@/utils/scheduler', () => ({ yieldToMain: vi.fn() }))
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
@@ -18,7 +22,7 @@ vi.mock('vue-router', () => ({
 vi.mock('@/api', () => ({
   forwardApi: { getCoverage: vi.fn(), getReceipt: vi.fn() },
   storageApi: { getFiles: vi.fn() },
-  tasksApi: { getSkipCandidate: vi.fn() },
+  tasksApi: { getSkipCandidate: vi.fn(), getLogs: vi.fn() },
 }))
 
 vi.mock('@/utils/discreteApi', () => ({
@@ -245,7 +249,6 @@ describe('Task components drawer and batch regressions', () => {
 
   it('scopes TaskDetailDrawer singleTaskDetail, concurrency writes, and drawerWidth reactively', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
 
     const detail1 = makeTask('t1', 'download_link', 8)
     const detail2 = makeTask('t2', 'publish_folder', 2)
@@ -318,7 +321,6 @@ describe('Task components drawer and batch regressions', () => {
 
   it('invalidates pre-switch concurrency response after switching away and back to origin task', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
 
     const detail1Initial = makeTask('t1', 'download_link', 8)
     const detail2 = makeTask('t2', 'publish_folder', 2)
@@ -380,31 +382,24 @@ describe('Task components drawer and batch regressions', () => {
   })
 
   it.each([
-    ['concurrency', 'concurrency', true, false, false],
-    ['inFlight', 'inFlight', true, false, false],
-    ['concurrency', 'inFlight', true, false, false],
-    ['inFlight', 'concurrency', true, false, false],
-    ['concurrency', 'concurrency', false, false, false],
-    ['inFlight', 'inFlight', false, false, false],
-    ['concurrency', 'inFlight', true, true, false],
-    ['inFlight', 'concurrency', true, true, false],
-    ['concurrency', 'inFlight', true, true, true],
-    ['concurrency', 'inFlight', true, false, true],
+    ['concurrency', 'inFlight', true, true],
+    ['concurrency', 'inFlight', false, true],
+    ['concurrency', 'inFlight', true, false],
+    ['inFlight', 'concurrency', true, true],
+    ['concurrency', 'concurrency', true, false],
+    ['inFlight', 'inFlight', true, true],
   ] as const)(
-    'orders detail writes: %s then %s (success: %s, older first: %s, fallback: %s)',
-    async (olderKind, newerKind, newerSuccess, olderFirst, fallbackConcurrency) => {
+    'serializes %s then %s using confirmed settings (success: %s, %s)',
+    async (firstField, secondField, firstSuccess, secondSuccess) => {
       const taskStore = useTaskStore()
-      vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
       const detail = makeTask('task-1', 'publish_folder', 2)
-      if (fallbackConcurrency) {
-        detail.progress.concurrency_total = 0
-        delete detail.params?.threads
-        delete detail.params?.upload_concurrency
-      }
       vi.spyOn(taskStore, 'fetchTaskById').mockResolvedValue(detail)
       const older = deferred<boolean>()
       const newer = deferred<boolean>()
-      vi.spyOn(taskStore, 'updateTaskConcurrency').mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+      const update = vi
+        .spyOn(taskStore, 'updateTaskConcurrency')
+        .mockReturnValueOnce(older.promise)
+        .mockReturnValueOnce(newer.promise)
 
       const wrapper = mount(TaskDetailDrawer, {
         props: { show: true, taskId: 'task-1' },
@@ -435,51 +430,87 @@ describe('Task components drawer and batch regressions', () => {
         handleUpdateInFlight: (val: number) => Promise<void>
         updatingConcurrency: boolean
       }
-      const update = (kind: 'concurrency' | 'inFlight', value: number) =>
-        kind === 'concurrency' ? vm.handleUpdateConcurrency(value) : vm.handleUpdateInFlight(value)
-      const initialInFlight = vm.currentTaskInFlight
-      const olderRequest = update(olderKind, 3)
-      const newerRequest = update(newerKind, 4)
+      const edit = (field: 'concurrency' | 'inFlight', value: number) =>
+        field === 'concurrency' ? vm.handleUpdateConcurrency(value) : vm.handleUpdateInFlight(value)
+      const olderRequest = edit(firstField, 3)
+      const newerRequest = edit(secondField, 4)
+      await flushPromises()
       expect(vm.updatingConcurrency).toBe(true)
-      expect(taskStore.updateTaskConcurrency).toHaveBeenNthCalledWith(
-        2,
+      const firstConcurrency = firstField === 'concurrency' ? 3 : 2
+      expect(update).toHaveBeenCalledExactlyOnceWith(
         'task-1',
-        newerKind === 'concurrency' ? 4 : 2,
-        newerKind === 'inFlight' ? 4 : initialInFlight,
+        firstConcurrency,
+        firstField === 'inFlight' ? 3 : undefined,
       )
-      if (olderFirst) {
-        older.resolve(true)
-        await olderRequest
-        expect(vm.updatingConcurrency).toBe(true)
-        newer.resolve(newerSuccess)
-        await newerRequest
-      } else {
-        newer.resolve(newerSuccess)
-        await newerRequest
-        expect(vm.updatingConcurrency).toBe(false)
-        older.resolve(true)
-        await olderRequest
-      }
-
-      expect(vm.currentTaskConcurrency).toBe(
-        newerSuccess ? (newerKind === 'concurrency' ? 4 : 2) : olderKind === 'concurrency' ? 3 : 2,
-      )
-      expect(vm.currentTaskInFlight).toBe(
-        newerSuccess
-          ? newerKind === 'inFlight'
-            ? 4
-            : initialInFlight
-          : olderKind === 'inFlight'
-            ? 3
-            : initialInFlight,
-      )
-      expect(vm.task.progress.concurrency_total).toBe(vm.currentTaskConcurrency)
-      expect(vm.task.params?.upload_concurrency).toBe(vm.currentTaskConcurrency)
-      expect(vm.task.params?.upload_in_flight_per_connection).toBe(vm.currentTaskInFlight)
+      older.resolve(firstSuccess)
+      await olderRequest
+      const confirmed = firstSuccess ? firstConcurrency : 2
+      const secondConcurrency = secondField === 'concurrency' ? 4 : confirmed
+      expect(update).toHaveBeenNthCalledWith(2, 'task-1', secondConcurrency, secondField === 'inFlight' ? 4 : undefined)
+      expect(vm.updatingConcurrency).toBe(true)
+      newer.resolve(secondSuccess)
+      await newerRequest
+      expect(vm.currentTaskConcurrency).toBe(secondSuccess ? secondConcurrency : confirmed)
+      const firstInFlight = firstSuccess && firstField === 'inFlight' ? 3 : 2
+      expect(vm.currentTaskInFlight).toBe(secondSuccess && secondField === 'inFlight' ? 4 : firstInFlight)
       expect(vm.updatingConcurrency).toBe(false)
       wrapper.unmount()
     },
   )
+
+  it('retains the drawer row, live log scope and export target when the global selection changes pages', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first')
+    const second = makeTask('second')
+    store.tasks = [first]
+    store.selectedTaskId = first.id
+    vi.mocked(tasksApi.getLogs).mockImplementation(
+      async (id) =>
+        ({
+          data: { logs: [{ seq: 1, time: 't', message: id + ' log' }], last_seq: 1, has_more: false },
+        }) as never,
+    )
+    const fetchAll = vi.spyOn(store, 'fetchAllLogs').mockResolvedValue({
+      logs: [{ time: 't', message: 'partial' }],
+      truncated: true,
+    })
+    const wrapper = mount(TaskDetailDrawer, {
+      props: { show: true, taskId: first.id },
+      global: {
+        stubs: {
+          Drawer: { template: '<div><slot /></div>' },
+          DrawerContent: { template: '<div><slot name="header" /><slot /></div>' },
+          Tabs: { template: '<div><slot /></div>' },
+          TabPane: { template: '<div><slot /></div>' },
+          Log: { props: ['log'], template: '<pre>{{ log }}</pre>' },
+          TaskRealtimeMetricsTab: true,
+          TaskParamsMetadataTab: true,
+          TaskDiagnosisTab: true,
+        },
+      },
+    })
+    await flushPromises()
+    store.tasks = [second]
+    await store.selectTask(second.id)
+    await nextTick()
+    expect(wrapper.get('.task-id-badge').text()).toContain('#first')
+    expect(wrapper.get('pre').text()).toBe('[t] first log')
+    expect(store.currentLogs[0]?.message).toBe('second log')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('导出'))!
+      .trigger('click')
+    await flushPromises()
+    expect(fetchAll).toHaveBeenCalledExactlyOnceWith(first.id)
+    expect(exportTextFile).toHaveBeenCalledWith(expect.stringContaining('导出不完整'), 'task_log_first.txt')
+    expect(message.warning).toHaveBeenCalledWith(expect.stringContaining('导出不完整'))
+    expect(message.success).not.toHaveBeenCalled()
+    await wrapper.setProps({ taskId: second.id })
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('[t] second log')
+    wrapper.unmount()
+    expect(store.drawerLogs).toEqual([])
+  })
 
   it('renders all 5 TaskMetricsHeader filter cards as native buttons and emits filter-status', async () => {
     const wrapper = mount(TaskMetricsHeader, {
@@ -521,7 +552,6 @@ describe('Task components drawer and batch regressions', () => {
 
   it('requires explicit opt-in checkbox before deleting download temporary files in TaskDetailDrawer', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
     vi.spyOn(taskStore, 'fetchTaskById').mockResolvedValue(makeTask('dl-1', 'download_link', 4))
     const deleteSpy = vi.spyOn(taskStore, 'deleteTask').mockResolvedValue(undefined as never)
 

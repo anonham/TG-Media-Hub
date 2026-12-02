@@ -385,7 +385,8 @@ async def extract_frame_ffmpeg(
     """利用本地 FFmpeg 通过 HTTP Range 从 PikPak 免落盘直链抽帧并规范化。"""
     if not _is_http_url(direct_url):
         return None
-    effective_deadline = deadline if deadline is not None else (time.monotonic() + FFMPEG_THUMB_TIMEOUT_S)
+    ffmpeg_deadline = time.monotonic() + FFMPEG_THUMB_TIMEOUT_S
+    effective_deadline = min(ffmpeg_deadline, deadline) if deadline is not None else ffmpeg_deadline
     return await _extract_ffmpeg_with_fallback(
         str(direct_url),
         file_id,

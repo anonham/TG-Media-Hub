@@ -4313,9 +4313,45 @@ async def test_raw_part1_thumbnail_failure_is_non_fatal():
     assert events == ["upload", "thumb", "send"]
 
 
+@pytest.mark.parametrize(
+    ("flag", "control_error"), [("is_paused", UploadPausedError), ("is_cancelled", UploadCancelledError)]
+)
+@pytest.mark.asyncio
+async def test_raw_part1_control_signal_during_thumbnail_prevents_send(flag, control_error):
+    from types import SimpleNamespace
+
+    from app.core.pipeline.engines.pikpak import single as pik_single
+
+    ctx = PublishContext(task_id="", target_chat_id=-1001)
+    item = PublishItem(item_id="F1", name="v.mp4", size_bytes=100, source_type="pikpak")
+    part = SimpleNamespace(part_index=1, offset=0, length=100)
+    provider = MagicMock(download_speed_mb_s=1.0, total_bytes=100)
+    client = AsyncMock()
+
+    async def thumbnail_then_signal() -> None:
+        setattr(ctx, flag, lambda: True)
+
+    with (
+        patch.object(pik_single.ft_mod, "upload_file_parallel", new_callable=AsyncMock) as upload,
+        pytest.raises(control_error),
+    ):
+        await pik_single.upload_parts(
+            MagicMock(),
+            client,
+            provider=provider,
+            item=item,
+            parts=[part],
+            context=ctx,
+            thumb_provider=thumbnail_then_signal,
+        )
+
+    upload.assert_awaited_once()
+    client.send_file.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_raw_single_item_fetches_thumb_after_upload_reusing_current_url(cover_jpeg) -> None:
-    """Raw 单发须在 upload_file_parallel 完成后取封面，零开销复用 inner_provider._current_url。"""
+    """Raw 首卷取封面时复用上传期间刷新的直链。"""
     from types import SimpleNamespace
 
     from app.core.pipeline.engines.pikpak import single as pik_single
@@ -4326,7 +4362,7 @@ async def test_raw_single_item_fetches_thumb_after_upload_reusing_current_url(co
 
     async def fake_link_provider(ids: list[str]) -> list[str]:
         link_calls.append(list(ids))
-        return [f"https://cdn.test/fresh/{ids[0]}"]
+        return [f"https://cdn.test/fresh/{ids[0]}?n={len(link_calls)}"]
 
     def fake_make_thumb(_item: PublishItem, *, url_provider=None):
         async def _provide() -> bytes | None:
@@ -4342,7 +4378,8 @@ async def test_raw_single_item_fetches_thumb_after_upload_reusing_current_url(co
         sliced = kwargs["chunk_provider"]
         speed_provider = sliced._inner
         inner = speed_provider._inner
-        inner._current_url = "https://cdn.test/live-during-upload"
+        _, generation = await inner._fetch_url()
+        await inner._refresh_url(generation)
         return MagicMock(name="uploaded_media")
 
     sent_kwargs: dict = {}
@@ -4377,8 +4414,8 @@ async def test_raw_single_item_fetches_thumb_after_upload_reusing_current_url(co
 
     assert out.message_ids == [889]
     assert events == ["upload", "thumb", "send"]
-    assert captured_thumb_urls == ["https://cdn.test/live-during-upload"]
-    assert link_calls == []
+    assert captured_thumb_urls == ["https://cdn.test/fresh/fid_reuse?n=2"]
+    assert link_calls == [["fid_reuse"], ["fid_reuse"]]
     assert sent_kwargs["thumb"].getvalue() == cover_jpeg
 
 

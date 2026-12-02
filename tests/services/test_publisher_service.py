@@ -1301,7 +1301,7 @@ async def test_cancel_midway_no_record(publisher_env):
     threshold = derive_split_threshold(False)
 
     def is_cancelled():
-        return len(publisher_env.engine_calls) >= 1
+        return publisher_env.client.send_file.await_count >= 1
 
     with pytest.raises(UploadCancelledError):
         await _publish(publisher_env, [_make_item(size_bytes=threshold * 2 + 10)], is_cancelled=is_cancelled)

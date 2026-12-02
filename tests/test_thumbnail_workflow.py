@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -454,31 +455,44 @@ async def test_url_provider_uses_dedicated_budget_independent_of_lookup_budget(m
 
 
 async def test_primary_ffmpeg_timeout_still_falls_back_to_start_frame(monkeypatch, cover_jpeg):
-    """主 seek 超出预留截断后仍保留充足预算回退至 -ss 0.0 并成功抽帧。"""
-    seen_seeks: list[float] = []
+    """主 seek 用完自己的预算后，片头回退仍可使用剩余时间。"""
+    now = 100.0
+    total_deadline = 110.0
+    seen_attempts: list[tuple[float, float]] = []
 
     async def fake_run_once(_src, _label, seek_sec, *, deadline):
-        seen_seeks.append(seek_sec)
+        nonlocal now
+        seen_attempts.append((seek_sec, deadline))
         if seek_sec > 0.25:
-            # Simulate primary seek timing out right at its reserved primary_deadline
-            wait = max(0.0, deadline - time.monotonic())
-            await asyncio.sleep(wait)
+            now = deadline
             return None
-        assert deadline - time.monotonic() >= 0.5
         return cover_jpeg
 
+    monkeypatch.setattr(thumbnail, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(thumbnail, "_run_ffmpeg_once", fake_run_once)
-    monkeypatch.setattr(thumbnail, "FFMPEG_FALLBACK_RESERVE_S", 0.8)
 
     result = await thumbnail._extract_ffmpeg_with_fallback(
         "https://cdn.example.test/clip.mp4",
         "cover-file",
         seek_sec=5.0,
         duration_s=None,
-        deadline=time.monotonic() + 1.5,
+        deadline=total_deadline,
     )
     assert result == cover_jpeg
-    assert seen_seeks == [5.0, 0.0]
+    assert seen_attempts == [(5.0, 106.0), (0.0, total_deadline)]
+
+
+@pytest.mark.parametrize(("deadline", "expected_deadline"), [(None, 124.0), (128.0, 124.0), (112.0, 112.0)])
+async def test_ffmpeg_stage_respects_both_deadlines(monkeypatch, deadline, expected_deadline):
+    monkeypatch.setattr(thumbnail, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    extract = AsyncMock(return_value=None)
+    monkeypatch.setattr(thumbnail, "_extract_ffmpeg_with_fallback", extract)
+
+    await thumbnail.extract_frame_ffmpeg("https://cdn.example.test/clip.mp4", "cover-file", deadline=deadline)
+
+    extract.assert_awaited_once_with(
+        "https://cdn.example.test/clip.mp4", "cover-file", seek_sec=5.0, duration_s=None, deadline=expected_deadline
+    )
 
 
 @pytest.mark.parametrize("cancel", [False, True])

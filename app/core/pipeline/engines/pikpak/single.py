@@ -226,6 +226,7 @@ async def _upload_single_part(
                     logger.debug("Raw 提取封面失败 (非致命): %s", type(th_err).__name__)
                     resolved_thumb_bytes = None
                 thumb_resolved = True
+            _raise_if_control_signal(context)
             send_kwargs = _build_raw_send_kwargs(item, part, len(parts), resolved_thumb_bytes)
             threshold = context.video_split_threshold_bytes or ss_mod.derive_split_threshold(context.is_premium)
             receipt = partial(
@@ -345,8 +346,7 @@ async def upload_parts(
 
         # 空 task_id 兜底命名还原旧基线 "pikpak-direct" (孤儿 GC 前缀兼容)
         meta_path = get_meta_path(context.task_id or "pikpak-direct", item.item_id, part.part_index)
-        # 封面延迟至 _upload_single_part 内 upload_file_parallel 完成后、send_volume_file 前获取,
-        # 使 _thumb_url_provider 直接命中已就绪的 inner_provider._current_url (零额外 CLI 索链开销)
+        # 首卷上传完成后再获取封面，可复用上传期间最后一次取得的直链。
         sent = await _upload_single_part(
             engine,
             client,

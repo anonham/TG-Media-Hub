@@ -79,6 +79,8 @@ function mountDrawer(taskId: string) {
 
 function drawerSettings(wrapper: ReturnType<typeof mountDrawer>) {
   return wrapper.vm as unknown as {
+    currentTaskConcurrency: number
+    updatingConcurrency: boolean
     handleUpdateConcurrency: (value: number) => Promise<void>
     handleUpdateInFlight: (value: number) => Promise<void>
   }
@@ -584,7 +586,9 @@ describe('Task components drawer and batch regressions', () => {
       await flushPromises()
       expect(perform).toHaveBeenCalledExactlyOnceWith(first.id)
       expect(read).toHaveBeenCalledExactlyOnceWith(first.id)
+      expect(wrapper.find('.drawer-header-left').text()).toContain(nextStatus)
       expect(button(nextLabel)).toBeDefined()
+      if (action === 'retryTask') expect(button('重试')).toBeUndefined()
       expect(store.selectedTaskId).toBe(second.id)
       expect(store.tasks.map((task) => task.id)).toEqual([second.id])
       wrapper.unmount()
@@ -642,6 +646,82 @@ describe('Task components drawer and batch regressions', () => {
     expect(wrapper.get('.task-id-badge').text()).toContain('#second')
     expect(wrapper.findAll('button').some((item) => item.text().includes('暂停'))).toBe(true)
     wrapper.unmount()
+  })
+
+  it('triggers 2FA re-authentication when the token has expired before a settings edit', async () => {
+    const store = useTaskStore()
+    const auth = useAuthStore()
+    const telegram = useTelegramAuthStore()
+    auth.isAuthRequired = true
+    auth.apiKey = 'valid-key'
+    auth.isKeyVerified = true
+    vi.spyOn(telegram, 'get2FAToken').mockReturnValue('')
+    const handle403 = vi.spyOn(telegram, 'handle403Error').mockImplementation(() => {})
+    const update = vi.spyOn(store, 'updateTaskConcurrency')
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const wrapper = mountDrawer('first')
+    await drawerSettings(wrapper).handleUpdateConcurrency(6)
+    expect(handle403).toHaveBeenCalledTimes(1)
+    expect(update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('preserves settings confirmed while an off-page action re-fetch is pending', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first', 'publish_folder', 2)
+    store.tasks = [first]
+    const wrapper = mountDrawer(first.id)
+    const pendingRefresh = Promise.withResolvers<NormalizedTask>()
+    vi.spyOn(store, 'fetchTaskById').mockReturnValueOnce(pendingRefresh.promise)
+    vi.spyOn(store, 'pauseTask').mockImplementationOnce(async () => {
+      store.tasks = []
+      return true
+    })
+    vi.spyOn(store, 'updateTaskConcurrency').mockResolvedValueOnce(true)
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('暂停'))!
+      .trigger('click')
+    await flushPromises()
+    await drawerSettings(wrapper).handleUpdateConcurrency(6)
+    pendingRefresh.resolve({ ...makeTask('first', 'publish_folder', 2), status: 'paused' })
+    await flushPromises()
+    expect(wrapper.find('.drawer-header-left').text()).toContain('paused')
+    expect(drawerSettings(wrapper).currentTaskConcurrency).toBe(6)
+    wrapper.unmount()
+  })
+
+  it('serializes concurrency writes across drawer unmount and remount', async () => {
+    const store = useTaskStore()
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const firstWrite = Promise.withResolvers<boolean>()
+    const secondWrite = Promise.withResolvers<boolean>()
+    const update = vi
+      .spyOn(store, 'updateTaskConcurrency')
+      .mockReturnValueOnce(firstWrite.promise)
+      .mockReturnValueOnce(secondWrite.promise)
+    const firstWrapper = mountDrawer('first')
+    const firstPending = drawerSettings(firstWrapper).handleUpdateConcurrency(6)
+    await flushPromises()
+    expect(update).toHaveBeenCalledExactlyOnceWith('first', 6, undefined)
+    firstWrapper.unmount()
+
+    const secondWrapper = mountDrawer('first')
+    expect(drawerSettings(secondWrapper).updatingConcurrency).toBe(true)
+    const secondPending = drawerSettings(secondWrapper).handleUpdateConcurrency(8)
+    await flushPromises()
+    expect(update).toHaveBeenCalledTimes(1)
+
+    firstWrite.resolve(true)
+    await firstPending
+    await flushPromises()
+    expect(update).toHaveBeenNthCalledWith(2, 'first', 8, undefined)
+
+    secondWrite.resolve(true)
+    await secondPending
+    expect(drawerSettings(secondWrapper).currentTaskConcurrency).toBe(8)
+    expect(drawerSettings(secondWrapper).updatingConcurrency).toBe(false)
+    secondWrapper.unmount()
   })
 
   it.each([true, false])(

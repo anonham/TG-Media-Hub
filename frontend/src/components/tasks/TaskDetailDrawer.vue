@@ -151,7 +151,7 @@
 <script setup lang="ts">
 // 任务详情抽屉主文件: 抽屉壳 + 头部任务操作 + 并发调节写入单点;
 // 四个 Tab 展示与数据内聚于 drawer/ 三子组件与 console/TaskLogTerminal。
-import { ref, computed, watch, h, shallowReactive, onScopeDispose } from 'vue'
+import { ref, computed, watch, h, onScopeDispose } from 'vue'
 import { NDrawer, NDrawerContent, NTabs, NTabPane, NTag, NButton, NSpin, NEmpty, NCheckbox } from 'naive-ui'
 import { useTaskStore } from '@/stores/taskStore'
 import { useAuthStore } from '@/stores/authStore'
@@ -200,11 +200,11 @@ const drawerWidth = computed(() => (isMobileViewport.value ? '100%' : '680px'))
 
 // 翻页或切换全局选区后仍保留当前抽屉最后一次收到的任务快照。
 const singleTaskDetail = ref<NormalizedTask | null>(null)
-const pendingWrites = shallowReactive(new Map<string, Promise<void>>())
-const updatingConcurrency = computed(() => !!props.taskId && pendingWrites.has(props.taskId))
+const updatingConcurrency = computed(() => taskStore.isTaskSettingsWritePending(props.taskId))
 let drawerSession = 0
 let detailRequestSeq = 0
 let statusRevision = 0
+let settingsRevision = 0
 
 const task = computed(() => (singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null))
 const stopTrackingDrawer = taskStore.trackDrawerTask(() => (props.show ? task.value : null))
@@ -309,8 +309,21 @@ function readSettingsCredentials() {
 // 在途设置请求需要携带 concurrency，从服务端读取可覆盖前一笔写入结果未知的情况。
 function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number }) {
   const taskId = task.value?.id
+  if (!taskId) return
   const credentials = readSettingsCredentials()
-  if (!taskId || !credentials) return
+  if (!credentials) {
+    if (
+      !tgAuthStore.consoleLocked &&
+      !tgAuthStore.isRestricted &&
+      tgAuthStore.admissionPhase !== 'error' &&
+      authStore.isAuthRequired &&
+      authStore.apiKey &&
+      authStore.isKeyVerified
+    ) {
+      tgAuthStore.handle403Error()
+    }
+    return
+  }
   const session = drawerSession
   const admission = tgAuthStore.captureAdmissionRead()
 
@@ -325,9 +338,7 @@ function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number 
     )
   }
 
-  const previous = pendingWrites.get(taskId)
-  const write = (async () => {
-    await previous
+  return taskStore.enqueueTaskSettingsWrite(taskId, async () => {
     if (!canDispatch()) return
     let concurrency: number
     let inFlight: number | undefined
@@ -350,10 +361,7 @@ function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number 
     confirmed.progress.concurrency_total = concurrency
     confirmed.params[checkUploadTask(confirmed) ? 'upload_concurrency' : 'threads'] = concurrency
     if (inFlight !== undefined) confirmed.params.upload_in_flight_per_connection = inFlight
-  })()
-  pendingWrites.set(taskId, write)
-  return write.finally(() => {
-    if (pendingWrites.get(taskId) === write) pendingWrites.delete(taskId)
+    settingsRevision += 1
   })
 }
 
@@ -375,6 +383,7 @@ async function runTaskAction(taskId: string, session: number, action: (id: strin
   if (!(await action(taskId)) || !isCurrentDrawer(taskId, session) || listedTask.value) return
   const request = ++detailRequestSeq
   const revision = statusRevision
+  const settingsRev = settingsRevision
   const detail = await taskStore.fetchTaskById(taskId)
   if (
     isCurrentDrawer(taskId, session) &&
@@ -383,6 +392,18 @@ async function runTaskAction(taskId: string, session: number, action: (id: strin
     revision === statusRevision &&
     detail?.id === taskId
   ) {
+    if (settingsRev !== settingsRevision && singleTaskDetail.value?.id === taskId) {
+      const current = singleTaskDetail.value
+      const concurrencyKey = checkUploadTask(detail) ? 'upload_concurrency' : 'threads'
+      detail.params = { ...detail.params }
+      detail.progress = { ...detail.progress, concurrency_total: current.progress.concurrency_total }
+      if (current.params?.[concurrencyKey] !== undefined) {
+        detail.params[concurrencyKey] = current.params[concurrencyKey]
+      }
+      if (current.params?.upload_in_flight_per_connection !== undefined) {
+        detail.params.upload_in_flight_per_connection = current.params.upload_in_flight_per_connection
+      }
+    }
     singleTaskDetail.value = detail
   }
 }

@@ -2,7 +2,7 @@
 // 实时通道拆至 taskRealtime.ts 协作模块, 预设频道拆至 presetStore.ts (不留旧名转发);
 // 公共表面除预设成员与 batchXxx 语法糖外保持不变。
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowReactive } from 'vue'
 import { isAxiosError } from 'axios'
 import type {
   BatchTaskActionRequest,
@@ -47,12 +47,29 @@ export const useTaskStore = defineStore('task', () => {
   const selectedTaskId = ref<string | null>(null)
   const tasksReqSeq = createRequestSequence()
   let getDrawerTask: (() => NormalizedTask | null) | undefined
+  const pendingSettingsWrites = shallowReactive(new Map<string, Promise<void>>())
 
   function trackDrawerTask(readTask: () => NormalizedTask | null) {
     getDrawerTask = readTask
     return () => {
       if (getDrawerTask === readTask) getDrawerTask = undefined
     }
+  }
+
+  function enqueueTaskSettingsWrite(taskId: string, run: () => Promise<void>): Promise<void> {
+    const previous = pendingSettingsWrites.get(taskId)
+    const write = (async () => {
+      await previous?.catch(() => undefined)
+      await run()
+    })()
+    pendingSettingsWrites.set(taskId, write)
+    return write.finally(() => {
+      if (pendingSettingsWrites.get(taskId) === write) pendingSettingsWrites.delete(taskId)
+    })
+  }
+
+  function isTaskSettingsWritePending(taskId: string | null | undefined): boolean {
+    return Boolean(taskId && pendingSettingsWrites.has(taskId))
   }
 
   // 实时通道协作模块装配: 传输层状态全部内聚在 taskRealtime.ts
@@ -617,6 +634,8 @@ export const useTaskStore = defineStore('task', () => {
     selectTask,
     fetchTaskById,
     trackDrawerTask,
+    enqueueTaskSettingsWrite,
+    isTaskSettingsWritePending,
     // 控制与批量
     pauseTask,
     resumeTask,

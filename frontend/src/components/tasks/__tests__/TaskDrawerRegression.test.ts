@@ -354,11 +354,14 @@ describe('Task components drawer and batch regressions', () => {
     const detail1Initial = makeTask('t1', 'download_link', 8)
     const detail2 = makeTask('t2', 'publish_folder', 2)
     const detail1Reloaded = makeTask('t1', 'download_link', 4)
+    const refresh = deferred<NormalizedTask>()
 
-    vi.spyOn(taskStore, 'fetchTaskById')
+    const read = vi
+      .spyOn(taskStore, 'fetchTaskById')
       .mockResolvedValueOnce(detail1Initial)
       .mockResolvedValueOnce(detail2)
       .mockResolvedValueOnce(detail1Reloaded)
+      .mockReturnValueOnce(refresh.promise)
 
     const staleT1Write = deferred<boolean>()
     vi.spyOn(taskStore, 'updateTaskConcurrency').mockReturnValueOnce(staleT1Write.promise as never)
@@ -392,6 +395,7 @@ describe('Task components drawer and batch regressions', () => {
 
     // Start concurrency write on t1, then switch t1 -> t2 -> t1 before it settles
     const stalePromise = vm.handleUpdateConcurrency(16)
+    await flushPromises()
     await wrapper.setProps({ taskId: 't2' })
     await flushPromises()
     expect(vm.singleTaskDetail?.id).toBe('t2')
@@ -401,11 +405,20 @@ describe('Task components drawer and batch regressions', () => {
     expect(vm.singleTaskDetail?.id).toBe('t1')
     expect(vm.singleTaskDetail?.progress.concurrency_total).toBe(4)
 
-    // Pre-switch t1 response arrives late: must NOT overwrite reloaded t1 detail
+    // The old write must not patch the new session with its requested value.
     staleT1Write.resolve(true)
     await stalePromise
-    expect(vm.singleTaskDetail?.progress.concurrency_total).toBe(4)
+    expect(read).toHaveBeenNthCalledWith(4, 't1')
     expect(vm.singleTaskDetail?.params?.threads).toBe(4)
+
+    // Closing and reopening the same task invalidates the in-flight refresh too.
+    await wrapper.setProps({ show: false })
+    read.mockResolvedValueOnce(makeTask('t1', 'download_link', 20))
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    refresh.resolve(makeTask('t1', 'download_link', 16))
+    await flushPromises()
+    expect(vm.singleTaskDetail?.params?.threads).toBe(20)
 
     wrapper.unmount()
   })
@@ -722,6 +735,43 @@ describe('Task components drawer and batch regressions', () => {
     expect(drawerSettings(secondWrapper).currentTaskConcurrency).toBe(8)
     expect(drawerSettings(secondWrapper).updatingConcurrency).toBe(false)
     secondWrapper.unmount()
+  })
+
+  it('refreshes off-page settings after a write inherited from an unmounted drawer settles', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first', 'publish_folder', 2)
+    store.tasks = [first]
+    const write = deferred<boolean>()
+    const update = vi.spyOn(store, 'updateTaskConcurrency').mockReturnValueOnce(write.promise)
+    const original = mountDrawer(first.id)
+    const saving = drawerSettings(original).handleUpdateConcurrency(6)
+    await flushPromises()
+    expect(update).toHaveBeenCalledExactlyOnceWith(first.id, 6, undefined)
+    original.unmount()
+
+    store.tasks = []
+    const initial = deferred<NormalizedTask>()
+    const refresh = deferred<NormalizedTask>()
+    const read = vi
+      .spyOn(store, 'fetchTaskById')
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(refresh.promise)
+    const reopened = mountDrawer(first.id)
+    expect(drawerSettings(reopened).updatingConcurrency).toBe(true)
+    // A write can time out after the server has applied it.
+    write.resolve(false)
+    await saving
+    expect(read.mock.calls).toEqual([[first.id], [first.id]])
+
+    initial.resolve(first)
+    await flushPromises()
+    expect(drawerSettings(reopened).currentTaskConcurrency).toBe(2)
+    refresh.resolve(makeTask(first.id, first.task_type, 6))
+    await flushPromises()
+    expect(drawerSettings(reopened).currentTaskConcurrency).toBe(6)
+    expect(drawerSettings(reopened).updatingConcurrency).toBe(false)
+    expect(store.tasks).toEqual([])
+    reopened.unmount()
   })
 
   it.each([true, false])(

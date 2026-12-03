@@ -219,8 +219,9 @@ function isCurrentDrawer(taskId: string, session: number) {
 
 watch(
   () => task.value?.status,
-  () => {
-    statusRevision += 1
+  (_, previousStatus) => {
+    // An initial snapshot can arrive during a post-write refresh.
+    if (previousStatus !== undefined) statusRevision += 1
   },
   { flush: 'sync' },
 )
@@ -253,10 +254,14 @@ const pikpakHealth = computed(() => getPikPakChannelHealth(task.value))
 
 watch(
   [() => props.taskId, () => props.show],
-  async ([newId, isShow]) => {
+  async ([newId, isShow], _, onCleanup) => {
     const session = ++drawerSession
     if (singleTaskDetail.value?.id !== newId || !isShow) singleTaskDetail.value = null
     loading.value = Boolean(newId && isShow && !listedTask.value)
+    if (newId && isShow && updatingConcurrency.value) {
+      // The previous session cannot patch this drawer when its write settles.
+      onCleanup(watch(updatingConcurrency, () => void refreshOffPageDetail(newId, session), { once: true }))
+    }
     if (!newId || !loading.value) return
     try {
       const detail = await taskStore.fetchTaskById(newId)
@@ -380,7 +385,11 @@ function handleUpdateInFlight(newVal: number) {
 }
 
 async function runTaskAction(taskId: string, session: number, action: (id: string) => Promise<boolean>) {
-  if (!(await action(taskId)) || !isCurrentDrawer(taskId, session) || listedTask.value) return
+  if (await action(taskId)) await refreshOffPageDetail(taskId, session)
+}
+
+async function refreshOffPageDetail(taskId: string, session: number) {
+  if (!isCurrentDrawer(taskId, session) || listedTask.value) return
   const request = ++detailRequestSeq
   const revision = statusRevision
   const settingsRev = settingsRevision

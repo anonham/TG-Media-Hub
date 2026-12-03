@@ -26,11 +26,12 @@ interface FakeTask {
   status: string
 }
 
-function makeHandle(tasks: FakeTask[]) {
+function makeHandle(tasks: FakeTask[], getDrawerTask?: () => ReturnType<typeof normalizeTask> | null) {
   setActivePinia(createPinia())
   const ctx = {
     tasks: ref(tasks as never[]),
     selectedTaskId: ref<string | null>(null),
+    getDrawerTask,
     loadTasks: vi.fn(async () => {}),
     onTaskCompleted: vi.fn(),
   }
@@ -259,7 +260,8 @@ describe('taskRealtime 日志流竞态', () => {
   })
 
   it('回填进行中到达的 WS 帧与后续回填页零丢失且保持 seq 有序 (#15)', async () => {
-    const { handle } = makeHandle([{ status: 'running' }])
+    const { handle, ctx } = makeHandle([{ status: 'running' }])
+    ctx.selectedTaskId.value = 'task-1'
     let releasePage1!: (v: unknown) => void
     handle.startPolling()
     await vi.advanceTimersByTimeAsync(0)
@@ -350,8 +352,10 @@ describe('taskRealtime 日志流竞态', () => {
     const send = (id: string) =>
       socket.onmessage!({ data: JSON.stringify({ ...wsLog(3, id), task_id: id }) } as MessageEvent)
     ctx.selectedTaskId.value = second
-    await handle.fetchTaskLogs(second)
     send(first)
+    expect(handle.currentLogs.value).toEqual([])
+    expect(handle.drawerLogs.value.map((log) => log.seq)).toEqual([1, 3])
+    await handle.fetchTaskLogs(second)
     send(second)
     expect(handle.currentLogs.value.map((log) => log.message)).toEqual([second, second])
     expect(handle.drawerLogs.value.map((log) => log.message)).toEqual([first, first])
@@ -360,11 +364,50 @@ describe('taskRealtime 日志流竞态', () => {
       data: { logs: [wsLog(2, 'missed'), wsLog(3, 'duplicate')], last_seq: 3, has_more: false },
     } as never)
     handle.reconcileDrawerLogs()
+    expect(mockedGetLogs).toHaveBeenLastCalledWith(second, 0, 500)
+    await vi.advanceTimersByTimeAsync(60_000)
+    handle.reconcileDrawerLogs()
     await vi.advanceTimersByTimeAsync(0)
     expect(mockedGetLogs).toHaveBeenLastCalledWith(first, 1, 500)
     expect(handle.drawerLogs.value.map((log) => log.message)).toEqual([first, 'missed', first])
     expect(handle.currentLogs.value).toEqual([])
     handle.setDrawerLogTask(null)
+    handle.stopPolling()
+  })
+
+  it('catches up the off-page drawer on socket open and stops retrying after a 404 until reopened', async () => {
+    const { handle } = makeHandle([])
+    mockedGetLogs.mockResolvedValue({ data: { logs: [], last_seq: 0, has_more: false } } as never)
+    handle.setDrawerLogTask('task-1')
+    await vi.advanceTimersByTimeAsync(0)
+    handle.startPolling()
+    await handle.initWebSocket()
+    const socket = FakeWebSocket.instances.at(-1)!
+    mockedGetLogs.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+    socket.onopen!()
+    await vi.advanceTimersByTimeAsync(60_000)
+    socket.onopen!()
+    handle.reconcileDrawerLogs()
+    expect(mockedGetLogs).toHaveBeenCalledTimes(2)
+    handle.setDrawerLogTask(null)
+    handle.setDrawerLogTask('task-1')
+    expect(mockedGetLogs).toHaveBeenCalledTimes(3)
+    handle.stopPolling()
+  })
+
+  it('applies live progress and the latest status to the off-page drawer by ID', async () => {
+    const drawer = normalizeTask({ id: 'task-1', status: 'running' })
+    const { handle, ctx } = makeHandle([normalizeTask({ id: 'task-2', status: 'running' })], () => drawer)
+    handle.startPolling()
+    await handle.initWebSocket()
+    const socket = FakeWebSocket.instances.at(-1)!
+    const send = (data: object) => socket.onmessage!({ data: JSON.stringify(data) } as MessageEvent)
+    send({ type: 'progress', task_id: drawer.id, status: 'running', progress: { percent: 51 } })
+    send({ type: 'task_update', task_id: drawer.id, status: 'paused' })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(drawer).toMatchObject({ status: 'paused', progress: { percent: 51 } })
+    expect(ctx.tasks.value[0]).toMatchObject({ status: 'running', progress: { percent: 0 } })
+    expect(ctx.loadTasks).toHaveBeenCalledTimes(2)
     handle.stopPolling()
   })
 
@@ -422,7 +465,8 @@ describe('taskRealtime 日志流竞态', () => {
   })
 
   it('sorts a late backfill before trimming a full buffer', async () => {
-    const { handle } = makeHandle([])
+    const { handle, ctx } = makeHandle([])
+    ctx.selectedTaskId.value = 'task-1'
     mockedGetLogs
       .mockResolvedValueOnce({
         data: {
@@ -443,7 +487,7 @@ describe('taskRealtime 日志流竞态', () => {
   })
 
   it('跨任务切换使在途旧响应作废, 不串写新任务视图 (#16)', async () => {
-    const { handle } = makeHandle([])
+    const { handle, ctx } = makeHandle([])
     let releaseA!: (v: unknown) => void
     mockedGetLogs.mockImplementationOnce(
       () =>
@@ -451,10 +495,12 @@ describe('taskRealtime 日志流竞态', () => {
           releaseA = resolve
         }) as never,
     )
+    ctx.selectedTaskId.value = 'task-a'
     const pA = handle.fetchTaskLogs('task-a', { reset: true })
     mockedGetLogs.mockResolvedValueOnce({
       data: { task_id: 'task-b', logs: [wsLog(2, 'B 的日志')], has_more: false, last_seq: 2 },
     } as never)
+    ctx.selectedTaskId.value = 'task-b'
     const pB = handle.fetchTaskLogs('task-b', { reset: true })
     releaseA({ data: { task_id: 'task-a', logs: [wsLog(1, 'A 的日志')] } })
     await Promise.all([pA, pB])
@@ -467,7 +513,8 @@ describe('taskRealtime 日志流竞态', () => {
   })
 
   it('环形缓冲满载时分页仍按服务端游标推进 (#17)', async () => {
-    const { handle } = makeHandle([])
+    const { handle, ctx } = makeHandle([])
+    ctx.selectedTaskId.value = 'task-1'
     const page = (start: number, count: number, more: boolean) => ({
       data: {
         task_id: 'task-1',
@@ -518,7 +565,7 @@ describe('taskRealtime 日志流竞态', () => {
   })
 
   it('invalidates in-flight fetchTaskLogs when resetLogStream clears selection', async () => {
-    const { handle } = makeHandle([])
+    const { handle, ctx } = makeHandle([])
     let releaseLogs!: (v: unknown) => void
     mockedGetLogs.mockImplementationOnce(
       () =>
@@ -527,6 +574,7 @@ describe('taskRealtime 日志流竞态', () => {
         }) as never,
     )
 
+    ctx.selectedTaskId.value = 'task-stale'
     const pending = handle.fetchTaskLogs('task-stale', { reset: true })
     handle.resetLogStream()
     releaseLogs({ data: { task_id: 'task-stale', logs: [wsLog(1, 'stale line')], has_more: false, last_seq: 1 } })

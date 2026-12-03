@@ -46,6 +46,15 @@ export const useTaskStore = defineStore('task', () => {
   const taskFilters = ref({ status: 'all', task_type: 'all', account_id: null as number | null, query: '' })
   const selectedTaskId = ref<string | null>(null)
   const tasksReqSeq = createRequestSequence()
+  let getDrawerTask: (() => NormalizedTask | null) | undefined
+
+  function trackDrawerTask(readTask: () => NormalizedTask | null) {
+    getDrawerTask = readTask
+    return () => {
+      if (getDrawerTask === readTask) getDrawerTask = undefined
+    }
+  }
+
   // 实时通道协作模块装配: 传输层状态全部内聚在 taskRealtime.ts
   const {
     wsStatus,
@@ -67,6 +76,7 @@ export const useTaskStore = defineStore('task', () => {
   } = createTaskRealtime({
     tasks,
     selectedTaskId,
+    getDrawerTask: () => getDrawerTask?.() ?? null,
     loadTasks,
     onTaskCompleted: () => {
       // 任务终态广播后清理 PikPak 远端目录缓存 (选区/已发布状态可能已变化)
@@ -606,6 +616,7 @@ export const useTaskStore = defineStore('task', () => {
     loadTasks,
     selectTask,
     fetchTaskById,
+    trackDrawerTask,
     // 控制与批量
     pauseTask,
     resumeTask,

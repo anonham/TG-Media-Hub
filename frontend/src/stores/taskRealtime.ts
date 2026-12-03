@@ -3,6 +3,7 @@
 // 非独立 Pinia Store —— 由 taskStore 以上下文注入方式实例化 (createTaskRealtime),
 // 任务域公共表面保持单一 Store, 消费方零感知; 本模块持有全部传输层状态与鉴权联动。
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
+import { isAxiosError } from 'axios'
 import { tasksApi, authApi } from '@/api'
 import { applyTaskProgressPatch, type NormalizedTask } from '@/utils/taskNormalizer'
 import { useAccountStore } from './accountStore'
@@ -37,6 +38,7 @@ export interface TaskRealtimeContext {
   tasks: Ref<NormalizedTask[]>
   /** 当前选中任务 id: progress 指标聚焦与 log 帧过滤 */
   selectedTaskId: Ref<string | null>
+  getDrawerTask?: () => NormalizedTask | null
   /** 任务列表刷新 (轮询 tick 与 task_update / system_event 后重拉) */
   loadTasks: () => Promise<void>
   /** task_update 广播 status=completed 时的业务侧回调 (PikPak 缓存清理) */
@@ -113,10 +115,11 @@ function createLogStream(taskId: string | null) {
     trimLogBuffer()
   }
 
-  return { taskId, currentLogs, pushLogEntries, restCursor: 0, fetching: false }
+  return { taskId, currentLogs, pushLogEntries, restCursor: 0, fetching: false, missing: false, lastFetchAt: -Infinity }
 }
 
 const STARTUP_POLL_INTERVAL_MS = 2000
+const OFF_PAGE_LOG_POLL_INTERVAL_MS = 60_000
 
 const EMPTY_METRICS: TaskHeaderMetrics = {
   name: '当前无运行中的传输任务',
@@ -155,7 +158,9 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
 
   const selectedStream = shallowRef(createLogStream(null))
   const drawerStream = shallowRef<ReturnType<typeof createLogStream> | null>(null)
-  const currentLogs = computed(() => selectedStream.value.currentLogs.value)
+  const currentLogs = computed(() =>
+    selectedStream.value.taskId === ctx.selectedTaskId.value ? selectedStream.value.currentLogs.value : [],
+  )
   const drawerLogs = computed(() => drawerStream.value?.currentLogs.value ?? [])
 
   function resetLogStream() {
@@ -163,8 +168,9 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   }
 
   async function catchUp(stream: ReturnType<typeof createLogStream>) {
-    if (!stream.taskId || stream.fetching) return
+    if (!stream.taskId || stream.fetching || stream.missing) return
     stream.fetching = true
+    stream.lastFetchAt = Date.now()
     try {
       for (let page = 0; page < 12; page++) {
         const after = stream.restCursor
@@ -178,7 +184,11 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
         if (!data.has_more || stream.restCursor === after) break
       }
     } catch (err) {
-      console.error('增量拉取任务日志失败:', err)
+      if (isAxiosError(err) && err.response?.status === 404) {
+        stream.missing = true
+      } else {
+        console.error('增量拉取任务日志失败:', err)
+      }
     } finally {
       stream.fetching = false
     }
@@ -199,7 +209,8 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       drawerStream.value = null
       return
     }
-    drawerStream.value = selectedStream.value.taskId === taskId ? selectedStream.value : createLogStream(taskId)
+    const selected = selectedStream.value
+    drawerStream.value = selected.taskId === taskId && !selected.missing ? selected : createLogStream(taskId)
     void catchUp(drawerStream.value)
   }
 
@@ -207,7 +218,10 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
     const stream = drawerStream.value
     if (!stream || stream === selectedStream.value) return
     const task = ctx.tasks.value.find((t) => t.id === stream.taskId)
-    if (!task || (task.last_log_seq ?? 0) > stream.restCursor) void catchUp(stream)
+    const needsCatchUp = task
+      ? (task.last_log_seq ?? 0) > stream.restCursor
+      : Date.now() - stream.lastFetchAt >= OFF_PAGE_LOG_POLL_INTERVAL_MS
+    if (needsCatchUp) void catchUp(stream)
   }
 
   // 导出用: 分页拉取服务端全量日志 (不受环形缓冲 2000 条限制)
@@ -228,7 +242,9 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
 
   // 日志差量兜底: 服务端水位超过 REST 已对账游标时补拉 (覆盖 WS 断连期间丢失的日志)
   function ensureLogsUpToDate(task: NormalizedTask) {
-    if ((task.last_log_seq || 0) > selectedStream.value.restCursor) fetchTaskLogs(task.id)
+    const stream = selectedStream.value
+    if (task.id !== ctx.selectedTaskId.value) return
+    if (stream.taskId !== task.id || (task.last_log_seq ?? 0) > stream.restCursor) void fetchTaskLogs(task.id)
   }
 
   // ── 顶部实时指标模型 ─────────────────────────────────────────
@@ -291,20 +307,23 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   const progressBuffer = new Map<string, WsFrame>()
   let progressThrottleTimer: ReturnType<typeof setTimeout> | null = null
 
+  function getTaskTargets(taskId: string) {
+    const listed = ctx.tasks.value.find((task) => task.id === taskId)
+    const drawer = ctx.getDrawerTask?.()
+    const targets = listed ? [listed] : []
+    if (drawer?.id === taskId && drawer !== listed) targets.push(drawer)
+    return targets
+  }
+
   function flushProgressBuffer() {
     progressThrottleTimer = null
     if (progressBuffer.size === 0) return
 
     for (const [taskId, data] of progressBuffer.entries()) {
-      const target = ctx.tasks.value.find((t) => t.id === taskId)
-      if (target) {
-        // 单一归一轨道: 缺省字段保留现值
-        applyTaskProgressPatch(target, data)
-      }
+      const targets = getTaskTargets(taskId)
+      for (const target of targets) applyTaskProgressPatch(target, data)
       if (!ctx.selectedTaskId.value || ctx.selectedTaskId.value === taskId) {
-        // 先应用补丁再从完整任务记录派生头部指标 —— 局部帧 (仅 speed 等)
-        // 不再把百分比/ETA/当前项/状态清零; 记录不在列表时保留旧帧直通降级
-        updateMetricsData(target ?? data)
+        updateMetricsData(targets[0] ?? data)
       }
     }
     progressBuffer.clear()
@@ -578,14 +597,14 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
         if (data.type === 'progress') {
           handleProgressMessage(data)
         } else if (data.type === 'log') {
-          const selectedId = selectedStream.value.taskId ?? ctx.selectedTaskId.value
-          if (!selectedId || selectedId === data.task_id) {
-            // seq 水位去重: 与轮询差量补拉共用口径, 交错到达不重复不丢行
-            // (服务端旧版本无 seq 字段时直接 push, 向后兼容)
-            selectedStream.value.pushLogEntries([data])
-          }
+          const selected = selectedStream.value
           const drawer = drawerStream.value
-          if (drawer && drawer !== selectedStream.value && drawer.taskId === data.task_id) drawer.pushLogEntries([data])
+          const matchesSelection =
+            selected.taskId && selected.taskId === ctx.selectedTaskId.value && selected.taskId === data.task_id
+          if (matchesSelection) selected.pushLogEntries([data])
+          if (drawer && drawer.taskId === data.task_id && (!matchesSelection || drawer !== selected)) {
+            drawer.pushLogEntries([data])
+          }
         } else if (data.type === 'task_update') {
           if (data.task_id) {
             const taskKey = String(data.task_id)
@@ -596,8 +615,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
                 progressBuffer.set(taskKey, rest)
               }
             }
-            const t = ctx.tasks.value.find((item) => item.id === data.task_id)
-            if (t) {
+            for (const t of getTaskTargets(taskKey)) {
               if (data.status) t.status = String(data.status)
               if (data.account_id !== undefined && data.account_id !== null) t.account_id = Number(data.account_id)
               if (data.executor_names) t.executor_names = data.executor_names as string[]

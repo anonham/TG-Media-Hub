@@ -1,9 +1,10 @@
 import { AxiosError } from 'axios'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, expect, it, vi } from 'vitest'
-import { downloadApi, tasksApi } from '@/api'
+import { authApi, downloadApi, presetsApi, tasksApi, telegramAuthApi } from '@/api'
 import { useTaskStore } from '@/stores/taskStore'
 import { message } from '@/utils/discreteApi'
+import { normalizeTask } from '@/utils/taskNormalizer'
 
 vi.mock('@/utils/discreteApi', () => ({
   message: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -138,4 +139,88 @@ it('does not update metrics from stale loadTasks after awaiting fetchTaskLogs', 
   resolveLogs1({ data: { logs: [], has_more: false, last_seq: 0 } })
   await firstLoad
   expect(store.currentMetrics.percent).toBe(70)
+})
+
+it('patches off-page tracked task lists on WS progress and notifies listeners on task_update', async () => {
+  vi.useFakeTimers()
+  const originalWebSocket = globalThis.WebSocket
+  class FakeWebSocket {
+    static OPEN = 1
+    static CONNECTING = 0
+    static instances: FakeWebSocket[] = []
+    readyState = FakeWebSocket.OPEN
+    onopen: (() => void) | null = null
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onclose: ((event: CloseEvent) => void) | null = null
+    onerror: ((event: Event) => void) | null = null
+    close = vi.fn()
+    constructor(_url: string) {
+      FakeWebSocket.instances.push(this)
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+
+  try {
+    setActivePinia(createPinia())
+    vi.spyOn(presetsApi, 'list').mockResolvedValue({ data: [] } as never)
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ data: [] } as never)
+    vi.spyOn(authApi, 'issueMediaTicket').mockResolvedValue({ data: { ticket: 'tk-1' } } as never)
+    vi.spyOn(telegramAuthApi, 'getStatus').mockResolvedValue({ data: {} } as never)
+
+    const store = useTaskStore()
+    const externalTasks = [
+      normalizeTask({
+        id: 'pp-offpage',
+        task_type: 'pikpak_publish',
+        status: 'running',
+        progress: { speed_mb_s: 1, pikpak_download_speed_mb_s: 2 },
+      }),
+    ]
+    const onTaskUpdate = vi.fn()
+    const stopTracking = store.trackTaskList(() => externalTasks, onTaskUpdate)
+
+    store.startPolling()
+    await store.initWebSocket()
+    const ws = FakeWebSocket.instances[0]
+    expect(ws).toBeDefined()
+    ws.onopen?.()
+
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: 'progress',
+        task_id: 'pp-offpage',
+        progress: { speed_mb_s: 9.5, pikpak_download_speed_mb_s: 18.25 },
+      }),
+    } as MessageEvent)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(externalTasks[0].progress.speed_mb_s).toBe(9.5)
+    expect(externalTasks[0].progress.pikpak_download_speed_mb_s).toBe(18.25)
+
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: 'task_update',
+        task_id: 'pp-offpage',
+        status: 'completed',
+      }),
+    } as MessageEvent)
+    expect(onTaskUpdate).toHaveBeenCalledTimes(1)
+    expect(externalTasks[0].status).toBe('completed')
+
+    // After unregistering, further WS frames no longer patch or notify
+    stopTracking()
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: 'task_update',
+        task_id: 'pp-offpage',
+        status: 'failed',
+      }),
+    } as MessageEvent)
+    expect(onTaskUpdate).toHaveBeenCalledTimes(1)
+    expect(externalTasks[0].status).toBe('completed')
+
+    store.stopPolling()
+  } finally {
+    globalThis.WebSocket = originalWebSocket
+    vi.useRealTimers()
+  }
 })

@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import PikPakSpeedDashboard from '../PikPakSpeedDashboard.vue'
 import { tasksApi } from '@/api'
+import { useAuthStore } from '@/stores/authStore'
 import { useTaskStore } from '@/stores/taskStore'
 import { normalizeTask } from '@/utils/taskNormalizer'
 
@@ -253,6 +254,7 @@ describe('PikPakSpeedDashboard', () => {
     })
 
     let resolveFirst!: (val: unknown) => void
+    let resolveSecond!: (val: unknown) => void
     vi.mocked(tasksApi.list)
       .mockImplementationOnce(
         () =>
@@ -260,16 +262,12 @@ describe('PikPakSpeedDashboard', () => {
             resolveFirst = resolve
           }) as never,
       )
-      .mockResolvedValueOnce({
-        data: [
-          {
-            id: 'pp-2',
-            task_type: 'pikpak_publish',
-            status: 'running',
-            progress: { speed_mb_s: 20, pikpak_download_speed_mb_s: 30 },
-          },
-        ],
-      } as never)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve
+          }) as never,
+      )
 
     const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
     expect(tasksApi.list).toHaveBeenCalledTimes(1)
@@ -282,7 +280,7 @@ describe('PikPakSpeedDashboard', () => {
     // Must NOT have started a second overlapping request that would supersede the first
     expect(tasksApi.list).toHaveBeenCalledTimes(1)
 
-    // First response still applies cleanly, then triggers exactly one follow-up fetch
+    // First response still applies cleanly while the queued follow-up stays pending
     resolveFirst({
       data: [
         {
@@ -295,7 +293,96 @@ describe('PikPakSpeedDashboard', () => {
     })
     await flushPromises()
     expect(tasksApi.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('#pp-1')
+    expect(wrapper.text()).toContain('5.00 MB/s')
+    expect(wrapper.text()).toContain('10.00 MB/s')
+
+    // Resolving the follow-up updates the dashboard to the newer snapshot
+    resolveSecond({
+      data: [
+        {
+          id: 'pp-2',
+          task_type: 'pikpak_publish',
+          status: 'running',
+          progress: { speed_mb_s: 20, pikpak_download_speed_mb_s: 30 },
+        },
+      ],
+    })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('#pp-2')
+    expect(wrapper.text()).toContain('20.00 MB/s')
+    expect(wrapper.text()).toContain('30.00 MB/s')
+
+    wrapper.unmount()
+  })
+
+  it('defers fetching until apiKey is provided when auth is required', async () => {
+    const authStore = useAuthStore()
+    authStore.isAuthRequired = true
+    authStore.apiKey = ''
+    vi.mocked(tasksApi.list).mockResolvedValue({ data: [] } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).not.toHaveBeenCalled()
+
+    authStore.apiKey = 'secret-key'
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
+
+  it('pauses polling while hidden and refreshes immediately when document becomes visible', async () => {
+    let hidden = false
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+    vi.mocked(tasksApi.list).mockResolvedValue({ data: [] } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    hidden = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    hidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+
+    wrapper.unmount()
+  })
+
+  it('refreshes on WS reconnect, switches to 20s idle polling, and recovers from fetch errors', async () => {
+    const taskStore = useTaskStore()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(tasksApi.list)
+      .mockRejectedValueOnce(new Error('temporary network error'))
+      .mockResolvedValue({ data: [] } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+    expect(errorSpy).toHaveBeenCalled()
+
+    // WS connects -> immediate refresh and 20s idle poll cadence
+    taskStore.wsStatus = 'connected'
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(19999)
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(tasksApi.list).toHaveBeenCalledTimes(3)
+
+    // WS disconnects -> falls back to 4s poll cadence
+    taskStore.wsStatus = 'disconnected'
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(4)
 
     wrapper.unmount()
   })

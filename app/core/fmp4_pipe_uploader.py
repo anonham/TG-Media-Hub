@@ -350,12 +350,13 @@ def _resolve_stream_urls(
     return video_url, audio_url, is_dual
 
 
-_HEVC_VIDEO_CODECS: frozenset[str] = frozenset({"hevc", "h265", "hev1", "hvc1"})
+_HEVC_ANNEXB_CODECS: frozenset[str] = frozenset({"hevc", "h265", "hvc1"})
 
 
-def _video_copy_args(video_codec: str | None) -> list[str]:
+def _video_copy_args(video_codec: str | None, *, allow_hvc1_tag: bool = False) -> list[str]:
+    """Build video stream-copy flags; only tag hvc1 on Annex B MPEG-TS paths, never length-prefixed hev1 MP4."""
     args = ["-c:v", "copy"]
-    if (video_codec or "").strip().lower() in _HEVC_VIDEO_CODECS:
+    if allow_hvc1_tag and (video_codec or "").strip().lower() in _HEVC_ANNEXB_CODECS:
         args.extend(("-tag:v", "hvc1"))
     return args
 
@@ -398,7 +399,7 @@ def _build_ffmpeg_command(
         audio_args = ["-c:a", "aac", "-b:a", "192k"]
     strict_input_args = ["-xerror", "-abort_on", "empty_output_stream"] if full_stream else []
     common_tail = [
-        *_video_copy_args(video_codec),
+        *_video_copy_args(video_codec, allow_hvc1_tag=map_all_audio),
         *audio_args,
         "-avoid_negative_ts",
         "make_zero",

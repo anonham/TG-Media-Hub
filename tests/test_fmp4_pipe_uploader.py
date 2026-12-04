@@ -2914,7 +2914,7 @@ async def test_prepare_ffmpeg_command_full_stream_and_aac_adtstoasc(monkeypatch)
     assert "-tag:v" not in cmd
     assert dur == 42.0
 
-    # HEVC copy must tag hvc1 for Apple/Telegram AVPlayer compatibility
+    # HEVC copy on Annex B MPEG-TS must tag hvc1 for Apple/Telegram AVPlayer compatibility
     cmd_hevc, _, _ = await fmp4_mod._prepare_ffmpeg_command(
         pikpak_url="https://cdn.example.com/clip.ts",
         start_sec=0.0,
@@ -2930,6 +2930,25 @@ async def test_prepare_ffmpeg_command_full_stream_and_aac_adtstoasc(monkeypatch)
     )
     assert cmd_hevc[cmd_hevc.index("-tag:v") + 1] == "hvc1"
     assert "frag_keyframe+delay_moov+default_base_moof+skip_trailer" in cmd_hevc
+
+    # Explicit hev1 or non-MPEG-TS length-prefixed MP4 split must NOT be force-retagged to hvc1
+    for non_taggable_kwargs in (
+        {"full_stream": True, "force_single_input": True, "video_codec": "hev1"},
+        {"full_stream": False, "force_single_input": False, "video_codec": "hevc"},
+        {"full_stream": False, "force_single_input": False, "video_codec": "hev1"},
+    ):
+        cmd_no_hvc1, _, _ = await fmp4_mod._prepare_ffmpeg_command(
+            pikpak_url="https://cdn.example.com/clip.mp4",
+            start_sec=0.0,
+            end_sec=42.0,
+            file_name="clip.part001.mp4",
+            copy_audio=True,
+            custom_cmd=None,
+            is_mkv=False,
+            audio_input_url=None,
+            **non_taggable_kwargs,
+        )
+        assert "-tag:v" not in cmd_no_hvc1
 
     # Transcoded audio path must NOT pass -bsf:a aac_adtstoasc and full_stream keeps single input
     cmd2, _, _ = await fmp4_mod._prepare_ffmpeg_command(

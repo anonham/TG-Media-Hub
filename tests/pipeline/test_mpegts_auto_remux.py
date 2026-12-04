@@ -1082,3 +1082,50 @@ async def test_pikpak_mpegts_fmp4_split_forces_single_input_and_explicit_mp4_mim
     assert kwargs["audio_copy_tracks"] == (0,)
     assert kwargs["video_codec"] == "hevc"
     assert client.send_file.await_args.kwargs["mime_type"] == "video/mp4"
+
+
+@pytest.mark.asyncio
+async def test_pikpak_mp4_fmp4_split_does_not_force_hvc1_or_single_input_for_hev1():
+    item = PublishItem(
+        item_id="fid_mp4_hev1_split",
+        name="long_video.mp4",
+        size_bytes=3 * 1024 * 1024 * 1024,
+        source_type="pikpak",
+        duration_s=3600.0,
+        width=1920,
+        height=1080,
+        video_codec="hev1",
+        audio_codec="aac",
+    )
+    context = _make_context(source_type="pikpak")
+    channel = Fmp4SplitChannel(
+        item=item,
+        context=context,
+        threshold=1950 * 1024 * 1024,
+        get_fresh_url=AsyncMock(return_value="https://cdn.example/long_video.mp4"),
+        initial_url="https://cdn.example/long_video.mp4",
+        ext=".mp4",
+        copy_audio=True,
+        total_duration=3600.0,
+        keyframe_pts=None,
+        thumb_bytes=None,
+    )
+    plans = channel.plan_volumes()
+    assert len(plans) >= 2
+
+    client = AsyncMock()
+    client.send_file = AsyncMock(return_value=MagicMock(id=502))
+    with patch.object(
+        ZeroDiskFmp4StreamUploader,
+        "stream_to_telegram",
+        new_callable=AsyncMock,
+        return_value=(MagicMock(name="InputFileBig"), 1800.0),
+    ) as stream_mock:
+        job = VolumeJob(1, len(plans), plans[0], 0, item.size_bytes // len(plans), plans[0].part_name)
+        await channel.stream_part(job, client, context, E2ECaptureSession.inactive(), ProgressReporter(item, context))
+
+    assert stream_mock.await_args is not None
+    kwargs = stream_mock.await_args.kwargs
+    assert kwargs["force_single_input"] is False
+    assert kwargs["audio_copy_tracks"] is None
+    assert kwargs["video_codec"] is None

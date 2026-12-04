@@ -304,7 +304,8 @@ async def _attempt_fmp4_part_upload(
         is_blind=plan.is_blind,
         force_single_input=is_mpegts,
         audio_copy_tracks=mpegts_audio_copy_tracks(item) if is_mpegts else None,
-        video_codec=item.video_codec,
+        # Only tag Annex B MPEG-TS HEVC as hvc1; length-prefixed MP4/MOV hev1 inputs may carry in-band parameter sets.
+        video_codec=item.video_codec if is_mpegts else None,
     )
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes

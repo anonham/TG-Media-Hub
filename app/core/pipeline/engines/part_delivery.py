@@ -14,8 +14,8 @@ _active_receipt: ContextVar[PartReceipt | None] = ContextVar("part_receipt", def
 
 
 class UnconfirmedPartError(PikPakPublishFatalError):
-    def __init__(self) -> None:
-        super().__init__("telegram_send_failed", "分卷发送结果未确认，请核对目标消息后再恢复任务")
+    def __init__(self, message: str = "分卷发送结果未确认，请核对目标消息后再恢复任务") -> None:
+        super().__init__("telegram_send_failed", message)
 
 
 @contextmanager

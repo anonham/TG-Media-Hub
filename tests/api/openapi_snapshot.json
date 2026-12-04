@@ -4874,6 +4874,7 @@
           },
           "file_id": {
             "minLength": 1,
+            "pattern": "\\S",
             "title": "File Id",
             "type": "string"
           },

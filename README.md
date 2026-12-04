@@ -136,7 +136,7 @@ flowchart TB
 ### 任务中心全景抽屉
 - 任务矩阵支持按状态（pending/queued/running/paused/completed/failed/cancelled）、类型（download_link/download_range/forward_channel/publish_folder/publish_pikpak）、账号与关键词筛选，服务端分页并返回全库级 `status_counts` 统计（`app/api/tasks.py`）。
 - 单任务/批量暂停、恢复、重试、取消、删除与清空已完成；整队暂停/恢复（`/api/tasks/queue/pause|resume`）（`app/api/tasks.py`）。
-- 分卷发送结果未确认时，在任务详情核对目标频道、文件 ID 与分卷序号。确认未送达后可恢复重发该卷；确认已送达时填写频道消息 ID，恢复时跳过该卷。
+- 分卷发送结果未确认时，在任务详情核对目标频道、文件 ID 与分卷序号。确认未送达后可恢复重发该卷；确认已送达时填写频道消息 ID，恢复时跳过该卷。包含人工回执的分卷断点会在回滚或重新分卷时保留，避免自动删除未确认归属的频道消息。
 - 全景抽屉：实时速度 SVG 折线（25 点滚动窗口）、ETA、DC 线程分布、执行 Worker、重试计数、断点文件反查（.part/.meta）、任务级流式日志终端（级别过滤 + 关键字搜索 + 一键导出）与转发覆盖账本视图（`frontend/src/components/tasks/TaskDetailDrawer.vue`）。
 - 调度器全景：全局并发上限（默认 3，1~20 可热调）、单账号配额、全局 32 线程下载水门（`MAX_GLOBAL_DOWNLOAD_THREADS = 32`）、游标滚动扫描（批次 50/预算 500）与错峰启动抖动（`app/core/scheduler.py`）。
 

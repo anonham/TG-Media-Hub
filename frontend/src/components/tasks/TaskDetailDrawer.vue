@@ -93,7 +93,7 @@
           :key="task.id"
           :task-id="task.id"
           :updated-at="task.updated_at"
-          @reconciled="taskStore.fetchTaskById"
+          @reconciled="handleReconciled"
         />
         <n-tabs v-model:value="activeTab" type="line" animated>
           <!-- Tab 1: 实时监控看板 -->
@@ -394,6 +394,12 @@ function handleUpdateInFlight(newVal: number) {
 
 async function runTaskAction(taskId: string, session: number, action: (id: string) => Promise<boolean>) {
   if (await action(taskId)) await refreshOffPageDetail(taskId, session)
+}
+
+async function handleReconciled(taskId: string) {
+  const session = drawerSession
+  await taskStore.loadTasks()
+  await refreshOffPageDetail(taskId, session)
 }
 
 async function refreshOffPageDetail(taskId: string, session: number) {

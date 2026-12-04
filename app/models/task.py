@@ -238,7 +238,7 @@ class UnconfirmedPartsResponse(BaseModel):
 
 
 class ReconcilePartRequest(BaseModel):
-    file_id: str = Field(min_length=1)
+    file_id: str = Field(min_length=1, pattern=r"\S")
     part_index: int = Field(gt=0, strict=True)
     expected_updated_at: float = Field(allow_inf_nan=False)
     msg_id: int | None = Field(

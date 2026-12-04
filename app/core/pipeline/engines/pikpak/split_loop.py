@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -33,6 +34,15 @@ from app.core.pipeline.models import PublishContext, PublishItem, TransportOutco
 from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
 
 logger = logging.getLogger(__name__)
+_MANUAL_RECEIPT_PLAN_CONFLICT = "分卷计划已变更，已保留人工核对回执和其他断点，请人工处理目标频道中的分卷"
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumeCheckpoint:
+    total_parts: int | None
+    message_ids: list[int]
+    plan_signature: str | None
+    has_manual_receipts: bool = False
 
 
 async def delete_published_messages(
@@ -92,38 +102,39 @@ async def _peek_checkpoint_resume_info(
     strategy: str,
     threshold: int,
     store: TaskStorePort | None = None,
-) -> tuple[int | None, list[int], str | None]:
-    """探测已保存的分卷检查点元数据, 返回 (saved_total_parts, delivered_msg_ids, saved_plan_signature)。
+) -> _ResumeCheckpoint:
+    """探测已保存的分卷计划、消息回执和人工核对标记。
 
     仅当 strategy 与 threshold 一致且存在已投递消息时返回正整数 saved_total_parts,
     以便恢复执行时沿用重规划后的分卷数 (forced_parts), 避免重新规划回 N 卷造成重传与孤儿。"""
     if not task_id:
-        return None, [], None
+        return _ResumeCheckpoint(None, [], None)
     try:
         row = await (store or DEFAULT_TASK_STORE).get_by_id(task_id)
         if not row:
-            return None, [], None
+            return _ResumeCheckpoint(None, [], None)
         params = row.get("params") or {}
         checkpoints = params.get("pikpak_part_checkpoints") or {}
         file_cp = checkpoints.get(str(file_id))
         if not file_cp or not isinstance(file_cp, dict):
-            return None, [], None
+            return _ResumeCheckpoint(None, [], None)
         _check_delivery_state(file_cp)
+        has_manual_receipts = bool(file_cp.get("manual_delivered"))
         if file_cp.get("strategy") == strategy and file_cp.get("threshold") == threshold:
             delivered = file_cp.get("delivered") or {}
             msg_ids = [int(v) for v in delivered.values() if v]
             total_parts = int(file_cp.get("total_parts") or 0)
             raw_sig = file_cp.get("plan_signature")
             plan_sig = raw_sig if isinstance(raw_sig, str) and raw_sig else None
-            return (total_parts if total_parts > 0 else None), msg_ids, plan_sig
+            return _ResumeCheckpoint(total_parts if total_parts > 0 else None, msg_ids, plan_sig, has_manual_receipts)
         live_ids = [int(v) for v in (file_cp.get("delivered") or {}).values() if int(v) > 0]
-        if live_ids:
-            return None, live_ids, "incompatible-plan"
+        if live_ids or has_manual_receipts:
+            return _ResumeCheckpoint(None, live_ids, "incompatible-plan", has_manual_receipts)
     except UnconfirmedPartError:
         raise
     except Exception as exc:
         raise RetryableTaskError("无法读取分卷检查点元数据，保留检查点等待重试") from exc
-    return None, [], None
+    return _ResumeCheckpoint(None, [], None)
 
 
 async def get_saved_checkpoints(
@@ -174,6 +185,8 @@ async def get_saved_checkpoints(
                         await (store or DEFAULT_TASK_STORE).forget_missing_part(task_id, file_id, part, msg)
                         del result[part]
             return result
+        if file_cp.get("manual_delivered"):
+            raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
         if any(int(v) > 0 for v in (file_cp.get("delivered") or {}).values()) and client is not None:
             raise UnconfirmedPartError()
     except UnconfirmedPartError:
@@ -221,11 +234,16 @@ async def _dispose_failed_delivery(
     delivered_message_ids: list[int],
     last_split_exc: BaseException | None,
     task_store: TaskStorePort,
+    has_manual_receipts: bool = False,
 ) -> None:
     """失败处置: 严格回滚谓词 → 非惩罚性保全 / 物理回滚 +
     检查点清理, 末尾统一 fail_pending_parts。"""
     # 严格回滚谓词: 显式取消或致命不可恢复异常物理回滚; 暂停/冷却/风控/瞬态重试一律非惩罚性保全已发分卷
-    if isinstance(last_split_exc, UnconfirmedPartError) or _should_preserve_delivered_volumes(context, last_split_exc):
+    if (
+        has_manual_receipts
+        or isinstance(last_split_exc, UnconfirmedPartError)
+        or _should_preserve_delivered_volumes(context, last_split_exc)
+    ):
         if delivered_message_ids:
             logger.info(
                 "🛡️ %s 非惩罚性保全: 任务中断 (暂停/冷却/重试)，保全已交付的 %d 条分卷消息 (IDs: %s)",
@@ -304,6 +322,7 @@ async def _reconcile_resume_plan_count(
     replan_count: int,
     saved_total_parts: int | None,
     saved_delivered_ids: list[int],
+    has_manual_receipts: bool,
     saved_plan_signature: str | None = None,
     plan_signature: str | None = None,
     plans: Sequence[SplitVolumePlan],
@@ -316,7 +335,11 @@ async def _reconcile_resume_plan_count(
     """恢复规划分卷数或切分边界签名与检查点不一致时先清理陈旧消息再清空检查点；删失败保留检查点并上抛重试."""
     count_mismatch = saved_total_parts is not None and len(plans) != saved_total_parts
     signature_mismatch = saved_plan_signature != plan_signature
-    if replan_count == 0 and saved_delivered_ids and (count_mismatch or signature_mismatch):
+    if replan_count == 0 and (count_mismatch or signature_mismatch):
+        if has_manual_receipts:
+            raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
+        if not saved_delivered_ids:
+            return []
         logger.warning(
             "⚠️ %s 恢复分卷计划与历史检查点不一致 (count: %d vs %s, signature_match=%s)，先清理 %d 条陈旧已发消息再重传",
             channel.channel_label,
@@ -478,6 +501,7 @@ async def _reconcile_and_load_checkpoints(
     replan_count: int,
     saved_total_parts: int | None,
     saved_delivered_ids: list[int],
+    has_manual_receipts: bool,
     saved_plan_signature: str | None,
     plan_signature: str | None,
     plans: Sequence[SplitVolumePlan],
@@ -494,6 +518,7 @@ async def _reconcile_and_load_checkpoints(
         replan_count=replan_count,
         saved_total_parts=saved_total_parts,
         saved_delivered_ids=saved_delivered_ids,
+        has_manual_receipts=has_manual_receipts,
         saved_plan_signature=saved_plan_signature,
         plan_signature=plan_signature,
         plans=plans,
@@ -552,23 +577,27 @@ async def execute_split_loop(
     last_part_exc: Exception | None = None
     replan_count = 0
     forced_parts: int | None = None
+    has_manual_receipts = False
 
     try:
-        saved_total_parts, saved_delivered_ids, saved_plan_signature = await _peek_checkpoint_resume_info(
+        checkpoint = await _peek_checkpoint_resume_info(
             context.task_id, item.item_id, channel.channel_name, threshold, store=task_store
         )
+        has_manual_receipts = checkpoint.has_manual_receipts
+        saved_delivered_ids = checkpoint.message_ids
         delivered_message_ids[:] = list(dict.fromkeys(saved_delivered_ids))
-        if saved_total_parts and saved_total_parts > 1:
-            forced_parts = saved_total_parts
+        if checkpoint.total_parts and checkpoint.total_parts > 1:
+            forced_parts = checkpoint.total_parts
 
         while replan_count <= max_replan_attempts:
             plans = channel.plan_volumes(forced_parts)
             plan_signature = _resolve_plan_signature(channel, plans)
             saved_delivered_ids, saved_checkpoints = await _reconcile_and_load_checkpoints(
                 replan_count=replan_count,
-                saved_total_parts=saved_total_parts,
+                saved_total_parts=checkpoint.total_parts,
                 saved_delivered_ids=saved_delivered_ids,
-                saved_plan_signature=saved_plan_signature,
+                has_manual_receipts=has_manual_receipts,
+                saved_plan_signature=checkpoint.plan_signature,
                 plan_signature=plan_signature,
                 plans=plans,
                 channel=channel,
@@ -661,6 +690,8 @@ async def execute_split_loop(
                     await _inter_part_breathing_delay(context, plan.part_index, len(plans), channel.channel_label)
 
             if oversize_triggered:
+                if has_manual_receipts:
+                    raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
                 replan_count += 1
                 forced_parts = await _replan_after_oversize(
                     channel=channel,
@@ -707,4 +738,5 @@ async def execute_split_loop(
                 delivered_message_ids=delivered_message_ids,
                 last_split_exc=last_split_exc,
                 task_store=task_store,
+                has_manual_receipts=has_manual_receipts,
             )

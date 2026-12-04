@@ -855,6 +855,8 @@ class TaskQueueRepository:
                 or file_cp.get("threshold") != threshold
                 or file_cp.get("plan_signature") != plan_signature
             ):
+                if file_cp.get("manual_delivered"):
+                    raise ValueError("分卷计划已变更，含人工核对回执的检查点需要人工处理")
                 file_cp["strategy"] = strategy
                 file_cp["total_parts"] = total_parts
                 file_cp["threshold"] = threshold
@@ -938,18 +940,38 @@ class TaskQueueRepository:
             ).fetchone()
             if row is None:
                 return False
-            params = json.loads(row[0])
-            checkpoints = params.get("pikpak_part_checkpoints") or {}
-            delivered = checkpoints.get(file_id, {}).get("delivered", {})
+            try:
+                params = json.loads(row[0])
+            except (TypeError, ValueError):
+                return False
+            checkpoints = params.get("pikpak_part_checkpoints") if isinstance(params, dict) else None
+            checkpoint = checkpoints.get(file_id) if isinstance(checkpoints, dict) else None
+            if not isinstance(checkpoints, dict) or not isinstance(checkpoint, dict):
+                return False
+            delivered = checkpoint.get("delivered")
+            total_parts = checkpoint.get("total_parts")
+            manual_delivered = checkpoint.get("manual_delivered", {})
             key = str(part_index)
-            if delivered.get(key) != -1:
+            if (
+                not isinstance(delivered, dict)
+                or not isinstance(manual_delivered, dict)
+                or type(total_parts) is not int
+                or not 1 <= part_index <= total_parts
+                or delivered.get(key) != -1
+            ):
                 return False
             if msg_id is None:
                 del delivered[key]
-            elif msg_id <= 0 or any(msg_id in cp.get("delivered", {}).values() for cp in checkpoints.values()):
-                return False
             else:
+                if msg_id <= 0 or any(
+                    msg_id in receipts.values()
+                    for cp in checkpoints.values()
+                    if isinstance(cp, dict) and isinstance(receipts := cp.get("delivered"), dict)
+                ):
+                    return False
                 delivered[key] = msg_id
+                manual_delivered[key] = msg_id
+                checkpoint["manual_delivered"] = manual_delivered
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -964,9 +986,13 @@ class TaskQueueRepository:
             if not row:
                 return
             params = json.loads(row[0])
-            delivered = params.get("pikpak_part_checkpoints", {}).get(file_id, {}).get("delivered", {})
+            checkpoint = params.get("pikpak_part_checkpoints", {}).get(file_id, {})
+            delivered = checkpoint.get("delivered", {})
             if delivered.get(str(part)) == msg_id:
                 del delivered[str(part)]
+                manual_delivered = checkpoint.get("manual_delivered")
+                if isinstance(manual_delivered, dict):
+                    manual_delivered.pop(str(part), None)
                 cursor.execute(
                     "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(params, ensure_ascii=False), time.time(), task_id),

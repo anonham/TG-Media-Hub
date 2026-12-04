@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import PikPakSpeedDashboard from '../PikPakSpeedDashboard.vue'
+import { tasksApi } from '@/api'
+import { useTaskStore } from '@/stores/taskStore'
+import { normalizeTask } from '@/utils/taskNormalizer'
+
+vi.mock('@/api', () => ({
+  tasksApi: {
+    list: vi.fn(),
+  },
+  presetsApi: {
+    list: vi.fn(),
+  },
+  authApi: {
+    getStatus: vi.fn(),
+    issueMediaTicket: vi.fn(),
+  },
+  telegramAuthApi: {
+    getStatus: vi.fn(),
+  },
+}))
+
+const stubs = {
+  Alert: { template: '<div class="stub-alert"><slot /></div>' },
+  Empty: { props: ['description'], template: '<div class="stub-empty">{{ description }}</div>' },
+  Progress: { props: ['percentage'], template: '<div class="stub-progress" :data-pct="percentage" />' },
+  Tag: { template: '<span class="stub-tag"><slot /></span>' },
+}
+
+describe('PikPakSpeedDashboard', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('loads active pikpak_publish tasks independently of taskStore pagination and filters', async () => {
+    const taskStore = useTaskStore()
+    // Simulate Task Center filtered to another page / non-PikPak task
+    taskStore.currentPage = 3
+    taskStore.taskFilters = { status: 'completed', task_type: 'download_link', account_id: null, query: '' }
+    taskStore.tasks = [
+      normalizeTask({
+        id: 'dl-99',
+        task_type: 'download_link',
+        status: 'completed',
+      }),
+    ]
+
+    vi.mocked(tasksApi.list).mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'pp-1',
+            task_type: 'pikpak_publish',
+            status: 'running',
+            progress: {
+              current_item: 'episode01.mp4',
+              speed_mb_s: 12.5,
+              pikpak_download_speed_mb_s: 25.0,
+              processed_items: 1,
+              total_items: 4,
+              processed_bytes: 1024,
+              total_bytes: 4096,
+              eta_s: 30,
+            },
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 100,
+      },
+    } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+
+    expect(tasksApi.list).toHaveBeenCalledWith({ task_type: 'pikpak_publish', page: 1, limit: 100 })
+    expect(wrapper.find('.stub-empty').exists()).toBe(false)
+    expect(wrapper.findAll('.dash-task-row')).toHaveLength(1)
+    expect(wrapper.text()).toContain('#pp-1')
+    expect(wrapper.text()).toContain('12.50 MB/s')
+    expect(wrapper.text()).toContain('25.00 MB/s')
+
+    wrapper.unmount()
+  })
+
+  it('shows quota failure alert for failed pikpak_publish task even when no active tasks are running', async () => {
+    vi.mocked(tasksApi.list).mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'pp-fail',
+            task_type: 'pikpak_publish',
+            status: 'failed',
+            error_detail: 'PikPak 配额/限速受限 (CONNECTED_APPS_QUOTA_EXCEEDED 等)，请检查账号配额后重试',
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 100,
+      },
+    } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+
+    const alerts = wrapper.findAll('.stub-alert')
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0].text()).toContain('#pp-fail')
+    expect(alerts[0].text()).toContain('配额/限速受限')
+    expect(wrapper.find('.stub-empty').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('alerts on active/paused/failed quota or throttle tasks while ignoring completed/cancelled tasks', async () => {
+    vi.mocked(tasksApi.list).mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'pp-queued',
+            task_type: 'pikpak_publish',
+            status: 'queued',
+            error_detail: '⏳ CDN 边缘频控保护 (Tier 1 浅度冷却)',
+          },
+          {
+            id: 'pp-paused',
+            task_type: 'pikpak_publish',
+            status: 'paused',
+            error_detail: '触发限速保护，已安全暂停',
+          },
+          {
+            id: 'pp-done',
+            task_type: 'pikpak_publish',
+            status: 'completed',
+            error_detail: '历史配额告警',
+          },
+          {
+            id: 'pp-cancel',
+            task_type: 'pikpak_publish',
+            status: 'cancelled',
+            error_detail: '历史限速告警',
+          },
+        ],
+      },
+    } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+
+    const alerts = wrapper.findAll('.stub-alert')
+    expect(alerts).toHaveLength(2)
+    expect(alerts[0].text()).toContain('#pp-queued')
+    expect(alerts[1].text()).toContain('#pp-paused')
+    expect(wrapper.findAll('.dash-task-row')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('#pp-done')
+    expect(wrapper.text()).not.toContain('#pp-cancel')
+
+    wrapper.unmount()
+  })
+
+  it('stops polling and does not reschedule after unmount', async () => {
+    vi.mocked(tasksApi.list).mockResolvedValue({ data: { items: [] } } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+  })
+})

@@ -254,6 +254,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
   const folderCache = ref<Record<string, FolderCacheEntry>>({})
   let folderCacheGeneration = 0
   const folderReqSeq = new Map<string, number>()
+  const inFlightFolderLoads = new Map<string, Promise<FolderCacheEntry | null | undefined>>()
 
   function nextFolderSeq(key: string): number {
     const next = (folderReqSeq.get(key) || 0) + 1
@@ -265,14 +266,15 @@ export const usePikpakStore = defineStore('pikpak', () => {
     return folderCache.value[folderId || ''] || null
   }
 
-  // undefined marks generation invalidation; null retains loading/error semantics.
+  // undefined marks generation invalidation; null retains error semantics.
   async function fetchFolder(
     folderId?: string | null,
     { append = false, force = false } = {},
   ): Promise<FolderCacheEntry | null | undefined> {
     const key = folderId || ''
+    const inFlight = inFlightFolderLoads.get(key)
+    if (inFlight) return inFlight
     const existing = folderCache.value[key]
-    if (existing?.loading) return null
     const cacheFresh = existing?.loaded && Date.now() - (existing.loadedAt || 0) < FOLDER_CACHE_TTL_MS
     if (existing && !append && !force && cacheFresh) return existing
     const generation = folderCacheGeneration
@@ -288,40 +290,49 @@ export const usePikpakStore = defineStore('pikpak', () => {
         error: null,
       },
     }
-    try {
-      const res = await pikpakApi.fileList(key, pageToken, force)
-      if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
-      const data = (res.data || {}) as PikPakFileListResponse
-      const newItems = Array.isArray(data.items) ? data.items : []
-      const entry: FolderCacheEntry = {
-        items: append ? [...(existing?.items || []), ...newItems] : newItems,
-        nextPageToken: data.next_page_token || null,
-        loading: false,
-        loaded: true,
-        loadedAt: Date.now(),
-        error: null,
-      }
-      folderCache.value = { ...folderCache.value, [key]: entry }
-      return entry
-    } catch (err: unknown) {
-      if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
-      folderCache.value = {
-        ...folderCache.value,
-        [key]: {
-          items: existing?.items || [],
-          nextPageToken: existing?.nextPageToken || null,
+    let loadPromise!: Promise<FolderCacheEntry | null | undefined>
+    loadPromise = (async (): Promise<FolderCacheEntry | null | undefined> => {
+      try {
+        const res = await pikpakApi.fileList(key, pageToken, force)
+        if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
+        const data = (res.data || {}) as PikPakFileListResponse
+        const newItems = Array.isArray(data.items) ? data.items : []
+        const entry: FolderCacheEntry = {
+          items: append ? [...(existing?.items || []), ...newItems] : newItems,
+          nextPageToken: data.next_page_token || null,
           loading: false,
-          loaded: existing?.loaded || false,
-          error: errDetail(err, '目录加载失败'),
-        },
+          loaded: true,
+          loadedAt: Date.now(),
+          error: null,
+        }
+        folderCache.value = { ...folderCache.value, [key]: entry }
+        return entry
+      } catch (err: unknown) {
+        if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
+        folderCache.value = {
+          ...folderCache.value,
+          [key]: {
+            items: existing?.items || [],
+            nextPageToken: existing?.nextPageToken || null,
+            loading: false,
+            loaded: existing?.loaded || false,
+            error: errDetail(err, '目录加载失败'),
+          },
+        }
+        const e = err as { response?: { status?: number } }
+        const status = e.response?.status
+        if ((status === 424 || status === 502) && !authStatusLoading.value) {
+          fetchAuthStatus(true)
+        }
+        return null
+      } finally {
+        if (inFlightFolderLoads.get(key) === loadPromise) {
+          inFlightFolderLoads.delete(key)
+        }
       }
-      const e = err as { response?: { status?: number } }
-      const status = e.response?.status
-      if ((status === 424 || status === 502) && !authStatusLoading.value) {
-        fetchAuthStatus(true)
-      }
-      return null
-    }
+    })()
+    inFlightFolderLoads.set(key, loadPromise)
+    return loadPromise
   }
 
   function clearCache(keepFolderId: string | null = null) {
@@ -330,12 +341,20 @@ export const usePikpakStore = defineStore('pikpak', () => {
     if (keepFolderId === null) {
       folderCacheGeneration += 1
       folderReqSeq.clear()
+      inFlightFolderLoads.clear()
       folderCache.value = {}
       return
     }
     const keepKey = keepFolderId || ''
-    for (const k of new Set([...folderReqSeq.keys(), ...Object.keys(folderCache.value)])) {
-      if (k !== keepKey) nextFolderSeq(k)
+    for (const k of new Set([
+      ...folderReqSeq.keys(),
+      ...Object.keys(folderCache.value),
+      ...inFlightFolderLoads.keys(),
+    ])) {
+      if (k !== keepKey) {
+        nextFolderSeq(k)
+        inFlightFolderLoads.delete(k)
+      }
     }
     folderCache.value = Object.fromEntries(Object.entries(folderCache.value).filter(([k]) => k === keepKey))
   }
@@ -479,26 +498,40 @@ export const usePikpakStore = defineStore('pikpak', () => {
       }
       if (visitedFolderIds.has(folderId)) return
       visitedFolderIds.add(folderId)
+
+      const seenItemIds = new Set<string>()
       let entry = await fetchWalkFolder(folderId)
-      while (entry && entry.nextPageToken) {
-        entry = await fetchWalkFolder(folderId, true)
-      }
-      if (!entry) throw new Error('目录拉取失败')
-      for (const item of entry.items || []) {
-        if (rule.aborted) return
-        if (item.is_dir) {
-          const subPath = `${currentPath}/${item.name}`
-          dirTree[item.file_id] = subPath
-          await crawl(item.file_id, subPath, depth + 1)
-        } else if (!leaves.has(item.file_id)) {
-          // 限额在叶子入循环内逐个检查 —— 平铺大目录不再绕过入口检查
-          if (leaves.size >= MAX_WALK_FILES) {
-            truncated = true
-            return
+      while (!rule.aborted) {
+        if (!entry) throw new Error('目录拉取失败')
+        for (const item of entry.items || []) {
+          if (rule.aborted) return
+          if (seenItemIds.has(item.file_id)) continue
+          seenItemIds.add(item.file_id)
+          if (item.is_dir) {
+            if (leaves.size >= MAX_WALK_FILES) {
+              truncated = true
+              return
+            }
+            const subPath = `${currentPath}/${item.name}`
+            dirTree[item.file_id] = subPath
+            await crawl(item.file_id, subPath, depth + 1)
+            if (rule.aborted) return
+          } else if (!leaves.has(item.file_id)) {
+            // 限额在逐页流式遍历中即时检查 —— 触顶后立即停止后续翻页拉取
+            if (leaves.size >= MAX_WALK_FILES) {
+              truncated = true
+              return
+            }
+            leaves.set(item.file_id, item)
+            rule.foundCount = leaves.size
           }
-          leaves.set(item.file_id, item)
-          rule.foundCount = leaves.size
         }
+        if (!entry.nextPageToken) break
+        if (leaves.size >= MAX_WALK_FILES) {
+          truncated = true
+          return
+        }
+        entry = await fetchWalkFolder(folderId, true)
       }
     }
     rule.dirTree = dirTree

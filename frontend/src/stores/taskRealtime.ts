@@ -39,8 +39,12 @@ export interface TaskRealtimeContext {
   /** 当前选中任务 id: progress 指标聚焦与 log 帧过滤 */
   selectedTaskId: Ref<string | null>
   getDrawerTask?: () => NormalizedTask | null
+  /** 独立数据源追踪器 (如 PikPak 仪表盘): 脱离任务中心分页仍可接收 WS 进度补丁 */
+  getExtraTasks?: () => NormalizedTask[]
   /** 任务列表刷新 (轮询 tick 与 task_update / system_event 后重拉) */
   loadTasks: () => Promise<void>
+  /** task_update 广播时的扩展监听回调 (通知独立数据源刷新) */
+  onTaskUpdate?: () => void
   /** task_update 广播 status=completed 时的业务侧回调 (PikPak 缓存清理) */
   onTaskCompleted: () => void
 }
@@ -308,10 +312,14 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   let progressThrottleTimer: ReturnType<typeof setTimeout> | null = null
 
   function getTaskTargets(taskId: string) {
+    const targets: NormalizedTask[] = []
     const listed = ctx.tasks.value.find((task) => task.id === taskId)
+    if (listed) targets.push(listed)
     const drawer = ctx.getDrawerTask?.()
-    const targets = listed ? [listed] : []
-    if (drawer?.id === taskId && drawer !== listed) targets.push(drawer)
+    if (drawer?.id === taskId && !targets.includes(drawer)) targets.push(drawer)
+    for (const extra of ctx.getExtraTasks?.() ?? []) {
+      if (extra.id === taskId && !targets.includes(extra)) targets.push(extra)
+    }
     return targets
   }
 
@@ -625,6 +633,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
           if (data.status === 'completed') {
             ctx.onTaskCompleted()
           }
+          ctx.onTaskUpdate?.()
           ctx.loadTasks().then(() => {
             scheduleNextPoll()
           })

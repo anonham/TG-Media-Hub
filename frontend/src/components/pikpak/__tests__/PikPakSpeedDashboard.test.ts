@@ -227,16 +227,75 @@ describe('PikPakSpeedDashboard', () => {
     await flushPromises()
     expect(tasksApi.list).toHaveBeenCalledTimes(2)
 
-    // Hidden tab skips task_update refresh
+    // Hidden tab skips task_update refresh and WS reconnect refresh
     Object.defineProperty(document, 'hidden', { configurable: true, value: true })
     try {
       capturedOnUpdate?.()
+      taskStore.wsStatus = 'connected'
+      await nextTick()
       await vi.advanceTimersByTimeAsync(500)
       await flushPromises()
       expect(tasksApi.list).toHaveBeenCalledTimes(2)
     } finally {
       Object.defineProperty(document, 'hidden', { configurable: true, value: false })
     }
+
+    wrapper.unmount()
+  })
+
+  it('applies in-flight response and runs a single follow-up when task_update arrives during a slow fetch', async () => {
+    const taskStore = useTaskStore()
+    let capturedOnUpdate: (() => void) | undefined
+    const origTrack = taskStore.trackTaskList
+    vi.spyOn(taskStore, 'trackTaskList').mockImplementation((readTasks, onUpdate) => {
+      capturedOnUpdate = onUpdate
+      return origTrack(readTasks, onUpdate)
+    })
+
+    let resolveFirst!: (val: unknown) => void
+    vi.mocked(tasksApi.list)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }) as never,
+      )
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: 'pp-2',
+            task_type: 'pikpak_publish',
+            status: 'running',
+            progress: { speed_mb_s: 20, pikpak_download_speed_mb_s: 30 },
+          },
+        ],
+      } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    // Sustained task_update events while initial fetch is still in flight
+    capturedOnUpdate?.()
+    await vi.advanceTimersByTimeAsync(250)
+    capturedOnUpdate?.()
+    await vi.advanceTimersByTimeAsync(250)
+    // Must NOT have started a second overlapping request that would supersede the first
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    // First response still applies cleanly, then triggers exactly one follow-up fetch
+    resolveFirst({
+      data: [
+        {
+          id: 'pp-1',
+          task_type: 'pikpak_publish',
+          status: 'running',
+          progress: { speed_mb_s: 5, pikpak_download_speed_mb_s: 10 },
+        },
+      ],
+    })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('#pp-2')
 
     wrapper.unmount()
   })

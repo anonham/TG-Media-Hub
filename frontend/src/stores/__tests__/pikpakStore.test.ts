@@ -466,6 +466,35 @@ describe('pikpakStore Unit Tests', () => {
       expect(store.selectedFiles.size).toBe(1)
     })
 
+    it('restarts walk and drops stale leaves when partial clearCache invalidates an in-flight append', async () => {
+      const store = usePikpakStore()
+      const staleFile: PikPakFileItem = { file_id: 'stale-p', name: 'stale-p.mp4', is_dir: false, size_bytes: 1 }
+      const freshFile: PikPakFileItem = { file_id: 'fresh-p', name: 'fresh-p.mp4', is_dir: false, size_bytes: 2 }
+
+      let releasePage2!: (value: never) => void
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({ data: { items: [staleFile], next_page_token: 'page2' } } as never)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releasePage2 = resolve
+            }) as never,
+        )
+        .mockResolvedValueOnce({ data: { items: [freshFile], next_page_token: null } } as never)
+
+      const selecting = store.toggleDir({ file_id: 'dir-part', name: 'DirPart', is_dir: true, size_bytes: 0 })
+      await vi.waitFor(() => expect(pikpakApi.fileList).toHaveBeenCalledTimes(2))
+
+      // Partial cache clear drops 'dir-part' without bumping global folderCacheGeneration
+      store.clearCache('unrelated-folder')
+      releasePage2({ data: { items: [], next_page_token: null } } as never)
+      await selecting
+
+      expect(store.selectedFiles.has('fresh-p')).toBe(true)
+      expect(store.selectedFiles.has('stale-p')).toBe(false)
+      expect(store.selectedFiles.size).toBe(1)
+    })
+
     it('stops fetching subsequent pages once MAX_WALK_FILES is reached and marks rule truncated', async () => {
       const store = usePikpakStore()
       const makeFiles = (start: number, count: number): PikPakFileItem[] =>

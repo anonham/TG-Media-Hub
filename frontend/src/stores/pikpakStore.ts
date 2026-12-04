@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, toRaw } from 'vue'
 import type {
   PikPakAuthStatusResponse,
   PikPakFileItem,
@@ -505,15 +505,8 @@ export const usePikpakStore = defineStore('pikpak', () => {
     let invalidated = false
 
     async function fetchWalkFolder(folderId: string, append = false) {
-      let entry = await fetchFolder(folderId, { append })
-      while (entry === undefined && !rule.aborted) {
-        if (folderCacheGeneration !== walkGeneration) {
-          invalidated = true
-          return undefined
-        }
-        entry = await fetchFolder(folderId, { append })
-      }
-      if (folderCacheGeneration !== walkGeneration) {
+      const entry = await fetchFolder(folderId, { append })
+      if (entry === undefined || folderCacheGeneration !== walkGeneration) {
         invalidated = true
         return undefined
       }
@@ -560,7 +553,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
         // 等待子目录期间外部 loadMore 可能已推进父目录缓存: 先重读最新累计快照,
         // 避免拿旧 nextPageToken 触发多余翻页甚至在 token 已为 null 时重拉首页
         const latest = cacheEntry(folderId)
-        if (latest && latest !== entry && latest.loaded && !latest.loading) {
+        if (latest && toRaw(latest) !== toRaw(entry) && latest.loaded && !latest.loading) {
           entry = latest
           continue
         }
@@ -584,6 +577,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       rule.foundCount = 0
       await crawl(dirItem.file_id, dirItem.name || '', 1)
       if (rule.aborted) throw new Error('aborted')
+      if (folderCacheGeneration !== walkGeneration) invalidated = true
       if (!invalidated) break
     }
     if (invalidated) throw new Error('目录缓存持续失效，请重试')

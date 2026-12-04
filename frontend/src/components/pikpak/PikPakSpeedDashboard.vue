@@ -88,6 +88,8 @@ const pikpakTasks = ref<NormalizedTask[]>([])
 const reqSeq = createRequestSequence()
 
 let isMounted = false
+let fetchInFlight = false
+let pendingRefresh = false
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let taskUpdateDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let stopTracking: (() => void) | null = null
@@ -141,8 +143,23 @@ async function fetchPikpakTasks() {
 async function refreshPikpakTasks() {
   clearPollTimer()
   clearTaskUpdateDebounce()
-  await fetchPikpakTasks()
-  scheduleNextPoll()
+  if (fetchInFlight) {
+    pendingRefresh = true
+    return
+  }
+  fetchInFlight = true
+  try {
+    await fetchPikpakTasks()
+  } finally {
+    fetchInFlight = false
+    if (pendingRefresh && isMounted && (typeof document === 'undefined' || !document.hidden)) {
+      pendingRefresh = false
+      void refreshPikpakTasks()
+    } else {
+      pendingRefresh = false
+      scheduleNextPoll()
+    }
+  }
 }
 
 function scheduleTaskUpdateRefresh() {
@@ -160,6 +177,7 @@ function scheduleTaskUpdateRefresh() {
 function handleVisibilityChange() {
   if (typeof document === 'undefined') return
   if (document.hidden) {
+    pendingRefresh = false
     clearPollTimer()
     clearTaskUpdateDebounce()
   } else if (isMounted) {
@@ -214,7 +232,9 @@ watch(
   (status, prev) => {
     if (!isMounted || status === prev) return
     if (status === 'connected') {
-      void refreshPikpakTasks()
+      if (typeof document === 'undefined' || !document.hidden) {
+        void refreshPikpakTasks()
+      }
     } else {
       scheduleNextPoll()
     }
@@ -237,6 +257,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isMounted = false
+  pendingRefresh = false
   clearPollTimer()
   clearTaskUpdateDebounce()
   stopTracking?.()

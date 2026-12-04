@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, toRaw } from 'vue'
 import type {
   PikPakAuthStatusResponse,
   PikPakFileItem,
@@ -250,10 +250,17 @@ export const usePikpakStore = defineStore('pikpak', () => {
   }
 
   // ── 目录树懒加载缓存 ──
+  interface InFlightFolderLoad {
+    promise: Promise<FolderCacheEntry | null | undefined>
+    append: boolean
+    force: boolean
+  }
+
   const FOLDER_CACHE_TTL_MS = 45_000
   const folderCache = ref<Record<string, FolderCacheEntry>>({})
   let folderCacheGeneration = 0
   const folderReqSeq = new Map<string, number>()
+  const inFlightFolderLoads = new Map<string, InFlightFolderLoad>()
 
   function nextFolderSeq(key: string): number {
     const next = (folderReqSeq.get(key) || 0) + 1
@@ -265,14 +272,27 @@ export const usePikpakStore = defineStore('pikpak', () => {
     return folderCache.value[folderId || ''] || null
   }
 
-  // undefined marks generation invalidation; null retains loading/error semantics.
+  // undefined marks generation invalidation; null retains error semantics.
   async function fetchFolder(
     folderId?: string | null,
     { append = false, force = false } = {},
   ): Promise<FolderCacheEntry | null | undefined> {
     const key = folderId || ''
+    const inFlight = inFlightFolderLoads.get(key)
+    if (inFlight) {
+      if (!force && !append) return inFlight.promise
+      if (force && inFlight.force && !inFlight.append) return inFlight.promise
+      if (append && !force) {
+        if (inFlight.append) return inFlight.promise
+        // 首页加载或强刷在途时先等待其完成, 若结果仍有下一页再继续追加
+        const settled = await inFlight.promise
+        if (!settled || !settled.nextPageToken) return settled
+        return fetchFolder(folderId, { append: true })
+      }
+      // force: true 遇到非 force / append 在途请求时不复用, 走新 reqSeq 覆盖
+    }
     const existing = folderCache.value[key]
-    if (existing?.loading) return null
+    if (append && !force && existing?.loaded && !existing.nextPageToken) return existing
     const cacheFresh = existing?.loaded && Date.now() - (existing.loadedAt || 0) < FOLDER_CACHE_TTL_MS
     if (existing && !append && !force && cacheFresh) return existing
     const generation = folderCacheGeneration
@@ -288,40 +308,49 @@ export const usePikpakStore = defineStore('pikpak', () => {
         error: null,
       },
     }
-    try {
-      const res = await pikpakApi.fileList(key, pageToken, force)
-      if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
-      const data = (res.data || {}) as PikPakFileListResponse
-      const newItems = Array.isArray(data.items) ? data.items : []
-      const entry: FolderCacheEntry = {
-        items: append ? [...(existing?.items || []), ...newItems] : newItems,
-        nextPageToken: data.next_page_token || null,
-        loading: false,
-        loaded: true,
-        loadedAt: Date.now(),
-        error: null,
-      }
-      folderCache.value = { ...folderCache.value, [key]: entry }
-      return entry
-    } catch (err: unknown) {
-      if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
-      folderCache.value = {
-        ...folderCache.value,
-        [key]: {
-          items: existing?.items || [],
-          nextPageToken: existing?.nextPageToken || null,
+    let loadPromise!: Promise<FolderCacheEntry | null | undefined>
+    loadPromise = (async (): Promise<FolderCacheEntry | null | undefined> => {
+      try {
+        const res = await pikpakApi.fileList(key, pageToken, force)
+        if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
+        const data = (res.data || {}) as PikPakFileListResponse
+        const newItems = Array.isArray(data.items) ? data.items : []
+        const entry: FolderCacheEntry = {
+          items: append ? [...(existing?.items || []), ...newItems] : newItems,
+          nextPageToken: data.next_page_token || null,
           loading: false,
-          loaded: existing?.loaded || false,
-          error: errDetail(err, '目录加载失败'),
-        },
+          loaded: true,
+          loadedAt: Date.now(),
+          error: null,
+        }
+        folderCache.value = { ...folderCache.value, [key]: entry }
+        return entry
+      } catch (err: unknown) {
+        if (generation !== folderCacheGeneration || folderReqSeq.get(key) !== reqSeq) return undefined
+        folderCache.value = {
+          ...folderCache.value,
+          [key]: {
+            items: existing?.items || [],
+            nextPageToken: existing?.nextPageToken || null,
+            loading: false,
+            loaded: existing?.loaded || false,
+            error: errDetail(err, '目录加载失败'),
+          },
+        }
+        const e = err as { response?: { status?: number } }
+        const status = e.response?.status
+        if ((status === 424 || status === 502) && !authStatusLoading.value) {
+          fetchAuthStatus(true)
+        }
+        return null
+      } finally {
+        if (inFlightFolderLoads.get(key)?.promise === loadPromise) {
+          inFlightFolderLoads.delete(key)
+        }
       }
-      const e = err as { response?: { status?: number } }
-      const status = e.response?.status
-      if ((status === 424 || status === 502) && !authStatusLoading.value) {
-        fetchAuthStatus(true)
-      }
-      return null
-    }
+    })()
+    inFlightFolderLoads.set(key, { promise: loadPromise, append, force })
+    return loadPromise
   }
 
   function clearCache(keepFolderId: string | null = null) {
@@ -330,12 +359,20 @@ export const usePikpakStore = defineStore('pikpak', () => {
     if (keepFolderId === null) {
       folderCacheGeneration += 1
       folderReqSeq.clear()
+      inFlightFolderLoads.clear()
       folderCache.value = {}
       return
     }
     const keepKey = keepFolderId || ''
-    for (const k of new Set([...folderReqSeq.keys(), ...Object.keys(folderCache.value)])) {
-      if (k !== keepKey) nextFolderSeq(k)
+    for (const k of new Set([
+      ...folderReqSeq.keys(),
+      ...Object.keys(folderCache.value),
+      ...inFlightFolderLoads.keys(),
+    ])) {
+      if (k !== keepKey) {
+        nextFolderSeq(k)
+        inFlightFolderLoads.delete(k)
+      }
     }
     folderCache.value = Object.fromEntries(Object.entries(folderCache.value).filter(([k]) => k === keepKey))
   }
@@ -459,19 +496,25 @@ export const usePikpakStore = defineStore('pikpak', () => {
     dirItem: PikPakFileItem,
     rule: DirSelectionRule,
   ): Promise<{ leaves: Map<string, PikPakFileItem>; truncated: boolean }> {
-    const leaves = new Map<string, PikPakFileItem>()
-    const dirTree: Record<string, string> = { [dirItem.file_id]: dirItem.name || '' }
-    const visitedFolderIds = new Set<string>()
+    const MAX_WALK_RESTARTS = 2
+    let walkGeneration = folderCacheGeneration
+    let leaves = new Map<string, PikPakFileItem>()
+    let dirTree: Record<string, string> = { [dirItem.file_id]: dirItem.name || '' }
+    let visitedFolderIds = new Set<string>()
     let truncated = false
+    let invalidated = false
+
     async function fetchWalkFolder(folderId: string, append = false) {
-      let entry = await fetchFolder(folderId, { append })
-      while (entry === undefined && !rule.aborted) {
-        entry = await fetchFolder(folderId, { append })
+      const entry = await fetchFolder(folderId, { append })
+      if (entry === undefined || folderCacheGeneration !== walkGeneration) {
+        invalidated = true
+        return undefined
       }
       return entry
     }
+
     async function crawl(folderId: string, currentPath: string, depth: number) {
-      if (rule.aborted) return
+      if (rule.aborted || invalidated) return
       if (depth > MAX_WALK_DEPTH || leaves.size >= MAX_WALK_FILES) {
         // 显式标记截断 —— 不再把残缺遍历当作完整目录选区呈现
         truncated = true
@@ -479,31 +522,65 @@ export const usePikpakStore = defineStore('pikpak', () => {
       }
       if (visitedFolderIds.has(folderId)) return
       visitedFolderIds.add(folderId)
+
+      const seenItemIds = new Set<string>()
       let entry = await fetchWalkFolder(folderId)
-      while (entry && entry.nextPageToken) {
+      while (!rule.aborted && !invalidated) {
+        if (!entry) throw new Error('目录拉取失败')
+        for (const item of entry.items || []) {
+          if (rule.aborted || invalidated) return
+          if (seenItemIds.has(item.file_id)) continue
+          seenItemIds.add(item.file_id)
+          if (item.is_dir) {
+            if (leaves.size >= MAX_WALK_FILES) {
+              truncated = true
+              return
+            }
+            const subPath = `${currentPath}/${item.name}`
+            dirTree[item.file_id] = subPath
+            await crawl(item.file_id, subPath, depth + 1)
+            if (rule.aborted || invalidated) return
+          } else if (!leaves.has(item.file_id)) {
+            // 限额在逐页流式遍历中即时检查 —— 触顶后立即停止后续翻页拉取
+            if (leaves.size >= MAX_WALK_FILES) {
+              truncated = true
+              return
+            }
+            leaves.set(item.file_id, item)
+            rule.foundCount = leaves.size
+          }
+        }
+        // 等待子目录期间外部 loadMore 可能已推进父目录缓存: 先重读最新累计快照,
+        // 避免拿旧 nextPageToken 触发多余翻页甚至在 token 已为 null 时重拉首页
+        const latest = cacheEntry(folderId)
+        if (latest && toRaw(latest) !== toRaw(entry) && latest.loaded && !latest.loading) {
+          entry = latest
+          continue
+        }
+        if (!entry.nextPageToken) break
+        if (leaves.size >= MAX_WALK_FILES) {
+          truncated = true
+          return
+        }
         entry = await fetchWalkFolder(folderId, true)
       }
-      if (!entry) throw new Error('目录拉取失败')
-      for (const item of entry.items || []) {
-        if (rule.aborted) return
-        if (item.is_dir) {
-          const subPath = `${currentPath}/${item.name}`
-          dirTree[item.file_id] = subPath
-          await crawl(item.file_id, subPath, depth + 1)
-        } else if (!leaves.has(item.file_id)) {
-          // 限额在叶子入循环内逐个检查 —— 平铺大目录不再绕过入口检查
-          if (leaves.size >= MAX_WALK_FILES) {
-            truncated = true
-            return
-          }
-          leaves.set(item.file_id, item)
-          rule.foundCount = leaves.size
-        }
-      }
     }
-    rule.dirTree = dirTree
-    await crawl(dirItem.file_id, dirItem.name || '', 1)
-    if (rule.aborted) throw new Error('aborted')
+
+    for (let attempt = 0; attempt <= MAX_WALK_RESTARTS; attempt++) {
+      walkGeneration = folderCacheGeneration
+      leaves = new Map()
+      dirTree = { [dirItem.file_id]: dirItem.name || '' }
+      visitedFolderIds = new Set()
+      truncated = false
+      invalidated = false
+      rule.dirTree = dirTree
+      rule.foundCount = 0
+      await crawl(dirItem.file_id, dirItem.name || '', 1)
+      if (rule.aborted) throw new Error('aborted')
+      if (folderCacheGeneration !== walkGeneration) invalidated = true
+      if (!invalidated) break
+    }
+    if (invalidated) throw new Error('目录缓存持续失效，请重试')
     rule.dirTree = dirTree
     return { leaves, truncated }
   }

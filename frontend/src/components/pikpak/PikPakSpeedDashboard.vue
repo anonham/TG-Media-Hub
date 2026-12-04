@@ -3,15 +3,15 @@
     <div class="card-header">
       <div class="card-title">📊 双向实时速率 (TG 上行 ⇄ PikPak 下行)</div>
     </div>
+    <n-alert v-for="t in quotaAlertTasks" :key="'quota-' + t.id" type="error" :show-icon="true" class="quota-alert">
+      ⚠️ 检测到配额/限速警报 (#{{ t.id }} · {{ t.status }}): {{ t.error_detail }}
+    </n-alert>
     <n-empty
       v-if="activePikpakTasks.length === 0"
       description="暂无活跃的 PikPak 搬运任务（当前系统空闲）—— 任务运行中时此处实时显示双向流速"
       class="dash-empty"
     />
     <template v-else>
-      <n-alert v-for="t in quotaAlertTasks" :key="'quota-' + t.id" type="error" :show-icon="true" class="quota-alert">
-        ⚠️ 检测到配额/限速警报: {{ t.error_detail }}
-      </n-alert>
       <div v-for="t in activePikpakTasks" :key="t.id" class="dash-task-row">
         <div class="dash-task-head">
           <n-tag size="small" :type="t.status === 'running' ? 'success' : 'default'" round>
@@ -58,33 +58,151 @@
 </template>
 
 <script setup lang="ts">
-// 双向实时速率仪表盘: 数据源 taskStore 任务行 (双速字段缺失显示 0 容错)。
-// 仅展示活跃中/执行中的 PikPak 搬运任务, running 置顶; 配额/限速警报行单独前置。
-import { computed } from 'vue'
+// 双向实时速率仪表盘: 独立拉取 pikpak_publish 任务列表 (彻底解耦任务中心分页/筛选),
+// 并接入 taskStore 实时通道补丁以获得 WS 100ms 双向速率更新。
+// 活跃速率仅展示 running/queued/pending 任务 (running 置顶);
+// 配额/限速/频控警报独立置顶展示, 同时覆盖活跃中、冷却暂停与失败的 pikpak_publish 任务。
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NAlert, NEmpty, NProgress, NTag } from 'naive-ui'
+import { tasksApi } from '@/api'
+import { createRequestSequence } from '@/api/client'
+import { useAuthStore } from '@/stores/authStore'
 import { useTaskStore } from '@/stores/taskStore'
 import { formatBytes, formatDurationLocalized } from '@/utils/formatters'
-import type { NormalizedTask } from '@/utils/taskNormalizer'
+import { normalizeTask, type NormalizedTask } from '@/utils/taskNormalizer'
 
+const ACTIVE_POLL_INTERVAL_MS = 4000
+const IDLE_POLL_INTERVAL_MS = 20000
+const TASK_UPDATE_DEBOUNCE_MS = 250
+const PIKPAK_FEED_LIMIT = 100
+
+const ACTIVE_STATUSES = new Set(['running', 'queued', 'pending'])
+const QUOTA_ALERT_STATUSES = new Set(['running', 'queued', 'pending', 'paused', 'failed'])
+// 匹配后端 FAILURE_DETAIL_TEXT['quota'] / ['throttled'] 及 Tier 1/2 冷却文案关键词
+const QUOTA_ALERT_KEYWORDS = ['配额', '限速', '频控']
+
+const authStore = useAuthStore()
 const taskStore = useTaskStore()
 
+const pikpakTasks = ref<NormalizedTask[]>([])
+const reqSeq = createRequestSequence()
+
+let isMounted = false
+let fetchInFlight = false
+let pendingRefresh = false
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let taskUpdateDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let stopTracking: (() => void) | null = null
+
+function clearPollTimer() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function clearTaskUpdateDebounce() {
+  if (taskUpdateDebounceTimer !== null) {
+    clearTimeout(taskUpdateDebounceTimer)
+    taskUpdateDebounceTimer = null
+  }
+}
+
+function nextPollDelay(): number {
+  if (activePikpakTasks.value.length > 0 || taskStore.wsStatus !== 'connected') {
+    return ACTIVE_POLL_INTERVAL_MS
+  }
+  return IDLE_POLL_INTERVAL_MS
+}
+
+function scheduleNextPoll() {
+  clearPollTimer()
+  if (!isMounted) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  pollTimer = setTimeout(() => {
+    void refreshPikpakTasks()
+  }, nextPollDelay())
+}
+
+async function fetchPikpakTasks() {
+  if (!isMounted) return
+  if (authStore.isAuthRequired && !authStore.apiKey) return
+  const token = reqSeq.next()
+  try {
+    // 不传 page, 避免后端额外执行全库 status_counts 聚合查询
+    const res = await tasksApi.list({ task_type: 'pikpak_publish', limit: PIKPAK_FEED_LIMIT })
+    if (!isMounted || !reqSeq.isCurrent(token)) return
+    const raw = res.data
+    const rawList: unknown[] = Array.isArray(raw) ? raw : (raw as { items?: unknown[] })?.items || []
+    pikpakTasks.value = rawList.map((t) => normalizeTask(t))
+  } catch (err) {
+    console.error('获取 PikPak 任务速率列表异常:', err)
+  }
+}
+
+async function refreshPikpakTasks() {
+  clearPollTimer()
+  clearTaskUpdateDebounce()
+  if (fetchInFlight) {
+    pendingRefresh = true
+    return
+  }
+  fetchInFlight = true
+  try {
+    await fetchPikpakTasks()
+  } finally {
+    fetchInFlight = false
+    if (pendingRefresh && isMounted && (typeof document === 'undefined' || !document.hidden)) {
+      pendingRefresh = false
+      void refreshPikpakTasks()
+    } else {
+      pendingRefresh = false
+      scheduleNextPoll()
+    }
+  }
+}
+
+function scheduleTaskUpdateRefresh() {
+  if (!isMounted) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (taskUpdateDebounceTimer !== null) return
+  taskUpdateDebounceTimer = setTimeout(() => {
+    taskUpdateDebounceTimer = null
+    if (!isMounted) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refreshPikpakTasks()
+  }, TASK_UPDATE_DEBOUNCE_MS)
+}
+
+function handleVisibilityChange() {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    pendingRefresh = false
+    clearPollTimer()
+    clearTaskUpdateDebounce()
+  } else if (isMounted) {
+    void refreshPikpakTasks()
+  }
+}
+
 const activePikpakTasks = computed(() => {
-  const list = (taskStore.tasks || []).filter(
-    (t) => t.task_type === 'pikpak_publish' && ['running', 'queued', 'pending'].includes(t.status),
-  )
+  const list = pikpakTasks.value.filter((t) => t.task_type === 'pikpak_publish' && ACTIVE_STATUSES.has(t.status))
   const tier = (t: NormalizedTask) => (t.status === 'running' ? 0 : 1)
   return [...list].sort((a, b) => tier(a) - tier(b))
 })
-
-// 匹配后端 FAILURE_DETAIL_TEXT['quota'] 文案关键词; 后端文案演化时同步此常量
-const QUOTA_ALERT_KEYWORDS = ['配额', '限速']
 
 function isQuotaThrottled(errorDetail: string | null | undefined): boolean {
   const s = String(errorDetail || '')
   return QUOTA_ALERT_KEYWORDS.some((k) => s.includes(k))
 }
 
-const quotaAlertTasks = computed(() => activePikpakTasks.value.filter((t) => isQuotaThrottled(t.error_detail)))
+const quotaAlertTasks = computed(() => {
+  const list = pikpakTasks.value.filter(
+    (t) => t.task_type === 'pikpak_publish' && QUOTA_ALERT_STATUSES.has(t.status) && isQuotaThrottled(t.error_detail),
+  )
+  const tier = (t: NormalizedTask) => (ACTIVE_STATUSES.has(t.status) ? 0 : t.status === 'paused' ? 1 : 2)
+  return [...list].sort((a, b) => tier(a) - tier(b))
+})
 
 const gaugeScale = computed(() => {
   let m = 1
@@ -101,6 +219,53 @@ function gaugePct(speed: number | null | undefined): number {
   if (activePikpakTasks.value.length === 0) return 0
   return Math.min(100, Math.round(((Number(speed) || 0) / gaugeScale.value) * 100))
 }
+
+watch(
+  () => authStore.apiKey,
+  (newKey) => {
+    if (isMounted && newKey) void refreshPikpakTasks()
+  },
+)
+
+watch(
+  () => taskStore.wsStatus,
+  (status, prev) => {
+    if (!isMounted || status === prev) return
+    if (status === 'connected') {
+      if (typeof document === 'undefined' || !document.hidden) {
+        void refreshPikpakTasks()
+      }
+    } else {
+      scheduleNextPoll()
+    }
+  },
+)
+
+onMounted(() => {
+  isMounted = true
+  stopTracking = taskStore.trackTaskList(
+    () => pikpakTasks.value,
+    () => {
+      scheduleTaskUpdateRefresh()
+    },
+  )
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+  void refreshPikpakTasks()
+})
+
+onUnmounted(() => {
+  isMounted = false
+  pendingRefresh = false
+  clearPollTimer()
+  clearTaskUpdateDebounce()
+  stopTracking?.()
+  stopTracking = null
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
+})
 </script>
 
 <style scoped>

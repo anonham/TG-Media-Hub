@@ -303,8 +303,15 @@ describe('pikpakStore Unit Tests', () => {
       expect(pikpakApi.fileList).toHaveBeenCalledTimes(append ? 3 : 2)
     })
 
-    it('does not retry a folder that is already loading', async () => {
+    it('joins in-flight folder load during toggleDir without issuing a duplicate request', async () => {
       const store = usePikpakStore()
+      const leaf: PikPakFileItem = {
+        file_id: 'joined-leaf',
+        name: 'movie.mp4',
+        is_dir: false,
+        size_bytes: 512,
+        parent_id: 'dir',
+      }
       let release!: (value: never) => void
       vi.mocked(pikpakApi.fileList).mockImplementationOnce(
         () =>
@@ -313,11 +320,253 @@ describe('pikpakStore Unit Tests', () => {
           }),
       )
       const pending = store.fetchFolder('dir')
-      await store.toggleDir({ file_id: 'dir', name: 'dir', is_dir: true, size_bytes: 0 })
+      const selecting = store.toggleDir({ file_id: 'dir', name: 'dir', is_dir: true, size_bytes: 0 })
       expect(pikpakApi.fileList).toHaveBeenCalledTimes(1)
-      expect(store.selectionRules).toHaveLength(0)
-      release({ data: { items: [] } } as never)
-      await pending
+      release({ data: { items: [leaf], next_page_token: null } } as never)
+      const [entry] = await Promise.all([pending, selecting])
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(1)
+      expect(entry?.items).toHaveLength(1)
+      expect(store.selectionRules).toHaveLength(1)
+      expect(store.selectedFiles.has('joined-leaf')).toBe(true)
+    })
+
+    it('reuses in-flight promise for concurrent fetchFolder calls and recovers after error', async () => {
+      const store = usePikpakStore()
+      let rejectLoad!: (err: Error) => void
+      vi.mocked(pikpakApi.fileList)
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectLoad = reject
+            }) as never,
+        )
+        .mockResolvedValueOnce({
+          data: {
+            items: [{ file_id: 'ok1', name: 'ok.mp4', is_dir: false, size_bytes: 10 }],
+            next_page_token: null,
+          },
+        } as never)
+
+      const p1 = store.fetchFolder('dir-err')
+      const p2 = store.fetchFolder('dir-err')
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(1)
+
+      rejectLoad(new Error('network blip'))
+      expect(await Promise.all([p1, p2])).toEqual([null, null])
+
+      // Subsequent call after error starts a fresh request
+      const recovered = await store.fetchFolder('dir-err')
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(2)
+      expect(recovered?.items).toHaveLength(1)
+    })
+
+    it('lets force refresh supersede an in-flight append request instead of joining it', async () => {
+      const store = usePikpakStore()
+      let resolveAppend!: (value: never) => void
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({
+          data: {
+            items: [{ file_id: 'p1', name: 'p1.mp4', is_dir: false, size_bytes: 1 }],
+            next_page_token: 'page-2',
+          },
+        } as never)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveAppend = resolve
+            }) as never,
+        )
+        .mockResolvedValueOnce({
+          data: {
+            items: [{ file_id: 'fresh', name: 'fresh.mp4', is_dir: false, size_bytes: 2 }],
+            next_page_token: null,
+          },
+        } as never)
+
+      await store.fetchFolder('dir-force')
+      const appending = store.loadMore('dir-force')
+      const forced = await store.fetchFolder('dir-force', { force: true })
+
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(3)
+      expect(pikpakApi.fileList).toHaveBeenLastCalledWith('dir-force', null, true)
+      expect(forced?.items.map((i) => i.file_id)).toEqual(['fresh'])
+
+      resolveAppend({
+        data: {
+          items: [{ file_id: 'stale-p2', name: 'stale.mp4', is_dir: false, size_bytes: 3 }],
+          next_page_token: null,
+        },
+      } as never)
+      expect(await appending).toBeUndefined()
+      expect(store.cacheEntry('dir-force')?.items.map((i) => i.file_id)).toEqual(['fresh'])
+    })
+
+    it('rereads latest parent cache after child walk when loadMore finished final page', async () => {
+      const store = usePikpakStore()
+      const subDir: PikPakFileItem = { file_id: 'sub', name: 'sub', is_dir: true, size_bytes: 0, parent_id: 'parent' }
+      const f1: PikPakFileItem = { file_id: 'f1', name: 'f1.mp4', is_dir: false, size_bytes: 1, parent_id: 'parent' }
+      const f2: PikPakFileItem = { file_id: 'f2', name: 'f2.mp4', is_dir: false, size_bytes: 2, parent_id: 'parent' }
+      const subFile: PikPakFileItem = { file_id: 'sf', name: 'sf.mp4', is_dir: false, size_bytes: 3, parent_id: 'sub' }
+
+      let resolveSub!: (value: never) => void
+      vi.mocked(pikpakApi.fileList).mockImplementation((folderId, pageToken) => {
+        if (folderId === 'parent' && !pageToken) {
+          return Promise.resolve({ data: { items: [subDir, f1], next_page_token: 'p2' } }) as never
+        }
+        if (folderId === 'sub') {
+          return new Promise((resolve) => {
+            resolveSub = resolve
+          }) as never
+        }
+        if (folderId === 'parent' && pageToken === 'p2') {
+          return Promise.resolve({ data: { items: [f2], next_page_token: null } }) as never
+        }
+        throw new Error(`unexpected fileList call: ${folderId} / ${pageToken}`)
+      })
+
+      const selecting = store.toggleDir({ file_id: 'parent', name: 'parent', is_dir: true, size_bytes: 0 })
+      await vi.waitFor(() => expect(pikpakApi.fileList).toHaveBeenCalledTimes(2))
+
+      // External loadMore completes parent's final page while crawl is awaiting child 'sub'
+      await store.loadMore('parent')
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(3)
+
+      resolveSub({ data: { items: [subFile], next_page_token: null } } as never)
+      await selecting
+
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(3)
+      expect([...store.selectedFiles.keys()].sort()).toEqual(['f1', 'f2', 'sf'])
+    })
+
+    it('drops stale leaves collected before a full cache clear during paginated walk', async () => {
+      const store = usePikpakStore()
+      const staleFile: PikPakFileItem = { file_id: 'stale', name: 'stale.mp4', is_dir: false, size_bytes: 1 }
+      const freshFile: PikPakFileItem = { file_id: 'fresh', name: 'fresh.mp4', is_dir: false, size_bytes: 2 }
+
+      let releasePage2!: (value: never) => void
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({ data: { items: [staleFile], next_page_token: 'page2' } } as never)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releasePage2 = resolve
+            }) as never,
+        )
+        .mockResolvedValueOnce({ data: { items: [freshFile], next_page_token: null } } as never)
+
+      const selecting = store.toggleDir({ file_id: 'dir-gen', name: 'DirGen', is_dir: true, size_bytes: 0 })
+      await vi.waitFor(() => expect(pikpakApi.fileList).toHaveBeenCalledTimes(2))
+
+      store.clearCache()
+      releasePage2({ data: { items: [], next_page_token: null } } as never)
+      await selecting
+
+      expect(store.selectedFiles.has('fresh')).toBe(true)
+      expect(store.selectedFiles.has('stale')).toBe(false)
+      expect(store.selectedFiles.size).toBe(1)
+    })
+
+    it('restarts walk and drops stale leaves when partial clearCache invalidates an in-flight append', async () => {
+      const store = usePikpakStore()
+      const staleFile: PikPakFileItem = { file_id: 'stale-p', name: 'stale-p.mp4', is_dir: false, size_bytes: 1 }
+      const freshFile: PikPakFileItem = { file_id: 'fresh-p', name: 'fresh-p.mp4', is_dir: false, size_bytes: 2 }
+
+      let releasePage2!: (value: never) => void
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({ data: { items: [staleFile], next_page_token: 'page2' } } as never)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releasePage2 = resolve
+            }) as never,
+        )
+        .mockResolvedValueOnce({ data: { items: [freshFile], next_page_token: null } } as never)
+
+      const selecting = store.toggleDir({ file_id: 'dir-part', name: 'DirPart', is_dir: true, size_bytes: 0 })
+      await vi.waitFor(() => expect(pikpakApi.fileList).toHaveBeenCalledTimes(2))
+
+      // Partial cache clear drops 'dir-part' without bumping global folderCacheGeneration
+      store.clearCache('unrelated-folder')
+      releasePage2({ data: { items: [], next_page_token: null } } as never)
+      await selecting
+
+      expect(store.selectedFiles.has('fresh-p')).toBe(true)
+      expect(store.selectedFiles.has('stale-p')).toBe(false)
+      expect(store.selectedFiles.size).toBe(1)
+    })
+
+    it('stops fetching subsequent pages once MAX_WALK_FILES is reached and marks rule truncated', async () => {
+      const store = usePikpakStore()
+      const makeFiles = (start: number, count: number): PikPakFileItem[] =>
+        Array.from({ length: count }, (_, i) => ({
+          file_id: `f-${start + i}`,
+          name: `file-${start + i}.mp4`,
+          is_dir: false,
+          size_bytes: 1,
+          parent_id: 'big-dir',
+        }))
+
+      vi.mocked(pikpakApi.fileList).mockImplementation(async (_folderId, pageToken) => {
+        if (!pageToken) return { data: { items: makeFiles(0, 3000), next_page_token: 'page-2' } } as never
+        if (pageToken === 'page-2')
+          return { data: { items: makeFiles(3000, 2500), next_page_token: 'page-3' } } as never
+        return { data: { items: makeFiles(5500, 100), next_page_token: null } } as never
+      })
+
+      await store.toggleDir({ file_id: 'big-dir', name: 'BigDir', is_dir: true, size_bytes: 0 })
+
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(2)
+      expect(store.selectedFiles.size).toBe(5000)
+      expect(store.selectionRules).toHaveLength(1)
+      expect((store.selectionRules[0] as DirSelectionRule).truncated).toBe(true)
+    })
+
+    it('stops before fetching next page when exact MAX_WALK_FILES is reached with next_page_token', async () => {
+      const store = usePikpakStore()
+      const makeFiles = (start: number, count: number): PikPakFileItem[] =>
+        Array.from({ length: count }, (_, i) => ({
+          file_id: `e-${start + i}`,
+          name: `file-${start + i}.mp4`,
+          is_dir: false,
+          size_bytes: 1,
+          parent_id: 'exact-more',
+        }))
+
+      vi.mocked(pikpakApi.fileList).mockImplementation(async (_folderId, pageToken) => {
+        if (!pageToken) return { data: { items: makeFiles(0, 2500), next_page_token: 'page-2' } } as never
+        if (pageToken === 'page-2')
+          return { data: { items: makeFiles(2500, 2500), next_page_token: 'page-3' } } as never
+        return { data: { items: makeFiles(5000, 10), next_page_token: null } } as never
+      })
+
+      await store.toggleDir({ file_id: 'exact-more', name: 'ExactMore', is_dir: true, size_bytes: 0 })
+
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(2)
+      expect(store.selectedFiles.size).toBe(5000)
+      expect((store.selectionRules[0] as DirSelectionRule).truncated).toBe(true)
+    })
+
+    it('does not mark truncated when exact MAX_WALK_FILES is reached on the final page', async () => {
+      const store = usePikpakStore()
+      const makeFiles = (start: number, count: number): PikPakFileItem[] =>
+        Array.from({ length: count }, (_, i) => ({
+          file_id: `x-${start + i}`,
+          name: `file-${start + i}.mp4`,
+          is_dir: false,
+          size_bytes: 1,
+          parent_id: 'exact-done',
+        }))
+
+      vi.mocked(pikpakApi.fileList).mockImplementation(async (_folderId, pageToken) => {
+        if (!pageToken) return { data: { items: makeFiles(0, 2500), next_page_token: 'page-2' } } as never
+        return { data: { items: makeFiles(2500, 2500), next_page_token: null } } as never
+      })
+
+      await store.toggleDir({ file_id: 'exact-done', name: 'ExactDone', is_dir: true, size_bytes: 0 })
+
+      expect(pikpakApi.fileList).toHaveBeenCalledTimes(2)
+      expect(store.selectedFiles.size).toBe(5000)
+      expect((store.selectionRules[0] as DirSelectionRule).truncated).toBe(false)
     })
 
     it('toggles single files and computes selectionView', () => {

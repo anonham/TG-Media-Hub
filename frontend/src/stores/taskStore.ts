@@ -47,12 +47,23 @@ export const useTaskStore = defineStore('task', () => {
   const selectedTaskId = ref<string | null>(null)
   const tasksReqSeq = createRequestSequence()
   let getDrawerTask: (() => NormalizedTask | null) | undefined
+  const externalTaskTrackers = new Set<() => NormalizedTask[]>()
+  const taskUpdateListeners = new Set<() => void>()
   const pendingSettingsWrites = shallowReactive(new Map<string, Promise<void>>())
 
   function trackDrawerTask(readTask: () => NormalizedTask | null) {
     getDrawerTask = readTask
     return () => {
       if (getDrawerTask === readTask) getDrawerTask = undefined
+    }
+  }
+
+  function trackTaskList(readTasks: () => NormalizedTask[], onTaskUpdate?: () => void) {
+    externalTaskTrackers.add(readTasks)
+    if (onTaskUpdate) taskUpdateListeners.add(onTaskUpdate)
+    return () => {
+      externalTaskTrackers.delete(readTasks)
+      if (onTaskUpdate) taskUpdateListeners.delete(onTaskUpdate)
     }
   }
 
@@ -94,7 +105,17 @@ export const useTaskStore = defineStore('task', () => {
     tasks,
     selectedTaskId,
     getDrawerTask: () => getDrawerTask?.() ?? null,
+    getExtraTasks: () => {
+      const extra: NormalizedTask[] = []
+      for (const readTasks of externalTaskTrackers) {
+        extra.push(...readTasks())
+      }
+      return extra
+    },
     loadTasks,
+    onTaskUpdate: () => {
+      for (const listener of taskUpdateListeners) listener()
+    },
     onTaskCompleted: () => {
       // 任务终态广播后清理 PikPak 远端目录缓存 (选区/已发布状态可能已变化)
       import('./pikpakStore')
@@ -634,6 +655,7 @@ export const useTaskStore = defineStore('task', () => {
     selectTask,
     fetchTaskById,
     trackDrawerTask,
+    trackTaskList,
     enqueueTaskSettingsWrite,
     isTaskSettingsWritePending,
     // 控制与批量

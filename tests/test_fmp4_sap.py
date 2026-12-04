@@ -254,7 +254,7 @@ async def test_default_cmd_uses_min_frag_duration(monkeypatch):
     assert "-min_frag_duration" in cmd
     assert cmd[cmd.index("-min_frag_duration") + 1] == "2000000"
     assert "-frag_duration" not in cmd
-    assert "frag_keyframe+empty_moov+default_base_moof+skip_trailer" in cmd
+    assert "frag_keyframe+delay_moov+default_base_moof+skip_trailer" in cmd
 
 
 # ---------------------------------------------------------------------------

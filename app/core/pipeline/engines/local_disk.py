@@ -627,6 +627,7 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                     auto_small_file_mode=True,
                     estimated_output_bytes=file_size,
                     audio_copy_tracks=decision.audio_copy_tracks,
+                    video_codec=item.video_codec,
                 )
             except (
                 UploadCancelledError,

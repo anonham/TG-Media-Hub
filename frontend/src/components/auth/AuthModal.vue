@@ -1,7 +1,7 @@
 <template>
   <n-modal
     :show="authStore.isModalVisible"
-    :mask-closable="!authStore.isAuthRequired || !!authStore.apiKey"
+    :mask-closable="!authStore.isAuthRequired || authStore.isKeyVerified"
     :close-on-esc="false"
     preset="card"
     class="auth-modal-card"
@@ -57,7 +57,7 @@
         </div>
 
         <n-button
-          v-if="authStore.apiKey"
+          v-if="authStore.isKeyVerified"
           attr-type="button"
           type="error"
           secondary
@@ -97,7 +97,7 @@ async function submit() {
 }
 
 function handleClose(val: boolean) {
-  if (!val && (!authStore.isAuthRequired || authStore.apiKey)) {
+  if (!val && (!authStore.isAuthRequired || authStore.isKeyVerified)) {
     authStore.isModalVisible = false
   }
 }

@@ -7,6 +7,8 @@ import { authApi } from '@/api'
 vi.mock('@/api', () => ({
   authApi: {
     getStatus: vi.fn(),
+    createBrowserSession: vi.fn(),
+    logoutBrowserSession: vi.fn(),
     verify: vi.fn(),
   },
   telegramAuthApi: {
@@ -35,6 +37,34 @@ describe('authStore Unit Tests', () => {
     vi.restoreAllMocks()
   })
 
+  it('scrubs legacy Web Storage credentials on startup and never writes credentials on login', async () => {
+    localStorage.setItem('tg_hub_api_key_remember', JSON.stringify({ key: 'legacy-key', expires: Date.now() + 60_000 }))
+    sessionStorage.setItem('tg_hub_api_key_session', 'legacy-session-key')
+    localStorage.setItem('tg_hub_2fa_unlocked', JSON.stringify({ unlocked: true, token: 'legacy-jwt' }))
+
+    const auth = useAuthStore()
+    expect(localStorage.getItem('tg_hub_api_key_remember')).toBeNull()
+    expect(sessionStorage.getItem('tg_hub_api_key_session')).toBeNull()
+    expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBeNull()
+
+    vi.mocked(authApi.createBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
+    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: false,
+        browser_session_revision: 'rev-1',
+      },
+    } as never)
+
+    expect(await auth.submitAuthKey('secret-api-key', true)).toBe(true)
+    expect(auth.isKeyVerified).toBe(true)
+    expect(auth.sessionRevision).toBe('rev-1')
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+  })
+
   it('discards stale open-mode checkAuthStatus responses when enterRestrictedMode occurs', async () => {
     const tgAuth = useTelegramAuthStore()
     const auth = useAuthStore()
@@ -59,35 +89,30 @@ describe('authStore Unit Tests', () => {
     expect(tgAuth.admissionPhase).toBe('restricted')
   })
 
-  it('discards checkAuthStatus after verifyKey if restriction arrives mid-verification', async () => {
-    localStorage.setItem('tg_hub_api_key_remember', JSON.stringify({ key: 'saved-key', expires: Date.now() + 60_000 }))
+  it('syncs HttpOnly browser session state from /api/auth/status on refresh', async () => {
     const tgAuth = useTelegramAuthStore()
     const auth = useAuthStore()
 
     vi.mocked(authApi.getStatus).mockResolvedValueOnce({
-      data: { restricted: false, auth_required: true },
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: true,
+        browser_session_revision: 'rev-refresh',
+      },
     } as never)
-    let resolveVerify!: (val: unknown) => void
-    vi.mocked(authApi.verify).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveVerify = resolve
-        }) as never,
-    )
 
-    const pending = auth.checkAuthStatus()
-    await vi.waitFor(() => expect(authApi.verify).toHaveBeenCalledTimes(1))
-    tgAuth.enterRestrictedMode()
-    resolveVerify({ status: 200 })
-
-    expect(await pending).toBe(false)
-    expect(auth.isKeyVerified).toBe(false)
-    expect(tgAuth.admissionPhase).toBe('restricted')
+    expect(await auth.checkAuthStatus()).toBe(true)
+    expect(auth.isKeyVerified).toBe(true)
+    expect(auth.sessionRevision).toBe('rev-refresh')
+    expect(tgAuth.isWeb2FAUnlocked).toBe(true)
+    expect(auth.isModalVisible).toBe(false)
   })
 
   it('does not count transport or 5xx errors as invalid key attempts', async () => {
     const auth = useAuthStore()
-    vi.mocked(authApi.verify).mockRejectedValue(new Error('Network Error'))
+    vi.mocked(authApi.createBrowserSession).mockRejectedValue(new Error('Network Error'))
 
     expect(await auth.submitAuthKey('candidate-key')).toBe(false)
     expect(await auth.submitAuthKey('candidate-key')).toBe(false)
@@ -95,71 +120,67 @@ describe('authStore Unit Tests', () => {
     expect(auth.failedAttempts).toBe(0)
     expect(auth.isLocked).toBe(false)
 
-    vi.mocked(authApi.verify).mockRejectedValueOnce({ response: { status: 401 } })
+    vi.mocked(authApi.createBrowserSession).mockRejectedValueOnce({ response: { status: 401 } })
     expect(await auth.submitAuthKey('wrong-key')).toBe(false)
     expect(auth.failedAttempts).toBe(1)
   })
 
-  it('discards stale invalid checkAuthStatus verification after submitAuthKey succeeds', async () => {
-    localStorage.setItem('tg_hub_api_key_remember', JSON.stringify({ key: 'old-key', expires: Date.now() + 60_000 }))
+  it('discards stale checkAuthStatus response after submitAuthKey succeeds', async () => {
     const auth = useAuthStore()
-    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
-      data: { restricted: false, auth_required: true },
-    } as never)
-
-    let rejectOldVerify!: (err: unknown) => void
-    vi.mocked(authApi.verify)
+    let resolveOldStatus!: (val: unknown) => void
+    vi.mocked(authApi.getStatus)
       .mockImplementationOnce(
         () =>
-          new Promise((_, reject) => {
-            rejectOldVerify = reject
+          new Promise((resolve) => {
+            resolveOldStatus = resolve
           }) as never,
       )
-      .mockResolvedValueOnce({ status: 200 } as never)
+      .mockResolvedValueOnce({
+        data: {
+          restricted: false,
+          auth_required: true,
+          browser_key_verified: true,
+          browser_2fa_verified: false,
+          browser_session_revision: 'rev-new',
+        },
+      } as never)
+    vi.mocked(authApi.createBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
 
     const pendingCheck = auth.checkAuthStatus()
-    await vi.waitFor(() => expect(authApi.verify).toHaveBeenCalledTimes(1))
-
-    expect(auth.isAuthChecked).toBe(true)
-    expect(auth.isKeyVerified).toBe(false)
     expect(await auth.submitAuthKey('new-key')).toBe(true)
     expect(auth.isKeyVerified).toBe(true)
     expect(auth.isModalVisible).toBe(false)
 
-    rejectOldVerify({ response: { status: 401 } })
+    resolveOldStatus({
+      data: { restricted: false, auth_required: true, browser_key_verified: false },
+    })
     expect(await pendingCheck).toBe(false)
-    expect(auth.isAuthChecked).toBe(true)
-    expect(auth.apiKey).toBe('new-key')
     expect(auth.isKeyVerified).toBe(true)
     expect(auth.isModalVisible).toBe(false)
   })
 
-  it('discards stale valid checkAuthStatus verification after clearAuthKey', async () => {
-    localStorage.setItem('tg_hub_api_key_remember', JSON.stringify({ key: 'old-key', expires: Date.now() + 60_000 }))
+  it('revokes server browser session and discards stale checkAuthStatus after clearAuthKey', async () => {
     const auth = useAuthStore()
-    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
-      data: { restricted: false, auth_required: true },
-    } as never)
-
-    let resolveOldVerify!: (val: unknown) => void
-    vi.mocked(authApi.verify).mockImplementationOnce(
+    let resolveOldStatus!: (val: unknown) => void
+    vi.mocked(authApi.getStatus).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          resolveOldVerify = resolve
+          resolveOldStatus = resolve
         }) as never,
     )
+    vi.mocked(authApi.logoutBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
 
     const pendingCheck = auth.checkAuthStatus()
-    await vi.waitFor(() => expect(authApi.verify).toHaveBeenCalledTimes(1))
-
-    auth.clearAuthKey()
-    expect(auth.apiKey).toBe('')
+    await auth.clearAuthKey()
+    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
     expect(auth.isKeyVerified).toBe(false)
+    expect(auth.sessionRevision).toBe('')
     expect(auth.isModalVisible).toBe(true)
 
-    resolveOldVerify({ status: 200 })
+    resolveOldStatus({
+      data: { restricted: false, auth_required: true, browser_key_verified: true, browser_session_revision: 'old' },
+    })
     expect(await pendingCheck).toBe(false)
-    expect(auth.apiKey).toBe('')
     expect(auth.isKeyVerified).toBe(false)
     expect(auth.isModalVisible).toBe(true)
   })

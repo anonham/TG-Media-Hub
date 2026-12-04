@@ -78,6 +78,8 @@ import {
   pikpakInspectApiPikpakInspectPost,
   pikpakPublishApiPikpakPublishPost,
   getAuthStatusApiAuthStatusGet,
+  createBrowserSessionApiAuthBrowserSessionPost,
+  logoutBrowserSessionApiAuthBrowserSessionDelete,
   verifyAuthTokenApiAuthVerifyGet,
   createMediaTicketApiAuthMediaTicketPost,
   authenticateBootstrapDeployerApiTelegramBootstrapAuthPost,
@@ -510,14 +512,24 @@ export const authApi = {
   getStatus() {
     return getAuthStatusApiAuthStatusGet()
   },
+  createBrowserSession(key: string, remember = false) {
+    return createBrowserSessionApiAuthBrowserSessionPost({
+      query: { remember },
+      headers: { 'X-API-Key': key },
+      authVerificationGeneration: useAuthStore().getCredentialGeneration(),
+    })
+  },
+  logoutBrowserSession() {
+    return logoutBrowserSessionApiAuthBrowserSessionDelete()
+  },
   verify(key: string) {
     return verifyAuthTokenApiAuthVerifyGet({
       headers: { 'X-API-Key': key },
       authVerificationGeneration: useAuthStore().getCredentialGeneration(),
     })
   },
-  issueMediaTicket() {
-    return createMediaTicketApiAuthMediaTicketPost()
+  issueWebSocketTicket() {
+    return createMediaTicketApiAuthMediaTicketPost({ body: { purpose: 'websocket' } })
   },
 }
 

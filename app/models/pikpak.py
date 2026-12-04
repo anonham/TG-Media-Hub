@@ -45,7 +45,7 @@ class PikPakDeviceStartResponse(BaseModel):
 
 
 class PikPakDevicePollRequest(BaseModel):
-    device_code: str = Field(..., description="设备码登录 start 返回的 device_code")
+    device_code: str = Field(..., min_length=1, max_length=2048, description="设备码登录 start 返回的 device_code")
     interval_s: float = Field(5.0, ge=0.5, le=30, description="服务端轮询间隔 (秒)")
     max_wait_s: float = Field(30.0, ge=1.0, le=60, description="服务端本轮最长等待 (秒, 超时返回 timed_out)")
 

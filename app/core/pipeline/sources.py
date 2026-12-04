@@ -214,7 +214,8 @@ class PikPakSnapshotSource(ItemSource):
                     parent_folder_id=str(raw.get("parent_id") or ""),
                     source_type="pikpak",
                     audit=dict(raw.get("audit") or {}),
-                    thumbnail_data=raw.get("thumbnail_link") or None,
+                    # 忽略快照中的客户端 thumbnail_link，防止历史队列任务触发 SSRF
+                    thumbnail_data=None,
                     duration_s=float(raw.get("duration_s") or 0.0) if raw.get("duration_s") is not None else 0.0,
                     width=int(raw.get("width") or 0) if raw.get("width") is not None else 0,
                     height=int(raw.get("height") or 0) if raw.get("height") is not None else 0,

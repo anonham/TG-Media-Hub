@@ -37,78 +37,51 @@ describe('telegramAuthStore Unit Tests', () => {
     vi.clearAllMocks()
   })
 
-  describe('2FA Token Persistence & Expiration', () => {
-    it('persists 2FA token on successful verification', async () => {
+  describe('2FA HttpOnly Session State (No Web Storage Credentials)', () => {
+    it('unlocks 2FA in memory on successful verification without writing credentials to Web Storage', async () => {
       const store = useTelegramAuthStore()
       vi.mocked(telegramAuthApi.verifyWeb2FA).mockResolvedValueOnce({
-        data: { status: 'ok', token: 'jwt-auth-token-xyz' },
+        data: { status: 'ok' },
       } as never)
 
-      const success = await store.verifyWeb2FA('password123')
+      const success = await store.verifyWeb2FA('123456')
       expect(success).toBe(true)
       expect(store.isWeb2FAUnlocked).toBe(true)
-      expect(store.twoFAToken).toBe('jwt-auth-token-xyz')
-      expect(store.get2FAToken()).toBe('jwt-auth-token-xyz')
-
-      const saved = localStorage.getItem('tg_hub_2fa_unlocked')
-      expect(saved).not.toBeNull()
-      const parsed = JSON.parse(saved!)
-      expect(parsed.unlocked).toBe(true)
-      expect(parsed.token).toBe('jwt-auth-token-xyz')
-      expect(parsed.expires).toBeGreaterThan(Date.now())
+      expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBeNull()
+      expect(sessionStorage.length).toBe(0)
     })
 
-    it('get2FAToken invalidates in-memory state on expired entry without deleting storage', () => {
-      const expiredTime = Date.now() - 5000
-      const expiredPayload = JSON.stringify({ unlocked: true, token: 'expired-token', expires: expiredTime })
-      localStorage.setItem('tg_hub_2fa_unlocked', expiredPayload)
-
-      const store = useTelegramAuthStore()
-      expect(store.get2FAToken()).toBe('')
-      expect(store.isWeb2FAUnlocked).toBe(false)
-      expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBe(expiredPayload)
-    })
-
-    it('passive read does not wipe a valid replacement credential written concurrently', () => {
-      const expiredPayload = JSON.stringify({ unlocked: true, token: 'old', expires: Date.now() - 5000 })
-      const replacementPayload = JSON.stringify({ unlocked: true, token: 'fresh', expires: Date.now() + 60000 })
-      const store = useTelegramAuthStore()
-      vi.spyOn(localStorage, 'getItem').mockImplementationOnce(() => {
-        localStorage.setItem('tg_hub_2fa_unlocked', replacementPayload)
-        return expiredPayload
-      })
-
-      expect(store.get2FAToken()).toBe('')
-      expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBe(replacementPayload)
-    })
-
-    it('clear2FAStorage clears token and local storage', () => {
-      const store = useTelegramAuthStore()
-      store.isWeb2FAUnlocked = true
-      store.twoFAToken = 'valid-token'
+    it('scrubs legacy localStorage 2FA credential on startup', () => {
       localStorage.setItem(
         'tg_hub_2fa_unlocked',
-        JSON.stringify({ unlocked: true, token: 'valid-token', expires: Date.now() + 100000 }),
+        JSON.stringify({ unlocked: true, token: 'legacy-jwt', expires: Date.now() + 60000 }),
       )
+      const store = useTelegramAuthStore()
+      expect(store.isWeb2FAUnlocked).toBe(false)
+      expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBeNull()
+    })
+
+    it('clear2FAStorage clears in-memory unlock state and any legacy storage entry', () => {
+      const store = useTelegramAuthStore()
+      store.isWeb2FAUnlocked = true
+      localStorage.setItem('tg_hub_2fa_unlocked', 'legacy')
 
       store.clear2FAStorage()
       expect(store.isWeb2FAUnlocked).toBe(false)
-      expect(store.twoFAToken).toBe('')
       expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBeNull()
     })
   })
 
   describe('Storage & Session invalidation', () => {
-    it('reacts to cross-tab storage clearing on get2FAToken', () => {
+    it('syncBrowser2FAStatus updates unlock state from server status response', () => {
       const store = useTelegramAuthStore()
-      store.isWeb2FAUnlocked = true
-      store.twoFAToken = 'token-tab-1'
+      store.isModalVisible = true
+      store.syncBrowser2FAStatus(true)
+      expect(store.isWeb2FAUnlocked).toBe(true)
+      expect(store.isModalVisible).toBe(false)
 
-      // Cross-tab storage cleared
-      localStorage.removeItem('tg_hub_2fa_unlocked')
-      expect(store.get2FAToken()).toBe('')
+      store.syncBrowser2FAStatus(false)
       expect(store.isWeb2FAUnlocked).toBe(false)
-      expect(store.twoFAToken).toBe('')
     })
 
     it('reportSessionInvalid sets session message and dismissSessionInvalid clears it', () => {

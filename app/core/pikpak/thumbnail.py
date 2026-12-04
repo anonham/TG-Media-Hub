@@ -6,15 +6,18 @@ SSRF 边界与冻结 Provider 口径一致。
 
 import asyncio
 import inspect
+import ipaddress
 import logging
 import math
 import os
+import socket
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from app.config import settings
 from app.core.pikpak.expander import ParsedFileItem
@@ -169,6 +172,101 @@ async def _read_http_image_bytes(resp: Any, file_id: str) -> bytes | None:
     return bytes(buf)
 
 
+_THUMBNAIL_MAX_REDIRECTS = 3
+_THUMBNAIL_ALLOWED_PORTS = frozenset({80, 443})
+_THUMBNAIL_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_THUMBNAIL_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _parse_ip_literal(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(raw_host.strip().split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def _is_global_ip(raw_ip: str) -> bool:
+    ip = _parse_ip_literal(raw_ip)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def _parse_thumbnail_host_port(url: str) -> tuple[str, int] | None:
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    if (
+        scheme not in ("http", "https")
+        or parsed.username is not None
+        or parsed.password is not None
+        or not hostname
+        or hostname == "localhost"
+        or hostname.endswith(_THUMBNAIL_BLOCKED_HOST_SUFFIXES)
+        or effective_port not in _THUMBNAIL_ALLOWED_PORTS
+    ):
+        return None
+    return hostname, effective_port
+
+
+async def _validate_remote_thumbnail_url(url: str) -> bool:
+    """SSRF 防护: 校验封面目标 URL 仅限公网 HTTP(S) 标准端口，拒绝内网/回环/元数据地址与凭据嵌入。"""
+    target = _parse_thumbnail_host_port(url)
+    if target is None:
+        return False
+    hostname, effective_port = target
+    if _parse_ip_literal(hostname) is not None:
+        return _is_global_ip(hostname)
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(hostname, effective_port, type=socket.SOCK_STREAM)
+    except (OSError, socket.gaierror):
+        return False
+    return bool(infos) and all(bool(info[4]) and _is_global_ip(str(info[4][0])) for info in infos)
+
+
+async def _fetch_image_with_safe_redirects(
+    session: Any,
+    initial_url: str,
+    file_id: str,
+    *,
+    stage_deadline: float,
+) -> bytes | None:
+    from app.core.cdn_transport import cdn_liveness_timeout
+
+    current_url = initial_url
+    for hop in range(_THUMBNAIL_MAX_REDIRECTS + 1):
+        hop_budget = _remaining_time(stage_deadline)
+        if hop_budget <= 0:
+            return None
+        async with session.get(
+            current_url,
+            timeout=cdn_liveness_timeout(hop_budget),
+            allow_redirects=False,
+        ) as resp:
+            status = getattr(resp, "status", 200)
+            if status not in _THUMBNAIL_REDIRECT_STATUSES:
+                return await _read_http_image_bytes(resp, file_id)
+            if hop >= _THUMBNAIL_MAX_REDIRECTS:
+                logger.info("封面重定向次数超限, 跳过封面: file_id=%s", file_id)
+                return None
+            location = resp.headers.get("Location") or resp.headers.get("location")
+            next_url = urljoin(current_url, location.strip()) if location else ""
+            if not next_url or not await _validate_remote_thumbnail_url(next_url):
+                logger.info("封面重定向目标未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
+                return None
+            current_url = next_url
+    return None
+
+
 async def _fetch_thumbnail_url(
     url: str,
     file_id: str,
@@ -176,7 +274,7 @@ async def _fetch_thumbnail_url(
     deadline: float,
     stage_budget_s: float,
 ) -> bytes | None:
-    """下载并规范化远程封面字节; 严格校验 HTTP(S)、状态码、Content-Type 与大小上限, 严禁日志含 URL。"""
+    """下载并规范化远程封面字节; 严格校验公网目的地、重定向目标、状态码、Content-Type 与大小上限, 严禁日志含 URL。"""
     stage_deadline = min(deadline, time.monotonic() + stage_budget_s)
     wait_budget = _remaining_time(stage_deadline) if _is_http_url(url) else 0.0
     if wait_budget <= 0:
@@ -189,16 +287,20 @@ async def _fetch_thumbnail_url(
                     logger.debug("封面下载排队超时 (跳过): file_id=%s", file_id)
                 return None
 
-            from app.core.cdn_transport import cdn_liveness_timeout, get_cdn_session
+            from app.core.cdn_transport import get_cdn_session
 
             async with asyncio.timeout(req_budget):
-                session = await get_cdn_session()
-                async with session.get(str(url), timeout=cdn_liveness_timeout(req_budget)) as resp:
-                    raw = await _read_http_image_bytes(resp, file_id)
-            if not raw:
-                return None
-            normalized = normalize_thumbnail_bytes(raw, max_input_bytes=THUMBNAIL_MAX_BYTES)
-            if normalized is None:
+                current_url = str(url).strip()
+                raw: bytes | None = None
+                if await _validate_remote_thumbnail_url(current_url):
+                    session = await get_cdn_session()
+                    raw = await _fetch_image_with_safe_redirects(
+                        session, current_url, file_id, stage_deadline=stage_deadline
+                    )
+                else:
+                    logger.info("封面 URL 未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
+            normalized = normalize_thumbnail_bytes(raw, max_input_bytes=THUMBNAIL_MAX_BYTES) if raw else None
+            if raw and normalized is None:
                 logger.debug("封面图片解码/规范化失败 (跳过): file_id=%s", file_id)
             return normalized
     except TimeoutError:

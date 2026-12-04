@@ -107,9 +107,15 @@ def _active_path_key(path: str, *, follow_leaf: bool = True) -> str:
 
 
 def validate_safe_path(raw_path: str) -> Path:
-    """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越"""
+    """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越及 Windows 网络/设备路径前置访问"""
+    from app.core.path_utils import reject_untrusted_network_or_device_path
+
     if not raw_path or not raw_path.strip():
         raise HTTPException(status_code=400, detail="文件路径不能为空")
+    try:
+        reject_untrusted_network_or_device_path(raw_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     download_root = Path(settings.DOWNLOAD_DIR).resolve()
 
@@ -568,8 +574,15 @@ class StorageService:
         active_paths = {_active_path_key(path) for path in active_download_paths}
         lock_breakpoints = StorageService._has_active_download_tasks()
 
+        from app.core.path_utils import reject_untrusted_network_or_device_path
+
         db_cleanup_targets: list[tuple[str, str]] = []
         for raw in paths:
+            try:
+                reject_untrusted_network_or_device_path(raw)
+            except ValueError as exc:
+                skipped.append({"path": raw, "reason": str(exc)})
+                continue
             raw_entry = Path(raw)
             is_absolute = raw_entry.is_absolute()
             if not is_absolute:

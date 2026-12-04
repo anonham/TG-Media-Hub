@@ -27,7 +27,7 @@ from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryR
 from app.db.task_repository import TaskQueueRepository
 from app.main import app
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 TEST_LINK = os.getenv("TEST_CHANNEL_LINK", "https://t.me/telegram/1")
 
 
@@ -267,7 +267,7 @@ def test_precheck_access_api():
     assert "不存在" in data2["reason"]
 
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_task_filtering_and_pagination():
@@ -529,7 +529,7 @@ def test_retry_download_conflict_keeps_task_unchanged(task_type, original_status
 # - 僵尸 running (无协程) 的 cancel -> 直接落库 cancelled (僵尸修复路径)
 # - 暂停中的 live 协程任务不可删除 (防删除后协程 KeyError)
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 @pytest.mark.parametrize("action", ["resume", "steady-resume"])
@@ -740,7 +740,7 @@ async def test_paused_in_dispatch_window_skips_execution(monkeypatch):
         TaskQueueRepository.delete(task_id)
 
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def _make_task(task_id: str, task_type: str = "download_link", params: dict = None):
@@ -941,9 +941,9 @@ def test_ws_log_message_has_seq_and_level():
     import asyncio
 
     task_id = _make_task("log_ws_1")
-    query = f"?ticket={issue_media_ticket()}" if settings.API_KEY else ""
+    query = f"?ticket={issue_media_ticket(file_path=None)}" if settings.API_KEY else ""
 
-    with client.websocket_connect(f"/ws/progress{query}") as websocket:
+    with client.websocket_connect(f"ws://127.0.0.1/ws/progress{query}") as websocket:
         # append_log 的广播经 create_task 调度, 需在事件循环内调用并留出一拍让其执行
         async def _append_and_drive():
             TaskQueueRepository.append_log(task_id, "ws message")

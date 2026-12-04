@@ -24,7 +24,7 @@ from app.main import app
 # ==============================================================================
 # Part: test_settings_api.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():
@@ -221,7 +221,7 @@ def test_pikpak_settings_read_update_and_validation():
 # ==============================================================================
 # Part: test_settings_partial_update.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_settings_api_returns_app_version():
@@ -291,7 +291,7 @@ def test_pikpak_default_split_strategy_database_self_healing():
 # ==============================================================================
 # Part: test_audit_api.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_task_and_system_logs_api():

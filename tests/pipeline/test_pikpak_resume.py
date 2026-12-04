@@ -76,7 +76,7 @@ async def test_resume_task_pikpak_publish_success():
 # ==============================================================================
 # Part: test_pikpak_meta_gc.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def _make_key(monkeypatch) -> str:

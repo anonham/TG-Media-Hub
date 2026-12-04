@@ -20,10 +20,10 @@ describe('Auth components audit regressions', () => {
     vi.restoreAllMocks()
   })
 
-  it('allows AuthModal dismissal in open mode without apiKey and blocks it when auth is required without apiKey', async () => {
+  it('allows AuthModal dismissal in open mode and blocks it when auth is required without verified session', async () => {
     const authStore = useAuthStore()
     authStore.isAuthRequired = false
-    authStore.apiKey = ''
+    authStore.isKeyVerified = false
     authStore.isModalVisible = true
 
     const NModalStub = {
@@ -54,7 +54,7 @@ describe('Auth components audit regressions', () => {
     await modal.vm.$emit('update:show', false)
     expect(authStore.isModalVisible).toBe(true)
 
-    authStore.apiKey = 'valid-key'
+    authStore.isKeyVerified = true
     await modal.vm.$emit('update:show', false)
     expect(authStore.isModalVisible).toBe(false)
 

@@ -701,8 +701,8 @@ async def test_telegram_status_startup_degraded(monkeypatch):
     if token:
         headers["X-2FA-Token"] = token
 
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8500") as client:
         # 默认非降级
         client_manager.startup_degraded = False
         resp = await client.get("/api/telegram/status", headers=headers)

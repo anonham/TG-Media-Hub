@@ -41,7 +41,7 @@ from app.main import app
 # ==============================================================================
 # Part: test_auth_api.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_auth_status_endpoint():
@@ -131,7 +131,7 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         tfa = issue_2fa_token()
 
         # 1. 签发 ticket 后 preview/download 均可凭 ticket= 直连
-        issue_resp = client.post("/api/auth/media-ticket", headers={"X-API-Key": secret, "X-2FA-Token": tfa})
+        issue_resp = client.post("/api/auth/media-ticket", json={"purpose": "media", "file_path": "sample.mp4"}, headers={"X-API-Key": secret, "X-2FA-Token": tfa})
         assert issue_resp.status_code == 200
         ticket = issue_resp.json()["ticket"]
         assert issue_resp.json()["expires_in"] == MEDIA_TICKET_TTL_SECONDS
@@ -141,6 +141,7 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         # TTL 内可重复消费 (兼容 <video> 同 URL 多次 206 Range 分段请求)
         resp_prev_again = client.get(f"/api/storage/preview/sample.mp4?ticket={ticket}")
         assert resp_prev_again.status_code == 200
+        assert client.get(f"/api/storage/download/other.mp4?ticket={ticket}").status_code == 401
         resp_dl = client.get(f"/api/storage/download/sample.mp4?ticket={ticket}")
         assert resp_dl.status_code == 200
 
@@ -151,10 +152,10 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         # 3. 错误/过期 ticket -> 401
         resp_bad_ticket = client.get("/api/storage/preview/sample.mp4?ticket=not_a_real_ticket")
         assert resp_bad_ticket.status_code == 401
-        _media_tickets[ticket] = 0.0  # 强制置为已过期
+        _media_tickets[ticket] = _media_tickets[ticket]._replace(expires_at=0)  # 强制置为已过期
         resp_expired = client.get(f"/api/storage/preview/sample.mp4?ticket={ticket}")
         assert resp_expired.status_code == 401
-        assert not consume_media_ticket(ticket)
+        assert not consume_media_ticket(ticket, file_path="sample.mp4")
 
         # 4. 明文 query 凭据历史豁免已收口 -> 401
         resp_legacy = client.get(f"/api/storage/preview/sample.mp4?token={secret}&two_fa_token={tfa}")
@@ -166,7 +167,7 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
 # ==============================================================================
 # Part: test_2fa_session.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 # 统一使用 >=32 字节测试密钥, 避免 PyJWT InsecureKeyLengthWarning
 TEST_KEY = "unit_test_api_key_0123456789abcdef"
@@ -553,8 +554,8 @@ def test_ws_reject_bad_or_expired_ticket_with_1008(monkeypatch):
             pass
     assert exc.value.code == 1008
 
-    expired = issue_media_ticket()
-    _media_tickets[expired] = 0.0
+    expired = issue_media_ticket(file_path=None)
+    _media_tickets[expired] = _media_tickets[expired]._replace(expires_at=0)
     with pytest.raises(WebSocketDisconnect) as exc_expired:
         with client.websocket_connect(f"/ws/progress?ticket={expired}"):
             pass
@@ -573,7 +574,7 @@ def test_ws_reject_plaintext_query_credentials_with_1008(monkeypatch):
 
 def test_ws_accept_with_ticket(monkeypatch):
     monkeypatch.setattr(settings, "API_KEY", "secret_ws_0123456789abcdef")
-    with client.websocket_connect(f"/ws/progress?ticket={issue_media_ticket()}") as websocket:
+    with client.websocket_connect(f"/ws/progress?ticket={issue_media_ticket(file_path=None)}") as websocket:
         test_msg = {"type": "progress", "task_id": "ws_ticket_t1", "percent": 50.0}
         asyncio.run(connection_manager.broadcast(test_msg))
         data = websocket.receive_json()
@@ -595,7 +596,7 @@ def test_rate_limit_returns_429_per_client(monkeypatch):
 # ==============================================================================
 # Part: test_auth_security.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 @pytest.fixture(autouse=True)
@@ -630,22 +631,22 @@ async def test_verify_api_key_constant_time(monkeypatch):
     monkeypatch.setattr(settings, "API_KEY", "super_secret_key")
 
     # 匹配通过
-    assert await verify_api_key(header_key="super_secret_key") is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key="super_secret_key") is True
 
     # 错误 Key 抛出 401
     with pytest.raises(HTTPException) as exc_info:
-        await verify_api_key(header_key="wrong_key")
+        await verify_api_key(Request({"type": "http", "headers": []}), header_key="wrong_key")
     assert exc_info.value.status_code == 401
 
     # 长度不同抛出 401
     with pytest.raises(HTTPException) as exc_info2:
-        await verify_api_key(header_key="super_secret_key_extra")
+        await verify_api_key(Request({"type": "http", "headers": []}), header_key="super_secret_key_extra")
     assert exc_info2.value.status_code == 401
 
     # 空配置时一律放行
     monkeypatch.setattr(settings, "API_KEY", "")
-    assert await verify_api_key(header_key=None) is True
-    assert await verify_api_key(header_key="any") is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key=None) is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key="any") is True
 
 
 @pytest.mark.asyncio
@@ -657,20 +658,20 @@ async def test_verify_media_access_constant_time(monkeypatch):
     valid_tfa = issue_2fa_token()
 
     # 双 Header 正确
-    assert await verify_media_access(header_key="media_secret_token", header_token=valid_tfa) is True
+    assert await verify_media_access(file_path="sample.mp4", header_key="media_secret_token", header_token=valid_tfa) is True
     # 有效 ticket 直连 (TTL 内可重复消费)
-    ticket = issue_media_ticket()
-    assert await verify_media_access(ticket=ticket) is True
-    assert await verify_media_access(ticket=ticket) is True
+    ticket = issue_media_ticket(file_path="sample.mp4")
+    assert await verify_media_access(file_path="sample.mp4", ticket=ticket) is True
+    assert await verify_media_access(file_path="sample.mp4", ticket=ticket) is True
 
     # 错误 Key
     with pytest.raises(HTTPException) as exc:
-        await verify_media_access(header_key="invalid_token", header_token=valid_tfa)
+        await verify_media_access(file_path="sample.mp4", header_key="invalid_token", header_token=valid_tfa)
     assert exc.value.status_code == 401
 
     # 无效 ticket 且缺 Header
     with pytest.raises(HTTPException) as exc_ticket:
-        await verify_media_access(ticket="not_a_real_ticket")
+        await verify_media_access(file_path="sample.mp4", ticket="not_a_real_ticket")
     assert exc_ticket.value.status_code == 401
 
 
@@ -798,7 +799,7 @@ async def test_verify_websocket_auth_ticket_only(monkeypatch):
         return ws
 
     # 1. 有效 ticket -> 放行
-    ws1 = make_ws({"ticket": issue_media_ticket()})
+    ws1 = make_ws({"ticket": issue_media_ticket(file_path=None)})
     assert await verify_websocket_auth(ws1) is True
 
     # 2. 明文 query 形态 (token/api_key + tfa_token/two_fa_token) 一律拒绝, 收口关闭码 1008
@@ -854,3 +855,106 @@ def test_startup_rejects_shared_console_keys(monkeypatch):
         settings.validate_required()
     monkeypatch.setattr(settings, "SECRET_KEY", "")
     settings.validate_required()
+
+
+def test_browser_httponly_session_lifecycle_rotation_and_revocation(monkeypatch):
+    """P2 + CodeQL #1: 浏览器会话全链路 (HttpOnly/SameSite Cookie、CSRF 头守卫、2FA 轮换且不返回 JWT、登出吊销旧会话)。"""
+    from app.api.browser_session import COOKIE_NAME
+
+    secret = "browser_session_secret_0123456789abcdef"
+    monkeypatch.setattr(settings, "API_KEY", secret)
+    monkeypatch.setattr(client_manager, "verify_web_2fa_code", lambda _ip, code: code == "654321")
+
+    browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    # 1. 缺少 X-Console-Request 头不得建立浏览器会话
+    assert browser.post("/api/auth/browser-session", headers={"X-API-Key": secret}).status_code == 403
+
+    # 2. 建立浏览器会话 → 下发 HttpOnly + SameSite=strict Cookie
+    login_resp = browser.post(
+        "/api/auth/browser-session?remember=true",
+        headers={"X-API-Key": secret, "X-Console-Request": "1"},
+    )
+    assert login_resp.status_code == 200
+    set_cookie = login_resp.headers.get("set-cookie", "").lower()
+    assert f"{COOKIE_NAME}=" in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=strict" in set_cookie
+    first_cookie = browser.cookies.get(COOKIE_NAME)
+    assert first_cookie
+
+    # 3. 刷新状态: 仅带 Cookie + X-Console-Request 即可识别 key 已验证、2FA 未验证
+    st1 = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
+    assert st1["browser_key_verified"] is True
+    assert st1["browser_2fa_verified"] is False
+    assert st1["browser_session_revision"]
+    # 未带 X-Console-Request 头时 Cookie 不会被当作会话凭据
+    assert browser.get("/api/tasks").status_code == 401
+
+    # 4. 完成 Web 2FA: 浏览器请求不返回可复用 JWT，且服务端轮换 Cookie
+    tfa_resp = browser.post(
+        "/api/telegram/web-2fa/verify",
+        json={"code": "654321"},
+        headers={"X-Console-Request": "1"},
+    )
+    assert tfa_resp.status_code == 200
+    assert tfa_resp.json().get("token") is None
+    rotated_cookie = browser.cookies.get(COOKIE_NAME)
+    assert rotated_cookie and rotated_cookie != first_cookie
+
+    # 5. 双因子会话生效: 业务路由与签发媒体票据均放行，旧 Cookie 已作废
+    assert browser.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 200
+    ticket_resp = browser.post(
+        "/api/auth/media-ticket",
+        json={"purpose": "media", "file_path": "sample.mp4"},
+        headers={"X-Console-Request": "1"},
+    )
+    assert ticket_resp.status_code == 200
+    stale_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    stale_client.cookies.set(COOKIE_NAME, first_cookie)
+    assert stale_client.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 401
+
+    # 6. 登出撤销: 旧会话立即失效，重放 rotated_cookie 返回 401
+    logout_resp = browser.delete("/api/auth/browser-session", headers={"X-Console-Request": "1"})
+    assert logout_resp.status_code == 200
+    replay_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    replay_client.cookies.set(COOKIE_NAME, rotated_cookie)
+    assert replay_client.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 401
+
+
+def test_login_context_cookie_rejects_client_forged_value_and_stays_stable():
+    """CodeQL #3: 拒绝客户端自造的 tg_login_ctx Cookie，仅复用服务端签发且验签通过的上下文。"""
+    from fastapi import Request, Response
+
+    from app.api._login_helpers import LOGIN_CTX_COOKIE_NAME, read_login_context, resolve_or_issue_login_context
+
+    forged_req = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/api/telegram/native/send-code",
+            "headers": [(b"cookie", f"{LOGIN_CTX_COOKIE_NAME}=client_supplied_arbitrary_value_123456".encode())],
+        }
+    )
+    assert read_login_context(forged_req, auth_mode="bootstrap") == ""
+
+    resp1 = Response()
+    issued_ctx = resolve_or_issue_login_context(forged_req, resp1, auth_mode="bootstrap")
+    assert issued_ctx and issued_ctx != "client_supplied_arbitrary_value_123456"
+    set_cookie = resp1.headers["set-cookie"]
+    signed_val = set_cookie.split(f"{LOGIN_CTX_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
+
+    # 携带服务端签发 Cookie 的后续请求复用同一上下文，不重复下发
+    valid_req = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/api/telegram/native/verify-code",
+            "headers": [(b"cookie", f"{LOGIN_CTX_COOKIE_NAME}={signed_val}".encode())],
+        }
+    )
+    resp2 = Response()
+    assert read_login_context(valid_req, auth_mode="bootstrap") == issued_ctx
+    assert resolve_or_issue_login_context(valid_req, resp2, auth_mode="bootstrap") == issued_ctx
+    assert "set-cookie" not in resp2.headers

@@ -259,7 +259,7 @@ def test_api_publish_folder_upload_concurrency_param(setup_test_db, tmp_dir):
         if token:
             headers["X-2FA-Token"] = token
 
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
     # 1. 传递合法 upload_concurrency
     resp = client.post(
@@ -523,7 +523,7 @@ def test_api_update_task_concurrency_bounds(setup_test_db):
         if token:
             headers["X-2FA-Token"] = token
 
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
     task_dl = "task_dl_bounds"
     TaskQueueRepository.create(task_id=task_dl, task_type="download_link", params={}, concurrency_total=16)

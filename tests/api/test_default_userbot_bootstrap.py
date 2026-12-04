@@ -179,7 +179,7 @@ def _assert_surface_locked(client: TestClient) -> None:
     assert metrics_resp.status_code == 503
     assert metrics_resp.json()["error_code"] == "telegram_bootstrap_required"
 
-    old_ticket = issue_media_ticket()
+    old_ticket = issue_media_ticket(file_path="sample.mp4")
     range_resp = client.get(
         "/api/storage/preview/sample.mp4", params={"ticket": old_ticket}, headers={"Range": "bytes=0-9"}
     )
@@ -188,7 +188,7 @@ def _assert_surface_locked(client: TestClient) -> None:
 
     with (
         pytest.raises(WebSocketDisconnect) as ws_exc,
-        client.websocket_connect(f"/ws/progress?ticket={old_ticket}"),
+        client.websocket_connect(f"/ws/progress?ticket={issue_media_ticket(file_path=None)}"),
     ):
         pytest.fail("连接未验证的默认账号时不应完成 WebSocket 握手")
     assert ws_exc.value.code == 1008
@@ -213,7 +213,7 @@ def _assert_surface_unlocked(client: TestClient) -> None:
     assert range_resp.headers["content-range"] == "bytes 0-9/100"
     assert range_resp.content == b"0123456789"
 
-    with client.websocket_connect("/ws/progress") as ws:
+    with client.websocket_connect("ws://127.0.0.1/ws/progress") as ws:
         ws.send_text("ping")
 
 
@@ -232,7 +232,7 @@ def _assert_bootstrap_startup_completes(client, release_pool, broadcast):
         release_pool.set()
         await asyncio.wait_for(client_manager._pool_init_task, 5)
 
-    with client.websocket_connect("/ws/progress") as ws:
+    with client.websocket_connect("ws://127.0.0.1/ws/progress") as ws:
         client.portal.call(finish_recovery)
         event = {"type": "system_event", "event": "telegram_startup_changed"}
         broadcast.assert_awaited_once_with(event)
@@ -271,7 +271,7 @@ def test_restricted_media_ticket_rejects_even_valid_business_credentials(bootstr
     monkeypatch.setattr(settings, "SECRET_KEY", "test-signing-key-for-media-ticket-123")
     web_2fa = issue_2fa_token()
     assert web_2fa is not None
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         response = client.post(
             "/api/auth/media-ticket", headers={"X-API-Key": settings.API_KEY, "X-2FA-Token": web_2fa}
         )
@@ -282,7 +282,7 @@ def test_restricted_media_ticket_rejects_even_valid_business_credentials(bootstr
 def test_bootstrap_header_attempts_share_budget_but_cookie_and_public_reads_do_not(bootstrap_env, monkeypatch):
     _reset_accounts_and_bots()
     monkeypatch.setattr(auth_module, "LOGIN_ATTEMPT_LIMIT_PER_MINUTE", 4)
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         for url in ("/api/auth/status", "/api/telegram/status"):
             response = client.get(url, headers={"X-Bootstrap-Token": "incorrect"})
             assert response.status_code == 200 and not response.json()["bootstrap_authorized"]
@@ -316,7 +316,7 @@ def test_phone_mismatch_uses_credential_that_admitted_the_request(bootstrap_env,
     monkeypatch.setattr(auth_module, "validate_bootstrap_session_token", validate_cookie)
     monkeypatch.setattr(telegram_login_service, "start_qr" if route == "qr/start" else "start_otp", fail_start)
     monkeypatch.setattr(auth_module, "BOOTSTRAP_MISMATCH_FREE_ATTEMPTS", 0)
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         client.cookies.set(auth_module.BOOTSTRAP_COOKIE_NAME, "test-cookie", path="/api")
         response = client.post(f"/api/telegram/{route}", json={"phone": TEST_PHONE})
     assert response.status_code == 429
@@ -368,7 +368,9 @@ async def test_premium_probe_checks_admission_again_before_returning_status(boot
         admitted = False
 
     monkeypatch.setattr(client_manager, "refresh_premium", revoke_during_probe)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("127.0.0.1", 50000)), base_url="http://127.0.0.1:8500"
+    ) as client:
         response = await client.get("/api/telegram/status")
     assert response.status_code == 200
     data = response.json()
@@ -385,7 +387,7 @@ def test_lifespan_missing_default_session_locks_all_surfaces(bootstrap_env, monk
 
     monkeypatch.setattr(cm_module, "TelegramClient", fake_factory)
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         assert not client_manager.is_default_account_admitted()
         status_resp = client.get("/api/auth/status")
         assert status_resp.status_code == 200
@@ -406,7 +408,7 @@ def test_lifespan_corrupt_sqlite_session_locks_all_surfaces(bootstrap_env, monke
         lambda session, api_id, api_hash, **kw: _FakeTelegramClient(session, api_id, api_hash, authorized=False),
     )
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         assert not client_manager.is_default_account_admitted()
         strict_default = client_manager.get_default_account_strict()
         assert strict_default is not None
@@ -436,7 +438,7 @@ def test_lifespan_unauthorized_default_session_locks_all_surfaces(bootstrap_env,
         lambda session, api_id, api_hash, **kw: _FakeTelegramClient(session, api_id, api_hash, authorized=False),
     )
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         assert not client_manager.is_default_account_admitted()
         tg_status = client.get("/api/telegram/status")
         assert tg_status.status_code == 200
@@ -466,7 +468,7 @@ def test_lifespan_authorized_default_session_admits_all_surfaces_open_mode(boots
         ),
     )
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         assert client_manager.is_default_account_admitted()
         _assert_surface_unlocked(client)
 
@@ -487,7 +489,7 @@ def test_interrupted_handover_is_restored_before_missing_session_check(bootstrap
         lambda session, api_id, api_hash, **_kw: _FakeTelegramClient(session, api_id, api_hash, authorized=True),
     )
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         assert client.get("/api/auth/status").json()["restricted"] is False
         assert os.path.isfile(official)
         assert not pending.exists()
@@ -501,7 +503,7 @@ def test_phone_mismatch_backs_off_before_starting_telegram_challenge(bootstrap_e
 
     monkeypatch.setattr(cm_module, "TelegramClient", unexpected_connection)
     headers = {"X-Bootstrap-Token": TEST_BOOTSTRAP_TOKEN}
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         for endpoint in ("/api/telegram/native/send-code", "/api/telegram/qr/start"):
             rejected = client.post(endpoint, json={"phone": "+12025550130"}, headers=headers)
             assert rejected.status_code == 403
@@ -520,7 +522,7 @@ def test_invalid_deployment_phone_leaves_lifespan_restricted(bootstrap_env, monk
     _reset_accounts_and_bots()
     monkeypatch.setattr(settings, "DEFAULT_PHONE", "invalid-deployment-phone")
     monkeypatch.setattr(cm_module, "TelegramClient", lambda *_a, **_kw: pytest.fail("不应发起 Telegram 连接"))
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         status_data = client.get("/api/auth/status").json()
         assert status_data["restricted"] is True
         assert status_data["default_phone_configured"] is True
@@ -561,7 +563,7 @@ def test_e2e_mocked_otp_bootstrap_handover_unlocks_open_mode_business_access(
     premium_probe = AsyncMock(return_value=False)
     monkeypatch.setattr(client_manager, "refresh_premium", premium_probe)
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
         _assert_surface_locked(client)
 
         # Native OTP is blocked without TG_BOOTSTRAP_TOKEN header or bootstrap cookie.
@@ -609,5 +611,5 @@ def test_e2e_mocked_otp_bootstrap_handover_unlocks_open_mode_business_access(
         assert post_admit_bootstrap.json()["error_code"] == "bootstrap_not_active"
 
     client_manager._accounts.clear()
-    with TestClient(app, client=("127.0.0.1", 50000)) as restarted:
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as restarted:
         _assert_surface_unlocked(restarted)

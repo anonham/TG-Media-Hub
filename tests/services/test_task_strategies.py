@@ -135,7 +135,7 @@ def test_pikpak_publish_query_filter_regex_not_422(monkeypatch):
     """验证 GET /api/tasks?task_type=pikpak_publish 正确匹配，不触发 422 校验失败"""
     app = FastAPI()
     app.include_router(router, prefix="/api/tasks")
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
     # Mock query_tasks 返回空列表
     from app.db.task_repository import TaskQueueRepository

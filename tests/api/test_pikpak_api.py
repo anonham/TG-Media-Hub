@@ -19,7 +19,7 @@ from app.db.task_repository import TaskQueueRepository
 from app.main import app
 from app.services import pikpak_service as pikpak_service_module
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 PIKPAK_ENDPOINTS = [
     ("GET", "/api/pikpak/auth/status"),

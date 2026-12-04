@@ -185,7 +185,7 @@ async def test_client_manager_probe_chat_access_multi_account():
 # ==============================================================================
 # Part: test_premium.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 MB = 1024 * 1024
 

@@ -194,6 +194,7 @@ async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed):
     app = web.Application()
     app.router.add_get("/{name}", handle)
     monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
+    monkeypatch.setattr(thumbnail, "_validate_remote_thumbnail_url", AsyncMock(return_value=True))
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=session))
         lookup = AsyncMock(return_value=str(server.make_url("/refreshed")))
@@ -371,6 +372,7 @@ async def test_short_portrait_cover_orientation_and_tail_moov(monkeypatch, portr
         app.router.add_get("/clip.mp4", handle)
         app.router.add_get("/slow-cover", slow_cover)
         monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
+        monkeypatch.setattr(thumbnail, "_validate_remote_thumbnail_url", AsyncMock(return_value=True))
         async with TestServer(app) as server, aiohttp.ClientSession() as session:
             monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=session))
             lookup = AsyncMock(return_value=None)
@@ -533,3 +535,146 @@ async def test_ffmpeg_stalled_http_process_reaped(monkeypatch, cancel):
             assert len(spawned) == 1 and spawned[0].returncode is not None
         finally:
             release.set()
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_ssrf_blocks_private_targets_and_untrusted_redirects(monkeypatch):
+    """P2 SSRF 防线: 内网/回环/元数据/非标准端口/凭据 URL 及跳往内网的重定向绝不发起真实请求。"""
+    import socket
+
+    requested_urls: list[str] = []
+    valid_jpeg = _image_bytes("blue", "JPEG")
+
+    class FakeContent:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        async def iter_chunked(self, _size: int):
+            if self._body:
+                yield self._body
+
+    class FakeResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes = b""):
+            self.status = status
+            self.headers = headers
+            self.content = FakeContent(body)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class FakeSession:
+        def get(self, url: str, **_kwargs):
+            requested_urls.append(url)
+            if url == "https://cdn.example.com/redir-internal.jpg":
+                return FakeResp(302, {"Location": "http://169.254.169.254/latest/meta-data/"})
+            if url == "https://cdn.example.com/redir-public.jpg":
+                return FakeResp(302, {"Location": "https://cdn2.example.com/final.jpg"})
+            if url == "https://cdn2.example.com/final.jpg":
+                return FakeResp(200, {"Content-Type": "image/jpeg"}, valid_jpeg)
+            raise AssertionError(f"Unexpected HTTP request to {url}")
+
+    async def fake_getaddrinfo(host, port, **_kwargs):
+        dns_map = {
+            "cdn.example.com": "93.184.216.34",
+            "cdn2.example.com": "93.184.216.35",
+            "rebind.example.com": "127.0.0.1",
+        }
+        if host not in dns_map:
+            raise socket.gaierror("unknown host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_map[host], port))]
+
+    monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=FakeSession()))
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+
+    # 1. 直接拒绝回环、私网、云元数据、DNS 解析到回环、非 80/443 端口、含凭据 URL
+    for bad_url in (
+        "http://127.0.0.1/secret.jpg",
+        "http://localhost/secret.jpg",
+        "http://[::1]/secret.jpg",
+        "http://[::ffff:127.0.0.1]/secret.jpg",
+        "http://10.0.0.1/secret.jpg",
+        "http://192.168.1.10/secret.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://rebind.example.com/secret.jpg",
+        "https://cdn.example.com:8443/secret.jpg",
+        "https://user:pass@cdn.example.com/secret.jpg",
+        "file:///etc/passwd",
+    ):
+        assert await thumbnail._fetch_thumbnail_url(bad_url, "f_bad", deadline=time.monotonic() + 5, stage_budget_s=5) is None
+    assert requested_urls == []
+
+    # 2. 重定向到云元数据地址: 仅请求首跳，绝不请求重定向目标
+    assert (
+        await thumbnail._fetch_thumbnail_url(
+            "https://cdn.example.com/redir-internal.jpg",
+            "f_redir_bad",
+            deadline=time.monotonic() + 5,
+            stage_budget_s=5,
+        )
+        is None
+    )
+    assert requested_urls == ["https://cdn.example.com/redir-internal.jpg"]
+
+    # 3. 公网地址及安全公网重定向放行
+    requested_urls.clear()
+    result = await thumbnail._fetch_thumbnail_url(
+        "https://cdn.example.com/redir-public.jpg",
+        "f_redir_ok",
+        deadline=time.monotonic() + 5,
+        stage_budget_s=5,
+    )
+    assert _assert_jpeg(result).size == (320, 180)
+    assert requested_urls == ["https://cdn.example.com/redir-public.jpg", "https://cdn2.example.com/final.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_queued_snapshot_thumbnail_link_is_ignored_and_resolved_by_file_id(monkeypatch):
+    """P2 SSRF 防线: 数据库历史队列快照中携带的客户端 thumbnail_link 不会被请求，改按 file_id 查官方封面。"""
+    from app.core.pikpak.expander import items_from_snapshot
+    from app.core.pipeline.engines.pikpak.engine import PikPakStreamTransportEngine
+    from app.core.pipeline.models import PublishItem
+
+    legacy_raw = [
+        {
+            "file_id": "fid_legacy_1",
+            "name": "movie.mp4",
+            "is_dir": False,
+            "size_bytes": 1024,
+            "thumbnail_link": "http://169.254.169.254/latest/meta-data/",
+            "duration_s": "12",
+        }
+    ]
+    parsed = items_from_snapshot(legacy_raw)
+    assert len(parsed) == 1
+    assert parsed[0].thumbnail_link is None
+
+    # 即使 PublishItem 携带字符串 thumbnail_data，引擎也忽略该字符串并仅调用 thumbnail_link_provider(file_id)
+    fetched_urls: list[str] = []
+
+    async def fake_fetch(url: str, file_id: str, **_kwargs):
+        fetched_urls.append(url)
+        return _image_bytes("green", "JPEG")
+
+    lookup = AsyncMock(return_value="https://cdn.example.com/official_thumb.jpg")
+    monkeypatch.setattr(thumbnail, "_fetch_thumbnail_url", fake_fetch)
+
+    engine = PikPakStreamTransportEngine(
+        link_provider=AsyncMock(return_value=[]),
+        thumbnail_link_provider=lookup,
+    )
+    item = PublishItem(
+        item_id="fid_legacy_1",
+        name="movie.mp4",
+        size_bytes=1024,
+        source_type="pikpak",
+        thumbnail_data="http://127.0.0.1:8500/internal.png",
+        duration_s=12.0,
+    )
+    provider = engine._make_thumb_provider(item)
+    data = await provider()
+    assert data is not None
+    lookup.assert_awaited_once_with("fid_legacy_1")
+    assert fetched_urls == ["https://cdn.example.com/official_thumb.jpg"]

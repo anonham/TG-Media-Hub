@@ -9,12 +9,12 @@ from app.config import settings
 from app.core.connection_manager import connection_manager
 from app.main import app
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_websocket_connection_and_broadcast():
-    query = f"?ticket={issue_media_ticket()}" if settings.API_KEY else ""
-    with client.websocket_connect(f"/ws/progress{query}") as websocket:
+    query = f"?ticket={issue_media_ticket(file_path=None)}" if settings.API_KEY else ""
+    with client.websocket_connect(f"ws://127.0.0.1/ws/progress{query}") as websocket:
         # 发送测试消息通过 manager 广播
         test_msg = {"type": "progress", "task_id": "ws_t1", "percent": 75.5}
 
@@ -238,9 +238,9 @@ def test_keyless_websocket_browser_origin(monkeypatch, origins, allowed):
     monkeypatch.setattr(settings, "CORS_ORIGINS", ["http://localhost:8500", "https://ui.example", "*"])
     headers = Headers([("origin", origin) for origin in origins])
     if allowed:
-        with client.websocket_connect("/ws/progress", headers=headers):
+        with client.websocket_connect("ws://127.0.0.1/ws/progress", headers=headers):
             pass
     else:
-        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("/ws/progress", headers=headers):
+        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("ws://127.0.0.1/ws/progress", headers=headers):
             pytest.fail("unexpectedly accepted")
         assert exc.value.code == 1008

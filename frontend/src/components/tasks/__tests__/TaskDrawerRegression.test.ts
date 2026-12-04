@@ -497,8 +497,8 @@ describe('Task components drawer and batch regressions', () => {
       store.tasks = [makeTask('first', 'publish_folder', 2), makeTask('second')]
       auth.isAuthRequired = true
       auth.isKeyVerified = true
-      auth.apiKey = 'first-key'
-      const getToken = vi.spyOn(telegram, 'get2FAToken').mockReturnValue('first-token')
+      auth.sessionRevision = 'rev-1'
+      telegram.isWeb2FAUnlocked = true
       const inProgress = Promise.withResolvers<boolean>()
       const update = vi.spyOn(store, 'updateTaskConcurrency').mockReturnValueOnce(inProgress.promise)
       const read = vi.spyOn(store, 'fetchTaskById')
@@ -512,8 +512,8 @@ describe('Task components drawer and batch regressions', () => {
       if (change === '卸载抽屉') wrapper.unmount()
       if (change === '切换任务') await wrapper.setProps({ taskId: 'second' })
       if (change === '控制台锁定') telegram.enterLockedMode()
-      if (change === 'API Key 更换') auth.apiKey = 'second-key'
-      if (change === '2FA 更换') getToken.mockReturnValue('second-token')
+      if (change === 'API Key 更换') auth.sessionRevision = 'rev-2'
+      if (change === '2FA 更换') telegram.isWeb2FAUnlocked = false
       inProgress.resolve(true)
       await Promise.all([first, queued])
       expect(update).toHaveBeenCalledTimes(1)
@@ -696,9 +696,8 @@ describe('Task components drawer and batch regressions', () => {
     const auth = useAuthStore()
     const telegram = useTelegramAuthStore()
     auth.isAuthRequired = true
-    auth.apiKey = 'valid-key'
     auth.isKeyVerified = true
-    vi.spyOn(telegram, 'get2FAToken').mockReturnValue('')
+    telegram.isWeb2FAUnlocked = false
     const handle403 = vi.spyOn(telegram, 'handle403Error').mockImplementation(() => {})
     const update = vi.spyOn(store, 'updateTaskConcurrency')
     store.tasks = [makeTask('first', 'publish_folder', 2)]

@@ -153,12 +153,28 @@ def _build_config() -> dict:
     }
 
 
+def _omit_request_query(record: logging.LogRecord) -> bool:
+    """Uvicorn logs raw request targets as positional args for both HTTP and WebSocket."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            arg.partition("?")[0] if isinstance(arg, str) and arg.startswith("/") else arg for arg in record.args
+        )
+    return True
+
+
 def configure_logging() -> None:
     """幂等配置应用日志 (console + 旋转文件 + 环形缓冲); 重复调用不产生重复 handler"""
     if _configured and _queue_listener is not None:
         return
     os.makedirs(settings.LOG_DIR, exist_ok=True)
     logging.config.dictConfig(_build_config())
+    redact_filter = RedactLogFilter()
+    for name in ("uvicorn.access", "uvicorn.error"):
+        uv_logger = logging.getLogger(name)
+        if _omit_request_query not in uv_logger.filters:
+            uv_logger.addFilter(_omit_request_query)
+        if not any(isinstance(f, RedactLogFilter) for f in uv_logger.filters):
+            uv_logger.addFilter(redact_filter)
     # 环形缓冲单例不经 dictConfig 重建, 需手动挂同一脱敏过滤器 (guard 保证仅一次)
     ring_buffer_handler.addFilter(RedactLogFilter())
     app_logger = logging.getLogger("app")

@@ -15,7 +15,7 @@ from app.db.task_repository import TaskQueueRepository
 from app.main import app
 from app.services.forward_service import ForwardService
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 SRC = "-1009000000010"
 TGT = "-100900037"

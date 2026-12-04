@@ -18,41 +18,24 @@ import { useAuthStore } from './authStore'
 const AUTH_CHANNEL_NAME = 'tg_hub_auth_channel'
 const authChannel =
   typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null
-let storageListenerBound = false
-
-interface TwoFALocalStorage {
-  unlocked: boolean
-  token: string
-}
-
-function load2FAStorage(): TwoFALocalStorage {
-  if (typeof window === 'undefined') return { unlocked: false, token: '' }
-  const saved2FA = localStorage.getItem('tg_hub_2fa_unlocked')
-  if (saved2FA) {
-    try {
-      const data = JSON.parse(saved2FA)
-      if (data.expires > Date.now()) {
-        // 旧版本载荷无 token 字段: 视为已解锁但缺会话凭证, 首个业务请求 403 后触发重验补发
-        return { unlocked: true, token: data.token || '' }
-      }
-    } catch {
-      return { unlocked: false, token: '' }
-    }
-  }
-  return { unlocked: false, token: '' }
-}
 
 export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   const authStore = useAuthStore()
 
-  // 状态 (初始化时优先检查跨 Tab 共享的 2FA 凭据)
+  // 升级清理: 擦除旧版落在 localStorage 中的 2FA 凭据
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('tg_hub_2fa_unlocked')
+    }
+  } catch {
+    // 忽略存储异常
+  }
+
+  // 状态 (2FA 凭据由服务端 HttpOnly 会话 Cookie 承载，前端仅维护内存布尔态)
   const authState = ref<string>('UNKNOWN') // UNKNOWN, UNAUTHENTICATED, AUTHENTICATED
   const isConnected = ref<boolean>(false)
   const isModalVisible = ref<boolean>(false)
-  const initial2FA = load2FAStorage()
-  const isWeb2FAUnlocked = ref<boolean>(initial2FA.unlocked)
-  // 服务端签发的 2FA 会话 JWT (请求头 X-2FA-Token), 与 unlocked 同载荷存于 localStorage
-  const twoFAToken = ref<string>(initial2FA.token)
+  const isWeb2FAUnlocked = ref<boolean>(false)
   // 账号 Premium 档位 (来自 /api/telegram/status)
   const isPremium = ref<boolean>(false)
   const uploadLimitMb = ref<number>(2000) // 单文件限制: 普通号 2000 MiB (1.95 GiB)，Premium 号 4000 MiB (3.91 GiB)
@@ -198,66 +181,31 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     isModalVisible.value = true
   }
 
-  // 跨 Tab 广播监听与 Storage 变化监听
+  // 跨 Tab 广播监听 (仅同步状态变更，绝不传递任何令牌或可复用凭据)
   if (authChannel) {
     authChannel.onmessage = (event: MessageEvent) => {
       if (event.data?.type === '2FA_UNLOCKED') {
         isWeb2FAUnlocked.value = true
-        twoFAToken.value = event.data.token || load2FAStorage().token
         isModalVisible.value = false
-      } else if (event.data?.type === 'AUTH_CLEARED') {
-        // 通知可能与本 Tab 的新验证交错 —— 发送方已清共享存储, 若其后
-        // 本/他 Tab 完成重验则存储已有新凭证, 不得回删; 仅在存储确实为空时同步清理
-        if (!load2FAStorage().token) {
-          isWeb2FAUnlocked.value = false
-          twoFAToken.value = ''
-        }
+      } else if (event.data?.type === 'AUTH_CLEARED' || event.data?.type === '2FA_CLEARED') {
+        isWeb2FAUnlocked.value = false
       }
     }
   }
 
-  if (typeof window !== 'undefined' && !storageListenerBound) {
-    storageListenerBound = true
-    window.addEventListener('storage', (e: StorageEvent) => {
-      if (e.key === 'tg_hub_2fa_unlocked') {
-        if (e.newValue) {
-          try {
-            const data = JSON.parse(e.newValue)
-            if (data.expires > Date.now()) {
-              isWeb2FAUnlocked.value = true
-              twoFAToken.value = data.token || ''
-              isModalVisible.value = false
-            } else {
-              isWeb2FAUnlocked.value = false
-              twoFAToken.value = ''
-            }
-          } catch (err) {
-            console.debug('跨 Tab 凭证同步解析降级:', err)
-          }
-        } else {
-          isWeb2FAUnlocked.value = false
-          twoFAToken.value = ''
-        }
-      }
-    })
+  function syncBrowser2FAStatus(unlocked: boolean): void {
+    isWeb2FAUnlocked.value = unlocked
+    if (unlocked) {
+      isModalVisible.value = false
+    }
   }
 
-  function persist2FAUnlock(token: string | null = null): void {
+  function persist2FAUnlock(): void {
     isWeb2FAUnlocked.value = true
     isModalVisible.value = false
-    if (token) twoFAToken.value = token
-    const expires = Date.now() + 24 * 60 * 60 * 1000 // 24小时有效
-    localStorage.setItem(
-      'tg_hub_2fa_unlocked',
-      JSON.stringify({
-        unlocked: true,
-        expires,
-        token: twoFAToken.value,
-      }),
-    )
     if (authChannel) {
       try {
-        authChannel.postMessage({ type: '2FA_UNLOCKED', expires, token: twoFAToken.value })
+        authChannel.postMessage({ type: '2FA_UNLOCKED' })
       } catch (err) {
         console.warn('BroadcastChannel 发送消息失败:', err)
       }
@@ -266,29 +214,20 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
 
   function clear2FAStorage(): void {
     isWeb2FAUnlocked.value = false
-    twoFAToken.value = ''
-    localStorage.removeItem('tg_hub_2fa_unlocked')
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('tg_hub_2fa_unlocked')
+      }
+    } catch {
+      // 忽略存储异常
+    }
     if (authChannel) {
       try {
-        authChannel.postMessage({ type: 'AUTH_CLEARED' })
+        authChannel.postMessage({ type: '2FA_CLEARED' })
       } catch (err) {
         console.warn('BroadcastChannel 发送消息失败:', err)
       }
     }
-  }
-
-  function get2FAToken(): string {
-    // 每次读取均通过 load2FAStorage 校验 24h 过期时间与跨 Tab 登出状态，杜绝返回已过期/已吊销的内存旧 Token
-    const loaded = load2FAStorage()
-    if (!loaded.unlocked) {
-      isWeb2FAUnlocked.value = false
-      twoFAToken.value = ''
-      return ''
-    }
-    if (loaded.token) {
-      twoFAToken.value = loaded.token
-    }
-    return twoFAToken.value
   }
 
   function handle403Error(msg: string = '2FA 会话已失效，请重新完成 Web 2FA 验证'): void {
@@ -300,7 +239,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   async function fetchStatus(probePremium = true, signal?: AbortSignal): Promise<boolean> {
-    if (!isRestricted.value && !authStore.apiKey && authStore.isAuthRequired) return false
+    if (!isRestricted.value && !authStore.isKeyVerified && authStore.isAuthRequired) return false
     const requestId = ++statusRequestId
     const read = captureAdmissionRead()
     try {
@@ -347,8 +286,8 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
 
   async function verifyWeb2FA(code: string): Promise<boolean> {
     try {
-      const res = await telegramAuthApi.verifyWeb2FA(code)
-      persist2FAUnlock(res.data?.token || null)
+      await telegramAuthApi.verifyWeb2FA(code)
+      persist2FAUnlock()
       message.success('Web 2FA 验证成功，控制台已解锁！')
       return true
     } catch (err: unknown) {
@@ -391,10 +330,8 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     authState.value = 'AUTHENTICATED'
     sessionInvalidMessage.value = ''
     activeChallengeId.value = ''
-    if (data.token) {
-      persist2FAUnlock(data.token)
-    } else if (!isRestricted.value && authStore.isAuthRequired) {
-      persist2FAUnlock(null)
+    if (!isRestricted.value && authStore.isAuthRequired) {
+      persist2FAUnlock()
     }
     message.success(data.message || '原生 Telegram 授权成功！')
   }
@@ -491,7 +428,6 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     isConnected,
     isModalVisible,
     isWeb2FAUnlocked,
-    twoFAToken,
     isPremium,
     uploadLimitMb,
     startupDegraded,
@@ -530,8 +466,8 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     nativeQrStatus,
     nativeQrPassword,
     nativeCancelChallenge,
+    syncBrowser2FAStatus,
     clear2FAStorage,
-    get2FAToken,
     handle403Error,
   }
 })

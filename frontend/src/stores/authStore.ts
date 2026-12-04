@@ -4,35 +4,33 @@ import { authApi } from '@/api'
 import { message } from '@/utils/discreteApi'
 import { useTelegramAuthStore } from './telegramAuthStore'
 
-export const useAuthStore = defineStore('auth', () => {
-  // 混合存储策略：优先检查带过期时间的 localStorage，再检查 sessionStorage
-  const savedKey = typeof localStorage !== 'undefined' ? localStorage.getItem('tg_hub_api_key_remember') : null
-  let initialKey = ''
-  let initialRemember = false
-  if (savedKey) {
-    try {
-      const data = JSON.parse(savedKey)
-      if (data.expires > Date.now()) {
-        initialKey = data.key
-        initialRemember = true
-      } else {
-        localStorage.removeItem('tg_hub_api_key_remember')
-      }
-    } catch {
-      localStorage.removeItem('tg_hub_api_key_remember')
-    }
-  }
-  if (!initialKey && typeof sessionStorage !== 'undefined') {
-    initialKey = sessionStorage.getItem('tg_hub_api_key_session') || ''
-  }
+const AUTH_CHANNEL_NAME = 'tg_hub_auth_channel'
 
-  const apiKey = ref<string>(initialKey)
+function scrubLegacyCredentialStorage(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('tg_hub_api_key_remember')
+      localStorage.removeItem('tg_hub_2fa_unlocked')
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('tg_hub_api_key_session')
+    }
+  } catch {
+    // 存储不可用时忽略
+  }
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  // 升级清理: 启动时立即擦除旧版落在 Web Storage 中的可复用凭据
+  scrubLegacyCredentialStorage()
+
   const isKeyVerified = ref<boolean>(false)
+  const sessionRevision = ref<string>('')
   const isAuthRequired = ref<boolean>(false)
   const isAuthChecked = ref<boolean>(false)
   const isModalVisible = ref<boolean>(false)
   const modalMessage = ref<string>('')
-  const rememberMe = ref<boolean>(initialRemember)
+  const rememberMe = ref<boolean>(false)
 
   // 防暴力破解状态
   const failedAttempts = ref<number>(0)
@@ -41,6 +39,40 @@ export const useAuthStore = defineStore('auth', () => {
   let credentialGeneration = 0
 
   const isLocked = computed<boolean>(() => lockCountdown.value > 0)
+
+  // 跨标签页仅同步非凭据状态变化，绝不广播任何密钥或 JWT
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      const channel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+      channel.onmessage = (event: MessageEvent) => {
+        if (event.data?.type === 'AUTH_CLEARED') {
+          credentialGeneration += 1
+          isKeyVerified.value = false
+          sessionRevision.value = ''
+          rememberMe.value = false
+          if (isAuthRequired.value) {
+            openAuthModal('会话已在其他标签页登出，请重新验证')
+          }
+        } else if (event.data?.type === 'SESSION_UPDATED') {
+          void checkAuthStatus()
+        }
+      }
+    } catch {
+      // BroadcastChannel 不可用时降级
+    }
+  }
+
+  function broadcastAuthEvent(type: 'AUTH_CLEARED' | 'SESSION_UPDATED'): void {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      try {
+        const channel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+        channel.postMessage({ type })
+        channel.close()
+      } catch (err) {
+        console.debug('BroadcastChannel 广播异常降级:', err)
+      }
+    }
+  }
 
   function startLockdown(): void {
     lockCountdown.value = 30
@@ -68,6 +100,8 @@ export const useAuthStore = defineStore('auth', () => {
 
       if (res.data?.restricted) {
         isKeyVerified.value = false
+        sessionRevision.value = ''
+        tgAuthStore.syncBrowser2FAStatus(false)
         isModalVisible.value = false
         isAuthChecked.value = false
         return false
@@ -75,46 +109,30 @@ export const useAuthStore = defineStore('auth', () => {
 
       if (!isAuthRequired.value) {
         isKeyVerified.value = false
+        sessionRevision.value = ''
         isModalVisible.value = false
         isAuthChecked.value = true
         return true
       }
 
       isAuthChecked.value = true
-      if (apiKey.value) {
-        const verifyOutcome = await verifyKey(apiKey.value)
-        if (!tgAuthStore.isAdmissionReadCurrent(read) || credGen !== credentialGeneration) return false
-        if (verifyOutcome === 'valid') {
-          isKeyVerified.value = true
-          isModalVisible.value = false
-          return true
-        } else {
-          isKeyVerified.value = false
-          openAuthModal(
-            verifyOutcome === 'invalid' ? '保存的 API Key 已失效，请重新验证' : '鉴权服务暂时不可达，请稍后重试',
-          )
-          return false
-        }
-      } else {
-        isKeyVerified.value = false
-        openAuthModal('服务已开启身份验证，请输入 API Key 进入控制台')
-        return false
+      if (res.data?.browser_key_verified) {
+        isKeyVerified.value = true
+        sessionRevision.value = res.data.browser_session_revision || ''
+        tgAuthStore.syncBrowser2FAStatus(Boolean(res.data.browser_2fa_verified))
+        isModalVisible.value = false
+        return true
       }
+      isKeyVerified.value = false
+      sessionRevision.value = ''
+      tgAuthStore.syncBrowser2FAStatus(false)
+      openAuthModal('服务已开启身份验证，请输入 API Key 进入控制台')
+      return false
     } catch (err) {
       if (!tgAuthStore.isAdmissionReadCurrent(read) || credGen !== credentialGeneration) return false
       console.error('检查鉴权状态失败:', err)
       isAuthChecked.value = true
       return false
-    }
-  }
-
-  async function verifyKey(key: string): Promise<'valid' | 'invalid' | 'error'> {
-    try {
-      const res = await authApi.verify(key)
-      return res.status === 200 ? 'valid' : 'invalid'
-    } catch (err: unknown) {
-      const status = (err as { response?: { status?: number } } | null)?.response?.status
-      return status === 401 || status === 403 ? 'invalid' : 'error'
     }
   }
 
@@ -126,63 +144,58 @@ export const useAuthStore = defineStore('auth', () => {
       return false
     }
 
-    const outcome = await verifyKey(cleanKey)
-    if (outcome === 'valid') {
-      credentialGeneration += 1
-      apiKey.value = cleanKey
-      isKeyVerified.value = true
-      rememberMe.value = remember
-
-      if (remember) {
-        localStorage.setItem(
-          'tg_hub_api_key_remember',
-          JSON.stringify({
-            key: cleanKey,
-            expires: Date.now() + 24 * 60 * 60 * 1000, // 24小时有效
-          }),
-        )
-        sessionStorage.removeItem('tg_hub_api_key_session')
-      } else {
-        sessionStorage.setItem('tg_hub_api_key_session', cleanKey)
-        localStorage.removeItem('tg_hub_api_key_remember')
-      }
-
-      failedAttempts.value = 0
-      isModalVisible.value = false
-      message.success('API Key 身份验证成功！')
-      return true
-    } else if (outcome === 'invalid') {
-      failedAttempts.value++
-      if (failedAttempts.value >= 3) {
-        startLockdown()
-      } else {
-        message.error(`API Key 验证失败 (${failedAttempts.value}/3)`)
+    try {
+      const res = await authApi.createBrowserSession(cleanKey, remember)
+      if (res.status === 200) {
+        credentialGeneration += 1
+        isKeyVerified.value = true
+        rememberMe.value = remember
+        failedAttempts.value = 0
+        isModalVisible.value = false
+        scrubLegacyCredentialStorage()
+        // 拉取非凭据会话版本以驱动下游 watcher 与跨标签页同步
+        try {
+          const statusRes = await authApi.getStatus()
+          sessionRevision.value = statusRes.data?.browser_session_revision || String(credentialGeneration)
+          useTelegramAuthStore().syncBrowser2FAStatus(Boolean(statusRes.data?.browser_2fa_verified))
+        } catch {
+          sessionRevision.value = String(credentialGeneration)
+        }
+        broadcastAuthEvent('SESSION_UPDATED')
+        message.success('API Key 身份验证成功！')
+        return true
       }
       return false
-    } else {
-      message.error('无法连接鉴权服务，请检查网络或服务状态后重试')
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } } | null)?.response?.status
+      if (status === 401 || status === 403) {
+        failedAttempts.value++
+        if (failedAttempts.value >= 3) {
+          startLockdown()
+        } else {
+          message.error(`API Key 验证失败 (${failedAttempts.value}/3)`)
+        }
+      } else {
+        message.error('无法连接鉴权服务，请检查网络或服务状态后重试')
+      }
       return false
     }
   }
 
-  function clearAuthKey(): void {
+  async function clearAuthKey(): Promise<void> {
     credentialGeneration += 1
-    apiKey.value = ''
     isKeyVerified.value = false
+    sessionRevision.value = ''
     rememberMe.value = false
-    localStorage.removeItem('tg_hub_api_key_remember')
-    sessionStorage.removeItem('tg_hub_api_key_session')
-    localStorage.removeItem('tg_hub_2fa_unlocked')
-    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
-      try {
-        const channel = new BroadcastChannel('tg_hub_auth_channel')
-        channel.postMessage({ type: 'AUTH_CLEARED' })
-        channel.close()
-      } catch (err) {
-        console.debug('BroadcastChannel 广播异常降级:', err)
-      }
+    scrubLegacyCredentialStorage()
+    useTelegramAuthStore().clear2FAStorage()
+    try {
+      await authApi.logoutBrowserSession()
+    } catch {
+      // 服务端登出异常不阻塞本地状态清空
     }
-    openAuthModal('已清除保存的凭证，请输入新 API Key')
+    broadcastAuthEvent('AUTH_CLEARED')
+    openAuthModal('已清除当前会话，请输入新 API Key')
   }
 
   function openAuthModal(msg: string = ''): void {
@@ -192,6 +205,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function handle401Error(): void {
     isKeyVerified.value = false
+    sessionRevision.value = ''
     if (isModalVisible.value) return // 已有弹窗打开则不再叠加
     if (isAuthRequired.value) {
       openAuthModal('访问口令失效或未经授权，请重新输入')
@@ -204,8 +218,8 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   return {
-    apiKey,
     isKeyVerified,
+    sessionRevision,
     isAuthRequired,
     isAuthChecked,
     isModalVisible,

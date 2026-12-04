@@ -44,7 +44,7 @@ from app.services.telegram_login_service import MAX_ACTIVE_CHALLENGES, TelegramL
 
 BOOTSTRAP_TOKEN = "unit-test-bootstrap-secret-0123456789"
 BOOTSTRAP_HEADERS = {"X-Bootstrap-Token": BOOTSTRAP_TOKEN}
-client = TestClient(app, headers=BOOTSTRAP_HEADERS, client=("127.0.0.1", 50000))
+client = TestClient(app, headers=BOOTSTRAP_HEADERS, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def _dummy_auth_key(seed: bytes = b"\xab" * 256) -> SimpleNamespace:
@@ -688,8 +688,8 @@ def test_cross_browser_bootstrap_isolation_http_layer(monkeypatch):
     monkeypatch.setattr(client_manager, "create_isolated_login_client", lambda _a: mock_tg)
 
     shared = {**BOOTSTRAP_HEADERS, "X-API-Key": "k_boot_iso_key_9999", "User-Agent": "SharedAgent/1.0"}
-    browser_a = TestClient(app, client=("127.0.0.1", 50000))
-    browser_b = TestClient(app, client=("127.0.0.1", 50000))
+    browser_a = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    browser_b = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
     r_start = browser_a.post("/api/telegram/native/send-code", json={"phone": "+12025550117"}, headers=shared)
     assert r_start.status_code == 200
@@ -1479,7 +1479,7 @@ def test_verify_attempt_rate_limits_do_not_throttle_qr_polling(monkeypatch):
     mock_qr, _ = _make_mock_client(qr_wait_coro=wait_forever)
     monkeypatch.setattr(client_manager, "create_isolated_login_client", lambda _a: mock_qr)
 
-    browser = TestClient(app, client=("127.0.0.1", 50000))
+    browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
     bootstrap = browser.post("/api/telegram/bootstrap/auth", headers=BOOTSTRAP_HEADERS)
     assert bootstrap.status_code == 200
     r_qr = browser.post(

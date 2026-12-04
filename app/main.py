@@ -14,7 +14,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.api import api_router
 from app.api._login_helpers import NO_CACHE_HEADERS
-from app.api.access import console_locked_for_request, is_local_request
+from app.api.access import browser_write_origin_allowed, console_locked_for_request, is_local_request
 from app.api.auth import (
     BootstrapAccessError,
     api_key_header,
@@ -349,6 +349,8 @@ async def bootstrap_access_exception_handler(_request: Request, exc: BootstrapAc
 # 受限引导门禁 + Rate Limit 限流中间件
 @app.middleware("http")
 async def http_rate_limit_middleware(request: Request, call_next):
+    if not browser_write_origin_allowed(request):
+        return JSONResponse(status_code=403, content={"detail": "请求来源不受信任"}, headers=NO_CACHE_HEADERS)
     path = request.scope["path"]
     root_path = request.scope.get("root_path", "")
     # 门禁使用与路由匹配一致的应用内路径，避免挂载前缀被当作白名单路径。

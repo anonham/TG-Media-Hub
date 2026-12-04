@@ -443,6 +443,20 @@ export type AuthStatusResponse = {
      */
     bootstrap_token_configured?: boolean;
     /**
+     * Browser 2Fa Verified
+     */
+    browser_2fa_verified?: boolean;
+    /**
+     * Browser Key Verified
+     */
+    browser_key_verified?: boolean;
+    /**
+     * Browser Session Revision
+     *
+     * 非凭据的浏览器会话版本
+     */
+    browser_session_revision?: string;
+    /**
      * Console Locked
      *
      * 公网入口未配置 API_KEY 时控制台锁定 (提示部署者完成配置)
@@ -1933,6 +1947,20 @@ export type MediaCategorySummary = {
 };
 
 /**
+ * MediaFileTicketRequest
+ */
+export type MediaFileTicketRequest = {
+    /**
+     * File Path
+     */
+    file_path: string;
+    /**
+     * Purpose
+     */
+    purpose: 'media';
+};
+
+/**
  * MediaItemInfo
  */
 export type MediaItemInfo = {
@@ -1983,7 +2011,7 @@ export type MediaTicketResponse = {
     /**
      * Ticket
      *
-     * 短时效媒体流 ticket (TTL 内可重复消费, 兼容 <video> 206 Range 复用)
+     * 指定文件的短时效媒体票据或单次 WebSocket 握手票据
      */
     ticket: string;
 };
@@ -4328,6 +4356,16 @@ export type Web2FaVerifyResponse = {
     token?: string | null;
 };
 
+/**
+ * WebSocketTicketRequest
+ */
+export type WebSocketTicketRequest = {
+    /**
+     * Purpose
+     */
+    purpose: 'websocket';
+};
+
 export type ReadRootGetData = {
     body?: never;
     path?: never;
@@ -4906,12 +4944,70 @@ export type GetPublishFailuresApiAuditPublishFailuresGetResponses = {
 
 export type GetPublishFailuresApiAuditPublishFailuresGetResponse = GetPublishFailuresApiAuditPublishFailuresGetResponses[keyof GetPublishFailuresApiAuditPublishFailuresGetResponses];
 
-export type CreateMediaTicketApiAuthMediaTicketPostData = {
+export type LogoutBrowserSessionApiAuthBrowserSessionDeleteData = {
     body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/auth/browser-session';
+};
+
+export type LogoutBrowserSessionApiAuthBrowserSessionDeleteResponses = {
+    /**
+     * Successful Response
+     */
+    200: StatusOkResponse;
+};
+
+export type LogoutBrowserSessionApiAuthBrowserSessionDeleteResponse = LogoutBrowserSessionApiAuthBrowserSessionDeleteResponses[keyof LogoutBrowserSessionApiAuthBrowserSessionDeleteResponses];
+
+export type CreateBrowserSessionApiAuthBrowserSessionPostData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Remember
+         */
+        remember?: boolean;
+    };
+    url: '/api/auth/browser-session';
+};
+
+export type CreateBrowserSessionApiAuthBrowserSessionPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateBrowserSessionApiAuthBrowserSessionPostError = CreateBrowserSessionApiAuthBrowserSessionPostErrors[keyof CreateBrowserSessionApiAuthBrowserSessionPostErrors];
+
+export type CreateBrowserSessionApiAuthBrowserSessionPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: StatusOkResponse;
+};
+
+export type CreateBrowserSessionApiAuthBrowserSessionPostResponse = CreateBrowserSessionApiAuthBrowserSessionPostResponses[keyof CreateBrowserSessionApiAuthBrowserSessionPostResponses];
+
+export type CreateMediaTicketApiAuthMediaTicketPostData = {
+    /**
+     * Req
+     */
+    body: MediaFileTicketRequest | WebSocketTicketRequest;
     path?: never;
     query?: never;
     url: '/api/auth/media-ticket';
 };
+
+export type CreateMediaTicketApiAuthMediaTicketPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateMediaTicketApiAuthMediaTicketPostError = CreateMediaTicketApiAuthMediaTicketPostErrors[keyof CreateMediaTicketApiAuthMediaTicketPostErrors];
 
 export type CreateMediaTicketApiAuthMediaTicketPostResponses = {
     /**

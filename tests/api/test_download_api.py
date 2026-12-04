@@ -26,7 +26,7 @@ from app.main import app
 from app.models.task import DownloadLinkRequest, DownloadRangeRequest
 from app.services.downloader_service import DownloaderService
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 TEST_LINK = os.getenv("TEST_CHANNEL_LINK", "https://t.me/telegram/1")
 
 

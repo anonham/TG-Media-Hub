@@ -8,16 +8,17 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, Security, WebSocket, status
 from fastapi.security import APIKeyHeader
 
+from app.api import browser_session
 from app.api.access import console_locked_for_request, is_local_request
 from app.config import settings
 from app.core.client_manager import client_manager, normalize_phone_number
-from app.models.auth import AuthStatusResponse, MediaTicketResponse
+from app.models.auth import AuthStatusResponse, MediaFileTicketRequest, MediaTicketResponse, WebSocketTicketRequest
 from app.models.common import StatusOkResponse
 
 router = APIRouter()
@@ -145,6 +146,7 @@ def api_key_matches(provided: str | None) -> bool:
 
 
 async def verify_api_key(
+    request: Request,
     header_key: str | None = Security(api_key_header),
 ):
     """
@@ -157,7 +159,8 @@ async def verify_api_key(
         return True
 
     key_str = header_key if isinstance(header_key, str) else None
-    if not api_key_matches(key_str):
+    session = browser_session.lookup(request) if key_str is None else None
+    if not (session and session.key_verified) and not api_key_matches(key_str):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未经授权的控制台访问：API Key 无效或缺失")
     return True
 
@@ -328,6 +331,7 @@ def validate_2fa_token(token: str | None) -> bool:
 
 
 async def verify_2fa_session(
+    request: Request,
     header_token: str | None = Security(two_fa_header),
 ):
     """
@@ -338,48 +342,55 @@ async def verify_2fa_session(
     """
     if not settings.API_KEY:
         return True
-    if not validate_2fa_token(header_token):
+    session = browser_session.lookup(request) if header_token is None else None
+    if not (session and session.two_fa_verified) and not validate_2fa_token(header_token):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="2FA 会话无效或已过期，请重新完成 Web 2FA 验证"
         )
     return True
 
 
-# ── 短时效媒体 ticket 登记表 ──
-# 设计约束 (关键): ticket 为 TTL 内可重复消费, 不可做成单次有效 —— <video> 播放器会以
-# 同一 URL 发起多个 206 Range 分段请求, 一次性消费会直接破坏播放与进度条拖动;
-# URL 泄露窗口由此收敛到 TTL 之内。内存登记 + 惰性过期清理 (签发/消费时顺手清扫)。
+# file_path=None 只授权一次 WebSocket 握手。媒体票按路由收到的已解码文件名精确匹配。
 MEDIA_TICKET_TTL_SECONDS = 60
-_media_tickets: dict[str, float] = {}
+
+
+class _MediaTicket(NamedTuple):
+    expires_at: float
+    file_path: str | None
+
+
+_media_tickets: dict[str, _MediaTicket] = {}
 _media_tickets_lock = threading.Lock()
 
 
-def issue_media_ticket() -> str:
-    """签发随机短时效 ticket 并登记过期时间; 顺手清扫全部过期票据防内存无界增长。"""
-    now = time.time()
+def issue_media_ticket(*, file_path: str | None) -> str:
+    now = time.monotonic()
     with _media_tickets_lock:
-        for tk, expiry in list(_media_tickets.items()):
-            if expiry <= now:
-                _media_tickets.pop(tk, None)
+        for tk, grant in list(_media_tickets.items()):
+            if grant.expires_at <= now:
+                _media_tickets.pop(tk)
         ticket = secrets.token_urlsafe(32)
-        _media_tickets[ticket] = now + MEDIA_TICKET_TTL_SECONDS
+        _media_tickets[ticket] = _MediaTicket(now + MEDIA_TICKET_TTL_SECONDS, file_path)
     return ticket
 
 
-def consume_media_ticket(ticket: str) -> bool:
-    """校验 ticket 是否在有效期内 (TTL 内可重复消费, 仅校验不吊销); 过期票顺手剔除。"""
-    now = time.time()
+def consume_media_ticket(ticket: str, *, file_path: str | None) -> bool:
     with _media_tickets_lock:
-        expiry = _media_tickets.get(ticket)
-        if expiry is None:
+        grant = _media_tickets.get(ticket)
+        if grant is None:
             return False
-        if expiry <= now:
-            _media_tickets.pop(ticket, None)
+        if grant.expires_at <= time.monotonic():
+            _media_tickets.pop(ticket)
             return False
-    return True
+        if grant.file_path != file_path:
+            return False
+        if file_path is None:
+            _media_tickets.pop(ticket)
+        return True
 
 
 async def verify_media_access(
+    file_path: str,
     header_key: str | None = Security(api_key_header),
     header_token: str | None = Security(two_fa_header),
     ticket: str | None = Query(None, alias="ticket", description="短时效媒体 ticket (浏览器原生标签直连场景)"),
@@ -396,7 +407,7 @@ async def verify_media_access(
         return True
 
     # 路径 1: 短时效 ticket (浏览器原生标签; TTL 内可重复消费)
-    if ticket and consume_media_ticket(ticket):
+    if ticket and consume_media_ticket(ticket, file_path=file_path):
         return True
 
     # 路径 2: 双 Header 凭证 (程序化客户端)
@@ -414,14 +425,11 @@ async def verify_media_access(
     response_model=MediaTicketResponse,
     dependencies=[Depends(verify_api_key), Depends(verify_2fa_session)],
 )
-async def create_media_ticket():
-    """
-    签发短时效媒体流 ticket: 挂 X-API-Key + X-2FA-Token 双层鉴权。
-    ticket 为 TTL 内可重复消费 (兼容 <video> 同 URL 多次 206 Range 分段请求),
-    供媒体流 preview/download 与 WS 握手经 `ticket=` query 参数鉴权,
-    明文 Key / 2FA Token 从此不进任何 URL。
-    """
-    return {"ticket": issue_media_ticket(), "expires_in": MEDIA_TICKET_TTL_SECONDS}
+async def create_media_ticket(req: MediaFileTicketRequest | WebSocketTicketRequest, response: Response):
+    """签发指定文件的短时效票据（支持重复 Range）或一次性 WebSocket 握手票据。"""
+    response.headers["Cache-Control"] = "no-store"
+    file_path = req.file_path if isinstance(req, MediaFileTicketRequest) else None
+    return {"ticket": issue_media_ticket(file_path=file_path), "expires_in": MEDIA_TICKET_TTL_SECONDS}
 
 
 @router.get("/status", response_model=AuthStatusResponse)
@@ -435,7 +443,11 @@ async def get_auth_status(request: Request, response: Response):
     bootstrap_configured, _ = bootstrap_token_state()
     binding_mode, default_phone_configured, default_phone_valid = resolve_bootstrap_phone_state()
     bootstrap_authorized = bool(restricted and bootstrap_configured and resolve_bootstrap_credential(request))
+    session = browser_session.lookup(request)
     return {
+        "browser_key_verified": bool(session and session.key_verified),
+        "browser_2fa_verified": bool(session and session.two_fa_verified),
+        "browser_session_revision": session.revision if session else "",
         "auth_required": bool(settings.API_KEY),
         "console_locked": console_locked_for_request(request),
         "restricted": restricted,
@@ -445,6 +457,23 @@ async def get_auth_status(request: Request, response: Response):
         "default_phone_valid": default_phone_valid,
         "binding_mode": binding_mode,
     }
+
+
+@router.post("/browser-session", response_model=StatusOkResponse)
+async def create_browser_session(
+    request: Request, response: Response, remember: bool = False, header_key: str | None = Security(api_key_header)
+):
+    ensure_default_account_admitted()
+    if not api_key_matches(header_key):
+        raise HTTPException(401, "API Key 无效或缺失")
+    browser_session.grant(request, response, key=True, remember=remember)
+    return {"status": "ok"}
+
+
+@router.delete("/browser-session", response_model=StatusOkResponse)
+async def logout_browser_session(request: Request, response: Response):
+    browser_session.revoke(request, response)
+    return {"status": "ok"}
 
 
 @router.get("/verify", response_model=StatusOkResponse, dependencies=[Depends(verify_api_key)])
@@ -487,7 +516,7 @@ async def verify_websocket_auth(websocket: WebSocket) -> bool:
         return True
 
     ticket = websocket.query_params.get("ticket")
-    if not ticket or not consume_media_ticket(ticket):
+    if not ticket or not consume_media_ticket(ticket, file_path=None):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return False
     return True
@@ -710,10 +739,11 @@ def reset_bootstrap_phone_mismatch(request: Request, bootstrap_cred: str | None,
 
 
 def reset_auth_runtime_state_for_tests() -> None:
-    """重置内存限流、票据与引导冷却状态 (仅供测试隔离)."""
+    """重置内存限流、票据、浏览器会话与引导冷却状态 (仅供测试隔离)."""
     _request_timestamps.clear()
     with _media_tickets_lock:
         _media_tickets.clear()
+    browser_session.clear_for_tests()
     with _sensitive_rate_limit_lock:
         _sensitive_action_timestamps.clear()
         _login_attempt_timestamps.clear()

@@ -127,7 +127,7 @@ router.beforeEach((to) => {
     to.name !== 'NotFound' &&
     authStore.isAuthChecked &&
     authStore.isAuthRequired &&
-    !authStore.apiKey &&
+    !authStore.isKeyVerified &&
     to.path !== '/dashboard'
   ) {
     return { path: '/dashboard' }

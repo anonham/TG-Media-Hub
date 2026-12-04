@@ -169,7 +169,7 @@ def test_query_tasks_pagination_and_ordering():
 # ==============================================================================
 # Part: test_closed_loop_fixes.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():

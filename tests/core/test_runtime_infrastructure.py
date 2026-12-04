@@ -70,7 +70,7 @@ from run import build_uvicorn_kwargs
 # ==============================================================================
 # Part: test_log_setup.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():
@@ -186,7 +186,7 @@ def test_wait_queue_slot_times_out_without_dropping_records(monkeypatch):
 # ==============================================================================
 # Part: test_log_perf.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 TOTAL_LOGS = 100_000
 APPEND_SAMPLES = 100
@@ -276,7 +276,7 @@ def test_tasks_poll_response_under_50kb():
 # ==============================================================================
 # Part: test_failure_logger.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_publish_failures_backward_compatibility(tmp_dir):
@@ -763,7 +763,7 @@ def test_settings_api_never_echoes_pikpak_token(monkeypatch):
         if token:
             headers["X-2FA-Token"] = token
 
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
     resp = client.get("/api/settings", headers=headers)
     assert resp.status_code == 200
@@ -792,7 +792,7 @@ def test_settings_api_never_echoes_pikpak_token(monkeypatch):
 # ==============================================================================
 # Part: test_metrics.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def metrics_headers():
@@ -1824,7 +1824,7 @@ def test_windows_keeps_default_loop(monkeypatch):
 # ==============================================================================
 # Part: test_storage.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 @pytest.fixture

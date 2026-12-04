@@ -32,11 +32,11 @@ DOCKER_FABRIC_PEER = ("172.17.0.1", 44444)  # docker-proxy 网关形态 (统一�
 
 
 def _local_client() -> TestClient:
-    return TestClient(app, client=LOCAL_PEER)
+    return TestClient(app, client=LOCAL_PEER, base_url="http://127.0.0.1")
 
 
 def _peer_client(peer: tuple[str, int]) -> TestClient:
-    return TestClient(app, client=peer)
+    return TestClient(app, client=peer, base_url="http://127.0.0.1")
 
 
 @pytest.fixture
@@ -52,15 +52,27 @@ def sample_media(tmp_path, monkeypatch):
 # ==============================================================================
 
 
-def _make_request(peer: tuple[str, int] | None, headers: dict[str, str] | None = None):
+def _make_request(
+    peer: tuple[str, int] | None,
+    headers: dict[str, str] | None = None,
+    *,
+    server: tuple[str, int] | None = ("127.0.0.1", 8500),
+    scheme: str = "http",
+):
     from fastapi import Request
 
+    hdrs = dict(headers or {})
+    if not any(k.lower() == "host" for k in hdrs) and server is not None:
+        hdrs["Host"] = f"127.0.0.1:{server[1]}"
     scope: dict = {
         "type": "http",
+        "scheme": scheme,
         "method": "GET",
         "path": "/",
-        "headers": [(name.lower().encode(), value.encode()) for name, value in (headers or {}).items()],
+        "headers": [(name.lower().encode(), value.encode()) for name, value in hdrs.items()],
     }
+    if server is not None:
+        scope["server"] = server
     if peer is not None:
         scope["client"] = peer
     return Request(scope)
@@ -121,7 +133,7 @@ def test_local_open_mode_full_surface(sample_media, monkeypatch):
 
     assert c.get("/api/tasks").status_code == 200
 
-    ticket_resp = c.post("/api/auth/media-ticket")
+    ticket_resp = c.post("/api/auth/media-ticket", json={"purpose": "media", "file_path": "sample.mp4"})
     assert ticket_resp.status_code == 200
     ticket = ticket_resp.json()["ticket"]
 
@@ -138,7 +150,7 @@ def test_local_open_mode_full_surface(sample_media, monkeypatch):
     assert openapi_resp.status_code == 200
     assert "/api/tasks" in openapi_resp.json()["paths"]
 
-    with c.websocket_connect("/ws/progress") as ws:  # 本机 open 模式免票握手
+    with c.websocket_connect("ws://127.0.0.1/ws/progress") as ws:  # 本机 open 模式免票握手
         ws.send_text("ping")
 
 
@@ -163,7 +175,7 @@ def test_non_loopback_direct_locked_without_key(peer, sample_media, monkeypatch)
     assert c.get("/openapi.json").status_code == 503
 
     # 有效 ticket 也不豁免锁定门禁 (预览/下载入口关闭)
-    preview_resp = c.get(f"/api/storage/preview/sample.mp4?ticket={issue_media_ticket()}")
+    preview_resp = c.get(f"/api/storage/preview/sample.mp4?ticket={issue_media_ticket(file_path='sample.mp4')}")
     assert preview_resp.status_code == 503
     assert preview_resp.json()["error_code"] == "console_locked"
 
@@ -271,7 +283,7 @@ def test_public_policy_uses_route_path_with_asgi_mount_prefix(monkeypatch):
 
 @pytest.mark.parametrize("path", ["/docs", "/redoc"])
 def test_docs_ui_openapi_url_includes_asgi_mount_prefix(path):
-    client = TestClient(app, root_path="/hub/", client=LOCAL_PEER)
+    client = TestClient(app, root_path="/hub/", client=LOCAL_PEER, base_url="http://127.0.0.1")
 
     response = client.get(path)
 
@@ -288,7 +300,7 @@ def test_openapi_schema_includes_mount_prefix_without_mutating_cache(peer, api_k
     monkeypatch.setattr(settings, "API_KEY", api_key)
     monkeypatch.setattr(settings, "CONSOLE_REQUIRE_API_KEY", require_api_key)
     cached_schema = copy.deepcopy(app.openapi())
-    client = TestClient(app, root_path="/hub/", client=peer)
+    client = TestClient(app, root_path="/hub/", client=peer, base_url="http://127.0.0.1")
     headers = {"X-API-Key": api_key} if api_key else {}
 
     response = client.get("/openapi.json", headers=headers)
@@ -326,7 +338,7 @@ def test_public_keyed_mode_full_surface(peer, sample_media, monkeypatch):
     assert c.post("/api/auth/media-ticket").status_code == 401
     assert c.get(f"/api/storage/preview/{sample_media}").status_code == 401
     assert c.get(f"/api/storage/download/{sample_media}").status_code == 401
-    ticket_resp = c.post("/api/auth/media-ticket", headers=dual_headers)
+    ticket_resp = c.post("/api/auth/media-ticket", headers=dual_headers, json={"purpose": "media", "file_path": sample_media})
     assert ticket_resp.status_code == 200
     ticket = ticket_resp.json()["ticket"]
     range_resp = c.get(f"/api/storage/preview/sample.mp4?ticket={ticket}", headers={"Range": "bytes=0-9"})
@@ -348,7 +360,7 @@ def test_public_keyed_mode_full_surface(peer, sample_media, monkeypatch):
     assert "/api/tasks" in openapi_resp.json()["paths"]
 
     # WS: 有效票握手成功, 坏票 1008
-    with c.websocket_connect(f"/ws/progress?ticket={issue_media_ticket()}") as ws:
+    with c.websocket_connect(f"/ws/progress?ticket={issue_media_ticket(file_path=None)}") as ws:
         ws.send_text("ping")
     with pytest.raises(WebSocketDisconnect) as ws_exc, c.websocket_connect("/ws/progress"):
         pytest.fail("公网键控模式下匿名请求不应完成 WebSocket 握手")
@@ -413,3 +425,69 @@ def test_admitted_locked_public_native_login_requires_key(monkeypatch):
     resp = c.post("/api/telegram/native/send-code", json={"phone": "+12025550116"})
     assert resp.status_code == 401
     assert "公网入口" in resp.json()["detail"]
+
+
+def test_is_local_request_host_and_port_binding(monkeypatch):
+    """P1 DNS 重绑定防线: 本机豁免必须严格匹配回环 Host 与实际监听端口。"""
+    from fastapi import Request
+
+    monkeypatch.setattr(settings, "HOST", "127.0.0.1")
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "localhost:8500"}, server=("127.0.0.1", 8500))) is True
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "[::1]:8500"}, server=("127.0.0.1", 8500))) is True
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "localhost"}, server=("127.0.0.1", 80))) is True
+    # 拒绝 DNS 重绑定域名、错误端口、缺失端口、缺失 server 或重复 Host 头
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "evil.example:8500"}, server=("127.0.0.1", 8500))) is False
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1:9999"}, server=("127.0.0.1", 8500))) is False
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1"}, server=("127.0.0.1", 8500))) is False
+    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1:8500"}, server=None)) is False
+    dup_host_req = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "method": "GET",
+            "path": "/",
+            "client": LOCAL_PEER,
+            "server": ("127.0.0.1", 8500),
+            "headers": [(b"host", b"127.0.0.1:8500"), (b"host", b"evil.example:8500")],
+        }
+    )
+    assert is_local_request(dup_host_req) is False
+
+
+def test_local_open_mode_rejects_cross_origin_and_dns_rebind_without_mutating_queue(monkeypatch):
+    """P1 本机空 Key 模式: 外站 CSRF 写请求与 DNS 重绑定 Host 均被拦截，且不改动任务队列状态。"""
+    from app.db.task_repository import TaskQueueRepository
+
+    monkeypatch.setattr(settings, "API_KEY", "")
+    TaskQueueRepository.create("csrf_guard_t1", "download_link", {})
+    TaskQueueRepository.update_status("csrf_guard_t1", "paused")
+
+    local_client = _local_client()
+    # 1. 跨站 Origin / null Origin / Sec-Fetch-Site: cross-site → 403 且任务仍为 paused
+    for bad_headers in (
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+    ):
+        resp = local_client.post("/api/tasks/queue/resume", headers=bad_headers)
+        assert resp.status_code == 403, f"expected 403 for {bad_headers}, got {resp.status_code}"
+        assert TaskQueueRepository.get_by_id("csrf_guard_t1")["status"] == "paused"
+
+    # 2. DNS 重绑定 Host → 503 console_locked 且读取/写入均被拒绝
+    rebind_client = TestClient(app, client=LOCAL_PEER, base_url="http://evil.example")
+    assert rebind_client.get("/api/tasks").status_code == 503
+    assert rebind_client.post("/api/tasks/queue/resume").status_code == 503
+    assert TaskQueueRepository.get_by_id("csrf_guard_t1")["status"] == "paused"
+
+    # 3. 跨站 WebSocket 握手 → 1008
+    with (
+        pytest.raises(WebSocketDisconnect) as ws_exc,
+        local_client.websocket_connect("ws://127.0.0.1/ws/progress", headers={"Origin": "https://evil.example"}),
+    ):
+        pytest.fail("跨站 Origin 不应在本机空 Key 模式下完成 WebSocket 握手")
+    assert ws_exc.value.code == 1008
+
+    # 4. 同源浏览器写请求 → 放行并实际恢复队列状态
+    ok_resp = local_client.post("/api/tasks/queue/resume", headers={"Origin": "http://127.0.0.1"})
+    assert ok_resp.status_code == 200
+    assert TaskQueueRepository.get_by_id("csrf_guard_t1")["status"] == "queued"

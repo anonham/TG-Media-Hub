@@ -256,4 +256,78 @@ describe('authStore Unit Tests', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('discards checkAuthStatus started while logout DELETE is still in flight', async () => {
+    const auth = useAuthStore()
+    auth.isAuthRequired = true
+    auth.isKeyVerified = true
+    auth.sessionRevision = 'rev-before-logout'
+
+    let resolveLogout!: (val: unknown) => void
+    let resolveMidStatus!: (val: unknown) => void
+    vi.mocked(authApi.logoutBrowserSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLogout = resolve
+        }) as never,
+    )
+    vi.mocked(authApi.getStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveMidStatus = resolve
+        }) as never,
+    )
+
+    const pendingLogout = auth.clearAuthKey()
+    // 模拟 DELETE 进行期间触发的并发 checkAuthStatus()
+    const pendingMidStatus = auth.checkAuthStatus()
+
+    resolveLogout({ status: 200 })
+    await pendingLogout
+    expect(auth.isKeyVerified).toBe(false)
+
+    resolveMidStatus({
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: false,
+        browser_session_revision: 'rev-stale',
+      },
+    })
+    expect(await pendingMidStatus).toBe(false)
+    expect(auth.isKeyVerified).toBe(false)
+    expect(auth.sessionRevision).toBe('')
+  })
+
+  it('surfaces error and re-syncs auth status if stale login revocation fails', async () => {
+    const auth = useAuthStore()
+    let resolveLogin!: (val: unknown) => void
+    vi.mocked(authApi.createBrowserSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve
+        }) as never,
+    )
+    vi.mocked(authApi.logoutBrowserSession)
+      .mockResolvedValueOnce({ status: 200 } as never)
+      .mockRejectedValueOnce(new Error('Revoke failed'))
+    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: false,
+        browser_session_revision: 'rev-surviving',
+      },
+    } as never)
+
+    const pendingLogin = auth.submitAuthKey('valid-key', false)
+    await auth.clearAuthKey()
+
+    resolveLogin({ status: 200 })
+    expect(await pendingLogin).toBe(false)
+    expect(auth.isKeyVerified).toBe(true)
+    expect(auth.sessionRevision).toBe('rev-surviving')
+  })
 })

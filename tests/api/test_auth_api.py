@@ -1001,3 +1001,46 @@ def test_browser_cookie_auth_rejects_cross_origin_get_even_with_wildcard_cors(mo
         ).status_code
         == 401
     )
+
+
+def test_mixed_cors_origins_keeps_credentials_for_explicit_origins_and_drops_wildcard():
+    """混合 CORS_ORIGINS 中含 '*' 时，显式 Origin 保留带凭据 CORS，任意未列源不放行。"""
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+
+    from app.main import _resolve_credentialed_cors_origins
+
+    resolved = _resolve_credentialed_cors_origins(["http://localhost:5173", "*", "https://console.example"])
+    assert resolved == ["http://localhost:5173", "https://console.example"]
+
+    test_app = FastAPI()
+    test_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @test_app.get("/ping")
+    def _ping():
+        return {"ok": True}
+
+    tc = TestClient(test_app)
+    allowed = tc.get("/ping", headers={"Origin": "http://localhost:5173"})
+    assert allowed.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert allowed.headers.get("access-control-allow-credentials") == "true"
+
+    denied = tc.get("/ping", headers={"Origin": "https://evil.example"})
+    assert denied.headers.get("access-control-allow-origin") is None
+
+    denied_preflight = tc.options(
+        "/ping",
+        headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "X-Console-Request",
+        },
+    )
+    assert denied_preflight.status_code == 400
+    assert denied_preflight.headers.get("access-control-allow-origin") is None

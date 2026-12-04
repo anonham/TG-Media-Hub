@@ -400,12 +400,19 @@ async def http_rate_limit_middleware(request: Request, call_next):
 # CORS 跨域安全中间件 —— 必须在 rate-limit 之后注册: Starlette 后注册者
 # 位于外层, CORS 处于外层才能把限流 429 等中间件生成的响应也包上 CORS 头, 否则跨域
 # 前端 (如 Vite dev) 收到的是不透明 CORS 错误而非 429
-_cors_origins = [o.strip() for o in settings.CORS_ORIGINS if o.strip()]
-_cors_has_wildcard = "*" in _cors_origins
+def _resolve_credentialed_cors_origins(raw_origins: list[str]) -> list[str]:
+    """剥离通配符 '*', 仅对显式配置的 Origin 开放带凭据 CORS，与 browser_request_origin_allowed 保持一致。"""
+    cleaned = [o.strip() for o in raw_origins if o.strip()]
+    if "*" in cleaned:
+        logger.warning("CORS_ORIGINS 包含通配符 '*'，凭据模式下已自动忽略通配符，仅放行显式配置的 Origin")
+    return [o for o in cleaned if o != "*"]
+
+
+_cors_origins = _resolve_credentialed_cors_origins(settings.CORS_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
-    allow_credentials=not _cors_has_wildcard,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )

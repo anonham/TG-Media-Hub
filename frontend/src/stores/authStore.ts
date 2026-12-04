@@ -153,7 +153,8 @@ export const useAuthStore = defineStore('auth', () => {
           try {
             await authApi.logoutBrowserSession()
           } catch {
-            // 撤销失败不影响本次陈旧结果丢弃
+            message.error('陈旧会话撤销失败，请重新清除会话')
+            await checkAuthStatus()
           }
           return false
         }
@@ -205,6 +206,8 @@ export const useAuthStore = defineStore('auth', () => {
       await checkAuthStatus()
       return
     }
+    // 再次递增代数，作废在登出 DELETE 进行期间发起的并发 checkAuthStatus()
+    credentialGeneration += 1
     isKeyVerified.value = false
     sessionRevision.value = ''
     rememberMe.value = false

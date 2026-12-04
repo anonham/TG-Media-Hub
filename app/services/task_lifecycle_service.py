@@ -39,8 +39,11 @@ from app.models.task import (
     PrecheckAccessRequest,
     PrecheckAccessResponse,
     QueueResumeConflict,
+    ReconcilePartRequest,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
+    UnconfirmedPart,
+    UnconfirmedPartsResponse,
     UpdateTaskConcurrencyRequest,
 )
 from app.services.forward_service import ForwardService
@@ -711,6 +714,55 @@ class TaskLifecycleService:
 
         await connection_manager.broadcast({"type": "task_update", "task_id": task_id, "status": "queued"})
         return {"status": "queued", "message": feedback_msg, "queued_first": not has_capacity}
+
+    @staticmethod
+    async def get_unconfirmed_parts(task_id: str) -> UnconfirmedPartsResponse:
+        task = await TaskQueueRepository.get_by_id_async(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        params = task["params"] if isinstance(task["params"], dict) else {}
+        checkpoints = params.get("pikpak_part_checkpoints")
+        parts = []
+        if isinstance(checkpoints, dict):
+            for file_id, checkpoint in checkpoints.items():
+                if not isinstance(checkpoint, dict):
+                    continue
+                delivered = checkpoint.get("delivered")
+                total_parts = checkpoint.get("total_parts")
+                if (
+                    not isinstance(delivered, dict)
+                    or not isinstance(checkpoint.get("manual_delivered", {}), dict)
+                    or type(total_parts) is not int
+                ):
+                    continue
+                for index, receipt in delivered.items():
+                    if receipt != -1:
+                        continue
+                    try:
+                        part_index = int(index)
+                    except ValueError:
+                        continue
+                    if str(part_index) == index and 1 <= part_index <= total_parts:
+                        parts.append(UnconfirmedPart(file_id=file_id, part_index=part_index, total_parts=total_parts))
+        return UnconfirmedPartsResponse(
+            target_channel=str(params.get("target_channel") or params.get("target_chat") or ""),
+            updated_at=task["updated_at"],
+            parts=parts,
+        )
+
+    @staticmethod
+    async def reconcile_part(task_id: str, req: ReconcilePartRequest) -> TaskActionResponse:
+        if task_scheduler.is_task_running(task_id):
+            raise HTTPException(status_code=409, detail="请等待执行器停止后再核对分卷")
+        if not await TaskQueueRepository.reconcile_unconfirmed_part_async(
+            task_id, req.file_id, req.part_index, req.expected_updated_at, req.msg_id
+        ):
+            if not await TaskQueueRepository.get_by_id_async(task_id):
+                raise HTTPException(status_code=404, detail="任务不存在")
+            raise HTTPException(
+                status_code=409, detail="任务或分卷状态已变更、断点格式无效或消息 ID 已被使用，请刷新后核对"
+            )
+        return TaskActionResponse(task_id=task_id)
 
     @staticmethod
     async def get_skip_candidate(task_id: str) -> SkipCurrentFileCandidate:

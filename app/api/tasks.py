@@ -12,6 +12,7 @@ from app.models.task import (
     PrecheckAccessResponse,
     QueuePauseResponse,
     QueueResumeResponse,
+    ReconcilePartRequest,
     SkipCurrentConflictResponse,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
@@ -23,6 +24,7 @@ from app.models.task import (
     TaskResumeResponse,
     TaskRetryConflictResponse,
     TaskStatusResponse,
+    UnconfirmedPartsResponse,
     UpdateTaskConcurrencyRequest,
 )
 from app.services.task_console_service import TaskConsoleService
@@ -130,6 +132,22 @@ async def resume_task(
 async def steady_resume_task(task_id: str):
     """[Milestone 4] 专属低速稳态恢复接口: 锁定最低安全档位 (单预取通道/单并发/20s发送延迟/金丝雀单块模式)"""
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
+
+
+@router.get("/{task_id}/unconfirmed-parts", response_model=UnconfirmedPartsResponse)
+async def get_unconfirmed_parts(task_id: str):
+    """列出目标频道中需要人工核对的分卷及当前任务版本。"""
+    return await TaskLifecycleService.get_unconfirmed_parts(task_id)
+
+
+@router.post(
+    "/{task_id}/unconfirmed-parts",
+    response_model=TaskActionResponse,
+    responses={409: {"model": SkipCurrentConflictResponse, "description": "任务状态、版本或分卷回执冲突"}},
+)
+async def reconcile_part(task_id: str, req: ReconcilePartRequest):
+    """按照人工核对结果清除单卷哨兵或登记已送达消息。"""
+    return await TaskLifecycleService.reconcile_part(task_id, req)
 
 
 @router.get("/{task_id}/skip-current", response_model=SkipCurrentFileCandidate, responses=_TASK_SKIP_CONFLICT)

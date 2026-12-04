@@ -3206,6 +3206,30 @@ export type QueueResumeResponse = {
 };
 
 /**
+ * ReconcilePartRequest
+ */
+export type ReconcilePartRequest = {
+    /**
+     * Expected Updated At
+     */
+    expected_updated_at: number;
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Msg Id
+     *
+     * 人工核对目标频道后的结果：未送达须显式传 null，已送达须提供消息 ID
+     */
+    msg_id: number | null;
+    /**
+     * Part Index
+     */
+    part_index: number;
+};
+
+/**
  * SkipCurrentConflictResponse
  */
 export type SkipCurrentConflictResponse = {
@@ -4190,6 +4214,42 @@ export type UnavailableFileInfo = {
      * Rel Path
      */
     rel_path: string;
+};
+
+/**
+ * UnconfirmedPart
+ */
+export type UnconfirmedPart = {
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Part Index
+     */
+    part_index: number;
+    /**
+     * Total Parts
+     */
+    total_parts: number;
+};
+
+/**
+ * UnconfirmedPartsResponse
+ */
+export type UnconfirmedPartsResponse = {
+    /**
+     * Parts
+     */
+    parts: Array<UnconfirmedPart>;
+    /**
+     * Target Channel
+     */
+    target_channel: string;
+    /**
+     * Updated At
+     */
+    updated_at: number;
 };
 
 /**
@@ -6680,6 +6740,70 @@ export type SteadyResumeTaskApiTasksTaskIdSteadyResumePostResponses = {
 };
 
 export type SteadyResumeTaskApiTasksTaskIdSteadyResumePostResponse = SteadyResumeTaskApiTasksTaskIdSteadyResumePostResponses[keyof SteadyResumeTaskApiTasksTaskIdSteadyResumePostResponses];
+
+export type GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetData = {
+    body?: never;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/unconfirmed-parts';
+};
+
+export type GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetError = GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetErrors[keyof GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetErrors];
+
+export type GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: UnconfirmedPartsResponse;
+};
+
+export type GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetResponse = GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetResponses[keyof GetUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGetResponses];
+
+export type ReconcilePartApiTasksTaskIdUnconfirmedPartsPostData = {
+    body: ReconcilePartRequest;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/unconfirmed-parts';
+};
+
+export type ReconcilePartApiTasksTaskIdUnconfirmedPartsPostErrors = {
+    /**
+     * 任务状态、版本或分卷回执冲突
+     */
+    409: SkipCurrentConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReconcilePartApiTasksTaskIdUnconfirmedPartsPostError = ReconcilePartApiTasksTaskIdUnconfirmedPartsPostErrors[keyof ReconcilePartApiTasksTaskIdUnconfirmedPartsPostErrors];
+
+export type ReconcilePartApiTasksTaskIdUnconfirmedPartsPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskActionResponse;
+};
+
+export type ReconcilePartApiTasksTaskIdUnconfirmedPartsPostResponse = ReconcilePartApiTasksTaskIdUnconfirmedPartsPostResponses[keyof ReconcilePartApiTasksTaskIdUnconfirmedPartsPostResponses];
 
 export type AuthenticateBootstrapDeployerApiTelegramBootstrapAuthPostData = {
     body?: never;

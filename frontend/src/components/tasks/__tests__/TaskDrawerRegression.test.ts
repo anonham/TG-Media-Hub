@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import TaskDiagnosisTab from '../drawer/TaskDiagnosisTab.vue'
 import TaskDetailDrawer from '../TaskDetailDrawer.vue'
+import UnconfirmedPartsPanel from '../drawer/UnconfirmedPartsPanel.vue'
 import TaskMetricsHeader from '../TaskMetricsHeader.vue'
 import TaskBatchActionBar from '../TaskBatchActionBar.vue'
 import { useTaskStore } from '@/stores/taskStore'
@@ -72,6 +73,7 @@ function mountDrawer(taskId: string) {
         TaskRealtimeMetricsTab: true,
         TaskParamsMetadataTab: true,
         TaskDiagnosisTab: true,
+        UnconfirmedPartsPanel: true,
       },
     },
   })
@@ -607,6 +609,34 @@ describe('Task components drawer and batch regressions', () => {
       wrapper.unmount()
     },
   )
+
+  it.each([true, false])('refreshes reconciled task metadata when listed = %s', async (listed) => {
+    const store = useTaskStore()
+    const taskId = 'reconcile-task'
+    const first = { ...makeTask(taskId, 'pikpak_publish'), status: 'failed' }
+    const fresh = {
+      ...first,
+      updated_at: first.updated_at + 1,
+      params: { ...first.params, pikpak_part_checkpoints: { file: { delivered: { 2: 200 } } } },
+    }
+    const read = vi.spyOn(store, 'fetchTaskById').mockResolvedValueOnce(first).mockResolvedValue(fresh)
+    const list = vi.spyOn(store, 'loadTasks').mockImplementationOnce(async () => {
+      if (listed) store.tasks = [fresh]
+    })
+    if (listed) store.tasks = [first]
+    const wrapper = mountDrawer(taskId)
+    await flushPromises()
+    const panel = wrapper.getComponent(UnconfirmedPartsPanel)
+    await nextTick()
+    expect(panel.props('updatedAt')).toBe(first.updated_at)
+    panel.vm.$emit('reconciled', taskId)
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(listed ? 0 : 2)
+    expect(panel.props('updatedAt')).toBe(fresh.updated_at)
+    expect(wrapper.getComponent({ name: 'TaskParamsMetadataTab' }).props('task').params).toEqual(fresh.params)
+    wrapper.unmount()
+  })
 
   it('keeps a newer realtime status when an action re-fetch is still pending', async () => {
     const store = useTaskStore()

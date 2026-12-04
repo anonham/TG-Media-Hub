@@ -42,6 +42,8 @@ import {
   pauseTaskApiTasksTaskIdPausePost,
   resumeTaskApiTasksTaskIdResumePost,
   steadyResumeTaskApiTasksTaskIdSteadyResumePost,
+  getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet,
+  reconcilePartApiTasksTaskIdUnconfirmedPartsPost,
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
   retryTaskApiTasksTaskIdRetryPost,
@@ -104,6 +106,7 @@ import type {
   StorageDeleteRequest,
   SystemSettingUpdateRequest,
   BatchTaskActionRequest,
+  ReconcilePartRequest,
   SkipCurrentFileRequest,
   PrecheckAccessRequest,
   UpdateTaskConcurrencyRequest,
@@ -337,6 +340,12 @@ export const tasksApi = {
     return steadyResumeTaskApiTasksTaskIdSteadyResumePost({
       path: { task_id: taskId },
     })
+  },
+  getUnconfirmedParts(taskId: string) {
+    return getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet({ path: { task_id: taskId }, throwOnError: true })
+  },
+  reconcilePart(taskId: string, body: ReconcilePartRequest) {
+    return reconcilePartApiTasksTaskIdUnconfirmedPartsPost({ path: { task_id: taskId }, body, throwOnError: true })
   },
   getSkipCandidate(taskId: string) {
     return getSkipCandidateApiTasksTaskIdSkipCurrentGet({ path: { task_id: taskId } })

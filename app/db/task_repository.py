@@ -211,6 +211,7 @@ class TaskQueueRepository:
         "record_part_checkpoint",
         "begin_part_rollback",
         "forget_missing_part",
+        "reconcile_unconfirmed_part",
         "clear_part_checkpoint",
     )
 
@@ -854,6 +855,8 @@ class TaskQueueRepository:
                 or file_cp.get("threshold") != threshold
                 or file_cp.get("plan_signature") != plan_signature
             ):
+                if file_cp.get("manual_delivered"):
+                    raise ValueError("分卷计划已变更，含人工核对回执的检查点需要人工处理")
                 file_cp["strategy"] = strategy
                 file_cp["total_parts"] = total_parts
                 file_cp["threshold"] = threshold
@@ -925,6 +928,57 @@ class TaskQueueRepository:
                     )
 
     @staticmethod
+    def reconcile_unconfirmed_part(
+        task_id: str, file_id: str, part_index: int, expected_updated_at: float, msg_id: int | None
+    ) -> bool:
+        """Only replace a still-unconfirmed receipt from the reviewed, inactive task version."""
+        with db_immediate_tx() as cursor:
+            row = cursor.execute(
+                "SELECT params_json FROM task_queue WHERE id = ? AND updated_at = ? "
+                "AND task_type = 'pikpak_publish' AND status IN ('failed', 'paused', 'cancelled')",
+                (task_id, expected_updated_at),
+            ).fetchone()
+            if row is None:
+                return False
+            try:
+                params = json.loads(row[0])
+            except (TypeError, ValueError):
+                return False
+            checkpoints = params.get("pikpak_part_checkpoints") if isinstance(params, dict) else None
+            checkpoint = checkpoints.get(file_id) if isinstance(checkpoints, dict) else None
+            if not isinstance(checkpoints, dict) or not isinstance(checkpoint, dict):
+                return False
+            delivered = checkpoint.get("delivered")
+            total_parts = checkpoint.get("total_parts")
+            manual_delivered = checkpoint.get("manual_delivered", {})
+            key = str(part_index)
+            if (
+                not isinstance(delivered, dict)
+                or not isinstance(manual_delivered, dict)
+                or type(total_parts) is not int
+                or not 1 <= part_index <= total_parts
+                or delivered.get(key) != -1
+            ):
+                return False
+            if msg_id is None:
+                del delivered[key]
+            else:
+                if msg_id <= 0 or any(
+                    msg_id in receipts.values()
+                    for cp in checkpoints.values()
+                    if isinstance(cp, dict) and isinstance(receipts := cp.get("delivered"), dict)
+                ):
+                    return False
+                delivered[key] = msg_id
+                manual_delivered[key] = msg_id
+                checkpoint["manual_delivered"] = manual_delivered
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
+
+    @staticmethod
     def forget_missing_part(task_id: str, file_id: str, part: int, msg_id: int) -> None:
         """Remove only the receipt whose remote absence was confirmed."""
         with db_immediate_tx() as cursor:
@@ -932,9 +986,13 @@ class TaskQueueRepository:
             if not row:
                 return
             params = json.loads(row[0])
-            delivered = params.get("pikpak_part_checkpoints", {}).get(file_id, {}).get("delivered", {})
+            checkpoint = params.get("pikpak_part_checkpoints", {}).get(file_id, {})
+            delivered = checkpoint.get("delivered", {})
             if delivered.get(str(part)) == msg_id:
                 del delivered[str(part)]
+                manual_delivered = checkpoint.get("manual_delivered")
+                if isinstance(manual_delivered, dict):
+                    manual_delivered.pop(str(part), None)
                 cursor.execute(
                     "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1424,6 +1482,7 @@ class TaskQueueRepository:
     prune_task_logs_async = _AsyncFace(prune_task_logs)
     record_part_checkpoint_async = _AsyncFace(record_part_checkpoint)
     begin_part_rollback_async = _AsyncFace(begin_part_rollback)
+    reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)
     clear_part_checkpoint_async = _AsyncFace(clear_part_checkpoint)
     get_ids_by_statuses_async = _AsyncFace(get_ids_by_statuses)

@@ -702,6 +702,7 @@ async def _stream_pikpak_ts_remux(
                 estimated_output_bytes=item.size_bytes if item.size_bytes > 0 else None,
                 expected_input_bytes=item.size_bytes if item.size_bytes > 0 else None,
                 audio_copy_tracks=decision.audio_copy_tracks,
+                video_codec=item.video_codec,
             )
             return res_file, actual_dur, (uploader.last_speed or last_speed), uploader, url, None
         except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):

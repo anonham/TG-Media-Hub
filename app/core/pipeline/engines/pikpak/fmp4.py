@@ -241,6 +241,7 @@ def build_fmp4_send_kwargs(
     send_kwargs: SendFileKwargs = {
         "caption": ss_mod.format_part_caption(item.name, plan.part_index, plan.total_parts),
         "supports_streaming": True,
+        "mime_type": "video/mp4",
     }
     vid_w, vid_h = item.width or 0, item.height or 0
     if not _has_valid_display_dims(vid_w, vid_h):
@@ -285,6 +286,7 @@ async def _attempt_fmp4_part_upload(
         capture_sink=capture_session.make_fmp4_sink(plan.part_name, fmp4_mod.PART_SIZE),
     )
 
+    is_mpegts = ext in REMUX_TARGET_EXTENSIONS
     res_file, actual_dur = await uploader.stream_to_telegram(
         pikpak_url=url,
         start_sec=plan.start_sec,
@@ -300,7 +302,10 @@ async def _attempt_fmp4_part_upload(
         is_paused=context.is_paused,
         is_mkv=bool(ext in (".mkv", ".webm")),
         is_blind=plan.is_blind,
-        audio_copy_tracks=mpegts_audio_copy_tracks(item) if ext in REMUX_TARGET_EXTENSIONS else None,
+        force_single_input=is_mpegts,
+        audio_copy_tracks=mpegts_audio_copy_tracks(item) if is_mpegts else None,
+        # Only tag Annex B MPEG-TS HEVC as hvc1; length-prefixed MP4/MOV hev1 inputs may carry in-band parameter sets.
+        video_codec=item.video_codec if is_mpegts else None,
     )
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import shutil
+import struct
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -15,6 +16,7 @@ from telethon.tl.types import InputFile
 
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.fmp4_pipe_uploader import PartOversizeError, PartTruncatedError, ZeroDiskFmp4StreamUploader
+from app.core.iso_bmff.fragmented import _iter_iso_boxes
 from app.core.media_metadata import ProbedMediaMetadata, needs_metadata_probe
 from app.core.pikpak.taxonomy import PikPakTransientError
 from app.core.pipeline.engines import LocalDiskTransportEngine, PikPakStreamTransportEngine
@@ -27,7 +29,12 @@ from app.core.pipeline.engines._remux import (
 )
 from app.core.pipeline.engines._types import VolumeJob
 from app.core.pipeline.engines.exceptions import TransportError
-from app.core.pipeline.engines.pikpak.fmp4 import Fmp4SplitChannel, compute_fmp4_plan_signature, probe_fmp4_media
+from app.core.pipeline.engines.pikpak.fmp4 import (
+    Fmp4SplitChannel,
+    build_fmp4_send_kwargs,
+    compute_fmp4_plan_signature,
+    probe_fmp4_media,
+)
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.scheduler import UploadPausedError
 from app.core.stream_chunk_provider import ChunkFetchTransientError, PikPakLinkExpiredError
@@ -617,14 +624,90 @@ def padded_mpegts_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return source
 
 
+def _extract_mp4a_esds_boxes(mp4_bytes: bytes) -> list[bytes]:
+    esds_boxes: list[bytes] = []
+
+    def _walk(buf: bytes, start: int, end: int) -> None:
+        for btype, pos, hlen, sz in _iter_iso_boxes(buf, start, end):
+            if btype == b"stsd":
+                stsd_body = buf[pos + hlen : pos + sz]
+                if len(stsd_body) >= 16 and stsd_body[12:16] == b"mp4a":
+                    idx = stsd_body.find(b"esds")
+                    if idx >= 4:
+                        esds_sz = struct.unpack_from(">I", stsd_body, idx - 4)[0]
+                        esds_boxes.append(stsd_body[idx - 4 : idx - 4 + esds_sz])
+            elif btype in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                _walk(buf, pos + hlen, pos + sz)
+
+    _walk(mp4_bytes, 0, len(mp4_bytes))
+    return esds_boxes
+
+
+def _esds_has_decoder_specific_info(esds_box: bytes) -> bool:
+    """Parse ISO 14496-1 ES_Descriptor -> DecoderConfigDescriptor -> DecoderSpecificInfo (tag 0x05)."""
+    pos = 12  # size(4) + 'esds'(4) + version/flags(4)
+    end = len(esds_box)
+
+    def _read_desc_len(offset: int) -> tuple[int, int]:
+        length = 0
+        for _ in range(4):
+            if offset >= end:
+                return 0, offset
+            byte = esds_box[offset]
+            offset += 1
+            length = (length << 7) | (byte & 0x7F)
+            if not (byte & 0x80):
+                break
+        return length, offset
+
+    if pos >= end or esds_box[pos] != 0x03:
+        return False
+    _, pos = _read_desc_len(pos + 1)
+    if pos + 3 > end:
+        return False
+    flags = esds_box[pos + 2]
+    pos += 3
+    if flags & 0x80:
+        pos += 2
+    if flags & 0x40 and pos < end:
+        pos += 1 + esds_box[pos]
+    if flags & 0x20:
+        pos += 2
+    if pos >= end or esds_box[pos] != 0x04:
+        return False
+    _, pos = _read_desc_len(pos + 1)
+    pos += 13  # objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+    if pos >= end or esds_box[pos] != 0x05:
+        return False
+    dsi_len, dsi_pos = _read_desc_len(pos + 1)
+    return dsi_len >= 2 and dsi_pos + dsi_len <= end
+
+
+def _assert_aac_tracks_have_audio_specific_config(mp4_bytes: bytes, parsed: dict) -> None:
+    audio_streams = [stream for stream in parsed["streams"] if stream["codec_type"] == "audio"]
+    assert audio_streams
+    for stream in audio_streams:
+        assert stream["codec_name"] == "aac"
+        assert stream.get("profile") not in (None, "", "-1", "unknown"), f"Missing AAC profile in stream: {stream}"
+        assert int(stream.get("extradata_size") or 0) >= 2, f"Missing AAC AudioSpecificConfig extradata: {stream}"
+    esds_boxes = _extract_mp4a_esds_boxes(mp4_bytes)
+    assert len(esds_boxes) == len(audio_streams)
+    assert all(_esds_has_decoder_specific_info(box) for box in esds_boxes), (
+        f"mp4a esds box missing DecoderSpecificInfo (0x05): {[b.hex() for b in esds_boxes]}"
+    )
+
+
 def _probe_uploaded_mp4(out_mp4: Path, parts: list[SaveFilePartRequest | SaveBigFilePartRequest]) -> dict:
-    out_mp4.write_bytes(b"".join(part.bytes for part in sorted(parts, key=lambda part: part.file_part)))
+    raw_bytes = b"".join(part.bytes for part in sorted(parts, key=lambda part: part.file_part))
+    out_mp4.write_bytes(raw_bytes)
     probe_out = subprocess.check_output(
         ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(out_mp4)],
         text=True,
         timeout=15,
     )
-    return json.loads(probe_out)
+    parsed = json.loads(probe_out)
+    _assert_aac_tracks_have_audio_specific_config(raw_bytes, parsed)
+    return parsed
 
 
 @pytest.mark.asyncio
@@ -946,3 +1029,103 @@ async def test_pikpak_mpegts_split_keeps_aac_and_transcodes_secondary_pcm(tmp_pa
             ("aac", "eng"),
             ("aac", "jpn"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_pikpak_mpegts_fmp4_split_forces_single_input_and_explicit_mp4_mime():
+    item = PublishItem(
+        item_id="fid_ts_split",
+        name="long_video.ts",
+        size_bytes=3 * 1024 * 1024 * 1024,
+        source_type="pikpak",
+        duration_s=3600.0,
+        width=1920,
+        height=1080,
+        video_codec="hevc",
+        audio_codec="aac",
+        audio_codecs=("aac",),
+    )
+    context = _make_context(source_type="pikpak")
+    channel = Fmp4SplitChannel(
+        item=item,
+        context=context,
+        threshold=1950 * 1024 * 1024,
+        get_fresh_url=AsyncMock(return_value="https://cdn.example/long_video.ts"),
+        initial_url="https://cdn.example/long_video.ts",
+        ext=".ts",
+        copy_audio=False,
+        total_duration=3600.0,
+        keyframe_pts=None,
+        thumb_bytes=None,
+    )
+    plans = channel.plan_volumes()
+    assert len(plans) >= 2
+
+    send_kwargs = build_fmp4_send_kwargs(item, MagicMock(video_width=1920, video_height=1080), plans[0], 1800.0, None)
+    assert send_kwargs["mime_type"] == "video/mp4"
+    assert send_kwargs["supports_streaming"] is True
+
+    client = AsyncMock()
+    client.send_file = AsyncMock(return_value=MagicMock(id=501))
+    with patch.object(
+        ZeroDiskFmp4StreamUploader,
+        "stream_to_telegram",
+        new_callable=AsyncMock,
+        return_value=(MagicMock(name="InputFileBig"), 1800.0),
+    ) as stream_mock:
+        job = VolumeJob(1, len(plans), plans[0], 0, item.size_bytes // len(plans), plans[0].part_name)
+        await channel.stream_part(job, client, context, E2ECaptureSession.inactive(), ProgressReporter(item, context))
+
+    assert stream_mock.await_args is not None
+    kwargs = stream_mock.await_args.kwargs
+    assert kwargs["force_single_input"] is True
+    assert kwargs["audio_copy_tracks"] == (0,)
+    assert kwargs["video_codec"] == "hevc"
+    assert client.send_file.await_args.kwargs["mime_type"] == "video/mp4"
+
+
+@pytest.mark.asyncio
+async def test_pikpak_mp4_fmp4_split_does_not_force_hvc1_or_single_input_for_hev1():
+    item = PublishItem(
+        item_id="fid_mp4_hev1_split",
+        name="long_video.mp4",
+        size_bytes=3 * 1024 * 1024 * 1024,
+        source_type="pikpak",
+        duration_s=3600.0,
+        width=1920,
+        height=1080,
+        video_codec="hev1",
+        audio_codec="aac",
+    )
+    context = _make_context(source_type="pikpak")
+    channel = Fmp4SplitChannel(
+        item=item,
+        context=context,
+        threshold=1950 * 1024 * 1024,
+        get_fresh_url=AsyncMock(return_value="https://cdn.example/long_video.mp4"),
+        initial_url="https://cdn.example/long_video.mp4",
+        ext=".mp4",
+        copy_audio=True,
+        total_duration=3600.0,
+        keyframe_pts=None,
+        thumb_bytes=None,
+    )
+    plans = channel.plan_volumes()
+    assert len(plans) >= 2
+
+    client = AsyncMock()
+    client.send_file = AsyncMock(return_value=MagicMock(id=502))
+    with patch.object(
+        ZeroDiskFmp4StreamUploader,
+        "stream_to_telegram",
+        new_callable=AsyncMock,
+        return_value=(MagicMock(name="InputFileBig"), 1800.0),
+    ) as stream_mock:
+        job = VolumeJob(1, len(plans), plans[0], 0, item.size_bytes // len(plans), plans[0].part_name)
+        await channel.stream_part(job, client, context, E2ECaptureSession.inactive(), ProgressReporter(item, context))
+
+    assert stream_mock.await_args is not None
+    kwargs = stream_mock.await_args.kwargs
+    assert kwargs["force_single_input"] is False
+    assert kwargs["audio_copy_tracks"] is None
+    assert kwargs["video_codec"] is None

@@ -350,6 +350,17 @@ def _resolve_stream_urls(
     return video_url, audio_url, is_dual
 
 
+_HEVC_ANNEXB_CODECS: frozenset[str] = frozenset({"hevc", "h265", "hvc1"})
+
+
+def _video_copy_args(video_codec: str | None, *, allow_hvc1_tag: bool = False) -> list[str]:
+    """Build video stream-copy flags; only tag hvc1 on Annex B MPEG-TS paths, never length-prefixed hev1 MP4."""
+    args = ["-c:v", "copy"]
+    if allow_hvc1_tag and (video_codec or "").strip().lower() in _HEVC_ANNEXB_CODECS:
+        args.extend(("-tag:v", "hvc1"))
+    return args
+
+
 def _build_ffmpeg_command(
     *,
     video_url: str,
@@ -362,6 +373,7 @@ def _build_ffmpeg_command(
     is_mkv: bool | None,
     full_stream: bool = False,
     audio_copy_tracks: tuple[int, ...] | None = None,
+    video_codec: str | None = None,
 ) -> tuple[list[str], float, tuple[str, ...]]:
     urls_for_stderr: tuple[str, ...] = (video_url, audio_url) if is_dual else (video_url,)
     if is_mkv is None:
@@ -387,13 +399,15 @@ def _build_ffmpeg_command(
         audio_args = ["-c:a", "aac", "-b:a", "192k"]
     strict_input_args = ["-xerror", "-abort_on", "empty_output_stream"] if full_stream else []
     common_tail = [
-        "-c:v",
-        "copy",
+        *_video_copy_args(video_codec, allow_hvc1_tag=map_all_audio),
         *audio_args,
         "-avoid_negative_ts",
         "make_zero",
+        # 使用 delay_moov 替代 empty_moov：延迟至首个音视频包经 BSF (如 aac_adtstoasc)
+        # 提取出完整 AudioSpecificConfig / SPS-PPS 后再写 moov，避免 esds 缺 0x05 导致
+        # Telegram 内置播放器 (ExoPlayer / AVPlayer) 拒绝流式播放。
         "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+        "frag_keyframe+delay_moov+default_base_moof+skip_trailer",
         "-min_frag_duration",
         "2000000",
         "-f",
@@ -474,6 +488,7 @@ async def _prepare_ffmpeg_command(
     full_stream: bool = False,
     force_single_input: bool = False,
     audio_copy_tracks: tuple[int, ...] | None = None,
+    video_codec: str | None = None,
 ) -> tuple[list[str], float, tuple[str, ...]]:
     if custom_cmd:
         duration = end_sec - start_sec if (end_sec > start_sec) else 10.0
@@ -503,6 +518,7 @@ async def _prepare_ffmpeg_command(
         is_mkv=is_mkv,
         full_stream=full_stream,
         audio_copy_tracks=audio_copy_tracks,
+        video_codec=video_codec,
     )
 
 
@@ -1296,6 +1312,7 @@ class ZeroDiskFmp4StreamUploader:
         estimated_output_bytes: int | None = None,
         expected_input_bytes: int | None = None,
         audio_copy_tracks: tuple[int, ...] | None = None,
+        video_codec: str | None = None,
     ) -> tuple[Any, float]:
         if capture_sink is not None:
             # 允许按调用覆盖 (构造期注入与调用期注入二选一即可)
@@ -1325,6 +1342,7 @@ class ZeroDiskFmp4StreamUploader:
                 estimated_output_bytes=estimated_output_bytes,
                 expected_input_bytes=expected_input_bytes,
                 audio_copy_tracks=audio_copy_tracks,
+                video_codec=video_codec,
             )
 
     async def _finalize_workers(
@@ -1404,6 +1422,7 @@ class ZeroDiskFmp4StreamUploader:
         estimated_output_bytes: int | None = None,
         expected_input_bytes: int | None = None,
         audio_copy_tracks: tuple[int, ...] | None = None,
+        video_codec: str | None = None,
     ) -> tuple[Any, float]:
         self._use_small_file_parts = False
         cmd, duration, urls_for_stderr = await _prepare_ffmpeg_command(
@@ -1418,6 +1437,7 @@ class ZeroDiskFmp4StreamUploader:
             full_stream=full_stream,
             force_single_input=force_single_input,
             audio_copy_tracks=audio_copy_tracks,
+            video_codec=video_codec,
         )
 
         pipe_http = full_stream and not custom_cmd and urls_for_stderr[0].startswith(("http://", "https://"))

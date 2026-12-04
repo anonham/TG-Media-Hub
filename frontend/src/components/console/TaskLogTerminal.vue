@@ -34,9 +34,10 @@
 // 合并为单一可复用组件 —— 级别过滤 (消息启发式) + 关键词搜索 + 一键复制 + 全量 .txt 导出。
 // 导出走服务端分页拉取 (不受环形缓冲 2000 条限制), 内置 loading 防重入;
 // created_at 缺失判空, 修复导出头 1970/1/1 假时间。
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { NLog, NInput, NButton, NSelect } from 'naive-ui'
 import { useTaskStore } from '@/stores/taskStore'
+import type { NormalizedTask } from '@/utils/taskNormalizer'
 import type { TaskLogEntry } from '@/stores/taskRealtime'
 import { copyTextToClipboard, exportTextFile } from '@/utils/clipboard'
 import { yieldToMain } from '@/utils/scheduler'
@@ -48,6 +49,7 @@ const props = withDefaults(
   defineProps<{
     /** n-log 渲染行数 (驱动终端高度) */
     rows?: number
+    task?: NormalizedTask
     /** 是否展示选中任务标题行 (LogsView 用, Drawer 内嵌不需要) */
     showTitle?: boolean
     /** 终端输出区最大高度 */
@@ -57,7 +59,17 @@ const props = withDefaults(
 )
 
 const taskStore = useTaskStore()
-const selectedTask = computed(() => taskStore.selectedTask)
+const selectedTask = computed(() => props.task ?? taskStore.selectedTask)
+const logEntries = computed(() => (props.task ? taskStore.drawerLogs : taskStore.currentLogs))
+watch(
+  () => props.task?.id,
+  (id, _, onCleanup) => {
+    if (!id) return
+    taskStore.setDrawerLogTask(id)
+    onCleanup(() => taskStore.setDrawerLogTask(null))
+  },
+  { immediate: true },
+)
 
 const titleText = computed(() => {
   if (!selectedTask.value) return '📜 选中任务的完整日志输出:'
@@ -90,7 +102,7 @@ function matchesLevel(entry: TaskLogEntry, filterLvl: string): boolean {
 }
 
 const filteredLogs = computed<TaskLogEntry[]>(() => {
-  const logs = taskStore.currentLogs || []
+  const logs = logEntries.value
   const query = searchQuery.value.trim().toLowerCase()
   const filterLvl = logLevelFilter.value
   return logs.filter((l) => {
@@ -107,7 +119,7 @@ const filteredLogs = computed<TaskLogEntry[]>(() => {
 })
 
 const renderedLogText = computed<string>(() => {
-  if ((taskStore.currentLogs || []).length === 0) {
+  if (logEntries.value.length === 0) {
     return '[系统] 暂无选中的任务日志'
   }
   if (filteredLogs.value.length === 0) {
@@ -132,8 +144,8 @@ async function exportCurrentLog() {
   if (exporting.value) return
   exporting.value = true
   try {
-    const allLogs = await taskStore.fetchAllLogs(task.id)
-    if (!allLogs.length) {
+    const { logs: allLogs, truncated } = await taskStore.fetchAllLogs(task.id)
+    if (!allLogs.length && !truncated) {
       message.warning('该任务暂无日志')
       return
     }
@@ -141,9 +153,12 @@ async function exportCurrentLog() {
     await yieldToMain()
     // created_at 缺失判空, 不再回退 1970/1/1
     let content = `任务类型: ${task.task_type}\n任务 ID: ${task.id}\n状态: ${task.status}\n创建时间: ${task.created_at ? formatDateTime(task.created_at) : '未知'}\n----------------------------------------\n`
+    const warning = `导出不完整，仅包含已获取的 ${allLogs.length} 条日志`
+    if (truncated) content += `[${warning}]\n`
     content += allLogs.map((l) => `[${l.time || '系统'}] ${l.message}`).join('\n')
     exportTextFile(content, `task_log_${task.id}.txt`)
-    message.success(`任务 ${task.id} 日志文件已成功导出 (共 ${allLogs.length} 条)！`)
+    if (truncated) message.warning(warning)
+    else message.success(`任务 ${task.id} 日志文件已成功导出 (共 ${allLogs.length} 条)！`)
   } catch (err) {
     message.error(`拉取全量日志失败: ${errDetail(err)}`)
   } finally {

@@ -131,7 +131,7 @@
               <span data-testid="tab-logs">📜 流式日志终端</span>
             </template>
             <div class="tab-pane-content">
-              <TaskLogTerminal :rows="18" max-height="none" />
+              <TaskLogTerminal v-if="show" :key="task.id" :task="task" :rows="18" max-height="none" />
             </div>
           </n-tab-pane>
 
@@ -151,10 +151,12 @@
 <script setup lang="ts">
 // 任务详情抽屉主文件: 抽屉壳 + 头部任务操作 + 并发调节写入单点;
 // 四个 Tab 展示与数据内聚于 drawer/ 三子组件与 console/TaskLogTerminal。
-import { ref, computed, watch, h } from 'vue'
+import { ref, computed, watch, h, onScopeDispose } from 'vue'
 import { NDrawer, NDrawerContent, NTabs, NTabPane, NTag, NButton, NSpin, NEmpty, NCheckbox } from 'naive-ui'
 import { useTaskStore } from '@/stores/taskStore'
-import { dialog } from '@/utils/discreteApi'
+import { useAuthStore } from '@/stores/authStore'
+import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
+import { dialog, message } from '@/utils/discreteApi'
 import { copyTextToClipboard } from '@/utils/clipboard'
 import {
   getStatusTagType,
@@ -188,26 +190,53 @@ const emit = defineEmits<{
 }>()
 
 const taskStore = useTaskStore()
+const authStore = useAuthStore()
+const tgAuthStore = useTelegramAuthStore()
 
 const activeTab = ref('metrics')
 const loading = ref(false)
 const { isMobileViewport } = useMobileViewport(768)
 const drawerWidth = computed(() => (isMobileViewport.value ? '100%' : '680px'))
 
-// 当前选中的任务实体 (优先本地 tasks 查找，其次单任务拉取回填；严格核对 id 防止串任务)
+// 翻页或切换全局选区后仍保留当前抽屉最后一次收到的任务快照。
 const singleTaskDetail = ref<NormalizedTask | null>(null)
-const updatingConcurrency = ref(false)
+const updatingConcurrency = computed(() => taskStore.isTaskSettingsWritePending(props.taskId))
+let drawerSession = 0
 let detailRequestSeq = 0
-let concurrencyUpdateSeq = 0
-let detailUpdateSeq = 0
-let appliedDetailUpdateSeq = 0
+let statusRevision = 0
+let settingsRevision = 0
 
-const task = computed<NormalizedTask | null>(() => {
-  if (!props.taskId) return null
-  const storeTask = taskStore.tasks.find((t) => t.id === props.taskId)
-  if (storeTask) return storeTask
-  return singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null
+const task = computed(() => (singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null))
+const stopTrackingDrawer = taskStore.trackDrawerTask(() => (props.show ? task.value : null))
+onScopeDispose(() => {
+  drawerSession += 1
+  stopTrackingDrawer()
 })
+
+function isCurrentDrawer(taskId: string, session: number) {
+  return props.show && props.taskId === taskId && drawerSession === session
+}
+
+watch(
+  () => task.value?.status,
+  (_, previousStatus) => {
+    // An initial snapshot can arrive during a post-write refresh.
+    if (previousStatus !== undefined) statusRevision += 1
+  },
+  { flush: 'sync' },
+)
+
+const listedTask = computed(() => taskStore.tasks.find((t) => t.id === props.taskId))
+watch(
+  () => {
+    const row = props.show && listedTask.value
+    return row ? { ...row, params: { ...row.params }, progress: { ...row.progress } } : null
+  },
+  (snapshot) => {
+    if (snapshot) singleTaskDetail.value = snapshot
+  },
+  { immediate: true },
+)
 
 const skippedFilesCount = computed(() => {
   const sf = task.value?.params?.skipped_files
@@ -225,33 +254,20 @@ const pikpakHealth = computed(() => getPikPakChannelHealth(task.value))
 
 watch(
   [() => props.taskId, () => props.show],
-  async ([newId, isShow], prev) => {
-    const reqSeq = ++detailRequestSeq
-    if (prev && newId !== prev[0]) {
-      concurrencyUpdateSeq += 1
-      appliedDetailUpdateSeq = detailUpdateSeq
-      updatingConcurrency.value = false
+  async ([newId, isShow], _, onCleanup) => {
+    const session = ++drawerSession
+    if (singleTaskDetail.value?.id !== newId || !isShow) singleTaskDetail.value = null
+    loading.value = Boolean(newId && isShow && !listedTask.value)
+    if (newId && isShow && updatingConcurrency.value) {
+      // The previous session cannot patch this drawer when its write settles.
+      onCleanup(watch(updatingConcurrency, () => void refreshOffPageDetail(newId, session), { once: true }))
     }
-    if (singleTaskDetail.value && singleTaskDetail.value.id !== newId) {
-      singleTaskDetail.value = null
-    }
-    if (!newId || !isShow) {
-      loading.value = false
-      return
-    }
-    loading.value = true
+    if (!newId || !loading.value) return
     try {
-      await taskStore.selectTask(newId)
-      if (reqSeq !== detailRequestSeq || !props.show || props.taskId !== newId) return
-      if (!taskStore.tasks.some((t) => t.id === newId)) {
-        const detail = await taskStore.fetchTaskById(newId)
-        if (reqSeq !== detailRequestSeq || !props.show || props.taskId !== newId) return
-        singleTaskDetail.value = detail
-      }
+      const detail = await taskStore.fetchTaskById(newId)
+      if (isCurrentDrawer(newId, session) && !task.value && detail?.id === newId) singleTaskDetail.value = detail
     } finally {
-      if (reqSeq === detailRequestSeq) {
-        loading.value = false
-      }
+      if (session === drawerSession) loading.value = false
     }
   },
   { immediate: true },
@@ -260,13 +276,15 @@ watch(
 // ── 并发/在途调节 (指标与参数两 Tab 共用的写入单点) ──
 const isUploadTask = computed(() => checkUploadTask(task.value))
 
-const currentTaskConcurrency = computed(() => {
-  if (!task.value) return 16
-  const def = isUploadTask.value ? 2 : 16
+function getConcurrency(detail: NormalizedTask) {
   return Number(
-    task.value.progress.concurrency_total || task.value.params?.threads || task.value.params?.upload_concurrency || def,
+    detail.progress.concurrency_total ||
+      detail.params?.threads ||
+      detail.params?.upload_concurrency ||
+      (checkUploadTask(detail) ? 2 : 16),
   )
-})
+}
+const currentTaskConcurrency = computed(() => (task.value ? getConcurrency(task.value) : 16))
 
 const maxTaskConcurrency = computed(() => {
   if (!task.value) return 32
@@ -285,103 +303,143 @@ const stepTaskConcurrency = computed(() => {
 
 const currentTaskInFlight = computed(() => getTaskInFlight(task.value))
 
-async function handleUpdateConcurrency(newVal: number) {
-  if (!task.value || !newVal) return
-  const targetTaskId = task.value.id
-  const inFlight = currentTaskInFlight.value
-  const max = maxTaskConcurrency.value
-  const isUpload = isUploadTask.value
-  let normalized: number
-  if (isUpload) {
-    normalized = Math.max(1, Math.min(Math.round(newVal), 16))
-  } else {
-    normalized = Math.round(newVal / 4) * 4
-    normalized = Math.max(4, Math.min(normalized, max))
-  }
-  const seq = ++concurrencyUpdateSeq
-  const updateSeq = ++detailUpdateSeq
-  updatingConcurrency.value = true
-  try {
-    const success = await taskStore.updateTaskConcurrency(targetTaskId, normalized, inFlight)
-    if (
-      success &&
-      updateSeq > appliedDetailUpdateSeq &&
-      singleTaskDetail.value &&
-      singleTaskDetail.value.id === targetTaskId
-    ) {
-      appliedDetailUpdateSeq = updateSeq
-      singleTaskDetail.value.progress.concurrency_total = normalized
-      if (!singleTaskDetail.value.params) singleTaskDetail.value.params = {}
-      if (isUpload) {
-        singleTaskDetail.value.params.upload_concurrency = normalized
-      } else {
-        singleTaskDetail.value.params.threads = normalized
-      }
-      singleTaskDetail.value.params.upload_in_flight_per_connection = inFlight
-    }
-  } finally {
-    if (seq === concurrencyUpdateSeq) {
-      updatingConcurrency.value = false
-    }
-  }
+function readSettingsCredentials() {
+  if (tgAuthStore.consoleLocked || tgAuthStore.isRestricted || tgAuthStore.admissionPhase === 'error') return null
+  const { apiKey, isKeyVerified, isAuthRequired } = authStore
+  const token = isAuthRequired && apiKey && isKeyVerified ? tgAuthStore.get2FAToken() : ''
+  if (isAuthRequired && !token) return null
+  return { apiKey, token, isAuthRequired, generation: authStore.getCredentialGeneration() }
 }
 
-async function handleUpdateInFlight(newVal: number) {
-  if (!task.value || !newVal) return
-  const targetTaskId = task.value.id
-  const concurrency = currentTaskConcurrency.value
-  const isUpload = isUploadTask.value
-  const val = Math.max(1, Math.min(Math.trunc(Number(newVal)), 4))
-  const seq = ++concurrencyUpdateSeq
-  const updateSeq = ++detailUpdateSeq
-  updatingConcurrency.value = true
-  try {
-    const success = await taskStore.updateTaskConcurrency(targetTaskId, concurrency, val)
+// 在途设置请求需要携带 concurrency，从服务端读取可覆盖前一笔写入结果未知的情况。
+function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number }) {
+  const taskId = task.value?.id
+  if (!taskId) return
+  const credentials = readSettingsCredentials()
+  if (!credentials) {
     if (
-      success &&
-      updateSeq > appliedDetailUpdateSeq &&
-      singleTaskDetail.value &&
-      singleTaskDetail.value.id === targetTaskId
+      !tgAuthStore.consoleLocked &&
+      !tgAuthStore.isRestricted &&
+      tgAuthStore.admissionPhase !== 'error' &&
+      authStore.isAuthRequired &&
+      authStore.apiKey &&
+      authStore.isKeyVerified
     ) {
-      appliedDetailUpdateSeq = updateSeq
-      if (!singleTaskDetail.value.params) singleTaskDetail.value.params = {}
-      singleTaskDetail.value.progress.concurrency_total = concurrency
-      if (isUpload) {
-        singleTaskDetail.value.params.upload_concurrency = concurrency
-      } else {
-        singleTaskDetail.value.params.threads = concurrency
+      tgAuthStore.handle403Error()
+    }
+    return
+  }
+  const session = drawerSession
+  const admission = tgAuthStore.captureAdmissionRead()
+
+  const canDispatch = () => {
+    if (!isCurrentDrawer(taskId, session) || !tgAuthStore.isAdmissionReadCurrent(admission)) return false
+    const current = readSettingsCredentials()
+    return (
+      current?.generation === credentials.generation &&
+      current.isAuthRequired === credentials.isAuthRequired &&
+      current.apiKey === credentials.apiKey &&
+      current.token === credentials.token
+    )
+  }
+
+  return taskStore.enqueueTaskSettingsWrite(taskId, async () => {
+    if (!canDispatch()) return
+    let concurrency: number
+    let inFlight: number | undefined
+    if ('inFlight' in edit) {
+      const detail = await taskStore.fetchTaskById(taskId)
+      if (!canDispatch()) return
+      if (detail?.id !== taskId) {
+        message.warning('无法确认当前并发数，在途分块数未更新')
+        return
       }
-      singleTaskDetail.value.params.upload_in_flight_per_connection = val
+      concurrency = getConcurrency(detail)
+      inFlight = edit.inFlight
+    } else {
+      concurrency = edit.concurrency
     }
-  } finally {
-    if (seq === concurrencyUpdateSeq) {
-      updatingConcurrency.value = false
+    if (!(await taskStore.updateTaskConcurrency(taskId, concurrency, inFlight))) return
+    if (!canDispatch() || !task.value) return
+    const confirmed = task.value
+    confirmed.params ??= {}
+    confirmed.progress.concurrency_total = concurrency
+    confirmed.params[checkUploadTask(confirmed) ? 'upload_concurrency' : 'threads'] = concurrency
+    if (inFlight !== undefined) confirmed.params.upload_in_flight_per_connection = inFlight
+    settingsRevision += 1
+  })
+}
+
+function handleUpdateConcurrency(newVal: number) {
+  if (!newVal) return
+  const step = stepTaskConcurrency.value
+  const rounded = Math.round(newVal / step) * step
+  return queueSettingsUpdate({
+    concurrency: Math.max(minTaskConcurrency.value, Math.min(rounded, maxTaskConcurrency.value)),
+  })
+}
+
+function handleUpdateInFlight(newVal: number) {
+  if (!newVal) return
+  return queueSettingsUpdate({ inFlight: Math.max(1, Math.min(Math.trunc(newVal), 4)) })
+}
+
+async function runTaskAction(taskId: string, session: number, action: (id: string) => Promise<boolean>) {
+  if (await action(taskId)) await refreshOffPageDetail(taskId, session)
+}
+
+async function refreshOffPageDetail(taskId: string, session: number) {
+  if (!isCurrentDrawer(taskId, session) || listedTask.value) return
+  const request = ++detailRequestSeq
+  const revision = statusRevision
+  const settingsRev = settingsRevision
+  const detail = await taskStore.fetchTaskById(taskId)
+  if (
+    isCurrentDrawer(taskId, session) &&
+    request === detailRequestSeq &&
+    !listedTask.value &&
+    revision === statusRevision &&
+    detail?.id === taskId
+  ) {
+    if (settingsRev !== settingsRevision && singleTaskDetail.value?.id === taskId) {
+      const current = singleTaskDetail.value
+      const concurrencyKey = checkUploadTask(detail) ? 'upload_concurrency' : 'threads'
+      detail.params = { ...detail.params }
+      detail.progress = { ...detail.progress, concurrency_total: current.progress.concurrency_total }
+      if (current.params?.[concurrencyKey] !== undefined) {
+        detail.params[concurrencyKey] = current.params[concurrencyKey]
+      }
+      if (current.params?.upload_in_flight_per_connection !== undefined) {
+        detail.params.upload_in_flight_per_connection = current.params.upload_in_flight_per_connection
+      }
     }
+    singleTaskDetail.value = detail
   }
 }
 
 function handlePause() {
-  if (task.value) taskStore.pauseTask(task.value.id)
+  if (task.value) return runTaskAction(task.value.id, drawerSession, taskStore.pauseTask)
 }
 function handleResume() {
-  if (task.value) taskStore.resumeTask(task.value.id)
+  if (task.value) return runTaskAction(task.value.id, drawerSession, taskStore.resumeTask)
 }
 function handleSteadyResume() {
-  if (task.value) taskStore.resumeTask(task.value.id, 'steady')
+  if (task.value) return runTaskAction(task.value.id, drawerSession, (id) => taskStore.resumeTask(id, 'steady'))
 }
 function handleRetry() {
-  if (task.value) taskStore.retryTask(task.value.id)
+  if (task.value) return runTaskAction(task.value.id, drawerSession, taskStore.retryTask)
 }
 function handleCancel() {
   if (!task.value) return
   const targetId = task.value.id
+  const session = drawerSession
   dialog.warning({
     title: '取消任务',
     content: `确定取消任务 [${task.value.task_type}] #${targetId} 吗？`,
     positiveText: '确认取消',
     negativeText: '放弃',
     onPositiveClick: () => {
-      taskStore.cancelTask(targetId)
+      void runTaskAction(targetId, session, taskStore.cancelTask)
     },
   })
 }

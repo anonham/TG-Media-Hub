@@ -2,7 +2,7 @@
 // 实时通道拆至 taskRealtime.ts 协作模块, 预设频道拆至 presetStore.ts (不留旧名转发);
 // 公共表面除预设成员与 batchXxx 语法糖外保持不变。
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowReactive } from 'vue'
 import { isAxiosError } from 'axios'
 import type {
   BatchTaskActionRequest,
@@ -46,14 +46,43 @@ export const useTaskStore = defineStore('task', () => {
   const taskFilters = ref({ status: 'all', task_type: 'all', account_id: null as number | null, query: '' })
   const selectedTaskId = ref<string | null>(null)
   const tasksReqSeq = createRequestSequence()
+  let getDrawerTask: (() => NormalizedTask | null) | undefined
+  const pendingSettingsWrites = shallowReactive(new Map<string, Promise<void>>())
+
+  function trackDrawerTask(readTask: () => NormalizedTask | null) {
+    getDrawerTask = readTask
+    return () => {
+      if (getDrawerTask === readTask) getDrawerTask = undefined
+    }
+  }
+
+  function enqueueTaskSettingsWrite(taskId: string, run: () => Promise<void>): Promise<void> {
+    const previous = pendingSettingsWrites.get(taskId)
+    const write = (async () => {
+      await previous?.catch(() => undefined)
+      await run()
+    })()
+    pendingSettingsWrites.set(taskId, write)
+    return write.finally(() => {
+      if (pendingSettingsWrites.get(taskId) === write) pendingSettingsWrites.delete(taskId)
+    })
+  }
+
+  function isTaskSettingsWritePending(taskId: string | null | undefined): boolean {
+    return Boolean(taskId && pendingSettingsWrites.has(taskId))
+  }
+
   // 实时通道协作模块装配: 传输层状态全部内聚在 taskRealtime.ts
   const {
     wsStatus,
     currentLogs,
+    drawerLogs,
+    setDrawerLogTask,
     currentMetrics,
     fetchTaskLogs,
     fetchAllLogs,
     ensureLogsUpToDate,
+    reconcileDrawerLogs,
     resetLogStream,
     resetMetrics,
     updateMetricsData,
@@ -64,6 +93,7 @@ export const useTaskStore = defineStore('task', () => {
   } = createTaskRealtime({
     tasks,
     selectedTaskId,
+    getDrawerTask: () => getDrawerTask?.() ?? null,
     loadTasks,
     onTaskCompleted: () => {
       // 任务终态广播后清理 PikPak 远端目录缓存 (选区/已发布状态可能已变化)
@@ -139,6 +169,7 @@ export const useTaskStore = defineStore('task', () => {
         selectedTaskId.value = null
         resetMetrics()
         resetLogStream()
+        reconcileDrawerLogs()
         return
       }
 
@@ -149,6 +180,7 @@ export const useTaskStore = defineStore('task', () => {
         if (!tasksReqSeq.isCurrent(token)) return
       }
 
+      reconcileDrawerLogs()
       const activeTask = taskData.find((t) => t.id === selectedTaskId.value)
       if (activeTask) {
         ensureLogsUpToDate(activeTask)
@@ -179,11 +211,7 @@ export const useTaskStore = defineStore('task', () => {
     try {
       const res = await tasksApi.get(taskId)
       if (!res.data) return null
-      const task = normalizeTask(res.data)
-      const idx = tasks.value.findIndex((t) => t.id === taskId)
-      if (idx >= 0) tasks.value[idx] = normalizeTask({ ...tasks.value[idx], ...task })
-      else tasks.value.unshift(task)
-      return task
+      return normalizeTask(res.data)
     } catch (err) {
       console.error(`获取任务详情 ${taskId} 异常:`, err)
       return null
@@ -592,6 +620,8 @@ export const useTaskStore = defineStore('task', () => {
     // 实时通道与日志 (taskRealtime 协作模块表面)
     currentMetrics,
     currentLogs,
+    drawerLogs,
+    setDrawerLogTask,
     wsStatus,
     fetchTaskLogs,
     fetchAllLogs,
@@ -603,6 +633,9 @@ export const useTaskStore = defineStore('task', () => {
     loadTasks,
     selectTask,
     fetchTaskById,
+    trackDrawerTask,
+    enqueueTaskSettingsWrite,
+    isTaskSettingsWritePending,
     // 控制与批量
     pauseTask,
     resumeTask,

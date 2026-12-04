@@ -7,9 +7,15 @@ import TaskDetailDrawer from '../TaskDetailDrawer.vue'
 import TaskMetricsHeader from '../TaskMetricsHeader.vue'
 import TaskBatchActionBar from '../TaskBatchActionBar.vue'
 import { useTaskStore } from '@/stores/taskStore'
+import { useAuthStore } from '@/stores/authStore'
+import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { forwardApi, storageApi, tasksApi } from '@/api'
-import { dialog } from '@/utils/discreteApi'
+import { exportTextFile } from '@/utils/clipboard'
+import { dialog, message } from '@/utils/discreteApi'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
+
+vi.mock('@/utils/clipboard', () => ({ exportTextFile: vi.fn(), copyTextToClipboard: vi.fn() }))
+vi.mock('@/utils/scheduler', () => ({ yieldToMain: vi.fn() }))
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
@@ -18,7 +24,7 @@ vi.mock('vue-router', () => ({
 vi.mock('@/api', () => ({
   forwardApi: { getCoverage: vi.fn(), getReceipt: vi.fn() },
   storageApi: { getFiles: vi.fn() },
-  tasksApi: { getSkipCandidate: vi.fn() },
+  tasksApi: { getSkipCandidate: vi.fn(), getLogs: vi.fn(), updateConcurrency: vi.fn(), list: vi.fn() },
 }))
 
 vi.mock('@/utils/discreteApi', () => ({
@@ -51,6 +57,33 @@ function makeTask(id: string, taskType = 'download_link', concurrency = 8): Norm
     },
     logs: [],
   } as unknown as NormalizedTask
+}
+
+function mountDrawer(taskId: string) {
+  return mount(TaskDetailDrawer, {
+    props: { show: true, taskId },
+    global: {
+      stubs: {
+        Drawer: { template: '<div><slot /></div>' },
+        DrawerContent: { template: '<div><slot name="header" /><slot /></div>' },
+        Tabs: { template: '<div><slot /></div>' },
+        TabPane: { template: '<div><slot /></div>' },
+        TaskLogTerminal: true,
+        TaskRealtimeMetricsTab: true,
+        TaskParamsMetadataTab: true,
+        TaskDiagnosisTab: true,
+      },
+    },
+  })
+}
+
+function drawerSettings(wrapper: ReturnType<typeof mountDrawer>) {
+  return wrapper.vm as unknown as {
+    currentTaskConcurrency: number
+    updatingConcurrency: boolean
+    handleUpdateConcurrency: (value: number) => Promise<void>
+    handleUpdateInFlight: (value: number) => Promise<void>
+  }
 }
 
 function setViewportWidth(width: number) {
@@ -245,7 +278,6 @@ describe('Task components drawer and batch regressions', () => {
 
   it('scopes TaskDetailDrawer singleTaskDetail, concurrency writes, and drawerWidth reactively', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
 
     const detail1 = makeTask('t1', 'download_link', 8)
     const detail2 = makeTask('t2', 'publish_folder', 2)
@@ -318,16 +350,18 @@ describe('Task components drawer and batch regressions', () => {
 
   it('invalidates pre-switch concurrency response after switching away and back to origin task', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
 
     const detail1Initial = makeTask('t1', 'download_link', 8)
     const detail2 = makeTask('t2', 'publish_folder', 2)
     const detail1Reloaded = makeTask('t1', 'download_link', 4)
+    const refresh = deferred<NormalizedTask>()
 
-    vi.spyOn(taskStore, 'fetchTaskById')
+    const read = vi
+      .spyOn(taskStore, 'fetchTaskById')
       .mockResolvedValueOnce(detail1Initial)
       .mockResolvedValueOnce(detail2)
       .mockResolvedValueOnce(detail1Reloaded)
+      .mockReturnValueOnce(refresh.promise)
 
     const staleT1Write = deferred<boolean>()
     vi.spyOn(taskStore, 'updateTaskConcurrency').mockReturnValueOnce(staleT1Write.promise as never)
@@ -361,6 +395,7 @@ describe('Task components drawer and batch regressions', () => {
 
     // Start concurrency write on t1, then switch t1 -> t2 -> t1 before it settles
     const stalePromise = vm.handleUpdateConcurrency(16)
+    await flushPromises()
     await wrapper.setProps({ taskId: 't2' })
     await flushPromises()
     expect(vm.singleTaskDetail?.id).toBe('t2')
@@ -370,61 +405,47 @@ describe('Task components drawer and batch regressions', () => {
     expect(vm.singleTaskDetail?.id).toBe('t1')
     expect(vm.singleTaskDetail?.progress.concurrency_total).toBe(4)
 
-    // Pre-switch t1 response arrives late: must NOT overwrite reloaded t1 detail
+    // The old write must not patch the new session with its requested value.
     staleT1Write.resolve(true)
     await stalePromise
-    expect(vm.singleTaskDetail?.progress.concurrency_total).toBe(4)
+    expect(read).toHaveBeenNthCalledWith(4, 't1')
     expect(vm.singleTaskDetail?.params?.threads).toBe(4)
+
+    // Closing and reopening the same task invalidates the in-flight refresh too.
+    await wrapper.setProps({ show: false })
+    read.mockResolvedValueOnce(makeTask('t1', 'download_link', 20))
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    refresh.resolve(makeTask('t1', 'download_link', 16))
+    await flushPromises()
+    expect(vm.singleTaskDetail?.params?.threads).toBe(20)
 
     wrapper.unmount()
   })
 
   it.each([
-    ['concurrency', 'concurrency', true, false, false],
-    ['inFlight', 'inFlight', true, false, false],
-    ['concurrency', 'inFlight', true, false, false],
-    ['inFlight', 'concurrency', true, false, false],
-    ['concurrency', 'concurrency', false, false, false],
-    ['inFlight', 'inFlight', false, false, false],
-    ['concurrency', 'inFlight', true, true, false],
-    ['inFlight', 'concurrency', true, true, false],
-    ['concurrency', 'inFlight', true, true, true],
-    ['concurrency', 'inFlight', true, false, true],
+    ['concurrency', 'inFlight', true, true],
+    ['concurrency', 'inFlight', false, true],
+    ['concurrency', 'inFlight', true, false],
+    ['inFlight', 'concurrency', true, true],
+    ['concurrency', 'concurrency', true, false],
+    ['inFlight', 'inFlight', true, true],
   ] as const)(
-    'orders detail writes: %s then %s (success: %s, older first: %s, fallback: %s)',
-    async (olderKind, newerKind, newerSuccess, olderFirst, fallbackConcurrency) => {
+    'serializes %s then %s using confirmed settings (success: %s, %s)',
+    async (firstField, secondField, firstSuccess, secondSuccess) => {
       const taskStore = useTaskStore()
-      vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
       const detail = makeTask('task-1', 'publish_folder', 2)
-      if (fallbackConcurrency) {
-        detail.progress.concurrency_total = 0
-        delete detail.params?.threads
-        delete detail.params?.upload_concurrency
-      }
-      vi.spyOn(taskStore, 'fetchTaskById').mockResolvedValue(detail)
+      const read = vi
+        .spyOn(taskStore, 'fetchTaskById')
+        .mockImplementation(async () => makeTask(detail.id, detail.task_type, 2))
       const older = deferred<boolean>()
       const newer = deferred<boolean>()
-      vi.spyOn(taskStore, 'updateTaskConcurrency').mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+      const update = vi
+        .spyOn(taskStore, 'updateTaskConcurrency')
+        .mockReturnValueOnce(older.promise)
+        .mockReturnValueOnce(newer.promise)
 
-      const wrapper = mount(TaskDetailDrawer, {
-        props: { show: true, taskId: 'task-1' },
-        global: {
-          stubs: {
-            NDrawer: { props: ['show', 'width'], template: '<div :data-width="width"><slot /></div>' },
-            NDrawerContent: { template: '<div><slot name="header" /><slot /></div>' },
-            NTabs: { template: '<div><slot /></div>' },
-            NTabPane: { template: '<div><slot /></div>' },
-            NTag: { template: '<span><slot /></span>' },
-            NButton: { template: '<button><slot /></button>' },
-            NSpin: { template: '<div><slot /></div>' },
-            NEmpty: { template: '<div />' },
-            TaskLogTerminal: { template: '<div />' },
-            TaskRealtimeMetricsTab: { template: '<div />' },
-            TaskParamsMetadataTab: { template: '<div />' },
-            TaskDiagnosisTab: { template: '<div />' },
-          },
-        },
-      })
+      const wrapper = mountDrawer(detail.id)
 
       await flushPromises()
       const vm = wrapper.vm as unknown as {
@@ -435,49 +456,384 @@ describe('Task components drawer and batch regressions', () => {
         handleUpdateInFlight: (val: number) => Promise<void>
         updatingConcurrency: boolean
       }
-      const update = (kind: 'concurrency' | 'inFlight', value: number) =>
-        kind === 'concurrency' ? vm.handleUpdateConcurrency(value) : vm.handleUpdateInFlight(value)
-      const initialInFlight = vm.currentTaskInFlight
-      const olderRequest = update(olderKind, 3)
-      const newerRequest = update(newerKind, 4)
+      const edit = (field: 'concurrency' | 'inFlight', value: number) =>
+        field === 'concurrency' ? vm.handleUpdateConcurrency(value) : vm.handleUpdateInFlight(value)
+      const olderRequest = edit(firstField, 3)
+      const newerRequest = edit(secondField, 4)
+      await flushPromises()
       expect(vm.updatingConcurrency).toBe(true)
-      expect(taskStore.updateTaskConcurrency).toHaveBeenNthCalledWith(
-        2,
+      const firstConcurrency = firstField === 'concurrency' ? 3 : 2
+      expect(update).toHaveBeenCalledExactlyOnceWith(
         'task-1',
-        newerKind === 'concurrency' ? 4 : 2,
-        newerKind === 'inFlight' ? 4 : initialInFlight,
+        firstConcurrency,
+        firstField === 'inFlight' ? 3 : undefined,
       )
-      if (olderFirst) {
-        older.resolve(true)
-        await olderRequest
-        expect(vm.updatingConcurrency).toBe(true)
-        newer.resolve(newerSuccess)
-        await newerRequest
-      } else {
-        newer.resolve(newerSuccess)
-        await newerRequest
-        expect(vm.updatingConcurrency).toBe(false)
-        older.resolve(true)
-        await olderRequest
-      }
-
-      expect(vm.currentTaskConcurrency).toBe(
-        newerSuccess ? (newerKind === 'concurrency' ? 4 : 2) : olderKind === 'concurrency' ? 3 : 2,
-      )
-      expect(vm.currentTaskInFlight).toBe(
-        newerSuccess
-          ? newerKind === 'inFlight'
-            ? 4
-            : initialInFlight
-          : olderKind === 'inFlight'
-            ? 3
-            : initialInFlight,
-      )
-      expect(vm.task.progress.concurrency_total).toBe(vm.currentTaskConcurrency)
-      expect(vm.task.params?.upload_concurrency).toBe(vm.currentTaskConcurrency)
-      expect(vm.task.params?.upload_in_flight_per_connection).toBe(vm.currentTaskInFlight)
+      const confirmed = firstSuccess ? firstConcurrency : 2
+      read.mockResolvedValueOnce(makeTask(detail.id, detail.task_type, confirmed))
+      older.resolve(firstSuccess)
+      await olderRequest
+      await flushPromises()
+      const secondConcurrency = secondField === 'concurrency' ? 4 : confirmed
+      expect(update).toHaveBeenNthCalledWith(2, 'task-1', secondConcurrency, secondField === 'inFlight' ? 4 : undefined)
+      expect(vm.updatingConcurrency).toBe(true)
+      newer.resolve(secondSuccess)
+      await newerRequest
+      expect(vm.currentTaskConcurrency).toBe(secondSuccess ? secondConcurrency : confirmed)
+      const firstInFlight = firstSuccess && firstField === 'inFlight' ? 3 : 2
+      expect(vm.currentTaskInFlight).toBe(secondSuccess && secondField === 'inFlight' ? 4 : firstInFlight)
       expect(vm.updatingConcurrency).toBe(false)
       wrapper.unmount()
+    },
+  )
+
+  it.each(['关闭抽屉', '卸载抽屉', '切换任务', '控制台锁定', 'API Key 更换', '2FA 更换'] as const)(
+    'drops an unsent settings edit after %s',
+    async (change) => {
+      const store = useTaskStore()
+      const auth = useAuthStore()
+      const telegram = useTelegramAuthStore()
+      store.tasks = [makeTask('first', 'publish_folder', 2), makeTask('second')]
+      auth.isAuthRequired = true
+      auth.isKeyVerified = true
+      auth.apiKey = 'first-key'
+      const getToken = vi.spyOn(telegram, 'get2FAToken').mockReturnValue('first-token')
+      const inProgress = Promise.withResolvers<boolean>()
+      const update = vi.spyOn(store, 'updateTaskConcurrency').mockReturnValueOnce(inProgress.promise)
+      const read = vi.spyOn(store, 'fetchTaskById')
+      const wrapper = mountDrawer('first')
+      const drawer = drawerSettings(wrapper)
+      const first = drawer.handleUpdateConcurrency(3)
+      const queued = drawer.handleUpdateInFlight(4)
+      await flushPromises()
+      expect(update).toHaveBeenCalledExactlyOnceWith('first', 3, undefined)
+      if (change === '关闭抽屉') await wrapper.setProps({ show: false })
+      if (change === '卸载抽屉') wrapper.unmount()
+      if (change === '切换任务') await wrapper.setProps({ taskId: 'second' })
+      if (change === '控制台锁定') telegram.enterLockedMode()
+      if (change === 'API Key 更换') auth.apiKey = 'second-key'
+      if (change === '2FA 更换') getToken.mockReturnValue('second-token')
+      inProgress.resolve(true)
+      await Promise.all([first, queued])
+      expect(update).toHaveBeenCalledTimes(1)
+      expect(read).not.toHaveBeenCalled()
+      if (change !== '卸载抽屉') wrapper.unmount()
+    },
+  )
+
+  it('checks the drawer again after reading concurrency and cancels the pending write when closed', async () => {
+    const store = useTaskStore()
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const detail = Promise.withResolvers<NormalizedTask>()
+    const read = vi.spyOn(store, 'fetchTaskById').mockReturnValueOnce(detail.promise)
+    const update = vi.spyOn(store, 'updateTaskConcurrency')
+    const wrapper = mountDrawer('first')
+    const pending = drawerSettings(wrapper).handleUpdateInFlight(3)
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith('first')
+    await wrapper.setProps({ show: false })
+    detail.resolve(makeTask('first', 'publish_folder', 6))
+    await pending
+    expect(update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('reads server-confirmed concurrency after a timed-out write that may already have been applied', async () => {
+    const store = useTaskStore()
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const firstWrite = Promise.withResolvers<never>()
+    const update = vi.mocked(tasksApi.updateConcurrency)
+    update.mockReturnValueOnce(firstWrite.promise).mockResolvedValueOnce({ data: {} } as never)
+    vi.mocked(tasksApi.list).mockResolvedValueOnce({ data: [makeTask('first', 'publish_folder', 6)] } as never)
+    const read = vi.spyOn(store, 'fetchTaskById').mockResolvedValueOnce(makeTask('first', 'publish_folder', 6))
+    const wrapper = mountDrawer('first')
+    const drawer = drawerSettings(wrapper)
+    const first = drawer.handleUpdateConcurrency(6)
+    const queued = drawer.handleUpdateInFlight(4)
+    await flushPromises()
+    expect(read).not.toHaveBeenCalled()
+    firstWrite.reject(new Error('request timed out'))
+    await Promise.all([first, queued])
+    expect(read).toHaveBeenCalledExactlyOnceWith('first')
+    expect(update.mock.calls).toEqual([
+      ['first', { concurrency: 6 }],
+      ['first', { concurrency: 6, upload_in_flight_per_connection: 4 }],
+    ])
+    wrapper.unmount()
+  })
+
+  it('does not resend a guessed concurrency when the task detail read fails', async () => {
+    const store = useTaskStore()
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    vi.spyOn(store, 'fetchTaskById').mockResolvedValueOnce(null)
+    const update = vi.spyOn(store, 'updateTaskConcurrency')
+    const wrapper = mountDrawer('first')
+    await drawerSettings(wrapper).handleUpdateInFlight(4)
+    expect(update).not.toHaveBeenCalled()
+    expect(message.warning).toHaveBeenCalledWith('无法确认当前并发数，在途分块数未更新')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['pauseTask', '暂停', 'running', 'paused', '恢复'],
+    ['resumeTask', '恢复', 'paused', 'running', '暂停'],
+    ['retryTask', '重试', 'failed', 'queued', '删除'],
+    ['cancelTask', '取消', 'running', 'cancelled', '重试'],
+  ] as const)(
+    'refreshes off-page status after %s without changing the list selection',
+    async (action, label, status, nextStatus, nextLabel) => {
+      const store = useTaskStore()
+      const first = { ...makeTask('first'), status }
+      const second = makeTask('second')
+      store.tasks = [first]
+      const wrapper = mountDrawer(first.id)
+      const read = vi.spyOn(store, 'fetchTaskById').mockResolvedValueOnce({ ...first, status: nextStatus })
+      const perform = vi.spyOn(store, action).mockImplementationOnce(async () => {
+        store.tasks = [second]
+        store.selectedTaskId = second.id
+        return true
+      })
+      const button = (text: string) => wrapper.findAll('button').find((item) => item.text().includes(text))
+      await button(label)!.trigger('click')
+      if (action === 'cancelTask')
+        vi.mocked(dialog.warning).mock.calls[0][0]?.onPositiveClick?.(new MouseEvent('click'))
+      await flushPromises()
+      expect(perform).toHaveBeenCalledExactlyOnceWith(first.id)
+      expect(read).toHaveBeenCalledExactlyOnceWith(first.id)
+      expect(wrapper.find('.drawer-header-left').text()).toContain(nextStatus)
+      expect(button(nextLabel)).toBeDefined()
+      if (action === 'retryTask') expect(button('重试')).toBeUndefined()
+      expect(store.selectedTaskId).toBe(second.id)
+      expect(store.tasks.map((task) => task.id)).toEqual([second.id])
+      wrapper.unmount()
+    },
+  )
+
+  it('keeps a newer realtime status when an action re-fetch is still pending', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first')
+    store.tasks = [first]
+    const track = vi.spyOn(store, 'trackDrawerTask')
+    const wrapper = mountDrawer(first.id)
+    const pending = Promise.withResolvers<NormalizedTask>()
+    const read = vi.spyOn(store, 'fetchTaskById').mockReturnValueOnce(pending.promise)
+    vi.spyOn(store, 'pauseTask').mockImplementationOnce(async () => {
+      store.tasks = []
+      return true
+    })
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('暂停'))!
+      .trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith(first.id)
+    const snapshot = track.mock.calls[0][0]()!
+    snapshot.status = 'completed'
+    pending.resolve({ ...first, status: 'paused' })
+    await flushPromises()
+    expect(snapshot.status).toBe('completed')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('恢复'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('drops an action re-fetch response when the drawer has switched tasks', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first')
+    const second = makeTask('second')
+    store.tasks = [first]
+    const wrapper = mountDrawer(first.id)
+    const pending = Promise.withResolvers<NormalizedTask>()
+    const read = vi.spyOn(store, 'fetchTaskById').mockReturnValueOnce(pending.promise)
+    vi.spyOn(store, 'pauseTask').mockImplementationOnce(async () => {
+      store.tasks = [second]
+      return true
+    })
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('暂停'))!
+      .trigger('click')
+    await flushPromises()
+    expect(read).toHaveBeenCalledExactlyOnceWith(first.id)
+    await wrapper.setProps({ taskId: second.id })
+    pending.resolve({ ...first, status: 'paused' })
+    await flushPromises()
+    expect(wrapper.get('.task-id-badge').text()).toContain('#second')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('暂停'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('triggers 2FA re-authentication when the token has expired before a settings edit', async () => {
+    const store = useTaskStore()
+    const auth = useAuthStore()
+    const telegram = useTelegramAuthStore()
+    auth.isAuthRequired = true
+    auth.apiKey = 'valid-key'
+    auth.isKeyVerified = true
+    vi.spyOn(telegram, 'get2FAToken').mockReturnValue('')
+    const handle403 = vi.spyOn(telegram, 'handle403Error').mockImplementation(() => {})
+    const update = vi.spyOn(store, 'updateTaskConcurrency')
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const wrapper = mountDrawer('first')
+    await drawerSettings(wrapper).handleUpdateConcurrency(6)
+    expect(handle403).toHaveBeenCalledTimes(1)
+    expect(update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('preserves settings confirmed while an off-page action re-fetch is pending', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first', 'publish_folder', 2)
+    store.tasks = [first]
+    const wrapper = mountDrawer(first.id)
+    const pendingRefresh = Promise.withResolvers<NormalizedTask>()
+    vi.spyOn(store, 'fetchTaskById').mockReturnValueOnce(pendingRefresh.promise)
+    vi.spyOn(store, 'pauseTask').mockImplementationOnce(async () => {
+      store.tasks = []
+      return true
+    })
+    vi.spyOn(store, 'updateTaskConcurrency').mockResolvedValueOnce(true)
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('暂停'))!
+      .trigger('click')
+    await flushPromises()
+    await drawerSettings(wrapper).handleUpdateConcurrency(6)
+    pendingRefresh.resolve({ ...makeTask('first', 'publish_folder', 2), status: 'paused' })
+    await flushPromises()
+    expect(wrapper.find('.drawer-header-left').text()).toContain('paused')
+    expect(drawerSettings(wrapper).currentTaskConcurrency).toBe(6)
+    wrapper.unmount()
+  })
+
+  it('serializes concurrency writes across drawer unmount and remount', async () => {
+    const store = useTaskStore()
+    store.tasks = [makeTask('first', 'publish_folder', 2)]
+    const firstWrite = Promise.withResolvers<boolean>()
+    const secondWrite = Promise.withResolvers<boolean>()
+    const update = vi
+      .spyOn(store, 'updateTaskConcurrency')
+      .mockReturnValueOnce(firstWrite.promise)
+      .mockReturnValueOnce(secondWrite.promise)
+    const firstWrapper = mountDrawer('first')
+    const firstPending = drawerSettings(firstWrapper).handleUpdateConcurrency(6)
+    await flushPromises()
+    expect(update).toHaveBeenCalledExactlyOnceWith('first', 6, undefined)
+    firstWrapper.unmount()
+
+    const secondWrapper = mountDrawer('first')
+    expect(drawerSettings(secondWrapper).updatingConcurrency).toBe(true)
+    const secondPending = drawerSettings(secondWrapper).handleUpdateConcurrency(8)
+    await flushPromises()
+    expect(update).toHaveBeenCalledTimes(1)
+
+    firstWrite.resolve(true)
+    await firstPending
+    await flushPromises()
+    expect(update).toHaveBeenNthCalledWith(2, 'first', 8, undefined)
+
+    secondWrite.resolve(true)
+    await secondPending
+    expect(drawerSettings(secondWrapper).currentTaskConcurrency).toBe(8)
+    expect(drawerSettings(secondWrapper).updatingConcurrency).toBe(false)
+    secondWrapper.unmount()
+  })
+
+  it('refreshes off-page settings after a write inherited from an unmounted drawer settles', async () => {
+    const store = useTaskStore()
+    const first = makeTask('first', 'publish_folder', 2)
+    store.tasks = [first]
+    const write = deferred<boolean>()
+    const update = vi.spyOn(store, 'updateTaskConcurrency').mockReturnValueOnce(write.promise)
+    const original = mountDrawer(first.id)
+    const saving = drawerSettings(original).handleUpdateConcurrency(6)
+    await flushPromises()
+    expect(update).toHaveBeenCalledExactlyOnceWith(first.id, 6, undefined)
+    original.unmount()
+
+    store.tasks = []
+    const initial = deferred<NormalizedTask>()
+    const refresh = deferred<NormalizedTask>()
+    const read = vi
+      .spyOn(store, 'fetchTaskById')
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(refresh.promise)
+    const reopened = mountDrawer(first.id)
+    expect(drawerSettings(reopened).updatingConcurrency).toBe(true)
+    // A write can time out after the server has applied it.
+    write.resolve(false)
+    await saving
+    expect(read.mock.calls).toEqual([[first.id], [first.id]])
+
+    initial.resolve(first)
+    await flushPromises()
+    expect(drawerSettings(reopened).currentTaskConcurrency).toBe(2)
+    refresh.resolve(makeTask(first.id, first.task_type, 6))
+    await flushPromises()
+    expect(drawerSettings(reopened).currentTaskConcurrency).toBe(6)
+    expect(drawerSettings(reopened).updatingConcurrency).toBe(false)
+    expect(store.tasks).toEqual([])
+    reopened.unmount()
+  })
+
+  it.each([true, false])(
+    'keeps the drawer and export on the original task across a page change (truncated: %s)',
+    async (truncated) => {
+      const store = useTaskStore()
+      const first = makeTask('first')
+      const second = makeTask('second')
+      store.tasks = [first]
+      store.selectedTaskId = first.id
+      vi.mocked(tasksApi.getLogs).mockImplementation(
+        async (id) =>
+          ({
+            data: { logs: [{ seq: 1, time: 't', message: id + ' log' }], last_seq: 1, has_more: false },
+          }) as never,
+      )
+      const fetchAll = vi.spyOn(store, 'fetchAllLogs').mockResolvedValue({
+        logs: [{ time: 't', message: 'exported' }],
+        truncated,
+      })
+      const wrapper = mount(TaskDetailDrawer, {
+        props: { show: true, taskId: first.id },
+        global: {
+          stubs: {
+            Drawer: { template: '<div><slot /></div>' },
+            DrawerContent: { template: '<div><slot name="header" /><slot /></div>' },
+            Tabs: { template: '<div><slot /></div>' },
+            TabPane: { template: '<div><slot /></div>' },
+            Log: { props: ['log'], template: '<pre>{{ log }}</pre>' },
+            TaskRealtimeMetricsTab: true,
+            TaskParamsMetadataTab: true,
+            TaskDiagnosisTab: true,
+          },
+        },
+      })
+      await flushPromises()
+      store.tasks = [second]
+      await store.selectTask(second.id)
+      await nextTick()
+      expect(wrapper.get('.task-id-badge').text()).toContain('#first')
+      expect(wrapper.get('pre').text()).toBe('[t] first log')
+      expect(store.currentLogs[0]?.message).toBe('second log')
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('导出'))!
+        .trigger('click')
+      await flushPromises()
+      expect(fetchAll).toHaveBeenCalledExactlyOnceWith(first.id)
+      expect(exportTextFile).toHaveBeenCalledWith(expect.stringContaining('exported'), 'task_log_first.txt')
+      if (truncated) {
+        expect(exportTextFile).toHaveBeenCalledWith(expect.stringContaining('导出不完整'), 'task_log_first.txt')
+        expect(message.warning).toHaveBeenCalledWith(expect.stringContaining('导出不完整'))
+        expect(message.success).not.toHaveBeenCalled()
+      } else {
+        expect(message.success).toHaveBeenCalledWith(expect.stringContaining('任务 first 日志文件已成功导出'))
+        expect(message.warning).not.toHaveBeenCalled()
+      }
+      await wrapper.setProps({ taskId: second.id })
+      await flushPromises()
+      expect(wrapper.get('pre').text()).toBe('[t] second log')
+      wrapper.unmount()
+      expect(store.drawerLogs).toEqual([])
     },
   )
 
@@ -521,7 +877,6 @@ describe('Task components drawer and batch regressions', () => {
 
   it('requires explicit opt-in checkbox before deleting download temporary files in TaskDetailDrawer', async () => {
     const taskStore = useTaskStore()
-    vi.spyOn(taskStore, 'selectTask').mockResolvedValue(undefined as never)
     vi.spyOn(taskStore, 'fetchTaskById').mockResolvedValue(makeTask('dl-1', 'download_link', 4))
     const deleteSpy = vi.spyOn(taskStore, 'deleteTask').mockResolvedValue(undefined as never)
 

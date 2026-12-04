@@ -73,6 +73,7 @@ import { normalizeTask, type NormalizedTask } from '@/utils/taskNormalizer'
 
 const ACTIVE_POLL_INTERVAL_MS = 4000
 const IDLE_POLL_INTERVAL_MS = 20000
+const TASK_UPDATE_DEBOUNCE_MS = 250
 const PIKPAK_FEED_LIMIT = 100
 
 const ACTIVE_STATUSES = new Set(['running', 'queued', 'pending'])
@@ -88,12 +89,20 @@ const reqSeq = createRequestSequence()
 
 let isMounted = false
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let taskUpdateDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let stopTracking: (() => void) | null = null
 
 function clearPollTimer() {
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
     pollTimer = null
+  }
+}
+
+function clearTaskUpdateDebounce() {
+  if (taskUpdateDebounceTimer !== null) {
+    clearTimeout(taskUpdateDebounceTimer)
+    taskUpdateDebounceTimer = null
   }
 }
 
@@ -118,7 +127,8 @@ async function fetchPikpakTasks() {
   if (authStore.isAuthRequired && !authStore.apiKey) return
   const token = reqSeq.next()
   try {
-    const res = await tasksApi.list({ task_type: 'pikpak_publish', page: 1, limit: PIKPAK_FEED_LIMIT })
+    // 不传 page, 避免后端额外执行全库 status_counts 聚合查询
+    const res = await tasksApi.list({ task_type: 'pikpak_publish', limit: PIKPAK_FEED_LIMIT })
     if (!isMounted || !reqSeq.isCurrent(token)) return
     const raw = res.data
     const rawList: unknown[] = Array.isArray(raw) ? raw : (raw as { items?: unknown[] })?.items || []
@@ -130,14 +140,28 @@ async function fetchPikpakTasks() {
 
 async function refreshPikpakTasks() {
   clearPollTimer()
+  clearTaskUpdateDebounce()
   await fetchPikpakTasks()
   scheduleNextPoll()
+}
+
+function scheduleTaskUpdateRefresh() {
+  if (!isMounted) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (taskUpdateDebounceTimer !== null) return
+  taskUpdateDebounceTimer = setTimeout(() => {
+    taskUpdateDebounceTimer = null
+    if (!isMounted) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    void refreshPikpakTasks()
+  }, TASK_UPDATE_DEBOUNCE_MS)
 }
 
 function handleVisibilityChange() {
   if (typeof document === 'undefined') return
   if (document.hidden) {
     clearPollTimer()
+    clearTaskUpdateDebounce()
   } else if (isMounted) {
     void refreshPikpakTasks()
   }
@@ -185,12 +209,24 @@ watch(
   },
 )
 
+watch(
+  () => taskStore.wsStatus,
+  (status, prev) => {
+    if (!isMounted || status === prev) return
+    if (status === 'connected') {
+      void refreshPikpakTasks()
+    } else {
+      scheduleNextPoll()
+    }
+  },
+)
+
 onMounted(() => {
   isMounted = true
   stopTracking = taskStore.trackTaskList(
     () => pikpakTasks.value,
     () => {
-      if (isMounted) void refreshPikpakTasks()
+      scheduleTaskUpdateRefresh()
     },
   )
   if (typeof document !== 'undefined') {
@@ -202,6 +238,7 @@ onMounted(() => {
 onUnmounted(() => {
   isMounted = false
   clearPollTimer()
+  clearTaskUpdateDebounce()
   stopTracking?.()
   stopTracking = null
   if (typeof document !== 'undefined') {

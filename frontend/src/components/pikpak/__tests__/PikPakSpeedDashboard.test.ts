@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 import PikPakSpeedDashboard from '../PikPakSpeedDashboard.vue'
 import { tasksApi } from '@/api'
 import { useTaskStore } from '@/stores/taskStore'
@@ -82,7 +83,7 @@ describe('PikPakSpeedDashboard', () => {
     const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
     await flushPromises()
 
-    expect(tasksApi.list).toHaveBeenCalledWith({ task_type: 'pikpak_publish', page: 1, limit: 100 })
+    expect(tasksApi.list).toHaveBeenCalledWith({ task_type: 'pikpak_publish', limit: 100 })
     expect(wrapper.find('.stub-empty').exists()).toBe(false)
     expect(wrapper.findAll('.dash-task-row')).toHaveLength(1)
     expect(wrapper.text()).toContain('#pp-1')
@@ -180,5 +181,63 @@ describe('PikPakSpeedDashboard', () => {
     wrapper.unmount()
     await vi.advanceTimersByTimeAsync(60000)
     expect(tasksApi.list).toHaveBeenCalledTimes(2)
+  })
+
+  it('reschedules immediately from 20s idle timer to 4s fallback when wsStatus disconnects', async () => {
+    const taskStore = useTaskStore()
+    taskStore.wsStatus = 'connected'
+    vi.mocked(tasksApi.list).mockResolvedValue({ data: [] } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    // Connected + idle uses 20s timer; after 5s no poll yet
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    // Dropping WS must immediately reschedule to 4s fallback
+    taskStore.wsStatus = 'disconnected'
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+
+    wrapper.unmount()
+  })
+
+  it('coalesces burst task_update refreshes and skips refreshes while document is hidden', async () => {
+    const taskStore = useTaskStore()
+    let capturedOnUpdate: (() => void) | undefined
+    const origTrack = taskStore.trackTaskList
+    vi.spyOn(taskStore, 'trackTaskList').mockImplementation((readTasks, onUpdate) => {
+      capturedOnUpdate = onUpdate
+      return origTrack(readTasks, onUpdate)
+    })
+    vi.mocked(tasksApi.list).mockResolvedValue({ data: [] } as never)
+
+    const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(1)
+
+    // Burst of 3 task_update events coalesces into 1 fetch after 250ms debounce
+    capturedOnUpdate?.()
+    capturedOnUpdate?.()
+    capturedOnUpdate?.()
+    await vi.advanceTimersByTimeAsync(250)
+    await flushPromises()
+    expect(tasksApi.list).toHaveBeenCalledTimes(2)
+
+    // Hidden tab skips task_update refresh
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    try {
+      capturedOnUpdate?.()
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(tasksApi.list).toHaveBeenCalledTimes(2)
+    } finally {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    }
+
+    wrapper.unmount()
   })
 })

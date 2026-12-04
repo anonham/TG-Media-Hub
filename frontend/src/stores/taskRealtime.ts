@@ -503,7 +503,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   let wsTicketRetryAttempt = 0
 
   function currentWsCreds(): string {
-    return `${authStore.isKeyVerified ? authStore.sessionRevision || 'verified' : ''}|${tgAuthStore.isWeb2FAUnlocked ? '1' : '0'}|${authStore.getCredentialGeneration()}`
+    return `${authStore.isKeyVerified ? authStore.sessionRevision || 'verified' : ''}|${tgAuthStore.isWeb2FAUnlocked ? `1:${tgAuthStore.twoFAUnlockGeneration}` : '0'}|${authStore.getCredentialGeneration()}`
   }
 
   async function initWebSocket() {
@@ -712,9 +712,9 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   )
 
   watch(
-    () => tgAuthStore.isWeb2FAUnlocked,
-    (unlocked) => {
-      if (unlocked) reconnectWebSocket()
+    () => `${tgAuthStore.isWeb2FAUnlocked ? '1' : '0'}|${tgAuthStore.twoFAUnlockGeneration}`,
+    () => {
+      if (tgAuthStore.isWeb2FAUnlocked) reconnectWebSocket()
     },
   )
 

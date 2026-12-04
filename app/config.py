@@ -202,7 +202,10 @@ class Settings:
     TRUSTED_PROXIES: str = os.getenv("TRUSTED_PROXIES", "172.16.0.0/12,127.0.0.1")
     CORS_ORIGINS: ClassVar[list[str]] = [
         o.strip()
-        for o in os.getenv("CORS_ORIGINS", "http://localhost:8500,http://127.0.0.1:8500").split(",")
+        for o in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:8500,http://127.0.0.1:8500,http://localhost:5173,http://127.0.0.1:5173",
+        ).split(",")
         if o.strip()
     ]
     RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))

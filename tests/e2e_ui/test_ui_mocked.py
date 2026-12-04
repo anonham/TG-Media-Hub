@@ -1165,8 +1165,7 @@ async def test_mocked_bootstrap_qr_challenge_flow(mocked_page: Page) -> None:
 @pytest.mark.e2e_ui
 @pytest.mark.asyncio
 async def test_mocked_request_headers_api_key_and_2fa(mocked_page: Page) -> None:
-    """用例 18: client.ts 请求拦截器契约: localStorage 记忆凭据注入
-    X-API-Key 与 X-2FA-Token 双 Header (加载时持久化 → 刷新后请求携带)."""
+    """用例 18: 浏览器会话安全契约: 刷新后清除遗留 localStorage 凭据，请求仅携带 X-Console-Request，不再注入 X-API-Key/X-2FA-Token."""
     page = mocked_page
     captured: list[dict[str, str]] = []
 
@@ -1195,5 +1194,10 @@ async def test_mocked_request_headers_api_key_and_2fa(mocked_page: Page) -> None
     await expect(page.locator(".header-bar-container")).to_be_visible()
     assert captured, "刷新后应捕获 /api/auth/status 请求"
     headers = captured[0]
-    assert headers.get("x-api-key") == "e2e-api-key", f"请求应携带 X-API-Key: {headers}"
-    assert headers.get("x-2fa-token") == "e2e-2fa-token", f"请求应携带 X-2FA-Token: {headers}"
+    assert headers.get("x-console-request") == "1", f"请求应携带 X-Console-Request: {headers}"
+    assert "x-api-key" not in headers, f"浏览器请求不得从 localStorage 注入 X-API-Key: {headers}"
+    assert "x-2fa-token" not in headers, f"浏览器请求不得从 localStorage 注入 X-2FA-Token: {headers}"
+    remaining = await page.evaluate(
+        "() => [localStorage.getItem('tg_hub_api_key_remember'), localStorage.getItem('tg_hub_2fa_unlocked')]"
+    )
+    assert remaining == [None, None], f"刷新后应清理遗留 Web Storage 凭据: {remaining}"

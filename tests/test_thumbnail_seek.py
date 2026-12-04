@@ -287,9 +287,15 @@ async def test_extract_frame_ffmpeg_kills_process_on_cancel(monkeypatch):
 async def test_fetch_thumbnail_caps_body_and_redacts_error(caplog, monkeypatch):
     """封面下载流式限流且异常日志不打印带签名 URL."""
     import logging
+    import socket
     from unittest.mock import AsyncMock, MagicMock, patch
 
     monkeypatch.setattr(thumbnail_mod, "THUMBNAIL_MAX_BYTES", 10)
+
+    async def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
 
     class _FakeContent:
         async def iter_chunked(self, _n):

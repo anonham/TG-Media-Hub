@@ -338,7 +338,9 @@ def test_public_keyed_mode_full_surface(peer, sample_media, monkeypatch):
     assert c.post("/api/auth/media-ticket").status_code == 401
     assert c.get(f"/api/storage/preview/{sample_media}").status_code == 401
     assert c.get(f"/api/storage/download/{sample_media}").status_code == 401
-    ticket_resp = c.post("/api/auth/media-ticket", headers=dual_headers, json={"purpose": "media", "file_path": sample_media})
+    ticket_resp = c.post(
+        "/api/auth/media-ticket", headers=dual_headers, json={"purpose": "media", "file_path": sample_media}
+    )
     assert ticket_resp.status_code == 200
     ticket = ticket_resp.json()["ticket"]
     range_resp = c.get(f"/api/storage/preview/sample.mp4?ticket={ticket}", headers={"Range": "bytes=0-9"})
@@ -436,7 +438,9 @@ def test_is_local_request_host_and_port_binding(monkeypatch):
     assert is_local_request(_make_request(LOCAL_PEER, {"Host": "[::1]:8500"}, server=("127.0.0.1", 8500))) is True
     assert is_local_request(_make_request(LOCAL_PEER, {"Host": "localhost"}, server=("127.0.0.1", 80))) is True
     # 拒绝 DNS 重绑定域名、错误端口、缺失端口、缺失 server 或重复 Host 头
-    assert is_local_request(_make_request(LOCAL_PEER, {"Host": "evil.example:8500"}, server=("127.0.0.1", 8500))) is False
+    assert (
+        is_local_request(_make_request(LOCAL_PEER, {"Host": "evil.example:8500"}, server=("127.0.0.1", 8500))) is False
+    )
     assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1:9999"}, server=("127.0.0.1", 8500))) is False
     assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1"}, server=("127.0.0.1", 8500))) is False
     assert is_local_request(_make_request(LOCAL_PEER, {"Host": "127.0.0.1:8500"}, server=None)) is False

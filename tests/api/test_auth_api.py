@@ -131,7 +131,11 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         tfa = issue_2fa_token()
 
         # 1. 签发 ticket 后 preview/download 均可凭 ticket= 直连
-        issue_resp = client.post("/api/auth/media-ticket", json={"purpose": "media", "file_path": "sample.mp4"}, headers={"X-API-Key": secret, "X-2FA-Token": tfa})
+        issue_resp = client.post(
+            "/api/auth/media-ticket",
+            json={"purpose": "media", "file_path": "sample.mp4"},
+            headers={"X-API-Key": secret, "X-2FA-Token": tfa},
+        )
         assert issue_resp.status_code == 200
         ticket = issue_resp.json()["ticket"]
         assert issue_resp.json()["expires_in"] == MEDIA_TICKET_TTL_SECONDS
@@ -658,7 +662,10 @@ async def test_verify_media_access_constant_time(monkeypatch):
     valid_tfa = issue_2fa_token()
 
     # 双 Header 正确
-    assert await verify_media_access(file_path="sample.mp4", header_key="media_secret_token", header_token=valid_tfa) is True
+    assert (
+        await verify_media_access(file_path="sample.mp4", header_key="media_secret_token", header_token=valid_tfa)
+        is True
+    )
     # 有效 ticket 直连 (TTL 内可重复消费)
     ticket = issue_media_ticket(file_path="sample.mp4")
     assert await verify_media_access(file_path="sample.mp4", ticket=ticket) is True
@@ -958,3 +965,39 @@ def test_login_context_cookie_rejects_client_forged_value_and_stays_stable():
     assert read_login_context(valid_req, auth_mode="bootstrap") == issued_ctx
     assert resolve_or_issue_login_context(valid_req, resp2, auth_mode="bootstrap") == issued_ctx
     assert "set-cookie" not in resp2.headers
+
+
+def test_browser_cookie_auth_rejects_cross_origin_get_even_with_wildcard_cors(monkeypatch):
+    """P1: 即使 CORS_ORIGINS 包含 '*'，携带 Cookie 的跨源 GET 也必须被拒绝。"""
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["*"])
+
+    browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    login_resp = browser.post(
+        "/api/auth/browser-session",
+        headers={"X-API-Key": TEST_KEY, "X-Console-Request": "1"},
+    )
+    assert login_resp.status_code == 200
+
+    # 同源 GET 放行
+    assert (
+        browser.get(
+            "/api/auth/status",
+            headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1"},
+        ).json()["browser_key_verified"]
+        is True
+    )
+    # 跨源 GET（哪怕 CORS_ORIGINS=['*']）不得被识别为已认证浏览器会话
+    cross_origin_status = browser.get(
+        "/api/auth/status",
+        headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1:9999"},
+    )
+    assert cross_origin_status.status_code == 200
+    assert cross_origin_status.json()["browser_key_verified"] is False
+    assert (
+        browser.get(
+            "/api/tasks",
+            headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1:9999"},
+        ).status_code
+        == 401
+    )

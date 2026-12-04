@@ -185,13 +185,16 @@ def _parse_ip_literal(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
         return None
 
 
+_BLOCKED_CLOUD_IPS = frozenset({ipaddress.ip_address("168.63.129.16")})
+
+
 def _is_global_ip(raw_ip: str) -> bool:
     ip = _parse_ip_literal(raw_ip)
     if ip is None:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return ip.is_global
+    return ip.is_global and ip not in _BLOCKED_CLOUD_IPS
 
 
 def _parse_thumbnail_host_port(url: str) -> tuple[str, int] | None:
@@ -218,19 +221,93 @@ def _parse_thumbnail_host_port(url: str) -> tuple[str, int] | None:
     return hostname, effective_port
 
 
-async def _validate_remote_thumbnail_url(url: str) -> bool:
-    """SSRF 防护: 校验封面目标 URL 仅限公网 HTTP(S) 标准端口，拒绝内网/回环/元数据地址与凭据嵌入。"""
+def _build_pinned_resolve_entries(hostname: str, effective_port: int, infos: list[Any]) -> list[dict[str, Any]] | None:
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for info in infos:
+        if not info[4]:
+            return None
+        addr = str(info[4][0])
+        if not _is_global_ip(addr):
+            return None
+        dedup_key = (int(info[0]), addr)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        results.append(
+            {
+                "hostname": hostname,
+                "host": addr,
+                "port": effective_port,
+                "family": info[0],
+                "proto": info[2],
+                "flags": socket.AI_NUMERICHOST,
+            }
+        )
+    return results or None
+
+
+async def _resolve_global_thumbnail_addresses(url: str) -> tuple[tuple[str, int], list[dict[str, Any]]] | None:
+    """SSRF 防护: 解析并校验封面目标 URL 仅限公网 HTTP(S) 标准端口，返回可钉住的解析地址列表。"""
     target = _parse_thumbnail_host_port(url)
     if target is None:
-        return False
+        return None
     hostname, effective_port = target
-    if _parse_ip_literal(hostname) is not None:
-        return _is_global_ip(hostname)
+    ip_literal = _parse_ip_literal(hostname)
+    if ip_literal is not None:
+        if not _is_global_ip(hostname):
+            return None
+        family = socket.AF_INET6 if ip_literal.version == 6 else socket.AF_INET
+        return (hostname, effective_port), [
+            {
+                "hostname": hostname,
+                "host": str(ip_literal),
+                "port": effective_port,
+                "family": family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+        ]
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(hostname, effective_port, type=socket.SOCK_STREAM)
     except (OSError, socket.gaierror):
-        return False
-    return bool(infos) and all(bool(info[4]) and _is_global_ip(str(info[4][0])) for info in infos)
+        return None
+    entries = _build_pinned_resolve_entries(hostname, effective_port, infos) if infos else None
+    return ((hostname, effective_port), entries) if entries else None
+
+
+async def _validate_remote_thumbnail_url(url: str) -> bool:
+    """SSRF 防护: 校验封面目标 URL 仅限公网 HTTP(S) 标准端口，拒绝内网/回环/元数据地址与凭据嵌入。"""
+    return (await _resolve_global_thumbnail_addresses(url)) is not None
+
+
+def _build_pinned_thumbnail_session(pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]]) -> Any:
+    import aiohttp
+    import aiohttp.abc
+
+    class _PinnedGlobalResolver(aiohttp.abc.AbstractResolver):
+        async def resolve(
+            self,
+            host: str,
+            port: int = 0,
+            family: socket.AddressFamily = socket.AF_INET,
+        ) -> list[aiohttp.abc.ResolveResult]:
+            key = (host.strip().rstrip(".").lower(), int(port))
+            resolved = pinned_hosts.get(key)
+            if not resolved:
+                raise OSError(f"Unpinned thumbnail host rejected: {host}:{port}")
+            return [dict(item) for item in resolved]  # type: ignore[misc]
+
+        async def close(self) -> None:
+            return None
+
+    connector = aiohttp.TCPConnector(
+        resolver=_PinnedGlobalResolver(),
+        limit=4,
+        ttl_dns_cache=0,
+        use_dns_cache=False,
+    )
+    return aiohttp.ClientSession(connector=connector, trust_env=False)
 
 
 async def _fetch_image_with_safe_redirects(
@@ -239,6 +316,7 @@ async def _fetch_image_with_safe_redirects(
     file_id: str,
     *,
     stage_deadline: float,
+    pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
 ) -> bytes | None:
     from app.core.cdn_transport import cdn_liveness_timeout
 
@@ -260,9 +338,13 @@ async def _fetch_image_with_safe_redirects(
                 return None
             location = resp.headers.get("Location") or resp.headers.get("location")
             next_url = urljoin(current_url, location.strip()) if location else ""
-            if not next_url or not await _validate_remote_thumbnail_url(next_url):
+            resolved = await _resolve_global_thumbnail_addresses(next_url) if next_url else None
+            if resolved is None and not (next_url and await _validate_remote_thumbnail_url(next_url)):
                 logger.info("封面重定向目标未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
                 return None
+            if resolved is not None and pinned_hosts is not None:
+                next_key, next_addrs = resolved
+                pinned_hosts[next_key] = next_addrs
             current_url = next_url
     return None
 
@@ -287,15 +369,42 @@ async def _fetch_thumbnail_url(
                     logger.debug("封面下载排队超时 (跳过): file_id=%s", file_id)
                 return None
 
-            from app.core.cdn_transport import get_cdn_session
+            import aiohttp
+
+            from app.core.cdn_transport import _get_effective_proxy_url, get_cdn_session
 
             async with asyncio.timeout(req_budget):
                 current_url = str(url).strip()
                 raw: bytes | None = None
-                if await _validate_remote_thumbnail_url(current_url):
+                resolved = await _resolve_global_thumbnail_addresses(current_url)
+                if resolved is not None:
+                    host_key, addrs = resolved
+                    pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]] = {host_key: addrs}
+                    session = await get_cdn_session()
+                    if isinstance(session, aiohttp.ClientSession) and not _get_effective_proxy_url():
+                        async with _build_pinned_thumbnail_session(pinned_hosts) as pinned_session:
+                            raw = await _fetch_image_with_safe_redirects(
+                                pinned_session,
+                                current_url,
+                                file_id,
+                                stage_deadline=stage_deadline,
+                                pinned_hosts=pinned_hosts,
+                            )
+                    else:
+                        raw = await _fetch_image_with_safe_redirects(
+                            session,
+                            current_url,
+                            file_id,
+                            stage_deadline=stage_deadline,
+                            pinned_hosts=pinned_hosts,
+                        )
+                elif await _validate_remote_thumbnail_url(current_url):
                     session = await get_cdn_session()
                     raw = await _fetch_image_with_safe_redirects(
-                        session, current_url, file_id, stage_deadline=stage_deadline
+                        session,
+                        current_url,
+                        file_id,
+                        stage_deadline=stage_deadline,
                     )
                 else:
                     logger.info("封面 URL 未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
@@ -724,6 +833,21 @@ def make_thumb_provider(
         elif _is_http_url(item.thumbnail_link):
             list_note = "budget_exhausted"
         if not is_video:
+            is_audio = not item.is_dir and ext in settings.AUDIO_EXTENSIONS
+            if is_audio and thumbnail_link_provider is not None and _remaining_time(deadline) > 0:
+                looked_up, _ = await _call_remote_provider(
+                    lambda: thumbnail_link_provider(item.file_id),
+                    "补查官方封面链接",
+                    deadline=deadline,
+                    stage_budget_s=LOOKUP_STAGE_BUDGET_S,
+                )
+                if looked_up and looked_up != item.thumbnail_link and _remaining_time(deadline) > 0:
+                    return await _fetch_thumbnail_url(
+                        looked_up,
+                        item.file_id,
+                        deadline=deadline,
+                        stage_budget_s=LOOKUP_IMAGE_STAGE_BUDGET_S,
+                    )
             return None
         return await _resolve_video_fallback(
             item,

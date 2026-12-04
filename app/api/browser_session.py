@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, Response
 
+from app.api.access import browser_request_origin_allowed
 from app.config import settings
 
 COOKIE_NAME = "tg_console_session"
@@ -29,8 +30,10 @@ _config_state: list[tuple[str, str] | None] = [None]
 
 
 def is_browser_request(request: Request) -> bool:
-    # Browsers require a successful CORS preflight for this custom header.
-    return request.headers.get("x-console-request") == "1"
+    # Browsers require a successful CORS preflight for this custom header,
+    # and we additionally enforce same-origin or explicit non-wildcard CORS_ORIGINS
+    # on all browser-session requests (including GETs).
+    return request.headers.get("x-console-request") == "1" and browser_request_origin_allowed(request)
 
 
 def lookup(request: Request) -> BrowserSession | None:
@@ -77,8 +80,13 @@ def grant(
         _sessions[bearer] = session
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
-        COOKIE_NAME, bearer, path="/api", httponly=True, secure=request.url.scheme == "https",
-        samesite="strict", max_age=max(1, int(session.expires - now)) if session.remember else None,
+        COOKIE_NAME,
+        bearer,
+        path="/api",
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        max_age=max(1, int(session.expires - now)) if session.remember else None,
     )
     return session
 
@@ -89,7 +97,9 @@ def revoke(request: Request, response: Response) -> None:
     with _lock:
         _sessions.pop(request.cookies.get(COOKIE_NAME, ""), None)
     response.headers["Cache-Control"] = "no-store"
-    response.delete_cookie(COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    response.delete_cookie(
+        COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https"
+    )
 
 
 def clear_for_tests() -> None:

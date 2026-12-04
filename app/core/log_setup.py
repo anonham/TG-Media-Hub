@@ -157,7 +157,10 @@ def _omit_request_query(record: logging.LogRecord) -> bool:
     """Uvicorn logs raw request targets as positional args for both HTTP and WebSocket."""
     if isinstance(record.args, tuple):
         record.args = tuple(
-            arg.partition("?")[0] if isinstance(arg, str) and arg.startswith("/") else arg for arg in record.args
+            arg.partition("?")[0]
+            if isinstance(arg, str) and (arg.startswith("/") or arg.lower().startswith(("http://", "https://")))
+            else arg
+            for arg in record.args
         )
     return True
 

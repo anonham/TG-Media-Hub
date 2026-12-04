@@ -222,8 +222,11 @@ async def get_telegram_status(
     startup = None
     # startup 块的本机开放模式放行收窄为可证明的本机直连 (键控模式凭 2FA 会话不变)
     session = browser_session.lookup(request)
-    if ((not settings.API_KEY and is_local_request(request)) or (session and session.two_fa_verified)
-            or validate_2fa_token(request.headers.get("x-2fa-token"))):
+    if (
+        (not settings.API_KEY and is_local_request(request))
+        or (session and session.two_fa_verified)
+        or validate_2fa_token(request.headers.get("x-2fa-token"))
+    ):
         startup = client_manager.get_startup_status()
     return {
         "auth_state": client_manager.auth_state,
@@ -262,7 +265,9 @@ async def send_web_2fa(request: Request, api_key_valid: bool = Depends(verify_ap
 
 
 @router.post("/web-2fa/verify", response_model=Web2FAVerifyResponse)
-async def verify_web_2fa(payload: Web2FAVerifyRequest, request: Request, response: Response, api_key_valid: bool = Depends(verify_api_key)):
+async def verify_web_2fa(
+    payload: Web2FAVerifyRequest, request: Request, response: Response, api_key_valid: bool = Depends(verify_api_key)
+):
     """校验 Web 2FA 验证码"""
     ensure_default_account_admitted()
     login_attempt_rate_limiter(request)

@@ -598,12 +598,16 @@ async def test_thumbnail_ssrf_blocks_private_targets_and_untrusted_redirects(mon
         "http://10.0.0.1/secret.jpg",
         "http://192.168.1.10/secret.jpg",
         "http://169.254.169.254/latest/meta-data/",
+        "http://168.63.129.16/machine/?comp=goalstate",
         "https://rebind.example.com/secret.jpg",
         "https://cdn.example.com:8443/secret.jpg",
         "https://user:pass@cdn.example.com/secret.jpg",
         "file:///etc/passwd",
     ):
-        assert await thumbnail._fetch_thumbnail_url(bad_url, "f_bad", deadline=time.monotonic() + 5, stage_budget_s=5) is None
+        assert (
+            await thumbnail._fetch_thumbnail_url(bad_url, "f_bad", deadline=time.monotonic() + 5, stage_budget_s=5)
+            is None
+        )
     assert requested_urls == []
 
     # 2. 重定向到云元数据地址: 仅请求首跳，绝不请求重定向目标
@@ -678,3 +682,67 @@ async def test_legacy_queued_snapshot_thumbnail_link_is_ignored_and_resolved_by_
     assert data is not None
     lookup.assert_awaited_once_with("fid_legacy_1")
     assert fetched_urls == ["https://cdn.example.com/official_thumb.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_dns_rebinding_pinned_to_validated_ip(monkeypatch):
+    """P1 SSRF 防线: 验证后 DNS 若切换为回环地址，钉住解析器仍仅返回首轮已校验公网 IP，绝不重查或连接私网。"""
+    import socket
+
+    calls = 0
+
+    async def rebinding_getaddrinfo(host, port, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        ip = "93.184.216.34" if calls == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", rebinding_getaddrinfo)
+
+    resolved = await thumbnail._resolve_global_thumbnail_addresses("https://rebind-pin.example.com/cover.jpg")
+    assert resolved is not None
+    host_key, addrs = resolved
+    pinned_hosts = {host_key: addrs}
+    session = thumbnail._build_pinned_thumbnail_session(pinned_hosts)
+    try:
+        resolver = session.connector._resolver
+        pinned = await resolver.resolve("rebind-pin.example.com", 443)
+        assert [item["host"] for item in pinned] == ["93.184.216.34"]
+        assert calls == 1
+        with pytest.raises(OSError, match="Unpinned thumbnail host rejected"):
+            await resolver.resolve("unpinned.example.com", 443)
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_non_video_item_preserves_official_cover_lookup_by_file_id(monkeypatch):
+    """非视频媒体 (如音频 .mp3) 仍可通过 file_id 走官方封面回查，同时忽略客户端快照 URL 字符串。"""
+    from app.core.pipeline.engines.pikpak.engine import PikPakStreamTransportEngine
+    from app.core.pipeline.models import PublishItem
+
+    fetched_urls: list[str] = []
+
+    async def fake_fetch(url: str, file_id: str, **_kwargs):
+        fetched_urls.append(url)
+        return _image_bytes("blue", "JPEG")
+
+    lookup = AsyncMock(return_value="https://cdn.example.com/audio_cover.jpg")
+    monkeypatch.setattr(thumbnail, "_fetch_thumbnail_url", fake_fetch)
+
+    engine = PikPakStreamTransportEngine(
+        link_provider=AsyncMock(return_value=[]),
+        thumbnail_link_provider=lookup,
+    )
+    item = PublishItem(
+        item_id="fid_audio_1",
+        name="song.mp3",
+        size_bytes=4096,
+        source_type="pikpak",
+        thumbnail_data="http://127.0.0.1:8500/untrusted.jpg",
+    )
+    provider = engine._make_thumb_provider(item)
+    data = await provider()
+    assert data is not None
+    lookup.assert_awaited_once_with("fid_audio_1")
+    assert fetched_urls == ["https://cdn.example.com/audio_cover.jpg"]

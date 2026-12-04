@@ -241,6 +241,9 @@ def test_keyless_websocket_browser_origin(monkeypatch, origins, allowed):
         with client.websocket_connect("ws://127.0.0.1/ws/progress", headers=headers):
             pass
     else:
-        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("ws://127.0.0.1/ws/progress", headers=headers):
+        with (
+            pytest.raises(WebSocketDisconnect) as exc,
+            client.websocket_connect("ws://127.0.0.1/ws/progress", headers=headers),
+        ):
             pytest.fail("unexpectedly accepted")
         assert exc.value.code == 1008

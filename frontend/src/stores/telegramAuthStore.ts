@@ -182,25 +182,39 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   // 跨 Tab 广播监听 (仅同步状态变更，绝不传递任何令牌或可复用凭据)
+  const twoFAUnlockGeneration = ref<number>(0)
+
   if (authChannel) {
     authChannel.onmessage = (event: MessageEvent) => {
       if (event.data?.type === '2FA_UNLOCKED') {
+        twoFAUnlockGeneration.value += 1
         isWeb2FAUnlocked.value = true
         isModalVisible.value = false
-      } else if (event.data?.type === 'AUTH_CLEARED' || event.data?.type === '2FA_CLEARED') {
+      } else if (event.data?.type === 'AUTH_CLEARED') {
         isWeb2FAUnlocked.value = false
+      } else if (event.data?.type === '2FA_CLEARED') {
+        isWeb2FAUnlocked.value = false
+        // 延迟到达的 2FA_CLEARED 可能晚于其他标签页的新解锁；以服务端状态为准做一次对账
+        if (authStore.isAuthRequired && authStore.isKeyVerified) {
+          void authStore.checkAuthStatus()
+        }
       }
     }
   }
 
   function syncBrowser2FAStatus(unlocked: boolean): void {
+    const becameUnlocked = unlocked && !isWeb2FAUnlocked.value
     isWeb2FAUnlocked.value = unlocked
+    if (becameUnlocked) {
+      twoFAUnlockGeneration.value += 1
+    }
     if (unlocked) {
       isModalVisible.value = false
     }
   }
 
   function persist2FAUnlock(): void {
+    twoFAUnlockGeneration.value += 1
     isWeb2FAUnlocked.value = true
     isModalVisible.value = false
     if (authChannel) {
@@ -428,6 +442,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     isConnected,
     isModalVisible,
     isWeb2FAUnlocked,
+    twoFAUnlockGeneration,
     isPremium,
     uploadLimitMb,
     startupDegraded,

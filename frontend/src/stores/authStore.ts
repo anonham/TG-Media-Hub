@@ -41,10 +41,11 @@ export const useAuthStore = defineStore('auth', () => {
   const isLocked = computed<boolean>(() => lockCountdown.value > 0)
 
   // 跨标签页仅同步非凭据状态变化，绝不广播任何密钥或 JWT
+  let authChannel: BroadcastChannel | null = null
   if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
     try {
-      const channel = new BroadcastChannel(AUTH_CHANNEL_NAME)
-      channel.onmessage = (event: MessageEvent) => {
+      authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+      authChannel.onmessage = (event: MessageEvent) => {
         if (event.data?.type === 'AUTH_CLEARED') {
           credentialGeneration += 1
           isKeyVerified.value = false
@@ -58,16 +59,15 @@ export const useAuthStore = defineStore('auth', () => {
         }
       }
     } catch {
+      authChannel = null
       // BroadcastChannel 不可用时降级
     }
   }
 
   function broadcastAuthEvent(type: 'AUTH_CLEARED' | 'SESSION_UPDATED'): void {
-    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    if (authChannel) {
       try {
-        const channel = new BroadcastChannel(AUTH_CHANNEL_NAME)
-        channel.postMessage({ type })
-        channel.close()
+        authChannel.postMessage({ type })
       } catch (err) {
         console.debug('BroadcastChannel 广播异常降级:', err)
       }
@@ -144,10 +144,21 @@ export const useAuthStore = defineStore('auth', () => {
       return false
     }
 
+    const startGen = credentialGeneration
     try {
       const res = await authApi.createBrowserSession(cleanKey, remember)
       if (res.status === 200) {
+        if (startGen !== credentialGeneration) {
+          // 登录在途期间发生了登出/会话清除，主动撤销刚签发的陈旧 Cookie
+          try {
+            await authApi.logoutBrowserSession()
+          } catch {
+            // 撤销失败不影响本次陈旧结果丢弃
+          }
+          return false
+        }
         credentialGeneration += 1
+        const loginGen = credentialGeneration
         isKeyVerified.value = true
         rememberMe.value = remember
         failedAttempts.value = 0
@@ -156,9 +167,11 @@ export const useAuthStore = defineStore('auth', () => {
         // 拉取非凭据会话版本以驱动下游 watcher 与跨标签页同步
         try {
           const statusRes = await authApi.getStatus()
+          if (loginGen !== credentialGeneration) return false
           sessionRevision.value = statusRes.data?.browser_session_revision || String(credentialGeneration)
           useTelegramAuthStore().syncBrowser2FAStatus(Boolean(statusRes.data?.browser_2fa_verified))
         } catch {
+          if (loginGen !== credentialGeneration) return false
           sessionRevision.value = String(credentialGeneration)
         }
         broadcastAuthEvent('SESSION_UPDATED')
@@ -167,6 +180,7 @@ export const useAuthStore = defineStore('auth', () => {
       }
       return false
     } catch (err: unknown) {
+      if (startGen !== credentialGeneration) return false
       const status = (err as { response?: { status?: number } } | null)?.response?.status
       if (status === 401 || status === 403) {
         failedAttempts.value++
@@ -184,16 +198,18 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function clearAuthKey(): Promise<void> {
     credentialGeneration += 1
+    try {
+      await authApi.logoutBrowserSession()
+    } catch {
+      message.error('清除当前会话失败，请检查网络连接后重试')
+      await checkAuthStatus()
+      return
+    }
     isKeyVerified.value = false
     sessionRevision.value = ''
     rememberMe.value = false
     scrubLegacyCredentialStorage()
     useTelegramAuthStore().clear2FAStorage()
-    try {
-      await authApi.logoutBrowserSession()
-    } catch {
-      // 服务端登出异常不阻塞本地状态清空
-    }
     broadcastAuthEvent('AUTH_CLEARED')
     openAuthModal('已清除当前会话，请输入新 API Key')
   }

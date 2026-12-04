@@ -165,7 +165,7 @@ async function initTelegramAuth() {
 
 // 监听浏览器会话认证状态变更 (登录后触发 Telegram 2FA 探测; 凭证注销时重置 2FA 首通态)
 watch(
-  () => (authStore.isKeyVerified ? authStore.sessionRevision || 'verified' : ''),
+  () => (authStore.isKeyVerified ? authStore.sessionRevision : ''),
   (newSession) => {
     if (newSession) {
       initTelegramAuth()

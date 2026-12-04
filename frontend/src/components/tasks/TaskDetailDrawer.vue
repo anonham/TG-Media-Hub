@@ -316,7 +316,14 @@ function readSettingsCredentials() {
   const { isKeyVerified, isAuthRequired, sessionRevision } = authStore
   const unlocked = !isAuthRequired || (isKeyVerified && tgAuthStore.isWeb2FAUnlocked)
   if (isAuthRequired && !unlocked) return null
-  return { isKeyVerified, unlocked, isAuthRequired, sessionRevision, generation: authStore.getCredentialGeneration() }
+  return {
+    isKeyVerified,
+    unlocked,
+    isAuthRequired,
+    sessionRevision,
+    generation: authStore.getCredentialGeneration(),
+    twoFAUnlockGeneration: tgAuthStore.twoFAUnlockGeneration,
+  }
 }
 
 // 在途设置请求需要携带 concurrency，从服务端读取可覆盖前一笔写入结果未知的情况。
@@ -347,7 +354,8 @@ function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number 
       current.isAuthRequired === credentials.isAuthRequired &&
       current.isKeyVerified === credentials.isKeyVerified &&
       current.unlocked === credentials.unlocked &&
-      current.sessionRevision === credentials.sessionRevision
+      current.sessionRevision === credentials.sessionRevision &&
+      current.twoFAUnlockGeneration === credentials.twoFAUnlockGeneration
     )
   }
 

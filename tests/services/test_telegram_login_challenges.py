@@ -372,7 +372,7 @@ async def test_first_bind_changes_phone_then_refreshes_expired_qr(monkeypatch, c
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver", headers=BOOTSTRAP_HEADERS
+        transport=transport, base_url="http://127.0.0.1:8500", headers=BOOTSTRAP_HEADERS
     ) as browser:
         assert (await browser.post("/api/telegram/native/send-code", json={"phone": old_phone})).status_code == 200
         otp.send_code_request.assert_awaited_once_with(old_phone)

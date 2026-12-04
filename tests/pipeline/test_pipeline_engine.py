@@ -220,7 +220,8 @@ async def test_pikpak_snapshot_source_dict_parsing_and_dir_tree():
     item1 = by_rel["一字马汁汁"].items[0]
     assert item1.item_id == "fid_001"
     assert item1.rel_path == "一字马汁汁/ep01.mp4"
-    assert item1.thumbnail_data == "https://thumb.example/1.jpg"
+    # SSRF 防护: 快照中的客户端 thumbnail_link 字符串不再直接透传
+    assert item1.thumbnail_data is None
     assert item1.duration_s == 120
 
     season = by_rel["一字马汁汁/第1季"]

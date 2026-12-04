@@ -184,4 +184,76 @@ describe('authStore Unit Tests', () => {
     expect(auth.isKeyVerified).toBe(false)
     expect(auth.isModalVisible).toBe(true)
   })
+
+  it('revokes stale login grant if clearAuthKey runs while submitAuthKey is in flight', async () => {
+    const auth = useAuthStore()
+    let resolveLogin!: (val: unknown) => void
+    vi.mocked(authApi.createBrowserSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve
+        }) as never,
+    )
+    vi.mocked(authApi.logoutBrowserSession).mockResolvedValue({ status: 200 } as never)
+
+    const pendingLogin = auth.submitAuthKey('valid-key', false)
+    await auth.clearAuthKey()
+    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
+
+    resolveLogin({ status: 200 })
+    expect(await pendingLogin).toBe(false)
+    expect(auth.isKeyVerified).toBe(false)
+    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not claim logout succeeded when server logout fails and re-syncs auth status', async () => {
+    const auth = useAuthStore()
+    auth.isAuthRequired = true
+    auth.isKeyVerified = true
+    auth.sessionRevision = 'rev-live'
+
+    vi.mocked(authApi.logoutBrowserSession).mockRejectedValueOnce(new Error('Network Error'))
+    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: false,
+        browser_session_revision: 'rev-live',
+      },
+    } as never)
+
+    await auth.clearAuthKey()
+    expect(auth.isKeyVerified).toBe(true)
+    expect(auth.sessionRevision).toBe('rev-live')
+    expect(auth.isModalVisible).toBe(false)
+  })
+
+  it('posts BroadcastChannel events on the listening instance so same-tab clearAuthKey keeps its modal message', async () => {
+    const instances: MockChannel[] = []
+    class MockChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null
+      constructor() {
+        instances.push(this)
+      }
+      postMessage(data: unknown) {
+        for (const ch of instances) {
+          if (ch !== this) ch.onmessage?.({ data } as MessageEvent)
+        }
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockChannel)
+    try {
+      setActivePinia(createPinia())
+      const auth = useAuthStore()
+      auth.isAuthRequired = true
+      vi.mocked(authApi.logoutBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
+
+      await auth.clearAuthKey()
+      expect(auth.modalMessage).toBe('已清除当前会话，请输入新 API Key')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

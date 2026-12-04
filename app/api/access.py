@@ -61,10 +61,8 @@ def is_local_request(request: Request | WebSocket) -> bool:
     return len(hosts) == 1 and hosts[0].lower() in authorities
 
 
-def browser_write_origin_allowed(request: Request) -> bool:
-    """Reject cross-origin browser writes before dispatch, including simple HTML form submissions."""
-    if request.method in {"GET", "HEAD", "OPTIONS"}:
-        return True
+def browser_request_origin_allowed(request: Request) -> bool:
+    """Validate browser Origin / Sec-Fetch-Site against same-origin or explicit non-wildcard CORS_ORIGINS."""
     origins = request.headers.getlist("origin")
     if not origins:
         # Native HTTP clients omit browser metadata. Browsers may omit Origin on some navigations.
@@ -81,6 +79,13 @@ def browser_write_origin_allowed(request: Request) -> bool:
     scheme = (request.scope.get("scheme") or "http").lower()
     allowed_cors = {o.strip().lower() for o in settings.CORS_ORIGINS if o.strip() and o.strip() != "*"}
     return origin == f"{scheme}://{hosts[0].strip().lower()}" or origin in allowed_cors
+
+
+def browser_write_origin_allowed(request: Request) -> bool:
+    """Reject cross-origin browser writes before dispatch, including simple HTML form submissions."""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return True
+    return browser_request_origin_allowed(request)
 
 
 def console_locked_for_request(request: Request | WebSocket) -> bool:

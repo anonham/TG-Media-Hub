@@ -1118,11 +1118,20 @@ def test_default_cors_origins_rejects_cross_port_loopback_origin(tmp_path):
     import sys
 
     check = """
+import os
 import sys
-from fastapi.testclient import TestClient
-from app.config import settings
+
+# 隔离仓库根目录的 .env，确保即使本地 .env 配置了 CORS_ORIGINS 也真正验证默认值
+_orig_exists = os.path.exists
+os.path.exists = lambda p: False if os.path.basename(str(p)) == '.env' else _orig_exists(p)
+try:
+    from app.config import settings
+finally:
+    os.path.exists = _orig_exists
+
 settings.LOG_DIR = sys.argv[1]
 assert settings.CORS_ORIGINS == [], settings.CORS_ORIGINS
+from fastapi.testclient import TestClient
 from app.main import app
 
 client = TestClient(app, base_url='http://127.0.0.1:9000', client=('127.0.0.1', 50000))
@@ -1171,10 +1180,10 @@ def test_targeted_session_revoke_cancels_only_rejected_revision_without_dropping
     assert tab3.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
     assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False
 
-    # 当浏览器当前正持有被拒绝确认的 Cookie 时，定向撤销同时注销服务端并清除 Cookie
+    # 当浏览器当前正持有被拒绝确认的 Cookie 时，定向撤销仅注销服务端而不下发 delete_cookie（避免并发删掉更新的登录 Cookie）
     rev4 = tab2.post(url, params={"prepare": True}, headers=headers).json()["revision"]
     confirmed_rev4 = tab2.post(url, params={"expected_revision": rev4}, headers=headers).json()["revision"]
     revoke_current = tab2.delete(url, params={"expected_revision": confirmed_rev4}, headers=headers)
     assert revoke_current.status_code == 200
-    assert "tg_console_session=" in revoke_current.headers.get("set-cookie", "")
+    assert "set-cookie" not in revoke_current.headers
     assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False

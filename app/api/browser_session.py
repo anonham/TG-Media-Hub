@@ -139,12 +139,10 @@ def grant(
 def revoke(request: Request, response: Response, *, expected_revision: str | None = None) -> None:
     if not is_browser_request(request):
         raise HTTPException(403, "浏览器会话需要 X-Console-Request 请求头")
-    should_delete_cookie = expected_revision is None
     with _lock:
-        cookie = request.cookies.get(COOKIE_NAME, "")
-        family = cookie.partition(".")[0]
         if expected_revision is None:
             # All rotations carry this unguessable revocation handle. Authentication still requires the full current bearer.
+            family = request.cookies.get(COOKIE_NAME, "").partition(".")[0]
             _sessions.pop(family, None)
         else:
             target_family = next(
@@ -152,10 +150,10 @@ def revoke(request: Request, response: Response, *, expected_revision: str | Non
                 None,
             )
             if target_family is not None:
-                entry = _sessions.pop(target_family)
-                should_delete_cookie = target_family == family and entry.bearer == cookie
+                _sessions.pop(target_family, None)
     response.headers["Cache-Control"] = "no-store"
-    if should_delete_cookie:
+    # Revision-targeted cleanup only revokes the server entry so a delayed response cannot clear a newer login cookie.
+    if expected_revision is None:
         response.delete_cookie(
             COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https"
         )

@@ -406,6 +406,80 @@ describe('submission race regressions', () => {
     },
   )
 
+  it.each([false, true])(
+    'uses a newer matching folder report during the permission check (readable: %s)',
+    async (readable) => {
+      const { state } = setup(Publish)
+      Object.assign(state, { folderPath: '/media', selectedTarget: 'target' })
+      await nextTick()
+      const older = deferred<unknown>()
+      const permission = deferred<unknown>()
+      mocks.preset.inspectPresetChannel.mockReturnValue(permission.promise)
+      mocks.task.inspectFolder.mockReturnValueOnce(older.promise).mockResolvedValueOnce({
+        valid_files_count: Number(readable),
+        unavailable_files_count: Number(!readable),
+      })
+      const first = state.handleInspect()
+      const submission = state.handleSubmit()
+      await state.handleInspect()
+      older.resolve({ valid_files_count: Number(!readable), unavailable_files_count: Number(readable) })
+      await first
+      permission.resolve({ has_write_permission: true })
+      await submission
+      expect(mocks.task.submitFolderPublish).toHaveBeenCalledTimes(Number(readable))
+    },
+  )
+
+  it('retains the last matching report if a later inspection fails during the permission check', async () => {
+    const { state } = setup(Publish)
+    Object.assign(state, { folderPath: '/media', selectedTarget: 'target' })
+    await nextTick()
+    const permission = deferred<unknown>()
+    mocks.preset.inspectPresetChannel.mockReturnValue(permission.promise)
+    const submission = state.handleSubmit()
+    mocks.task.inspectFolder
+      .mockResolvedValueOnce({ valid_files_count: 0, unavailable_files_count: 1 })
+      .mockResolvedValueOnce(null)
+    await state.handleInspect()
+    await state.handleInspect()
+    permission.resolve({ has_write_permission: true })
+    await submission
+    expect(mocks.task.submitFolderPublish).not.toHaveBeenCalled()
+  })
+
+  it('waits for the submitted folder without overwriting the next folder report', async () => {
+    const { state } = setup(Publish)
+    Object.assign(state, { folderPath: '/first', selectedTarget: 'target' })
+    await nextTick()
+    const older = deferred<unknown>()
+    mocks.task.inspectFolder.mockReturnValueOnce(older.promise).mockResolvedValueOnce({ valid_files_count: 2 })
+    mocks.preset.inspectPresetChannel.mockResolvedValue({ has_write_permission: true })
+    const first = state.handleInspect()
+    const submission = state.handleSubmit()
+    state.folderPath = '/second'
+    await nextTick()
+    await state.handleInspect()
+    older.resolve({ valid_files_count: 0, unavailable_files_count: 1 })
+    await Promise.all([submission, first])
+    expect(mocks.task.submitFolderPublish).not.toHaveBeenCalled()
+    expect(state.inspectResult).toEqual({ valid_files_count: 2 })
+  })
+
+  it('destroys an open PikPak confirmation and ignores its callback after unmount', async () => {
+    const { state, wrapper } = setup(PikPak)
+    state.selectedTarget = 'target'
+    await nextTick()
+    mocks.pikpak.inspectSelection.mockResolvedValue({ accessible: true, has_write_permission: true })
+    const destroy = vi.fn()
+    mocks.dialog.warning.mockReturnValue({ destroy })
+    await state.handleSubmit()
+    const confirm = mocks.dialog.warning.mock.calls[0][0].onPositiveClick
+    wrapper.unmount()
+    expect(destroy).toHaveBeenCalledOnce()
+    await confirm()
+    expect(mocks.pikpak.publishPikpak).not.toHaveBeenCalled()
+  })
+
   it.each(['handleInspect', 'handleSubmit'])('discards pending PikPak %s after unmount', async (handler) => {
     const { state, wrapper } = setup(PikPak)
     state.selectedTarget = 'target'

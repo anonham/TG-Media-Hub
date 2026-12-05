@@ -160,7 +160,7 @@ async function handleGlobalRefresh() {
     // 各域 loader 失败通过错误态字段或显式 false 返回值观测, 不再"全部失败也报成功"
     const [tasksResult, accountsResult, botsResult, overviewResult, metricsResult, telegramStatus] = results
     const rejected = results.filter((r) => r.status === 'rejected').length
-    const tasksFailed = tasksResult.status === 'fulfilled' && (tasksResult.value as unknown) === false
+    const tasksFailed = tasksResult.status === 'fulfilled' && tasksResult.value === false
     const accountsFailed = accountsResult.status === 'fulfilled' && accountsResult.value === false
     const botsFailed = botsResult.status === 'fulfilled' && botsResult.value === false
     const overviewFailed = overviewResult.status === 'fulfilled' && Boolean(storageStore.overviewError)

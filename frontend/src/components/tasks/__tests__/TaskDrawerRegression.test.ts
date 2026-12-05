@@ -234,6 +234,27 @@ describe('Task components drawer and batch regressions', () => {
     wrapper.unmount()
   })
 
+  it('refreshes the same forward task on status transitions and discards its older receipt', async () => {
+    const older = deferred<unknown>()
+    vi.mocked(forwardApi.getReceipt)
+      .mockReturnValueOnce(older.promise as never)
+      .mockResolvedValueOnce({ data: { data: { forwarded: 9 } } } as never)
+    vi.mocked(forwardApi.getCoverage).mockResolvedValue({ data: { data: {} } } as never)
+    const task = makeTask('fwd', 'forward_channel')
+    const wrapper = mount(TaskDiagnosisTab, { props: { task }, global: { stubs: { CoverageBar: true } } })
+    await wrapper.setProps({ task: { ...task, updated_at: 1001 } })
+    expect(forwardApi.getCoverage).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ task: { ...task, status: 'completed' } })
+    await flushPromises()
+    expect(forwardApi.getCoverage).toHaveBeenCalledTimes(2)
+    expect(forwardApi.getReceipt).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('.r-item.success .r-num').text()).toBe('9')
+    older.resolve({ data: { data: { forwarded: 0 } } })
+    await flushPromises()
+    expect(wrapper.get('.r-item.success .r-num').text()).toBe('9')
+    wrapper.unmount()
+  })
+
   it('rejects stale forward diagnosis responses on task switch', async () => {
     const cov1 = deferred<{ data: { data: Record<string, unknown> } }>()
     const rec1 = deferred<{ data: { data: Record<string, unknown> } }>()

@@ -28,6 +28,24 @@ describe('forwardStore Unit Tests', () => {
     vi.clearAllMocks()
   })
 
+  it('clears the previous history and pagination immediately, including when the new search fails', async () => {
+    const store = useForwardStore()
+    const history = vi.mocked(forwardApi.getHistory)
+    history.mockResolvedValueOnce({ data: { data: Array.from({ length: 50 }, (_, id) => ({ id })) } } as never)
+    await store.searchHistory({ query: 'first' })
+    expect(store.historyList).toHaveLength(50)
+    expect(store.historyHasMore).toBe(true)
+
+    history.mockRejectedValueOnce(new Error('history unavailable'))
+    const search = store.searchHistory({ query: 'next' })
+    expect(store.historyList).toEqual([])
+    expect(store.historyHasMore).toBe(false)
+    await search
+    await store.loadMoreHistory()
+    expect(store.historyError).toBeTruthy()
+    expect(history).toHaveBeenCalledTimes(2)
+  })
+
   describe('loadCoverage & Sequence Guard', () => {
     it('populates coverage on successful response', async () => {
       const store = useForwardStore()

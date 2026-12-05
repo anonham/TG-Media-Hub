@@ -86,8 +86,10 @@
           >
             <n-checkbox
               size="small"
-              :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"
-              :indeterminate="item.is_dir ? pikpakStore.dirCheckState(item).indeterminate : false"
+              :checked="
+                item.is_dir ? folderStates.get(item.file_id) === 'checked' : pikpakStore.isSelected(item.file_id)
+              "
+              :indeterminate="item.is_dir && folderStates.get(item.file_id) === 'indeterminate'"
               @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
             >
               <span class="visually-hidden">{{
@@ -99,7 +101,7 @@
                 <FolderOutline />
               </n-icon>
               <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
-              <span v-if="pikpakStore.dirCheckState(item).loading" class="dir-walk-hint text-secondary font-mono">
+              <span v-if="folderStates.get(item.file_id) === 'loading'" class="dir-walk-hint text-secondary font-mono">
                 正在展开… 已发现 {{ walkFoundCount(item) }} 个
               </span>
               <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
@@ -349,6 +351,14 @@ const selectedTreeRows = computed<SelectedTreeRow[]>(() => {
   }
   for (const root of pikpakStore.selectionTree) walk(root, 0)
   return rows
+})
+
+const folderStates = computed(() => {
+  const states = new Map<string, SelectionTreeNode['checkState'] | 'loading'>()
+  for (const row of selectedTreeRows.value) {
+    if (row.type === 'dir') states.set(row.node.dirId, row.node.loading ? 'loading' : row.node.checkState)
+  }
+  return states
 })
 
 function onDirCheckboxClick(node: SelectionTreeNode) {

@@ -496,12 +496,11 @@ const userbotOptions = computed(() => accountStore.userbotSelectOptions)
 const inspecting = ref(false)
 const inspectResult = ref<InspectFolderResponse | null>(null)
 type FolderInspectionContext = { folder: string; target: string | null; accountId: number | null }
-type FolderInspectionRun = {
-  context: FolderInspectionContext
-  promise: Promise<InspectFolderResponse | null>
-}
+type FolderInspectionRun = Promise<InspectFolderResponse | null>
 const inspectResultContext = ref<FolderInspectionContext | null>(null)
 const pendingFolderInspections = new Map<string, FolderInspectionRun>()
+// A matching inspection can finish and disappear from the pending map while permission is checked.
+let submissionInspection: { key: string; report: InspectFolderResponse | null } | null = null
 const previewTab = ref('all')
 
 function sameInspectionContext(a: FolderInspectionContext | null, b: FolderInspectionContext): boolean {
@@ -664,12 +663,14 @@ async function handleInspect() {
     inspectResultContext.value = res ? context : null
     return res ?? null
   })()
-  const run = { context, promise: inspection }
-  pendingFolderInspections.set(contextKey, run)
+  pendingFolderInspections.set(contextKey, inspection)
   try {
-    await inspection
+    const report = await inspection
+    if (report && submissionInspection?.key === contextKey && pendingFolderInspections.get(contextKey) === inspection) {
+      submissionInspection.report = report
+    }
   } finally {
-    if (pendingFolderInspections.get(contextKey) === run) {
+    if (pendingFolderInspections.get(contextKey) === inspection) {
       pendingFolderInspections.delete(contextKey)
     }
     if (callId === folderInspectCallId) {
@@ -690,10 +691,10 @@ async function handleSubmit() {
   }
   if (inspectionFoundNoReadableMedia(inspectionContext)) return
   const inspectionKey = inspectionContextKey(inspectionContext)
-  const inspectionAtSubmit = pendingFolderInspections.get(inspectionKey) ?? null
-  const resultAtSubmit = sameInspectionContext(inspectResultContext.value, inspectionContext)
-    ? inspectResult.value
-    : null
+  const inspection = {
+    key: inspectionKey,
+    report: sameInspectionContext(inspectResultContext.value, inspectionContext) ? inspectResult.value : null,
+  }
 
   // 在权限检查 await 前冻结提交快照，确保通过预检的目标与账号即最终提交目标
   const snapshot = {
@@ -716,6 +717,7 @@ async function handleSubmit() {
   }
 
   submitting.value = true
+  submissionInspection = inspection
   try {
     // Pre-submit Guard: 提交前快速写权限校验拦截 (核心防呆，展开体检卡片，绝无弹窗打扰)
     try {
@@ -743,10 +745,10 @@ async function handleSubmit() {
       console.warn('提交前权限检测异常，跳过硬阻断', err)
     }
 
-    // Keep the inspection tied to this submission even if the user edits the form during the permission check.
-    const matchingInspection = inspectionAtSubmit ?? pendingFolderInspections.get(inspectionKey)
-    const inspectionResultForSubmit = matchingInspection ? await matchingInspection.promise : resultAtSubmit
-    if (folderInspectionHasNoReadableMedia(inspectionResultForSubmit)) {
+    while (pendingFolderInspections.has(inspectionKey)) {
+      await pendingFolderInspections.get(inspectionKey)
+    }
+    if (folderInspectionHasNoReadableMedia(inspection.report)) {
       message.warning('该文件夹没有可读取的媒体文件，请修复路径或权限后重新巡检')
       return
     }
@@ -775,6 +777,7 @@ async function handleSubmit() {
       showSubmitSuccessModal(res.taskId)
     }
   } finally {
+    submissionInspection = null
     submitting.value = false
   }
 }

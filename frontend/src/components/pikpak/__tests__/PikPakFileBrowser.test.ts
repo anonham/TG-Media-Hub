@@ -48,6 +48,35 @@ it('refetches an invalidated active folder and reuses navigation and refresh req
   }
 })
 
+it('uses subtree membership for the browse checkbox when a selected child owns the publish files', async () => {
+  const store = usePikpakStore()
+  store.authStatus = { logged_in: true, state: 'logged_in' } as never
+  const parent = { file_id: 'parent', name: 'parent', is_dir: true, size_bytes: 0 }
+  const child = { ...parent, file_id: 'child', name: 'child' }
+  const files = ['one', 'two'].map((id) => ({ file_id: id, name: id, is_dir: false, size_bytes: 1 }))
+  vi.mocked(pikpakApi.fileList)
+    .mockResolvedValueOnce({ data: { items: [parent] } } as never)
+    .mockResolvedValueOnce({ data: { items: [child] } } as never)
+    .mockResolvedValueOnce({ data: { items: files } } as never)
+  const wrapper = shallowMount(PikPakFileBrowser, { global: { stubs: { Spin: { template: '<div><slot /></div>' } } } })
+  try {
+    await flushPromises()
+    await store.toggleDir(parent)
+    await store.toggleDir(child)
+    expect(store.selectionView.dirGroups.map((group) => group.rule.dirId)).toEqual(['child'])
+    const checkbox = wrapper.get('.file-list').getComponent({ name: 'Checkbox' })
+    expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
+    store.toggleFile(files[0])
+    await nextTick()
+    expect(checkbox.props()).toMatchObject({ checked: false, indeterminate: true })
+    store.toggleFile(files[1])
+    await nextTick()
+    expect(checkbox.props()).toMatchObject({ checked: false, indeterminate: false })
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('skips pruning on multi-page refresh and reconciles the refreshed folder after navigation', async () => {
   const store = usePikpakStore()
   store.authStatus = { logged_in: true } as never

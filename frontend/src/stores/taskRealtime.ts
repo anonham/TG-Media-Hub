@@ -6,6 +6,7 @@ import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { isAxiosError } from 'axios'
 import { tasksApi, authApi } from '@/api'
 import { applyTaskProgressPatch, type NormalizedTask } from '@/utils/taskNormalizer'
+import { calcTaskPercent } from '@/utils/taskHelpers'
 import { useAccountStore } from './accountStore'
 import { useAuthStore } from './authStore'
 import { useTelegramAuthStore } from './telegramAuthStore'
@@ -42,7 +43,7 @@ export interface TaskRealtimeContext {
   /** 独立数据源追踪器 (如 PikPak 仪表盘): 脱离任务中心分页仍可接收 WS 进度补丁 */
   getExtraTasks?: () => NormalizedTask[]
   /** 任务列表刷新 (轮询 tick 与 task_update / system_event 后重拉) */
-  loadTasks: () => Promise<void>
+  loadTasks: () => Promise<boolean | void>
   /** task_update 广播时的扩展监听回调 (通知独立数据源刷新) */
   onTaskUpdate?: () => void
   /** task_update 广播 status=completed 时的业务侧回调 (PikPak 缓存清理) */
@@ -61,7 +62,7 @@ export interface TaskRealtimeHandle {
   ensureLogsUpToDate: (task: NormalizedTask) => void
   resetLogStream: () => void
   resetMetrics: () => void
-  updateMetricsData: (data: unknown) => void
+  updateMetricsData: (task: NormalizedTask | undefined) => void
   startPolling: () => void
   stopPolling: () => void
   scheduleNextPoll: (delayOverride?: number | null) => void
@@ -259,17 +260,18 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   }
 
   // 入参仅两种形态: NormalizedTask (REST) 或 WS progress 帧 —— 嵌套 progress 为唯一轨道
-  function updateMetricsData(data: unknown) {
-    if (!data || typeof data !== 'object') {
+  function updateMetricsData(task: NormalizedTask | undefined, frame?: WsFrame) {
+    const d: Record<string, unknown> | undefined = task ?? frame
+    if (!d) {
       resetMetrics()
       return
     }
-    const d = data as Record<string, unknown>
     const prog = (d.progress && typeof d.progress === 'object' ? d.progress : {}) as Record<string, unknown>
     const currentBytes = num(prog.processed_bytes)
     const totalBytes = num(prog.total_bytes)
-    const percent =
-      prog.percent !== undefined && prog.percent !== null
+    const percent = task
+      ? calcTaskPercent(task)
+      : prog.percent !== undefined && prog.percent !== null
         ? num(prog.percent)
         : totalBytes > 0
           ? (currentBytes / totalBytes) * 100
@@ -331,7 +333,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       const targets = getTaskTargets(taskId)
       for (const target of targets) applyTaskProgressPatch(target, data)
       if (!ctx.selectedTaskId.value || ctx.selectedTaskId.value === taskId) {
-        updateMetricsData(targets[0] ?? data)
+        updateMetricsData(targets[0], data)
       }
     }
     progressBuffer.clear()

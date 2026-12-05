@@ -119,19 +119,33 @@ describe('pikpakHealth', () => {
       expect(health.remainingSeconds).toBe(600)
     })
 
-    it('identifies safe_paused when paused with safe_paused flag or >= 3 strikes', () => {
+    it.each([
+      { trigger: 'flag alone', params: { safe_paused: true } },
+      { trigger: 'throttle strikes alone', params: { throttle_strike_count: 3 } },
+      { trigger: 'data risk strikes alone', params: { data_risk_strike_count: 2 } },
+      { trigger: 'combined strikes', params: { throttle_strike_count: 2, data_risk_strike_count: 1 } },
+    ])('identifies safe_paused from $trigger', ({ params }) => {
       const taskSafePaused = normalizeTask({
         id: 'task-sp',
         task_type: 'pikpak_publish',
         status: 'paused',
-        params: { safe_paused: true, throttle_strikes: 3, auto_downshifted: true },
+        params,
       })
       const health = getPikPakChannelHealth(taskSafePaused)
       expect(health.status).toBe('safe_paused')
       expect(health.isSafePaused).toBe(true)
-      expect(health.isAutoDownshifted).toBe(true)
+      expect(health.isAutoDownshifted).toBe(false)
       expect(health.badgeType).toBe('warning')
       expect(health.badgeText).toBe('🟠 安全挂起')
+    })
+
+    it('keeps a paused task below the strike threshold out of safe_paused', () => {
+      const task = normalizeTask({
+        task_type: 'pikpak_publish',
+        status: 'paused',
+        params: { throttle_strike_count: 2 },
+      })
+      expect(getPikPakChannelHealth(task).isSafePaused).toBe(false)
     })
 
     it('identifies downshifted when auto_downshifted is true', () => {

@@ -584,7 +584,7 @@ async function loadDiagnosisData() {
 }
 
 watch(
-  () => props.task.id,
+  [() => props.task.id, () => (props.task.task_type === 'forward_channel' ? props.task.status : null)],
   () => {
     diagnosisRequestSeq += 1
     relatedFilesRequestSeq += 1

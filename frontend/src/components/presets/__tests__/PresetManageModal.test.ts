@@ -154,4 +154,23 @@ describe('PresetManageModal audit regressions', () => {
 
     wrapper.unmount()
   })
+
+  it('initializes form.presetType with the updated defaultType when show and defaultType change together', async () => {
+    const store = usePresetStore()
+    vi.spyOn(store, 'loadPresets').mockResolvedValue(undefined as never)
+
+    const wrapper = mount(PresetManageModal, {
+      props: { show: false, defaultType: 'target' },
+      global: { stubs: modalStubs },
+    })
+
+    await wrapper.setProps({ show: true, defaultType: 'source' })
+
+    const vm = wrapper.vm as unknown as {
+      form: { presetType: string }
+    }
+    expect(vm.form.presetType).toBe('source')
+
+    wrapper.unmount()
+  })
 })

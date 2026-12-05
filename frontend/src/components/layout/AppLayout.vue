@@ -158,7 +158,14 @@ async function initTelegramAuth() {
   // 返回真), 前端不再拦截 —— 否则开放部署被 TG 验证码门禁完全锁死 (Agent-UI 首轮实证)
   if (!authStore.isAuthRequired) return
   const tgPassed = await tgAuthStore.fetchStatus()
-  if (tgPassed && !tgAuthStore.isWeb2FAUnlocked) {
+  if (
+    tgPassed &&
+    !tgAuthStore.isWeb2FAUnlocked &&
+    !authStore.isModalVisible &&
+    authStore.isKeyVerified &&
+    !tgAuthStore.isRestricted &&
+    tgAuthStore.admissionPhase !== 'error'
+  ) {
     tgAuthStore.isModalVisible = true
   }
 }

@@ -25,8 +25,20 @@ it('successful save clears loading and prevents a pending load from overwriting 
   await store.updateSettings({ key: 'saved' })
   expect(store.loadingSettings).toBe(false)
   release({ data: { all_settings: { key: 'stale' } } } as never)
-  await pending
+  expect(await pending).toBe(false)
   expect(store.allSettings).toEqual({ key: 'saved' })
   expect(store.loadingSettings).toBe(false)
   expect(store.savingSettings).toBe(false)
+})
+
+it('loadSettings returns true on success and false on API failure', async () => {
+  const store = useSettingStore()
+  vi.mocked(settingsApi.getSettings).mockResolvedValueOnce({ data: { all_settings: { a: '1' } } } as never)
+  expect(await store.loadSettings()).toBe(true)
+  expect(store.allSettings).toEqual({ a: '1' })
+
+  vi.mocked(settingsApi.getSettings).mockRejectedValueOnce(new Error('network down'))
+  expect(await store.loadSettings()).toBe(false)
+  expect(store.allSettings).toEqual({ a: '1' })
+  expect(store.loadingSettings).toBe(false)
 })

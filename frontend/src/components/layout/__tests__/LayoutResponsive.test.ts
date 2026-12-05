@@ -135,6 +135,7 @@ describe('Layout responsive and accessibility regressions', () => {
 
     const collapsedItem = wrapper.find('.collapsed-item')
     expect(collapsedItem.exists()).toBe(true)
+    expect(collapsedItem.attributes('aria-label')).toBeTruthy()
     await collapsedItem.trigger('click')
 
     expect(navigateSpy).toHaveBeenCalledTimes(1)

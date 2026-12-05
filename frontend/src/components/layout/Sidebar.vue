@@ -76,6 +76,13 @@
                   :href="href"
                   class="nav-item collapsed-item"
                   :class="{ active: isRouteActive(item.path) }"
+                  :aria-label="
+                    item.badgeCount && item.badgeCount > 0
+                      ? `${item.label}（${item.badgeCount}）`
+                      : item.showDot
+                        ? `${item.label}（有告警提示）`
+                        : item.label
+                  "
                   :aria-current="isRouteActive(item.path) ? 'page' : undefined"
                   :data-testid="item.testId"
                   @click="

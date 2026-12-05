@@ -3,8 +3,11 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useThemeStore } from '@/stores/themeStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { usePikpakStore } from '@/stores/pikpakStore'
+import { useStorageStore } from '@/stores/storageStore'
+import { useAccountStore } from '@/stores/accountStore'
+import { useAuthStore } from '@/stores/authStore'
 import { errDetail, isAuthError } from '@/utils/errors'
-import { pikpakApi, telegramAuthApi } from '@/api'
+import { accountsApi, authApi, botsApi, pikpakApi, storageApi, telegramAuthApi } from '@/api'
 
 vi.mock('@/api', () => ({
   authApi: {
@@ -23,6 +26,19 @@ vi.mock('@/api', () => ({
     fileList: vi.fn(),
     inspect: vi.fn(),
     publish: vi.fn(),
+  },
+  storageApi: {
+    getOverview: vi.fn(),
+    getMetrics: vi.fn(),
+    getBreakpoints: vi.fn(),
+    getFiles: vi.fn(),
+    scan: vi.fn(),
+  },
+  accountsApi: {
+    list: vi.fn(),
+  },
+  botsApi: {
+    list: vi.fn(),
   },
 }))
 
@@ -139,5 +155,129 @@ describe('Store core regressions', () => {
         config: { url: '/api/pikpak/drive/list' },
       }),
     ).toBe(true)
+  })
+
+  it('storageStore.triggerScan clears superseded loadingOverview and reloads overview if superseded mid-scan', async () => {
+    const storage = useStorageStore()
+    let resolveInitialOverview!: (val: unknown) => void
+    let resolveScan!: (val: unknown) => void
+    let resolveMidScanOverview!: (val: unknown) => void
+
+    vi.mocked(storageApi.getOverview)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInitialOverview = resolve
+          }) as never,
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveMidScanOverview = resolve
+          }) as never,
+      )
+      .mockResolvedValueOnce({
+        data: { disk_free_bytes: 999 },
+      } as never)
+    vi.mocked(storageApi.scan).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveScan = resolve
+        }) as never,
+    )
+    vi.mocked(storageApi.getMetrics).mockResolvedValue({ data: {} } as never)
+    vi.mocked(storageApi.getBreakpoints).mockResolvedValue({ data: [] } as never)
+    vi.mocked(storageApi.getFiles).mockResolvedValue({ data: { files: [], total: 0 } } as never)
+
+    // 1. Start initial loadOverview, then supersede it with triggerScan
+    const pOverview1 = storage.loadOverview()
+    expect(storage.loadingOverview).toBe(true)
+
+    const pScan = storage.triggerScan()
+    // 2. While scan is running, another loadOverview starts and reads stale pre-scan data
+    const pOverview2 = storage.loadOverview()
+    resolveMidScanOverview({ data: { disk_free_bytes: 100 } })
+    await pOverview2
+    expect(storage.overview.disk_free_bytes).toBe(100)
+
+    // 3. Scan completes: because overviewSeq was superseded mid-scan, it reloads fresh post-scan overview
+    resolveScan({ data: { disk_free_bytes: 500 } })
+    await pScan
+    resolveInitialOverview({ data: { disk_free_bytes: 50 } })
+    await pOverview1
+
+    expect(storage.loadingOverview).toBe(false)
+    expect(storage.scanning).toBe(false)
+    expect(storage.overview.disk_free_bytes).toBe(999)
+    expect(storageApi.getOverview).toHaveBeenCalledTimes(3)
+  })
+
+  it('accountStore.loadAccounts and loadBots return boolean outcome and forward superseded bot refresh result', async () => {
+    const accountStore = useAccountStore()
+    vi.mocked(accountsApi.list).mockResolvedValueOnce({ data: [] } as never)
+    expect(await accountStore.loadAccounts()).toBe(true)
+
+    vi.mocked(accountsApi.list).mockRejectedValueOnce(new Error('accounts down'))
+    expect(await accountStore.loadAccounts()).toBe(false)
+
+    // Superseded loadBots awaits the newer request's failure instead of reporting stale success
+    let resolveFirst!: (val: unknown) => void
+    let rejectSecond!: (err: unknown) => void
+    vi.mocked(botsApi.list)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }) as never,
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject
+          }) as never,
+      )
+
+    const p1 = accountStore.loadBots()
+    const p2 = accountStore.loadBots()
+    resolveFirst({ data: [{ id: 1 }] })
+    rejectSecond(new Error('bots down'))
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toBe(false)
+    expect(r2).toBe(false)
+  })
+
+  it('stale checkAuthStatus returning browser_2fa_verified=true does not re-unlock UI after 2FA clear', async () => {
+    const authStore = useAuthStore()
+    const tgAuthStore = useTelegramAuthStore()
+    tgAuthStore.syncBrowser2FAStatus(true)
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(true)
+
+    let resolveStatus!: (val: unknown) => void
+    vi.mocked(authApi.getStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve
+        }) as never,
+    )
+
+    const statusPromise = authStore.checkAuthStatus()
+    // 403 / clear happens while checkAuthStatus is still in flight
+    tgAuthStore.handle403Error('2FA expired')
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(false)
+    expect(tgAuthStore.isModalVisible).toBe(true)
+
+    // Delayed status response with stale browser_2fa_verified=true arrives
+    resolveStatus({
+      data: {
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: true,
+        browser_session_revision: 'rev-1',
+      },
+    })
+    await statusPromise
+
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(false)
+    expect(tgAuthStore.isModalVisible).toBe(true)
   })
 })

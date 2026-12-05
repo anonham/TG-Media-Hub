@@ -17,9 +17,10 @@
           />
         </div>
         <div>
-          <label class="form-label">下载并发线程数 (4~32，4的倍数):</label>
+          <label for="download-threads" class="form-label">下载并发线程数 (4~32，4的倍数):</label>
           <n-input-number
             v-model:value="downloadThreads"
+            :input-props="{ id: 'download-threads' }"
             :min="4"
             :max="32"
             :step="4"
@@ -29,11 +30,18 @@
           />
         </div>
         <div>
-          <label class="form-label">调度优先级 (1~20, 默认 10):</label>
+          <label for="download-priority" class="form-label">调度优先级 (1~20, 默认 10):</label>
           <div class="slider-row">
-            <n-slider v-model:value="taskPriority" :min="1" :max="20" class="flex-1" />
+            <n-slider
+              v-model:value="taskPriority"
+              :min="1"
+              :max="20"
+              class="flex-1"
+              v-bind="{ 'aria-label': '调度优先级' }"
+            />
             <n-input-number
               :value="taskPriority"
+              :input-props="{ id: 'download-priority' }"
               @update:value="(v) => (taskPriority = v ?? 10)"
               :min="1"
               :max="20"
@@ -106,12 +114,24 @@
 
             <div class="grid-2col">
               <div>
-                <label class="form-label">起始消息 ID:</label>
-                <n-input-number v-model:value="startId" placeholder="100" :min="1" class="w-full" />
+                <label for="download-start-id" class="form-label">起始消息 ID:</label>
+                <n-input-number
+                  v-model:value="startId"
+                  :input-props="{ id: 'download-start-id' }"
+                  placeholder="100"
+                  :min="1"
+                  class="w-full"
+                />
               </div>
               <div>
-                <label class="form-label">结束消息 ID:</label>
-                <n-input-number v-model:value="endId" placeholder="200" :min="1" class="w-full" />
+                <label for="download-end-id" class="form-label">结束消息 ID:</label>
+                <n-input-number
+                  v-model:value="endId"
+                  :input-props="{ id: 'download-end-id' }"
+                  placeholder="200"
+                  :min="1"
+                  class="w-full"
+                />
               </div>
             </div>
 

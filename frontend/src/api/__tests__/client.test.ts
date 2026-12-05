@@ -4,9 +4,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { authApi } from '@/api'
 import { client } from '@/api/client'
 import { useAuthStore } from '@/stores/authStore'
+import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 
 vi.mock('@/utils/discreteApi', () => ({
-  message: { error: vi.fn(), success: vi.fn() },
+  message: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }))
 
 describe('API Key prompt for Telegram login requests', () => {
@@ -100,4 +101,46 @@ describe('API Key verification 401 handling', () => {
       }
     },
   )
+})
+
+describe('2FA 403 stale generation guard', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+    setActivePinia(createPinia())
+  })
+
+  it.each([
+    { transition: 'new unlock', expectsUnlock: true },
+    { transition: 'local clear', expectsUnlock: false },
+    { transition: 'locked status', expectsUnlock: false },
+  ])('handles a delayed 403 after $transition', async ({ transition, expectsUnlock }) => {
+    const tgAuth = useTelegramAuthStore()
+    if (!expectsUnlock) tgAuth.syncBrowser2FAStatus(true)
+    const requestStarted = Promise.withResolvers<void>()
+    const finishStale403 = Promise.withResolvers<void>()
+
+    const staleRequest = client.instance.get('/api/tasks', {
+      adapter: async (config) => {
+        requestStarted.resolve()
+        await finishStale403.promise
+        throw new AxiosError('Forbidden', 'ERR_BAD_REQUEST', config, undefined, {
+          config,
+          data: { detail: '2FA session expired' },
+          headers: {},
+          status: 403,
+          statusText: 'Forbidden',
+        })
+      },
+    })
+
+    await requestStarted.promise
+    if (transition === 'local clear') tgAuth.clear2FAStorage()
+    else tgAuth.syncBrowser2FAStatus(expectsUnlock)
+
+    finishStale403.resolve()
+    await expect(staleRequest).rejects.toMatchObject({ response: { status: 403 } })
+    expect(tgAuth.isWeb2FAUnlocked).toBe(expectsUnlock)
+    expect(tgAuth.isModalVisible).toBe(!expectsUnlock)
+  })
 })

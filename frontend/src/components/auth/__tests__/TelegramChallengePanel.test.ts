@@ -394,4 +394,127 @@ describe('TelegramChallengePanel UI & race regressions', () => {
 
     wrapper.unmount()
   })
+
+  it('stops QR polling timers when closing during qr_pending state', async () => {
+    const accountStore = useAccountStore()
+    vi.spyOn(accountStore, 'startAccountQr').mockResolvedValue({
+      status: 'ok',
+      challenge_id: 'cid-qr-pending',
+      account_id: 3,
+      method: 'qr',
+      state: 'qr_pending',
+      qr_url: 'tg://login?token=still_pending',
+      expires_at: Date.now() / 1000 + 60,
+      remaining_seconds: 60,
+      message: '请扫码',
+    })
+    const qrPollSpy = vi.spyOn(accountStore, 'getAccountQrStatus').mockResolvedValue({
+      status: 'pending',
+      challenge_id: 'cid-qr-pending',
+      account_id: 3,
+      state: 'qr_pending',
+      authenticated: false,
+      remaining_seconds: 58,
+      message: '等待扫码',
+    })
+    const cancelSpy = vi.spyOn(accountStore, 'cancelAccountChallenge').mockResolvedValue()
+
+    const wrapper = mount(TelegramChallengePanel, {
+      props: { mode: 'account', accountId: 3, initialPhone: '+12025550119', phoneLocked: true, active: true },
+    })
+
+    await wrapper.findAll('[role="tab"]')[1].trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(qrPollSpy).toHaveBeenCalledTimes(1)
+
+    // Close modal while still in qr_pending
+    await wrapper.setProps({ active: false })
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledWith(3, 'cid-qr-pending')
+
+    // Advancing timers must not trigger any further QR polling
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(qrPollSpy).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
+
+  it('ignores stale resend-OTP response after state already transitioned to password_required', async () => {
+    const tgStore = useTelegramAuthStore()
+    vi.spyOn(tgStore, 'nativeSendCode').mockResolvedValue({
+      status: 'ok',
+      challenge_id: 'cid-otp-race',
+      method: 'otp',
+      state: 'code_sent',
+      delivery_channel: 'app',
+      code_length: 5,
+      next_delivery_channel: 'sms',
+      can_resend: true,
+      resend_wait_seconds: 0,
+      expires_at: Date.now() / 1000 + 300,
+      message: 'sent',
+    })
+    const pendingResend = deferred<{
+      status: string
+      challenge_id: string
+      method: string
+      state: string
+      delivery_channel: string
+      code_length: number
+      next_delivery_channel: null
+      can_resend: boolean
+      resend_wait_seconds: number
+      expires_at: number
+      message: string
+    }>()
+    vi.spyOn(tgStore, 'nativeResendCode').mockReturnValue(pendingResend.promise as never)
+    vi.spyOn(tgStore, 'nativeVerifyCode').mockResolvedValue({
+      status: 'password_required',
+      state: 'password_required',
+      authenticated: false,
+      challenge_id: 'cid-otp-race',
+      message: '请输入两步验证密码',
+    })
+
+    const wrapper = mount(TelegramChallengePanel, {
+      props: { mode: 'native', active: true, initialPhone: '+12025550117' },
+    })
+
+    // Request OTP
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+
+    // Trigger resend (remains in flight)
+    const resendBtn = wrapper.findAll('button').find((b) => b.text().includes('重新发送'))
+    expect(resendBtn).toBeDefined()
+    await resendBtn!.trigger('click')
+
+    // Meanwhile submit OTP and transition to password_required
+    await wrapper.find('input[autocomplete="one-time-code"]').setValue('12345')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(wrapper.find('input[autocomplete="current-password"]').exists()).toBe(true)
+
+    // Stale resend resolves later -> must NOT revert back to OTP code_sent stage
+    pendingResend.resolve({
+      status: 'ok',
+      challenge_id: 'cid-otp-race',
+      method: 'otp',
+      state: 'code_sent',
+      delivery_channel: 'sms',
+      code_length: 5,
+      next_delivery_channel: null,
+      can_resend: false,
+      resend_wait_seconds: 0,
+      expires_at: Date.now() / 1000 + 300,
+      message: 'resent',
+    })
+    await flushPromises()
+    expect(wrapper.find('input[autocomplete="current-password"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
 })

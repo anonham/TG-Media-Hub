@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/authStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
-import { authApi } from '@/api'
+import { authApi, telegramAuthApi } from '@/api'
 
 vi.mock('@/api', () => ({
   authApi: {
@@ -14,6 +14,7 @@ vi.mock('@/api', () => ({
   },
   telegramAuthApi: {
     getStatus: vi.fn(),
+    verifyWeb2FA: vi.fn(),
   },
 }))
 
@@ -322,5 +323,35 @@ describe('authStore Unit Tests', () => {
     expect(authApi.createBrowserSession).not.toHaveBeenCalled()
     expect(authApi.logoutBrowserSession).toHaveBeenLastCalledWith('late')
     expect(auth.isKeyVerified).toBe(false)
+  })
+
+  it('does not let a stale checkAuthStatus response clear a newer 2FA unlock', async () => {
+    const auth = useAuthStore()
+    const tgAuth = useTelegramAuthStore()
+    let resolveStaleStatus!: (value: unknown) => void
+    vi.mocked(authApi.getStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStaleStatus = resolve
+        }) as never,
+    )
+
+    const pendingCheck = auth.checkAuthStatus()
+    // Newer 2FA unlock completes while checkAuthStatus is still in flight
+    vi.mocked(telegramAuthApi.verifyWeb2FA).mockResolvedValueOnce({ data: { status: 'ok' } } as never)
+    expect(await tgAuth.verifyWeb2FA('123456')).toBe(true)
+    expect(tgAuth.isWeb2FAUnlocked).toBe(true)
+
+    resolveStaleStatus({
+      data: {
+        restricted: false,
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: false,
+        browser_session_revision: 'rev-1',
+      },
+    })
+    expect(await pendingCheck).toBe(true)
+    expect(tgAuth.isWeb2FAUnlocked).toBe(true)
   })
 })

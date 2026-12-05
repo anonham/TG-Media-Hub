@@ -782,7 +782,16 @@ async function handleSendOtp(): Promise<void> {
 }
 
 async function handleResendOtp(): Promise<void> {
-  if (sending.value || submitting.value || !challengeId.value || !canResend.value || resendCountdown.value > 0) return
+  if (
+    sending.value ||
+    submitting.value ||
+    !challengeId.value ||
+    !canResend.value ||
+    resendCountdown.value > 0 ||
+    challengeState.value !== 'code_sent'
+  ) {
+    return
+  }
   const seq = sessionSeq
   sending.value = true
   bannerError.value = ''
@@ -794,12 +803,16 @@ async function handleResendOtp(): Promise<void> {
         : props.accountId
           ? await accountStore.resendAccountCode(props.accountId, challengeId.value)
           : null
-    if (seq !== sessionSeq || !props.active || method.value !== 'otp') return
+    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value !== 'code_sent') {
+      return
+    }
     if (res) {
       applySentCodeResponse(res)
     }
   } catch (err) {
-    if (seq !== sessionSeq || !props.active) return
+    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value !== 'code_sent') {
+      return
+    }
     applyServerError(err)
   } finally {
     if (seq === sessionSeq) sending.value = false

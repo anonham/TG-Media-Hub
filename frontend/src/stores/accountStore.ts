@@ -30,6 +30,8 @@ export const useAccountStore = defineStore('account', () => {
   const bots = ref<BotResponse[]>([])
   const loadingAccounts = ref(false)
   const loadingBots = ref(false)
+  const accountsError = ref<string | null>(null)
+  const botsError = ref<string | null>(null)
   const pingingBots = ref(false)
   const pingResults = ref<BotPingResult[]>([])
   let botListRequestId = 0
@@ -103,27 +105,39 @@ export const useAccountStore = defineStore('account', () => {
   }
 
   // Userbot Actions
-  let loadAccountsInFlight: Promise<void> | null = null
+  let loadAccountsInFlight: Promise<boolean> | null = null
   let loadAccountsGen = 0
-  async function loadAccounts(): Promise<void> {
+  async function loadAccounts(): Promise<boolean> {
     // in-flight 去重锁: 并发调用共享同一 Promise, 防多视图同帧重复请求
     if (loadAccountsInFlight) return loadAccountsInFlight
     const gen = ++loadAccountsGen
     loadingAccounts.value = true
-    let flight: Promise<void> | null = null
+    let flight: Promise<boolean> | null = null
     flight = (async () => {
       try {
         const res = await accountsApi.list()
         // 变更后刷新已换代 —— 丢弃变更前的陈旧快照,
         // 防删除/创建/更新的刷新复用在途请求而展示旧列表
-        if (gen !== loadAccountsGen) return
+        if (gen !== loadAccountsGen) {
+          return loadAccountsInFlight && loadAccountsInFlight !== flight
+            ? await loadAccountsInFlight
+            : accountsError.value === null
+        }
         accounts.value = res.data || []
+        accountsError.value = null
+        return true
       } catch (err) {
-        if (gen !== loadAccountsGen) return
+        if (gen !== loadAccountsGen) {
+          return loadAccountsInFlight && loadAccountsInFlight !== flight
+            ? await loadAccountsInFlight
+            : accountsError.value === null
+        }
+        accountsError.value = errDetail(err)
         console.error('加载 Userbot 账号列表失败:', err)
         if (!isAuthError(err)) {
           message.error(`加载 Userbot 失败: ${errDetail(err)}`)
         }
+        return false
       } finally {
         if (gen === loadAccountsGen) loadingAccounts.value = false
         if (loadAccountsInFlight === flight) loadAccountsInFlight = null
@@ -311,21 +325,37 @@ export const useAccountStore = defineStore('account', () => {
   }
 
   // Bot Token Pool Actions
-  async function loadBots(): Promise<void> {
+  let loadBotsInFlight: Promise<boolean> | null = null
+  async function loadBots(): Promise<boolean> {
     const requestId = ++botListRequestId
     loadingBots.value = true
-    try {
-      const res = await botsApi.list()
-      if (requestId === botListRequestId) bots.value = res.data || []
-    } catch (err) {
-      if (requestId !== botListRequestId) return
-      console.error('加载 Bot 令牌池失败:', err)
-      if (!isAuthError(err)) {
-        message.error(`加载 Bot 池失败: ${errDetail(err)}`)
+    let flight: Promise<boolean> | null = null
+    flight = (async () => {
+      try {
+        const res = await botsApi.list()
+        if (requestId !== botListRequestId) {
+          return loadBotsInFlight && loadBotsInFlight !== flight ? await loadBotsInFlight : botsError.value === null
+        }
+        bots.value = res.data || []
+        botsError.value = null
+        return true
+      } catch (err) {
+        if (requestId !== botListRequestId) {
+          return loadBotsInFlight && loadBotsInFlight !== flight ? await loadBotsInFlight : botsError.value === null
+        }
+        botsError.value = errDetail(err)
+        console.error('加载 Bot 令牌池失败:', err)
+        if (!isAuthError(err)) {
+          message.error(`加载 Bot 池失败: ${errDetail(err)}`)
+        }
+        return false
+      } finally {
+        if (requestId === botListRequestId) loadingBots.value = false
+        if (loadBotsInFlight === flight) loadBotsInFlight = null
       }
-    } finally {
-      if (requestId === botListRequestId) loadingBots.value = false
-    }
+    })()
+    loadBotsInFlight = flight
+    return flight
   }
 
   async function createBot(payload: BotCreateRequest): Promise<unknown> {
@@ -375,6 +405,8 @@ export const useAccountStore = defineStore('account', () => {
     bots,
     loadingAccounts,
     loadingBots,
+    accountsError,
+    botsError,
     pingingBots,
     pingResults,
     activeAccounts,

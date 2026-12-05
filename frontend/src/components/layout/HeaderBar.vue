@@ -32,13 +32,13 @@
     <div class="header-center">
       <div class="transmission-summary-pill">
         <div class="summary-metric">
-          <span class="metric-icon">⚡</span>
+          <span class="metric-icon" aria-hidden="true">⚡</span>
           <span class="metric-label">总速率:</span>
           <span class="metric-val font-mono">{{ currentSpeed.toFixed(2) }} MB/s</span>
         </div>
         <div class="summary-divider"></div>
         <div class="summary-metric">
-          <span class="metric-icon">🚀</span>
+          <span class="metric-icon" aria-hidden="true">🚀</span>
           <span class="metric-label">活跃任务:</span>
           <span class="metric-val font-mono">{{ activeCount }}</span>
         </div>
@@ -157,14 +157,22 @@ async function handleGlobalRefresh() {
       tgAuthStore.fetchStatus(false),
     ])
     // 分流提示: store action 自身 toast 且不抛出, rejected 仅作防御;
-    // 存储 2 项的失败经新增错误态字段观测, 不再"全部失败也报成功"
+    // 各域 loader 失败通过错误态字段或显式 false 返回值观测, 不再"全部失败也报成功"
+    const [tasksResult, accountsResult, botsResult, overviewResult, metricsResult, telegramStatus] = results
     const rejected = results.filter((r) => r.status === 'rejected').length
-    const telegramStatus = results.at(-1)
-    const statusFailed = telegramStatus?.status === 'fulfilled' && telegramStatus.value === false
+    const tasksFailed = tasksResult.status === 'fulfilled' && (tasksResult.value as unknown) === false
+    const accountsFailed = accountsResult.status === 'fulfilled' && accountsResult.value === false
+    const botsFailed = botsResult.status === 'fulfilled' && botsResult.value === false
+    const overviewFailed = overviewResult.status === 'fulfilled' && Boolean(storageStore.overviewError)
+    const metricsFailed = metricsResult.status === 'fulfilled' && Boolean(storageStore.metricsError)
+    const statusFailed = telegramStatus.status === 'fulfilled' && telegramStatus.value === false
     const failed =
       rejected +
-      Number(Boolean(storageStore.overviewError)) +
-      Number(Boolean(storageStore.metricsError)) +
+      Number(tasksFailed) +
+      Number(accountsFailed) +
+      Number(botsFailed) +
+      Number(overviewFailed) +
+      Number(metricsFailed) +
       Number(statusFailed)
     if (failed === 0) {
       message.success('全局控制台数据已刷新')
@@ -354,7 +362,15 @@ async function handleGlobalRefresh() {
 
 @media (max-width: 640px) {
   .header-btn-text {
-    display: none;
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
   }
   .header-right {
     gap: 0.4rem;

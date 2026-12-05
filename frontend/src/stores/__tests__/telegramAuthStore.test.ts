@@ -51,6 +51,20 @@ describe('telegramAuthStore Unit Tests', () => {
       expect(sessionStorage.length).toBe(0)
     })
 
+    it('keeps a completed Telegram binding when the browser session has been revoked', async () => {
+      const store = useTelegramAuthStore()
+      const auth = useAuthStore()
+      auth.isAuthRequired = true
+      vi.mocked(telegramAuthApi.nativeVerifyCode).mockResolvedValueOnce({ data: { authenticated: true } } as never)
+      vi.mocked(authApi.getStatus).mockResolvedValueOnce({
+        data: { restricted: false, auth_required: true, browser_key_verified: false, browser_2fa_verified: false },
+      } as never)
+      await store.nativeVerifyCode('123456', null, 'challenge')
+      expect(store.authState).toBe('AUTHENTICATED')
+      expect(store.isWeb2FAUnlocked).toBe(false)
+      expect(store.twoFAUnlockGeneration).toBe(0)
+    })
+
     it('scrubs legacy localStorage 2FA credential on startup', () => {
       localStorage.setItem(
         'tg_hub_2fa_unlocked',

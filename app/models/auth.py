@@ -330,3 +330,8 @@ class ChallengeCancelResponse(BaseModel):
     challenge_id: str
     state: str = "cancelled"
     message: str
+
+
+class BrowserSessionGrantResponse(BaseModel):
+    status: str = "ok"
+    revision: str

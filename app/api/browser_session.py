@@ -3,6 +3,8 @@
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, Response
@@ -17,6 +19,7 @@ _MAX_SESSIONS = 1024
 
 @dataclass(frozen=True)
 class BrowserSession:
+    bearer: str
     revision: str  # Public correlation value for stale UI requests; never accepted as a credential.
     key_verified: bool
     two_fa_verified: bool
@@ -25,6 +28,7 @@ class BrowserSession:
 
 
 _sessions: dict[str, BrowserSession] = {}
+_reservations: set[object] = set()
 _lock = threading.RLock()
 _config_state: list[tuple[str, str] | None] = [None]
 
@@ -45,39 +49,80 @@ def lookup(request: Request) -> BrowserSession | None:
             _sessions.clear()
             _config_state[0] = current
         cookie = request.cookies.get(COOKIE_NAME, "")
-        session = _sessions.get(cookie)
+        family = cookie.partition(".")[0]
+        session = _sessions.get(family)
         if session and session.expires <= time.monotonic():
-            _sessions.pop(cookie)
+            _sessions.pop(family)
             return None
-        return session
+        return session if session and session.bearer == cookie else None
+
+
+def _check_capacity() -> None:
+    if len(_sessions) + len(_reservations) < _MAX_SESSIONS:
+        return
+    now = time.monotonic()
+    for family, entry in list(_sessions.items()):
+        if entry.expires <= now:
+            del _sessions[family]
+    if len(_sessions) + len(_reservations) >= _MAX_SESSIONS:
+        raise HTTPException(429, "浏览器会话已满，请稍后重试")
+
+
+@contextmanager
+def reserve_native_grant(request: Request) -> Iterator[None]:
+    """Hold capacity across Telegram completion without holding the lock across an await."""
+    if not settings.API_KEY or not is_browser_request(request):
+        yield
+        return
+    slot = object()
+    with _lock:
+        previous = lookup(request)
+        request.state.native_previous = previous
+        if previous is None:
+            _check_capacity()
+            _reservations.add(slot)
+            request.state.native_slot = slot
+    try:
+        yield
+    finally:
+        with _lock:
+            _reservations.discard(slot)
 
 
 def grant(
-    request: Request, response: Response, *, key: bool = False, two_fa: bool = False, remember: bool | None = None
+    request: Request,
+    response: Response,
+    *,
+    key: bool = False,
+    two_fa: bool = False,
+    remember: bool | None = None,
+    expected_revision: str | None = None,
 ) -> BrowserSession:
     if not is_browser_request(request):
         raise HTTPException(403, "浏览器会话需要 X-Console-Request 请求头")
     with _lock:
         previous = lookup(request)
         now = time.monotonic()
-        if len(_sessions) >= _MAX_SESSIONS:
-            for cookie, entry in list(_sessions.items()):
-                if entry.expires <= now:
-                    _sessions.pop(cookie)
-            if len(_sessions) >= _MAX_SESSIONS and previous is None:
-                raise HTTPException(429, "浏览器会话已满，请稍后重试")
+        if expected_revision is not None and (previous is None or previous.revision != expected_revision):
+            raise HTTPException(409, "浏览器会话已更改，请重新登录")
+        slot = getattr(request.state, "native_slot", None)
+        if slot in _reservations:
+            _reservations.remove(slot)
+        elif previous is None:
+            _check_capacity()
+        family = previous.bearer.partition(".")[0] if previous else secrets.token_urlsafe(32)
+        bearer = f"{family}.{secrets.token_urlsafe(32)}"
         # Rotate the bearer on either privilege change. Carrying forward a factor
         # must never extend its lifetime, even when the other factor is re-entered.
         session = BrowserSession(
+            bearer=bearer,
             revision=secrets.token_hex(16),
             key_verified=key or bool(previous and previous.key_verified),
             two_fa_verified=two_fa or bool(previous and previous.two_fa_verified),
             remember=remember if remember is not None else bool(previous and previous.remember),
             expires=previous.expires if previous else now + SESSION_TTL,
         )
-        _sessions.pop(request.cookies.get(COOKIE_NAME, ""), None)
-        bearer = secrets.token_urlsafe(32)
-        _sessions[bearer] = session
+        _sessions[family] = session
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
         COOKIE_NAME,
@@ -95,7 +140,9 @@ def revoke(request: Request, response: Response) -> None:
     if not is_browser_request(request):
         raise HTTPException(403, "浏览器会话需要 X-Console-Request 请求头")
     with _lock:
-        _sessions.pop(request.cookies.get(COOKIE_NAME, ""), None)
+        # All rotations carry this unguessable revocation handle. Authentication still requires the full current bearer.
+        family = request.cookies.get(COOKIE_NAME, "").partition(".")[0]
+        _sessions.pop(family, None)
     response.headers["Cache-Control"] = "no-store"
     response.delete_cookie(
         COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https"
@@ -105,3 +152,9 @@ def revoke(request: Request, response: Response) -> None:
 def clear_for_tests() -> None:
     with _lock:
         _sessions.clear()
+
+
+def grant_native_if_current(request: Request, response: Response) -> None:
+    with _lock:
+        if lookup(request) == request.state.native_previous:
+            grant(request, response, two_fa=True)

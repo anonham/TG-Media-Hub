@@ -802,3 +802,32 @@ def test_windows_unc_device_and_drive_relative_paths_rejected_before_fs_io(monke
     assert res["deleted"] == []
     assert len(res["skipped"]) == 1
     assert res["skipped"][0]["path"] == bad_path
+
+
+def test_absolute_parent_segment_rejected_before_filesystem_access(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.services.storage_service import validate_safe_path
+
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    path = tmp_path / "nested" / ".." / "file.txt"
+
+    def unexpected(*_args):
+        pytest.fail("filesystem accessed before checking raw components")
+
+    monkeypatch.setattr(Path, "resolve", unexpected)
+    with pytest.raises(HTTPException) as rejected:
+        validate_safe_path(str(path))
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows root-relative path")
+def test_storage_rejects_root_relative_before_filesystem_access(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.services.storage_service import validate_safe_path
+
+    monkeypatch.setattr(Path, "resolve", lambda *_args: pytest.fail("unexpected path I/O"))
+    with pytest.raises(HTTPException) as rejected:
+        validate_safe_path(r"\outside\file.txt")
+    assert rejected.value.status_code == 403

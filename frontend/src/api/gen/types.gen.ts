@@ -817,6 +817,20 @@ export type BreakpointListResponse = {
 };
 
 /**
+ * BrowserSessionGrantResponse
+ */
+export type BrowserSessionGrantResponse = {
+    /**
+     * Revision
+     */
+    revision: string;
+    /**
+     * Status
+     */
+    status?: string;
+};
+
+/**
  * ChallengeActionRequest
  */
 export type ChallengeActionRequest = {
@@ -4968,6 +4982,14 @@ export type CreateBrowserSessionApiAuthBrowserSessionPostData = {
          * Remember
          */
         remember?: boolean;
+        /**
+         * Prepare
+         */
+        prepare?: boolean;
+        /**
+         * Expected Revision
+         */
+        expected_revision?: string | null;
     };
     url: '/api/auth/browser-session';
 };
@@ -4985,7 +5007,7 @@ export type CreateBrowserSessionApiAuthBrowserSessionPostResponses = {
     /**
      * Successful Response
      */
-    200: StatusOkResponse;
+    200: BrowserSessionGrantResponse;
 };
 
 export type CreateBrowserSessionApiAuthBrowserSessionPostResponse = CreateBrowserSessionApiAuthBrowserSessionPostResponses[keyof CreateBrowserSessionApiAuthBrowserSessionPostResponses];

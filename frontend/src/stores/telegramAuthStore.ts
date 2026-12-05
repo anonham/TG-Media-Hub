@@ -299,8 +299,10 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   async function verifyWeb2FA(code: string): Promise<boolean> {
+    const generation = authStore.getCredentialGeneration()
     try {
       await telegramAuthApi.verifyWeb2FA(code)
+      if (generation !== authStore.getCredentialGeneration()) return false
       persist2FAUnlock()
       message.success('Web 2FA 验证成功，控制台已解锁！')
       return true
@@ -340,11 +342,16 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     }
   }
 
-  function applyNativeAuthenticated(data: { token?: string | null; message?: string | null }): void {
+  async function applyNativeAuthenticated(data: { message?: string | null }): Promise<void> {
     authState.value = 'AUTHENTICATED'
     sessionInvalidMessage.value = ''
     activeChallengeId.value = ''
-    if (!isRestricted.value && authStore.isAuthRequired) {
+    if (
+      !isRestricted.value &&
+      authStore.isAuthRequired &&
+      (await authStore.checkAuthStatus()) &&
+      isWeb2FAUnlocked.value
+    ) {
       persist2FAUnlock()
     }
     message.success(data.message || '原生 Telegram 授权成功！')
@@ -364,7 +371,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       })
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
-        applyNativeAuthenticated(data)
+        await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {
@@ -378,7 +385,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       const res = await telegramAuthApi.nativeSubmitPassword({ challenge_id: challengeId, password })
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
-        applyNativeAuthenticated(data)
+        await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {
@@ -406,7 +413,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     const res = await telegramAuthApi.nativeQrStatus(challengeId)
     const data = (res.data || null) as QrChallengeStatusResponse | null
     if (data?.authenticated) {
-      applyNativeAuthenticated(data)
+      await applyNativeAuthenticated(data)
     }
     return data
   }
@@ -416,7 +423,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       const res = await telegramAuthApi.nativeQrPassword({ challenge_id: challengeId, password })
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
-        applyNativeAuthenticated(data)
+        await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {

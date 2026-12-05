@@ -112,8 +112,6 @@ def _reject_symlink_or_junction_components(base: Path, rel_parts: tuple[str, ...
     for part in rel_parts:
         if part in ("", "."):
             continue
-        if part == "..":
-            raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
         current = current / part
         is_junction = getattr(current, "is_junction", None)
         if os.path.islink(current) or (callable(is_junction) and is_junction()):
@@ -131,19 +129,20 @@ def validate_safe_path(raw_path: str) -> Path:
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    p = Path(raw_path)
+    if (p.anchor and not p.is_absolute()) or ".." in p.parts:
+        raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
     download_root = Path(settings.DOWNLOAD_DIR).resolve()
     download_abs = Path(os.path.abspath(settings.DOWNLOAD_DIR))
 
-    p = Path(raw_path)
     if not p.is_absolute():
         _reject_symlink_or_junction_components(download_root, p.parts)
         resolved = (download_root / raw_path).resolve()
     else:
-        lexical = Path(os.path.normpath(str(p)))
         rel_parts: tuple[str, ...] | None = None
         for root_candidate in (download_root, download_abs):
-            if lexical.is_relative_to(root_candidate):
-                rel_parts = lexical.relative_to(root_candidate).parts
+            if p.is_relative_to(root_candidate):
+                rel_parts = p.relative_to(root_candidate).parts
                 break
         if rel_parts is None:
             raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")

@@ -528,6 +528,16 @@ def test_native_verify_success_mints_token(monkeypatch):
     assert send_resp.status_code == 200
     cid = send_resp.json()["challenge_id"]
 
+    with monkeypatch.context() as full:
+        full.setattr("app.api.browser_session._MAX_SESSIONS", 0)
+        full_resp = client.post(
+            "/api/telegram/native/verify-code",
+            json={"challenge_id": cid, "code": "12345"},
+            headers={**bootstrap_headers, "X-Console-Request": "1"},
+        )
+        assert full_resp.status_code == 429
+        mock_tg.sign_in.assert_not_awaited()
+
     resp = client.post(
         "/api/telegram/native/verify-code",
         json={"challenge_id": cid, "code": "12345"},
@@ -874,11 +884,15 @@ def test_browser_httponly_session_lifecycle_rotation_and_revocation(monkeypatch)
 
     browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
     # 1. 缺少 X-Console-Request 头不得建立浏览器会话
-    assert browser.post("/api/auth/browser-session", headers={"X-API-Key": secret}).status_code == 403
+    assert browser.post("/api/auth/browser-session?prepare=true", headers={"X-API-Key": secret}).status_code == 403
 
     # 2. 建立浏览器会话 → 下发 HttpOnly + SameSite=strict Cookie
+    prepared = browser.post(
+        "/api/auth/browser-session?prepare=true", headers={"X-Console-Request": "1", "X-API-Key": secret}
+    ).json()["revision"]
     login_resp = browser.post(
-        "/api/auth/browser-session?remember=true",
+        "/api/auth/browser-session",
+        params={"expected_revision": prepared, "remember": True},
         headers={"X-API-Key": secret, "X-Console-Request": "1"},
     )
     assert login_resp.status_code == 200
@@ -921,7 +935,7 @@ def test_browser_httponly_session_lifecycle_rotation_and_revocation(monkeypatch)
     assert stale_client.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 401
 
     # 6. 登出撤销: 旧会话立即失效，重放 rotated_cookie 返回 401
-    logout_resp = browser.delete("/api/auth/browser-session", headers={"X-Console-Request": "1"})
+    logout_resp = stale_client.delete("/api/auth/browser-session", headers={"X-Console-Request": "1"})
     assert logout_resp.status_code == 200
     replay_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
     replay_client.cookies.set(COOKIE_NAME, rotated_cookie)
@@ -973,8 +987,12 @@ def test_browser_cookie_auth_rejects_cross_origin_get_even_with_wildcard_cors(mo
     monkeypatch.setattr(settings, "CORS_ORIGINS", ["*"])
 
     browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    prepared = browser.post(
+        "/api/auth/browser-session?prepare=true", headers={"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    ).json()["revision"]
     login_resp = browser.post(
         "/api/auth/browser-session",
+        params={"expected_revision": prepared, "remember": True},
         headers={"X-API-Key": TEST_KEY, "X-Console-Request": "1"},
     )
     assert login_resp.status_code == 200
@@ -1003,44 +1021,91 @@ def test_browser_cookie_auth_rejects_cross_origin_get_even_with_wildcard_cors(mo
     )
 
 
-def test_mixed_cors_origins_keeps_credentials_for_explicit_origins_and_drops_wildcard():
+def test_mixed_cors_origins_keeps_credentials_for_explicit_origins_and_drops_wildcard(tmp_path):
     """混合 CORS_ORIGINS 中含 '*' 时，显式 Origin 保留带凭据 CORS，任意未列源不放行。"""
-    from fastapi import FastAPI
-    from fastapi.middleware.cors import CORSMiddleware
+    import os
+    import subprocess
+    import sys
 
-    from app.main import _resolve_credentialed_cors_origins
+    # The real middleware stack is assembled at import time.
+    check = """
+import sys
+from fastapi.testclient import TestClient
+from app.config import settings
+settings.LOG_DIR = sys.argv[1]
+from app.main import app
 
-    resolved = _resolve_credentialed_cors_origins(["http://localhost:5173", "*", "https://console.example"])
-    assert resolved == ["http://localhost:5173", "https://console.example"]
-
-    test_app = FastAPI()
-    test_app.add_middleware(
-        CORSMiddleware,
-        allow_origins=resolved,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+with_origin = TestClient(app)
+for origin, expected in [('https://console.example', 200), ('https://other.example', 400)]:
+    reply = with_origin.options('/api/auth/status', headers={
+        'Origin': origin,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'X-Console-Request',
+    })
+    assert reply.status_code == expected, reply.text
+    assert reply.headers.get('access-control-allow-origin') == (origin if expected == 200 else None)
+    if expected == 200:
+        assert reply.headers.get('access-control-allow-credentials') == 'true'
+"""
+    subprocess.run(
+        [sys.executable, "-c", check, str(tmp_path)],
+        env={**os.environ, "CORS_ORIGINS": "*,https://console.example"},
+        check=True,
     )
 
-    @test_app.get("/ping")
-    def _ping():
-        return {"ok": True}
 
-    tc = TestClient(test_app)
-    allowed = tc.get("/ping", headers={"Origin": "http://localhost:5173"})
-    assert allowed.headers.get("access-control-allow-origin") == "http://localhost:5173"
-    assert allowed.headers.get("access-control-allow-credentials") == "true"
+def test_prepared_login_only_confirms_its_live_cookie(monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    browser = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
 
-    denied = tc.get("/ping", headers={"Origin": "https://evil.example"})
-    assert denied.headers.get("access-control-allow-origin") is None
+    def prepare():
+        return browser.post(url, params={"prepare": True}, headers=headers).json()["revision"]
 
-    denied_preflight = tc.options(
-        "/ping",
-        headers={
-            "Origin": "https://evil.example",
-            "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "X-Console-Request",
-        },
-    )
-    assert denied_preflight.status_code == 400
-    assert denied_preflight.headers.get("access-control-allow-origin") is None
+    assert browser.post(url, headers=headers).status_code == 409
+    discarded = prepare()
+    assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False
+    assert browser.delete(url, headers=headers).status_code == 200
+    assert browser.post(url, params={"expected_revision": discarded}, headers=headers).status_code == 409
+    current = prepare()
+    assert browser.post(url, params={"expected_revision": current}, headers=headers).status_code == 200
+    assert browser.post(url, params={"expected_revision": discarded}, headers=headers).status_code == 409
+    assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+
+
+def test_native_qr_poll_reserves_capacity_before_claim_and_releases_pending_slot(monkeypatch):
+    from app.api import browser_session
+    from app.services.telegram_login_service import telegram_login_service
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    browser = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    url = "/api/telegram/qr/status"
+    params = {"challenge_id": "same-challenge"}
+
+    async def poll(**kwargs):
+        assert kwargs["challenge_id"] == params["challenge_id"]
+        # This in-flight operation owns the only slot.
+        with pytest.raises(HTTPException) as full:
+            browser_session._check_capacity()
+        assert full.value.status_code == 429
+        return {"challenge_id": kwargs["challenge_id"], "state": "qr_pending", "message": "pending"}
+
+    service = AsyncMock(side_effect=poll)
+    monkeypatch.setattr(telegram_login_service, "get_qr_status", service)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 0)
+    assert browser.get(url, params=params, headers=headers).status_code == 429
+    service.assert_not_awaited()
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    assert browser.get(url, params=params, headers=headers).status_code == 200
+    service.side_effect = None
+    service.return_value = {
+        "challenge_id": params["challenge_id"],
+        "state": "authenticated",
+        "authenticated": True,
+        "message": "bound",
+    }
+    assert browser.get(url, params=params, headers=headers).status_code == 200
+    status = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
+    assert status["browser_2fa_verified"] is True

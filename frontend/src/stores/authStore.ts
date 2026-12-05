@@ -37,6 +37,8 @@ export const useAuthStore = defineStore('auth', () => {
   const lockCountdown = ref<number>(0)
   let timerId: ReturnType<typeof setInterval> | null = null
   let credentialGeneration = 0
+  let loginPending = false
+  let logoutPending = false
 
   const isLocked = computed<boolean>(() => lockCountdown.value > 0)
 
@@ -137,7 +139,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function submitAuthKey(key: string, remember: boolean = false): Promise<boolean> {
-    if (isLocked.value) return false
+    if (isLocked.value || loginPending || logoutPending) return false
     const cleanKey = key.trim()
     if (!cleanKey) {
       message.warning('请输入有效的访问口令 (API Key)')
@@ -145,19 +147,14 @@ export const useAuthStore = defineStore('auth', () => {
     }
 
     const startGen = credentialGeneration
+    loginPending = true
     try {
-      const res = await authApi.createBrowserSession(cleanKey, remember)
+      const prepared = await authApi.prepareBrowserSession(cleanKey)
+      if (startGen !== credentialGeneration || !prepared.data?.revision) return false
+      const res = await authApi.createBrowserSession(cleanKey, remember, prepared.data.revision)
       if (res.status === 200) {
-        if (startGen !== credentialGeneration) {
-          // 登录在途期间发生了登出/会话清除，主动撤销刚签发的陈旧 Cookie
-          try {
-            await authApi.logoutBrowserSession()
-          } catch {
-            message.error('陈旧会话撤销失败，请重新清除会话')
-            await checkAuthStatus()
-          }
-          return false
-        }
+        // Logout invalidates the prepared cookie and all its rotations on the server.
+        if (startGen !== credentialGeneration) return false
         credentialGeneration += 1
         const loginGen = credentialGeneration
         isKeyVerified.value = true
@@ -194,10 +191,14 @@ export const useAuthStore = defineStore('auth', () => {
         message.error('无法连接鉴权服务，请检查网络或服务状态后重试')
       }
       return false
+    } finally {
+      loginPending = false
     }
   }
 
   async function clearAuthKey(): Promise<void> {
+    if (logoutPending) return
+    logoutPending = true
     credentialGeneration += 1
     try {
       await authApi.logoutBrowserSession()
@@ -205,6 +206,8 @@ export const useAuthStore = defineStore('auth', () => {
       message.error('清除当前会话失败，请检查网络连接后重试')
       await checkAuthStatus()
       return
+    } finally {
+      logoutPending = false
     }
     // 再次递增代数，作废在登出 DELETE 进行期间发起的并发 checkAuthStatus()
     credentialGeneration += 1

@@ -276,11 +276,6 @@ async def _resolve_global_thumbnail_addresses(url: str) -> tuple[tuple[str, int]
     return ((hostname, effective_port), entries) if entries else None
 
 
-async def _validate_remote_thumbnail_url(url: str) -> bool:
-    """SSRF 防护: 校验封面目标 URL 仅限公网 HTTP(S) 标准端口，拒绝内网/回环/元数据地址与凭据嵌入。"""
-    return (await _resolve_global_thumbnail_addresses(url)) is not None
-
-
 def _build_pinned_thumbnail_session(pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]]) -> Any:
     import aiohttp
     import aiohttp.abc
@@ -316,7 +311,7 @@ async def _fetch_image_with_safe_redirects(
     file_id: str,
     *,
     stage_deadline: float,
-    pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
+    pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]],
 ) -> bytes | None:
     from app.core.cdn_transport import cdn_liveness_timeout
 
@@ -339,12 +334,11 @@ async def _fetch_image_with_safe_redirects(
             location = resp.headers.get("Location") or resp.headers.get("location")
             next_url = urljoin(current_url, location.strip()) if location else ""
             resolved = await _resolve_global_thumbnail_addresses(next_url) if next_url else None
-            if resolved is None and not (next_url and await _validate_remote_thumbnail_url(next_url)):
+            if resolved is None:
                 logger.info("封面重定向目标未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
                 return None
-            if resolved is not None and pinned_hosts is not None:
-                next_key, next_addrs = resolved
-                pinned_hosts[next_key] = next_addrs
+            next_key, next_addrs = resolved
+            pinned_hosts[next_key] = next_addrs
             current_url = next_url
     return None
 
@@ -369,57 +363,33 @@ async def _fetch_thumbnail_url(
                     logger.debug("封面下载排队超时 (跳过): file_id=%s", file_id)
                 return None
 
-            import aiohttp
+            from app.core.cdn_transport import _get_effective_proxy_url
 
-            from app.core.cdn_transport import _get_effective_proxy_url, get_cdn_session
-
+            # The proxy resolves targets independently and cannot enforce our destination pins.
+            if _get_effective_proxy_url():
+                return None
             async with asyncio.timeout(req_budget):
                 current_url = str(url).strip()
-                raw: bytes | None = None
                 resolved = await _resolve_global_thumbnail_addresses(current_url)
-                if resolved is not None:
-                    host_key, addrs = resolved
-                    pinned_hosts: dict[tuple[str, int], list[dict[str, Any]]] = {host_key: addrs}
-                    session = await get_cdn_session()
-                    if isinstance(session, aiohttp.ClientSession) and not _get_effective_proxy_url():
-                        async with _build_pinned_thumbnail_session(pinned_hosts) as pinned_session:
-                            raw = await _fetch_image_with_safe_redirects(
-                                pinned_session,
-                                current_url,
-                                file_id,
-                                stage_deadline=stage_deadline,
-                                pinned_hosts=pinned_hosts,
-                            )
-                    else:
-                        raw = await _fetch_image_with_safe_redirects(
-                            session,
-                            current_url,
-                            file_id,
-                            stage_deadline=stage_deadline,
-                            pinned_hosts=pinned_hosts,
-                        )
-                elif await _validate_remote_thumbnail_url(current_url):
-                    session = await get_cdn_session()
+                if resolved is None:
+                    return None
+                host_key, addrs = resolved
+                pinned_hosts = {host_key: addrs}
+                async with _build_pinned_thumbnail_session(pinned_hosts) as session:
                     raw = await _fetch_image_with_safe_redirects(
-                        session,
-                        current_url,
-                        file_id,
-                        stage_deadline=stage_deadline,
+                        session, current_url, file_id, stage_deadline=stage_deadline, pinned_hosts=pinned_hosts
                     )
-                else:
-                    logger.info("封面 URL 未通过公网目的地校验, 已拒绝: file_id=%s", file_id)
             normalized = normalize_thumbnail_bytes(raw, max_input_bytes=THUMBNAIL_MAX_BYTES) if raw else None
             if raw and normalized is None:
                 logger.debug("封面图片解码/规范化失败 (跳过): file_id=%s", file_id)
             return normalized
     except TimeoutError:
         logger.debug("封面下载超时 (跳过): file_id=%s", file_id)
-        return None
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.debug("封面下载失败 (跳过不报错): file_id=%s err_type=%s", file_id, type(exc).__name__)
-        return None
+    return None
 
 
 async def fetch_thumbnail(

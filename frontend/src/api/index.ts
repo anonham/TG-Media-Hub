@@ -512,9 +512,16 @@ export const authApi = {
   getStatus() {
     return getAuthStatusApiAuthStatusGet()
   },
-  createBrowserSession(key: string, remember = false) {
+  prepareBrowserSession(key: string) {
     return createBrowserSessionApiAuthBrowserSessionPost({
-      query: { remember },
+      query: { prepare: true },
+      headers: { 'X-API-Key': key },
+      authVerificationGeneration: useAuthStore().getCredentialGeneration(),
+    })
+  },
+  createBrowserSession(key: string, remember: boolean, revision: string) {
+    return createBrowserSessionApiAuthBrowserSessionPost({
+      query: { remember, expected_revision: revision },
       headers: { 'X-API-Key': key },
       authVerificationGeneration: useAuthStore().getCredentialGeneration(),
     })

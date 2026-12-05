@@ -18,7 +18,13 @@ from app.api import browser_session
 from app.api.access import console_locked_for_request, is_local_request
 from app.config import settings
 from app.core.client_manager import client_manager, normalize_phone_number
-from app.models.auth import AuthStatusResponse, MediaFileTicketRequest, MediaTicketResponse, WebSocketTicketRequest
+from app.models.auth import (
+    AuthStatusResponse,
+    BrowserSessionGrantResponse,
+    MediaFileTicketRequest,
+    MediaTicketResponse,
+    WebSocketTicketRequest,
+)
 from app.models.common import StatusOkResponse
 
 router = APIRouter()
@@ -459,15 +465,29 @@ async def get_auth_status(request: Request, response: Response):
     }
 
 
-@router.post("/browser-session", response_model=StatusOkResponse)
+@router.post("/browser-session", response_model=BrowserSessionGrantResponse)
 async def create_browser_session(
-    request: Request, response: Response, remember: bool = False, header_key: str | None = Security(api_key_header)
+    request: Request,
+    response: Response,
+    remember: bool = False,
+    prepare: bool = False,
+    expected_revision: str | None = None,
+    header_key: str | None = Security(api_key_header),
 ):
     ensure_default_account_admitted()
     if not api_key_matches(header_key):
         raise HTTPException(401, "API Key 无效或缺失")
-    browser_session.grant(request, response, key=True, remember=remember)
-    return {"status": "ok"}
+    if prepare:
+        # Establish a revocable HttpOnly cookie before sending a request that can authorize it.
+        session = browser_session.lookup(request) or browser_session.grant(request, response)
+    else:
+        if not expected_revision:
+            raise HTTPException(409, "请先准备浏览器会话，再确认登录")
+        session = browser_session.grant(
+            request, response, key=True, remember=remember, expected_revision=expected_revision
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "ok", "revision": session.revision}
 
 
 @router.delete("/browser-session", response_model=StatusOkResponse)

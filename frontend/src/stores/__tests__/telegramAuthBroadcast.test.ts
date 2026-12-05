@@ -63,6 +63,15 @@ it('cross-tab broadcast syncs 2FA status across distinct channels without self-d
     emitFromPeerTab({ type: '2FA_UNLOCKED' })
     expect(store.isWeb2FAUnlocked).toBe(true)
     expect(store.twoFAUnlockGeneration).toBe(2)
+
+    const { useAuthStore } = await import('../authStore')
+    const auth = useAuthStore()
+    auth.isAuthRequired = true
+    auth.isKeyVerified = true
+    emitFromPeerTab({ type: '2FA_CLEARED' })
+    expect(store.isWeb2FAUnlocked).toBe(false)
+    await vi.waitFor(() => expect(store.isWeb2FAUnlocked).toBe(true))
+    expect(auth.sessionRevision).toBe('rev-reconciled')
   } finally {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()

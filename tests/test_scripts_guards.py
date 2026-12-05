@@ -497,15 +497,21 @@ def test_pyright_rejects_malformed_error_count(tmp_path, value):
     assert mod.main(["pyright_report_summary.py", str(path)]) == 1
 
 
-def test_gitleaks_fixture_allowlist_requires_exact_secret_and_file(tmp_path):
+@pytest.mark.parametrize(
+    ("relative_path", "fixture"),
+    [
+        ("tests/db/test_foreign_keys_closure.py", "abcdef0123456789" + "abcdef"),
+        ("tests/api/test_media_ticket.py", "synth_ticket_" + "secret_9876543210"),
+    ],
+)
+def test_gitleaks_fixture_allowlist_requires_exact_secret_and_file(tmp_path, relative_path, fixture):
     import secrets
     import shutil
 
     cli = shutil.which("gitleaks")
     if cli is None:
         pytest.skip("requires Gitleaks CLI")
-    fixture = "abcdef0123456789" + "abcdef"
-    path = tmp_path / "tests" / "db" / "test_foreign_keys_closure.py"
+    path = tmp_path / relative_path
     path.parent.mkdir(parents=True)
 
     def scan(value):

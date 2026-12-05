@@ -7,6 +7,7 @@ import { authApi } from '@/api'
 vi.mock('@/api', () => ({
   authApi: {
     getStatus: vi.fn(),
+    prepareBrowserSession: vi.fn(),
     createBrowserSession: vi.fn(),
     logoutBrowserSession: vi.fn(),
     verify: vi.fn(),
@@ -31,6 +32,7 @@ describe('authStore Unit Tests', () => {
     sessionStorage.clear()
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    vi.mocked(authApi.prepareBrowserSession).mockResolvedValue({ data: { revision: 'prepared' } } as never)
   })
 
   afterEach(() => {
@@ -185,7 +187,7 @@ describe('authStore Unit Tests', () => {
     expect(auth.isModalVisible).toBe(true)
   })
 
-  it('revokes stale login grant if clearAuthKey runs while submitAuthKey is in flight', async () => {
+  it('discards a late confirmation without deleting a different session', async () => {
     const auth = useAuthStore()
     let resolveLogin!: (val: unknown) => void
     vi.mocked(authApi.createBrowserSession).mockImplementationOnce(
@@ -197,13 +199,14 @@ describe('authStore Unit Tests', () => {
     vi.mocked(authApi.logoutBrowserSession).mockResolvedValue({ status: 200 } as never)
 
     const pendingLogin = auth.submitAuthKey('valid-key', false)
+    await vi.waitFor(() => expect(authApi.createBrowserSession).toHaveBeenCalledWith('valid-key', false, 'prepared'))
     await auth.clearAuthKey()
     expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
 
     resolveLogin({ status: 200 })
     expect(await pendingLogin).toBe(false)
     expect(auth.isKeyVerified).toBe(false)
-    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(2)
+    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
   })
 
   it('does not claim logout succeeded when server logout fails and re-syncs auth status', async () => {
@@ -300,34 +303,21 @@ describe('authStore Unit Tests', () => {
     expect(auth.sessionRevision).toBe('')
   })
 
-  it('surfaces error and re-syncs auth status if stale login revocation fails', async () => {
+  it('never confirms a prepared login after logout invalidates it', async () => {
     const auth = useAuthStore()
-    let resolveLogin!: (val: unknown) => void
-    vi.mocked(authApi.createBrowserSession).mockImplementationOnce(
+    let resolvePreparation!: (value: unknown) => void
+    vi.mocked(authApi.prepareBrowserSession).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          resolveLogin = resolve
+          resolvePreparation = resolve
         }) as never,
     )
-    vi.mocked(authApi.logoutBrowserSession)
-      .mockResolvedValueOnce({ status: 200 } as never)
-      .mockRejectedValueOnce(new Error('Revoke failed'))
-    vi.mocked(authApi.getStatus).mockResolvedValueOnce({
-      data: {
-        restricted: false,
-        auth_required: true,
-        browser_key_verified: true,
-        browser_2fa_verified: false,
-        browser_session_revision: 'rev-surviving',
-      },
-    } as never)
-
-    const pendingLogin = auth.submitAuthKey('valid-key', false)
+    vi.mocked(authApi.logoutBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
+    const pending = auth.submitAuthKey('valid-key')
     await auth.clearAuthKey()
-
-    resolveLogin({ status: 200 })
-    expect(await pendingLogin).toBe(false)
-    expect(auth.isKeyVerified).toBe(true)
-    expect(auth.sessionRevision).toBe('rev-surviving')
+    resolvePreparation({ data: { revision: 'late' } })
+    expect(await pending).toBe(false)
+    expect(authApi.createBrowserSession).not.toHaveBeenCalled()
+    expect(auth.isKeyVerified).toBe(false)
   })
 })

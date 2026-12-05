@@ -5,11 +5,11 @@ import io
 import shutil
 import subprocess
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -194,9 +194,8 @@ async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed):
     app = web.Application()
     app.router.add_get("/{name}", handle)
     monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
-    monkeypatch.setattr(thumbnail, "_validate_remote_thumbnail_url", AsyncMock(return_value=True))
-    async with TestServer(app) as server, aiohttp.ClientSession() as session:
-        monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(thumbnail, "_resolve_global_thumbnail_addresses", AsyncMock(return_value=(("fixture", 80), [])))
+    async with TestServer(app) as server:
         lookup = AsyncMock(return_value=str(server.make_url("/refreshed")))
         data_url = AsyncMock()
         link = str(server.make_url("/listed")) if listed != "missing" else None
@@ -372,9 +371,10 @@ async def test_short_portrait_cover_orientation_and_tail_moov(monkeypatch, portr
         app.router.add_get("/clip.mp4", handle)
         app.router.add_get("/slow-cover", slow_cover)
         monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
-        monkeypatch.setattr(thumbnail, "_validate_remote_thumbnail_url", AsyncMock(return_value=True))
-        async with TestServer(app) as server, aiohttp.ClientSession() as session:
-            monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=session))
+        monkeypatch.setattr(
+            thumbnail, "_resolve_global_thumbnail_addresses", AsyncMock(return_value=(("fixture", 80), []))
+        )
+        async with TestServer(app) as server:
             lookup = AsyncMock(return_value=None)
             provider = thumbnail.make_thumb_provider(
                 _item(thumbnail_link=str(server.make_url("/slow-cover")), duration_s=None),
@@ -586,7 +586,7 @@ async def test_thumbnail_ssrf_blocks_private_targets_and_untrusted_redirects(mon
             raise socket.gaierror("unknown host")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_map[host], port))]
 
-    monkeypatch.setattr("app.core.cdn_transport.get_cdn_session", AsyncMock(return_value=FakeSession()))
+    monkeypatch.setattr(thumbnail, "_build_pinned_thumbnail_session", lambda _hosts: nullcontext(FakeSession()))
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
 
     # 1. 直接拒绝回环、私网、云元数据、DNS 解析到回环、非 80/443 端口、含凭据 URL
@@ -746,3 +746,18 @@ async def test_non_video_item_preserves_official_cover_lookup_by_file_id(monkeyp
     assert data is not None
     lookup.assert_awaited_once_with("fid_audio_1")
     assert fetched_urls == ["https://cdn.example.com/audio_cover.jpg"]
+
+
+@pytest.mark.parametrize("proxy", [None, "http://proxy.invalid"])
+async def test_thumbnail_skips_unpinnable_destination(monkeypatch, proxy):
+    monkeypatch.setattr("app.core.cdn_transport._get_effective_proxy_url", lambda: proxy)
+    resolve = AsyncMock(return_value=None)
+    connect = Mock()
+    monkeypatch.setattr(thumbnail, "_resolve_global_thumbnail_addresses", resolve)
+    monkeypatch.setattr(thumbnail, "_build_pinned_thumbnail_session", connect)
+    result = await thumbnail._fetch_thumbnail_url(
+        "https://cover.example/image", "item", deadline=time.monotonic() + 5, stage_budget_s=5
+    )
+    assert result is None
+    assert resolve.await_count == (0 if proxy else 1)
+    connect.assert_not_called()

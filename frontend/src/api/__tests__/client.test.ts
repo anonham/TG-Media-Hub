@@ -79,12 +79,12 @@ describe('API Key verification 401 handling', () => {
               statusText: 'Unauthorized',
             })
           }
-          return { config, data: {}, headers: {}, status: 200, statusText: 'OK' }
+          return { config, data: { revision: 'prepared' }, headers: {}, status: 200, statusText: 'OK' }
         },
       })
 
       try {
-        const verification = isLoginProbe ? authApi.createBrowserSession('candidate-key') : authApi.verify('saved-key')
+        const verification = isLoginProbe ? authApi.prepareBrowserSession('candidate-key') : authApi.verify('saved-key')
         await Promise.race([oldRequest.promise, verification])
         if (replacement) {
           expect(await auth.submitAuthKey(replacement)).toBe(true)

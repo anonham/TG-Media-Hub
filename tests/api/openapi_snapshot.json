@@ -1256,6 +1256,24 @@
         "title": "BreakpointListResponse",
         "type": "object"
       },
+      "BrowserSessionGrantResponse": {
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "status": {
+            "default": "ok",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BrowserSessionGrantResponse",
+        "type": "object"
+      },
       "ChallengeActionRequest": {
         "properties": {
           "challenge_id": {
@@ -7709,6 +7727,32 @@
               "title": "Remember",
               "type": "boolean"
             }
+          },
+          {
+            "in": "query",
+            "name": "prepare",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Prepare",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Revision"
+            }
           }
         ],
         "responses": {
@@ -7716,7 +7760,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StatusOkResponse"
+                  "$ref": "#/components/schemas/BrowserSessionGrantResponse"
                 }
               }
             },

@@ -198,8 +198,10 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
             void authStore.checkAuthStatus()
           }
         } else if (event.data?.type === 'AUTH_CLEARED') {
+          twoFAUnlockGeneration.value += 1
           isWeb2FAUnlocked.value = false
         } else if (event.data?.type === '2FA_CLEARED') {
+          twoFAUnlockGeneration.value += 1
           isWeb2FAUnlocked.value = false
           // 延迟到达的 2FA_CLEARED 可能晚于其他标签页的新解锁；以服务端状态为准做一次对账
           if (authStore.isAuthRequired && authStore.isKeyVerified) {
@@ -213,9 +215,9 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   function syncBrowser2FAStatus(unlocked: boolean): void {
-    const becameUnlocked = unlocked && !isWeb2FAUnlocked.value
+    const changed = unlocked !== isWeb2FAUnlocked.value
     isWeb2FAUnlocked.value = unlocked
-    if (becameUnlocked) {
+    if (changed) {
       twoFAUnlockGeneration.value += 1
     }
     if (unlocked) {
@@ -237,6 +239,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   function clear2FAStorage(): void {
+    twoFAUnlockGeneration.value += 1
     isWeb2FAUnlocked.value = false
     try {
       if (typeof localStorage !== 'undefined') {

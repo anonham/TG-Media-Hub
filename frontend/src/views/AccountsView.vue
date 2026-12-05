@@ -317,7 +317,14 @@
       <template #footer>
         <div style="display: flex; justify-content: flex-end; gap: 0.75rem">
           <n-button @click="showEditAccountModal = false">取消</n-button>
-          <n-button type="primary" :loading="updatingAccount" @click="handleUpdateAccount">保存修改</n-button>
+          <n-button
+            type="primary"
+            :loading="isCurrentEditAccountUpdating"
+            :disabled="isCurrentEditAccountUpdating"
+            @click="handleUpdateAccount"
+          >
+            保存修改
+          </n-button>
         </div>
       </template>
     </n-modal>
@@ -362,7 +369,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue'
+import { computed, reactive, ref, watch, onMounted } from 'vue'
 import { NTabs, NTab, NButton, NTag, NModal, NForm, NFormItem, NInput, NInputNumber, NSwitch } from 'naive-ui'
 
 import TelegramChallengePanel from '@/components/auth/TelegramChallengePanel.vue'
@@ -392,7 +399,8 @@ const showLoginModal = ref(false)
 const currentLoginAccount = ref<AccountResponse | null>(null)
 
 const showEditAccountModal = ref(false)
-const updatingAccount = ref(false)
+// 按账号 ID 追踪在途更新请求，即使关闭并重开弹窗也阻止同一账号发起并发更新
+const updatingAccountIds = reactive(new Set<number>())
 const editAccountForm = ref({
   id: null as number | null,
   account_name: '',
@@ -403,6 +411,9 @@ const editAccountForm = ref({
   is_active: true,
   is_default: false,
 })
+const isCurrentEditAccountUpdating = computed(
+  () => editAccountForm.value.id !== null && updatingAccountIds.has(editAccountForm.value.id),
+)
 
 const showAddBotModal = ref(false)
 const submittingBot = ref(false)
@@ -428,7 +439,6 @@ watch(
   showEditAccountModal,
   () => {
     editAccountModalSession += 1
-    updatingAccount.value = false
   },
   { flush: 'sync' },
 )
@@ -540,16 +550,17 @@ function openEditModal(acc: AccountResponse) {
 }
 
 async function handleUpdateAccount() {
-  if (editAccountForm.value.id === null) return
+  const accountId = editAccountForm.value.id
+  if (accountId === null || updatingAccountIds.has(accountId)) return
   const trimmedPhone = editAccountForm.value.phone?.trim() || ''
   if (editAccountForm.value.originalPhone && !trimmedPhone) {
     message.warning('已绑定账号的手机号不能为空')
     return
   }
   const sessionToken = editAccountModalSession
-  updatingAccount.value = true
+  updatingAccountIds.add(accountId)
   try {
-    await accountStore.updateAccount(editAccountForm.value.id, {
+    await accountStore.updateAccount(accountId, {
       account_name: editAccountForm.value.account_name,
       phone: editAccountForm.value.status === 'authenticated' || !trimmedPhone ? undefined : trimmedPhone,
       max_concurrency: editAccountForm.value.max_concurrency || 1,
@@ -561,9 +572,7 @@ async function handleUpdateAccount() {
   } catch {
     // 更新失败已由 accountStore toast
   } finally {
-    if (sessionToken === editAccountModalSession) {
-      updatingAccount.value = false
-    }
+    updatingAccountIds.delete(accountId)
   }
 }
 

@@ -187,7 +187,7 @@
               </template>
             </button>
           </template>
-          <div class="quick-concurrency-popover">
+          <div ref="concurrencyPopoverRef" class="quick-concurrency-popover" @keydown="handleConcurrencyPopoverKeydown">
             <div class="popover-title">
               {{ isUploadTask(task) ? '上传通道与在途调节' : '实时并发调节 (4的倍数)' }}
             </div>
@@ -338,14 +338,31 @@ const props = defineProps<{
 }>()
 
 const concurrencyTriggerRef = ref<HTMLButtonElement | null>(null)
+const concurrencyPopoverRef = ref<HTMLElement | null>(null)
 const concurrencyInputRef = ref<InputNumberInst | null>(null)
+let closedByKeyboard = false
+
+function handleConcurrencyPopoverKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    closedByKeyboard = true
+  }
+}
 
 async function handleConcurrencyPopoverToggle(show: boolean) {
   if (show) {
+    closedByKeyboard = false
     await nextTick()
     concurrencyInputRef.value?.focus()
   } else {
-    concurrencyTriggerRef.value?.focus()
+    const activeEl = document.activeElement
+    const focusInsidePopover = Boolean(
+      activeEl && concurrencyPopoverRef.value && concurrencyPopoverRef.value.contains(activeEl),
+    )
+    const shouldRestore = closedByKeyboard || focusInsidePopover
+    closedByKeyboard = false
+    if (shouldRestore) {
+      concurrencyTriggerRef.value?.focus()
+    }
   }
 }
 

@@ -59,10 +59,11 @@ it('cross-tab broadcast syncs 2FA status across distinct channels without self-d
 
     emitFromPeerTab({ type: 'AUTH_CLEARED' })
     expect(store.isWeb2FAUnlocked).toBe(false)
+    expect(store.twoFAUnlockGeneration).toBe(2)
 
     emitFromPeerTab({ type: '2FA_UNLOCKED' })
     expect(store.isWeb2FAUnlocked).toBe(true)
-    expect(store.twoFAUnlockGeneration).toBe(2)
+    expect(store.twoFAUnlockGeneration).toBe(3)
 
     const { useAuthStore } = await import('../authStore')
     const auth = useAuthStore()

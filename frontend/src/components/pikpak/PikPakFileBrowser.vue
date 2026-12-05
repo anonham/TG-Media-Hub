@@ -88,9 +88,12 @@
               size="small"
               :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"
               :indeterminate="item.is_dir ? pikpakStore.dirCheckState(item).indeterminate : false"
-              v-bind="{ 'aria-label': item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}` }"
               @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
-            />
+            >
+              <span class="visually-hidden">{{
+                item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}`
+              }}</span>
+            </n-checkbox>
             <button v-if="item.is_dir" type="button" class="file-row-trigger" @click="enterFolder(item)">
               <n-icon :size="18" class="row-icon dir-icon" v-bind="{ 'aria-hidden': 'true' }">
                 <FolderOutline />
@@ -609,5 +612,17 @@ watch(
 
 .bind-action-btn {
   margin-top: 0.25rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
 }
 </style>

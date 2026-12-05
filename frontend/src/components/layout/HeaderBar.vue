@@ -161,11 +161,8 @@ async function handleGlobalRefresh() {
     const [tasksResult, accountsResult, botsResult, overviewResult, metricsResult, telegramStatus] = results
     const rejected = results.filter((r) => r.status === 'rejected').length
     const tasksFailed = tasksResult.status === 'fulfilled' && (tasksResult.value as unknown) === false
-    const accountsFailed =
-      accountsResult.status === 'fulfilled' &&
-      ((accountsResult.value as unknown) === false || Boolean(accountStore.accountsError))
-    const botsFailed =
-      botsResult.status === 'fulfilled' && ((botsResult.value as unknown) === false || Boolean(accountStore.botsError))
+    const accountsFailed = accountsResult.status === 'fulfilled' && accountsResult.value === false
+    const botsFailed = botsResult.status === 'fulfilled' && botsResult.value === false
     const overviewFailed = overviewResult.status === 'fulfilled' && Boolean(storageStore.overviewError)
     const metricsFailed = metricsResult.status === 'fulfilled' && Boolean(storageStore.metricsError)
     const statusFailed = telegramStatus.status === 'fulfilled' && telegramStatus.value === false

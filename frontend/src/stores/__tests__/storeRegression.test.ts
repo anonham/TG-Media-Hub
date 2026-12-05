@@ -4,8 +4,10 @@ import { useThemeStore } from '@/stores/themeStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { usePikpakStore } from '@/stores/pikpakStore'
 import { useStorageStore } from '@/stores/storageStore'
+import { useAccountStore } from '@/stores/accountStore'
+import { useAuthStore } from '@/stores/authStore'
 import { errDetail, isAuthError } from '@/utils/errors'
-import { pikpakApi, storageApi, telegramAuthApi } from '@/api'
+import { accountsApi, authApi, botsApi, pikpakApi, storageApi, telegramAuthApi } from '@/api'
 
 vi.mock('@/api', () => ({
   authApi: {
@@ -31,6 +33,12 @@ vi.mock('@/api', () => ({
     getBreakpoints: vi.fn(),
     getFiles: vi.fn(),
     scan: vi.fn(),
+  },
+  accountsApi: {
+    list: vi.fn(),
+  },
+  botsApi: {
+    list: vi.fn(),
   },
 }))
 
@@ -202,5 +210,74 @@ describe('Store core regressions', () => {
     expect(storage.scanning).toBe(false)
     expect(storage.overview.disk_free_bytes).toBe(999)
     expect(storageApi.getOverview).toHaveBeenCalledTimes(3)
+  })
+
+  it('accountStore.loadAccounts and loadBots return boolean outcome and forward superseded bot refresh result', async () => {
+    const accountStore = useAccountStore()
+    vi.mocked(accountsApi.list).mockResolvedValueOnce({ data: [] } as never)
+    expect(await accountStore.loadAccounts()).toBe(true)
+
+    vi.mocked(accountsApi.list).mockRejectedValueOnce(new Error('accounts down'))
+    expect(await accountStore.loadAccounts()).toBe(false)
+
+    // Superseded loadBots awaits the newer request's failure instead of reporting stale success
+    let resolveFirst!: (val: unknown) => void
+    let rejectSecond!: (err: unknown) => void
+    vi.mocked(botsApi.list)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }) as never,
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject
+          }) as never,
+      )
+
+    const p1 = accountStore.loadBots()
+    const p2 = accountStore.loadBots()
+    resolveFirst({ data: [{ id: 1 }] })
+    rejectSecond(new Error('bots down'))
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toBe(false)
+    expect(r2).toBe(false)
+  })
+
+  it('stale checkAuthStatus returning browser_2fa_verified=true does not re-unlock UI after 2FA clear', async () => {
+    const authStore = useAuthStore()
+    const tgAuthStore = useTelegramAuthStore()
+    tgAuthStore.syncBrowser2FAStatus(true)
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(true)
+
+    let resolveStatus!: (val: unknown) => void
+    vi.mocked(authApi.getStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve
+        }) as never,
+    )
+
+    const statusPromise = authStore.checkAuthStatus()
+    // 403 / clear happens while checkAuthStatus is still in flight
+    tgAuthStore.handle403Error('2FA expired')
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(false)
+    expect(tgAuthStore.isModalVisible).toBe(true)
+
+    // Delayed status response with stale browser_2fa_verified=true arrives
+    resolveStatus({
+      data: {
+        auth_required: true,
+        browser_key_verified: true,
+        browser_2fa_verified: true,
+        browser_session_revision: 'rev-1',
+      },
+    })
+    await statusPromise
+
+    expect(tgAuthStore.isWeb2FAUnlocked).toBe(false)
+    expect(tgAuthStore.isModalVisible).toBe(true)
   })
 })

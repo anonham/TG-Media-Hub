@@ -34,7 +34,7 @@
 | `CONSOLE_REQUIRE_API_KEY` | `bool` | 公网反代 | `false` | `app/config.py` | `true` 对整个实例禁用本机豁免，回环对端和缺少来源头的反代也执行公网认证。官方 Compose 显式开启。`false`、`0`、`no` 表示关闭，其余配置值均启用 |
 | `SECRET_KEY` | `str` | 否 | `""` | `app/api/auth.py` | Web 2FA 会话 JWT (HS256) 签名密钥。留空时使用自动生成并保存到 `DATA_DIR/.web_2fa_secret` 的服务器密钥 |
 | `TRUSTED_PROXIES` | `str` | 否 | `172.16.0.0/12,127.0.0.1` | `run.py` | 可信反向代理 CIDR 白名单，用于解析 `X-Forwarded-For`。严禁设为 `*` |
-| `CORS_ORIGINS` | `str` | 否 | `http://localhost:8500,http://127.0.0.1:8500` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔。本地使用 Vite 代理时，显式加入实际使用的开发来源（例如 http://localhost:5173） |
+| `CORS_ORIGINS` | `str` | 否 | `""` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔；默认留空仅放行同源请求。本地使用 Vite 跨域开发时，显式加入实际使用的开发来源（例如 `http://localhost:5173`） |
 | `RATE_LIMIT_PER_MINUTE` | `int` | 否 | `120` | `app/api/auth.py` | 单 IP 滑动窗口限流阈值（次/分钟），$\le 0$ 表示禁用限流 |
 
 > [!WARNING]

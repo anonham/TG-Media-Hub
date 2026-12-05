@@ -526,8 +526,10 @@ export const authApi = {
       authVerificationGeneration: useAuthStore().getCredentialGeneration(),
     })
   },
-  logoutBrowserSession() {
-    return logoutBrowserSessionApiAuthBrowserSessionDelete()
+  logoutBrowserSession(expectedRevision?: string) {
+    return logoutBrowserSessionApiAuthBrowserSessionDelete(
+      expectedRevision ? { query: { expected_revision: expectedRevision } } : undefined,
+    )
   },
   verify(key: string) {
     return verifyAuthTokenApiAuthVerifyGet({

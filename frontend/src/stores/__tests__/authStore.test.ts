@@ -187,7 +187,7 @@ describe('authStore Unit Tests', () => {
     expect(auth.isModalVisible).toBe(true)
   })
 
-  it('discards a late confirmation without deleting a different session', async () => {
+  it('discards a late confirmation and revokes only its confirmed revision', async () => {
     const auth = useAuthStore()
     let resolveLogin!: (val: unknown) => void
     vi.mocked(authApi.createBrowserSession).mockImplementationOnce(
@@ -202,11 +202,13 @@ describe('authStore Unit Tests', () => {
     await vi.waitFor(() => expect(authApi.createBrowserSession).toHaveBeenCalledWith('valid-key', false, 'prepared'))
     await auth.clearAuthKey()
     expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
+    expect(authApi.logoutBrowserSession).toHaveBeenLastCalledWith()
 
-    resolveLogin({ status: 200 })
+    resolveLogin({ status: 200, data: { status: 'ok', revision: 'late-confirmed' } })
     expect(await pendingLogin).toBe(false)
     expect(auth.isKeyVerified).toBe(false)
-    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(1)
+    expect(authApi.logoutBrowserSession).toHaveBeenCalledTimes(2)
+    expect(authApi.logoutBrowserSession).toHaveBeenLastCalledWith('late-confirmed')
   })
 
   it('does not claim logout succeeded when server logout fails and re-syncs auth status', async () => {
@@ -312,12 +314,13 @@ describe('authStore Unit Tests', () => {
           resolvePreparation = resolve
         }) as never,
     )
-    vi.mocked(authApi.logoutBrowserSession).mockResolvedValueOnce({ status: 200 } as never)
+    vi.mocked(authApi.logoutBrowserSession).mockResolvedValue({ status: 200 } as never)
     const pending = auth.submitAuthKey('valid-key')
     await auth.clearAuthKey()
     resolvePreparation({ data: { revision: 'late' } })
     expect(await pending).toBe(false)
     expect(authApi.createBrowserSession).not.toHaveBeenCalled()
+    expect(authApi.logoutBrowserSession).toHaveBeenLastCalledWith('late')
     expect(auth.isKeyVerified).toBe(false)
   })
 })

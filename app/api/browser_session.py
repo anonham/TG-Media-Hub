@@ -136,17 +136,29 @@ def grant(
     return session
 
 
-def revoke(request: Request, response: Response) -> None:
+def revoke(request: Request, response: Response, *, expected_revision: str | None = None) -> None:
     if not is_browser_request(request):
         raise HTTPException(403, "浏览器会话需要 X-Console-Request 请求头")
+    should_delete_cookie = expected_revision is None
     with _lock:
-        # All rotations carry this unguessable revocation handle. Authentication still requires the full current bearer.
-        family = request.cookies.get(COOKIE_NAME, "").partition(".")[0]
-        _sessions.pop(family, None)
+        cookie = request.cookies.get(COOKIE_NAME, "")
+        family = cookie.partition(".")[0]
+        if expected_revision is None:
+            # All rotations carry this unguessable revocation handle. Authentication still requires the full current bearer.
+            _sessions.pop(family, None)
+        else:
+            target_family = next(
+                (fam for fam, entry in _sessions.items() if entry.revision == expected_revision),
+                None,
+            )
+            if target_family is not None:
+                entry = _sessions.pop(target_family)
+                should_delete_cookie = target_family == family and entry.bearer == cookie
     response.headers["Cache-Control"] = "no-store"
-    response.delete_cookie(
-        COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https"
-    )
+    if should_delete_cookie:
+        response.delete_cookie(
+            COOKIE_NAME, path="/api", httponly=True, samesite="strict", secure=request.url.scheme == "https"
+        )
 
 
 def clear_for_tests() -> None:

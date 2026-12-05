@@ -4961,9 +4961,23 @@ export type GetPublishFailuresApiAuditPublishFailuresGetResponse = GetPublishFai
 export type LogoutBrowserSessionApiAuthBrowserSessionDeleteData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Expected Revision
+         */
+        expected_revision?: string | null;
+    };
     url: '/api/auth/browser-session';
 };
+
+export type LogoutBrowserSessionApiAuthBrowserSessionDeleteErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type LogoutBrowserSessionApiAuthBrowserSessionDeleteError = LogoutBrowserSessionApiAuthBrowserSessionDeleteErrors[keyof LogoutBrowserSessionApiAuthBrowserSessionDeleteErrors];
 
 export type LogoutBrowserSessionApiAuthBrowserSessionDeleteResponses = {
     /**

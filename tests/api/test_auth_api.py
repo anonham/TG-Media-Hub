@@ -1109,3 +1109,72 @@ def test_native_qr_poll_reserves_capacity_before_claim_and_releases_pending_slot
     assert browser.get(url, params=params, headers=headers).status_code == 200
     status = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
     assert status["browser_2fa_verified"] is True
+
+
+def test_default_cors_origins_rejects_cross_port_loopback_origin(tmp_path):
+    """未显式配置 CORS_ORIGINS 时，不得默认信任回环 8500 端口跨端口访问其他监听端口。"""
+    import os
+    import subprocess
+    import sys
+
+    check = """
+import sys
+from fastapi.testclient import TestClient
+from app.config import settings
+settings.LOG_DIR = sys.argv[1]
+assert settings.CORS_ORIGINS == [], settings.CORS_ORIGINS
+from app.main import app
+
+client = TestClient(app, base_url='http://127.0.0.1:9000', client=('127.0.0.1', 50000))
+reply = client.options('/api/auth/status', headers={
+    'Origin': 'http://127.0.0.1:8500',
+    'Access-Control-Request-Method': 'GET',
+    'Access-Control-Request-Headers': 'X-Console-Request',
+})
+assert reply.status_code == 400, reply.text
+assert reply.headers.get('access-control-allow-origin') is None
+"""
+    env = {k: v for k, v in os.environ.items() if k != "CORS_ORIGINS"}
+    subprocess.run([sys.executable, "-c", check, str(tmp_path)], env=env, check=True)
+
+
+def test_targeted_session_revoke_cancels_only_rejected_revision_without_dropping_newer_login(monkeypatch):
+    """按 expected_revision 撤销仅注销对应的延迟确认会话，不影响浏览器中较新的登录态。"""
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
+
+    tab1 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50001))
+    tab2 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50002))
+    tab3 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50003))
+
+    # 两个无 Cookie 标签页各自创建独立会话家族 F1 / F2
+    tab1.post(url, params={"prepare": True}, headers=headers)
+    rev2 = tab2.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+
+    # 登出仅撤销 F1，随后 F2 的迟到确认落地
+    assert tab1.delete(url, headers=headers).status_code == 200
+    confirm2 = tab2.post(url, params={"expected_revision": rev2}, headers=headers)
+    assert confirm2.status_code == 200
+    confirmed_rev2 = confirm2.json()["revision"]
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+
+    # 另一标签页同时建立了更新的登录会话 F3
+    rev3 = tab3.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+    assert tab3.post(url, params={"expected_revision": rev3}, headers=headers).status_code == 200
+
+    # 使用 F3 的浏览器上下文按 expected_revision=confirmed_rev2 撤销迟到确认：
+    # 仅注销 F2，不删除 F3 的 Cookie，也不注销 F3
+    revoke_resp = tab3.delete(url, params={"expected_revision": confirmed_rev2}, headers=headers)
+    assert revoke_resp.status_code == 200
+    assert "set-cookie" not in revoke_resp.headers
+    assert tab3.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False
+
+    # 当浏览器当前正持有被拒绝确认的 Cookie 时，定向撤销同时注销服务端并清除 Cookie
+    rev4 = tab2.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+    confirmed_rev4 = tab2.post(url, params={"expected_revision": rev4}, headers=headers).json()["revision"]
+    revoke_current = tab2.delete(url, params={"expected_revision": confirmed_rev4}, headers=headers)
+    assert revoke_current.status_code == 200
+    assert "tg_console_session=" in revoke_current.headers.get("set-cookie", "")
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False

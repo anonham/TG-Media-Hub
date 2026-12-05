@@ -150,11 +150,22 @@ export const useAuthStore = defineStore('auth', () => {
     loginPending = true
     try {
       const prepared = await authApi.prepareBrowserSession(cleanKey)
-      if (startGen !== credentialGeneration || !prepared.data?.revision) return false
+      if (startGen !== credentialGeneration) {
+        if (prepared.data?.revision) {
+          await authApi.logoutBrowserSession(prepared.data.revision).catch(() => {})
+        }
+        return false
+      }
+      if (!prepared.data?.revision) return false
       const res = await authApi.createBrowserSession(cleanKey, remember, prepared.data.revision)
       if (res.status === 200) {
-        // Logout invalidates the prepared cookie and all its rotations on the server.
-        if (startGen !== credentialGeneration) return false
+        // Cancel only the specific confirmed revision if logout/re-login occurred in flight.
+        if (startGen !== credentialGeneration) {
+          if (res.data?.revision) {
+            await authApi.logoutBrowserSession(res.data.revision).catch(() => {})
+          }
+          return false
+        }
         credentialGeneration += 1
         const loginGen = credentialGeneration
         isKeyVerified.value = true

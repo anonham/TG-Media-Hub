@@ -200,14 +200,7 @@ class Settings:
     SECRET_KEY: str = os.getenv("SECRET_KEY", "").strip()
     # 可信反向代理网段白名单 (X-Forwarded-For 解析, 支持 CIDR), 透传给 uvicorn forwarded_allow_ips; 禁止设为 "*"
     TRUSTED_PROXIES: str = os.getenv("TRUSTED_PROXIES", "172.16.0.0/12,127.0.0.1")
-    CORS_ORIGINS: ClassVar[list[str]] = [
-        o.strip()
-        for o in os.getenv(
-            "CORS_ORIGINS",
-            "http://localhost:8500,http://127.0.0.1:8500",
-        ).split(",")
-        if o.strip()
-    ]
+    CORS_ORIGINS: ClassVar[list[str]] = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
     RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))
 
     # 调度器自愈保护配置: 服务启动时是否自动恢复执行任务 (默认 False，安全暂停保护)

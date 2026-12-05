@@ -491,8 +491,12 @@ async def create_browser_session(
 
 
 @router.delete("/browser-session", response_model=StatusOkResponse)
-async def logout_browser_session(request: Request, response: Response):
-    browser_session.revoke(request, response)
+async def logout_browser_session(
+    request: Request,
+    response: Response,
+    expected_revision: str | None = None,
+):
+    browser_session.revoke(request, response, expected_revision=expected_revision)
     return {"status": "ok"}
 
 

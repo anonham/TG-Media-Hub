@@ -7698,6 +7698,24 @@
     "/api/auth/browser-session": {
       "delete": {
         "operationId": "logout_browser_session_api_auth_browser_session_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "expected_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Revision"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7708,6 +7726,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Logout Browser Session",

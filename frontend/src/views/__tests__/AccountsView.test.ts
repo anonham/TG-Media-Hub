@@ -19,6 +19,7 @@ describe('AccountsView per-account edit concurrency guard', () => {
     vi.spyOn(accountStore, 'loadBots').mockResolvedValue(true)
 
     let resolveAcc1!: (val: unknown) => void
+    let resolveAcc2!: (val: unknown) => void
     const updateSpy = vi
       .spyOn(accountStore, 'updateAccount')
       .mockImplementationOnce(
@@ -27,7 +28,12 @@ describe('AccountsView per-account edit concurrency guard', () => {
             resolveAcc1 = resolve
           }) as never,
       )
-      .mockResolvedValueOnce({} as never)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAcc2 = resolve
+          }) as never,
+      )
 
     const acc1 = {
       id: 1,
@@ -67,14 +73,25 @@ describe('AccountsView per-account edit concurrency guard', () => {
     // 3. Switch to editing a DIFFERENT account (acc2) — should NOT be blocked
     state.showEditAccountModal = false
     state.openEditModal(acc2)
+    expect(state.showEditAccountModal).toBe(true)
     expect(state.isCurrentEditAccountUpdating).toBe(false)
-    await state.handleUpdateAccount()
+    const p2 = state.handleUpdateAccount()
     expect(updateSpy).toHaveBeenCalledTimes(2)
+    expect(state.isCurrentEditAccountUpdating).toBe(true)
 
-    // 4. Settle acc1's pending update — unlocks acc1 without closing anything else
+    // 4. Settle stale acc1's pending update while acc2's modal is still open — must NOT close acc2's modal
     resolveAcc1({})
     await p1
     await flushPromises()
+    expect(state.showEditAccountModal).toBe(true)
+    expect(state.isCurrentEditAccountUpdating).toBe(true)
+
+    // 5. Settle acc2's update — closes acc2's modal and unlocks both accounts
+    resolveAcc2({})
+    await p2
+    await flushPromises()
+    expect(state.showEditAccountModal).toBe(false)
+
     state.openEditModal(acc1)
     expect(state.isCurrentEditAccountUpdating).toBe(false)
 

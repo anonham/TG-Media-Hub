@@ -170,9 +170,10 @@
             ['running', 'pending', 'paused'].includes(task.status) &&
             (['download_link', 'download_range'].includes(task.task_type) || isUploadTask(task))
           "
+          ref="concurrencyPopoverRef"
           trigger="click"
           placement="bottom"
-          @update:show="handleConcurrencyPopoverToggle"
+          @update:show="focusConcurrencyInput"
         >
           <template #trigger>
             <button ref="concurrencyTriggerRef" type="button" class="threads-adjust-trigger">
@@ -187,7 +188,7 @@
               </template>
             </button>
           </template>
-          <div ref="concurrencyPopoverRef" class="quick-concurrency-popover" @keydown="handleConcurrencyPopoverKeydown">
+          <div class="quick-concurrency-popover" @keydown.esc.stop="closeConcurrencyPopoverWithEscape">
             <div class="popover-title">
               {{ isUploadTask(task) ? '上传通道与在途调节' : '实时并发调节 (4的倍数)' }}
             </div>
@@ -312,7 +313,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { NButton, NTag, NProgress, NCheckbox, NPopover, NInputNumber } from 'naive-ui'
-import type { InputNumberInst } from 'naive-ui'
+import type { InputNumberInst, PopoverInst } from 'naive-ui'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
 import {
   calcTaskPercent,
@@ -338,32 +339,18 @@ const props = defineProps<{
 }>()
 
 const concurrencyTriggerRef = ref<HTMLButtonElement | null>(null)
-const concurrencyPopoverRef = ref<HTMLElement | null>(null)
+const concurrencyPopoverRef = ref<PopoverInst | null>(null)
 const concurrencyInputRef = ref<InputNumberInst | null>(null)
-let closedByKeyboard = false
 
-function handleConcurrencyPopoverKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    closedByKeyboard = true
-  }
+function closeConcurrencyPopoverWithEscape() {
+  concurrencyPopoverRef.value?.setShow(false)
+  concurrencyTriggerRef.value?.focus()
 }
 
-async function handleConcurrencyPopoverToggle(show: boolean) {
-  if (show) {
-    closedByKeyboard = false
-    await nextTick()
-    concurrencyInputRef.value?.focus()
-  } else {
-    const activeEl = document.activeElement
-    const focusInsidePopover = Boolean(
-      activeEl && concurrencyPopoverRef.value && concurrencyPopoverRef.value.contains(activeEl),
-    )
-    const shouldRestore = closedByKeyboard || focusInsidePopover
-    closedByKeyboard = false
-    if (shouldRestore) {
-      concurrencyTriggerRef.value?.focus()
-    }
-  }
+async function focusConcurrencyInput(show: boolean) {
+  if (!show) return
+  await nextTick()
+  concurrencyInputRef.value?.focus()
 }
 
 defineEmits<{

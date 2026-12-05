@@ -714,12 +714,36 @@ async def test_batch_bar_keeps_last_task_reachable(mocked_mobile_page: Page) -> 
 
     await page.get_by_role("button", name=re.compile("切换表格视图")).click()
     table = page.get_by_role("region", name="任务数据表格")
+    await expect(table.get_by_test_id("task-row")).to_have_count(3)
+    assert await page.evaluate("() => window.innerWidth") == 360
     await table.evaluate("el => el.scrollTo(el.scrollWidth, el.scrollHeight)")
     await assert_last_detail_reachable(table.get_by_test_id("task-row"))
 
     await page.get_by_role("button", name="取消全选").click()
     await expect(bar).to_be_hidden()
     await expect(page.locator("html")).to_have_css("scroll-padding-block-end", "0px")
+
+
+@pytest.mark.e2e_ui
+@pytest.mark.asyncio
+async def test_concurrency_popover_escape_and_outside_focus(mocked_page: Page) -> None:
+    page = mocked_page
+    await goto(page, ROUTES.tasks)
+    trigger = page.get_by_role("button", name=re.compile("调节实时并发与在途数"))
+    concurrency = page.get_by_role("textbox", name="并发通道:")
+
+    await trigger.click()
+    await expect(concurrency).to_be_focused()
+    await concurrency.press("Escape")
+    await expect(concurrency).to_be_hidden()
+    await expect(trigger).to_be_focused()
+
+    await trigger.click()
+    await expect(concurrency).to_be_focused()
+    search = page.get_by_placeholder("搜索 ID / 频道 / 路径...")
+    await search.click()
+    await expect(concurrency).to_be_hidden()
+    await expect(search).to_be_focused()
 
 
 @pytest.mark.e2e_ui

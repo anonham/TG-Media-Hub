@@ -110,8 +110,13 @@ describe('2FA 403 stale generation guard', () => {
     setActivePinia(createPinia())
   })
 
-  it('ignores stale 403 from an older 2FA generation after a newer unlock succeeded', async () => {
+  it.each([
+    { transition: 'new unlock', expectsUnlock: true },
+    { transition: 'local clear', expectsUnlock: false },
+    { transition: 'locked status', expectsUnlock: false },
+  ])('handles a delayed 403 after $transition', async ({ transition, expectsUnlock }) => {
     const tgAuth = useTelegramAuthStore()
+    if (!expectsUnlock) tgAuth.syncBrowser2FAStatus(true)
     const requestStarted = Promise.withResolvers<void>()
     const finishStale403 = Promise.withResolvers<void>()
 
@@ -130,13 +135,12 @@ describe('2FA 403 stale generation guard', () => {
     })
 
     await requestStarted.promise
-    // Newer 2FA unlock advances twoFAUnlockGeneration
-    tgAuth.syncBrowser2FAStatus(true)
-    expect(tgAuth.isWeb2FAUnlocked).toBe(true)
+    if (transition === 'local clear') tgAuth.clear2FAStorage()
+    else tgAuth.syncBrowser2FAStatus(expectsUnlock)
 
     finishStale403.resolve()
     await expect(staleRequest).rejects.toMatchObject({ response: { status: 403 } })
-    expect(tgAuth.isWeb2FAUnlocked).toBe(true)
-    expect(tgAuth.isModalVisible).toBe(false)
+    expect(tgAuth.isWeb2FAUnlocked).toBe(expectsUnlock)
+    expect(tgAuth.isModalVisible).toBe(!expectsUnlock)
   })
 })

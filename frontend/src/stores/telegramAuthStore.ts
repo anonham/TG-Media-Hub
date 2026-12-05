@@ -262,7 +262,11 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     requestTwoFAGeneration?: number,
   ): void {
     // 若该 403 对应的是旧 2FA 解锁代次的在途请求，忽略以免清空较新的已解锁会话
-    if (requestTwoFAGeneration !== undefined && requestTwoFAGeneration !== twoFAUnlockGeneration.value) {
+    if (
+      isWeb2FAUnlocked.value &&
+      requestTwoFAGeneration !== undefined &&
+      requestTwoFAGeneration !== twoFAUnlockGeneration.value
+    ) {
       return
     }
     // 守卫: 任一鉴权弹窗已打开则不再重复弹窗或刷屏

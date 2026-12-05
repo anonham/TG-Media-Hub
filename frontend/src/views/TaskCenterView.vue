@@ -805,6 +805,8 @@ watch(
 }
 
 .table-responsive-wrapper {
+  /* Keep absolutely positioned row content inside the table's scrollport. */
+  position: relative;
   overflow: auto;
   max-inline-size: 100%;
   max-block-size: min(720px, calc(100vh - 280px));

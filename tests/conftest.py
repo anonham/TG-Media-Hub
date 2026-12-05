@@ -26,6 +26,20 @@ def cover_jpeg() -> bytes:
     return buf.getvalue()
 
 
+@pytest.fixture
+def allow_thumbnail_test_server(monkeypatch):
+    """Exercise the real thumbnail transport against only this test server's loopback address and port."""
+    from app.core.pikpak import thumbnail
+
+    def allow(server):
+        assert server.host == "127.0.0.1" and server.port
+        monkeypatch.setattr(thumbnail, "_THUMBNAIL_ALLOWED_PORTS", {server.port})
+        monkeypatch.setattr(thumbnail, "_is_global_ip", lambda ip: ip == server.host)
+        monkeypatch.setattr("app.core.cdn_transport._get_effective_proxy_url", lambda: None)
+
+    return allow
+
+
 # 测试期零等待呼吸/退避策略默认注入 (杜绝单测内无意触发生产 15s+ 呼吸睡眠导致单用例耗时 50s+)
 _FAST_TEST_BREATHING = BreathingPolicy(
     min_floor_s=0.0, jitter_s=0.0, poll_s=0.01, retry_backoff_s=(0.0, 0.0), enabled=False

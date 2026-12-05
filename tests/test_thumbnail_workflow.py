@@ -179,7 +179,7 @@ async def test_local_cover_file_check_propagates_cancellation(monkeypatch):
 
 
 @pytest.mark.parametrize("listed", ["missing", "expired", "slow"])
-async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed):
+async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed, allow_thumbnail_test_server):
     release = asyncio.Event()
     requests = []
 
@@ -194,8 +194,8 @@ async def test_official_cover_fallback_before_ffmpeg(monkeypatch, listed):
     app = web.Application()
     app.router.add_get("/{name}", handle)
     monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
-    monkeypatch.setattr(thumbnail, "_resolve_global_thumbnail_addresses", AsyncMock(return_value=(("fixture", 80), [])))
     async with TestServer(app) as server:
+        allow_thumbnail_test_server(server)
         lookup = AsyncMock(return_value=str(server.make_url("/refreshed")))
         data_url = AsyncMock()
         link = str(server.make_url("/listed")) if listed != "missing" else None
@@ -349,7 +349,9 @@ def portrait_clips(tmp_path_factory):
 
 @pytest.mark.parametrize("variant", ["native", "rotated"])
 @pytest.mark.parametrize("remote", [False, True])
-async def test_short_portrait_cover_orientation_and_tail_moov(monkeypatch, portrait_clips, variant, remote):
+async def test_short_portrait_cover_orientation_and_tail_moov(
+    monkeypatch, portrait_clips, variant, remote, allow_thumbnail_test_server
+):
     path = portrait_clips[variant]
     if remote:
         payload = path.read_bytes()
@@ -371,10 +373,8 @@ async def test_short_portrait_cover_orientation_and_tail_moov(monkeypatch, portr
         app.router.add_get("/clip.mp4", handle)
         app.router.add_get("/slow-cover", slow_cover)
         monkeypatch.setattr(thumbnail, "LIST_IMAGE_STAGE_BUDGET_S", 0.25)
-        monkeypatch.setattr(
-            thumbnail, "_resolve_global_thumbnail_addresses", AsyncMock(return_value=(("fixture", 80), []))
-        )
         async with TestServer(app) as server:
+            allow_thumbnail_test_server(server)
             lookup = AsyncMock(return_value=None)
             provider = thumbnail.make_thumb_provider(
                 _item(thumbnail_link=str(server.make_url("/slow-cover")), duration_s=None),

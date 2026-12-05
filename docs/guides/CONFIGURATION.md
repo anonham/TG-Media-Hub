@@ -88,7 +88,7 @@
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |
-| `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
+| `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。启用代理时跳过远程封面图片下载，发布可继续。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
 | `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/core/e2e_capture.py` | E2E 捕获/取证模式：开启后为超限流式切片发布逐条目留存三份证据（源快照 / 切分产物 / TG 镜像）到 `E2E_CAPTURE_DIR`，供离线对比（`scripts/e2e_tg_mirror.py` + `scripts/e2e_compare.py`）。生产模式语义与零盘承诺完全不变；改开关需重启服务；磁盘成本约 3 倍源体积/条目，手动清理 |
 | `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/core/e2e_capture.py` | 捕获证据根目录，布局 `<task_id>/<item_id>/`（manifest.json + source/ + parts/ + tg_mirror/） |
 | `E2E_FORCE_PAGED_PROXY` | `bool` | 否 | `false` | `app/core/pipeline/engines.py` | E2E 强制分页代理：开启后 `fmp4_universal` 直连切片通道改由 `LocalPagedRangeProxy` 供流，用于真链路验证代理路径 |

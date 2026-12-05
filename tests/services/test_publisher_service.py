@@ -1616,12 +1616,13 @@ async def test_auto_cleanup_modes_and_ordering(publisher_env, monkeypatch):
     assert journal == []
 
 
-async def test_thumbnail_injection_and_content_type_reject(publisher_env, cover_jpeg, monkeypatch):
+async def test_thumbnail_injection_and_content_type_reject(
+    publisher_env, cover_jpeg, monkeypatch, allow_thumbnail_test_server
+):
     """有效封面首卷注入，缺链和非图片响应跳过封面（不复用失败占位卡海报），后续卷无封面。"""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
 
-    from app.core.pikpak import thumbnail as pikpak_thumbnail
     from app.services import pikpak_service
 
     payload = cover_jpeg
@@ -1637,7 +1638,7 @@ async def test_thumbnail_injection_and_content_type_reject(publisher_env, cover_
     try:
         thumb_url = f"http://127.0.0.1:{server.port}/thumb"
         threshold = derive_split_threshold(False)
-        monkeypatch.setattr(pikpak_thumbnail, "_validate_remote_thumbnail_url", AsyncMock(return_value=True))
+        allow_thumbnail_test_server(server)
         monkeypatch.setattr(
             pikpak_service,
             "get_thumbnail_link",

@@ -49,7 +49,8 @@ def items_from_snapshot(files: list | None) -> list[ParsedFileItem]:
                 is_dir=bool(raw.get("is_dir", False)),
                 size_bytes=int(raw.get("size_bytes") or 0),
                 audit=raw.get("audit") or {},
-                thumbnail_link=raw.get("thumbnail_link") or None,
+                # 忽略快照中可能残留的客户端 thumbnail_link，执行端按 file_id 从官方来源获取 (覆盖历史队列任务)
+                thumbnail_link=None,
                 duration_s=raw.get("duration_s"),
                 width=raw.get("width"),
                 height=raw.get("height"),

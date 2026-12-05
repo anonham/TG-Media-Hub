@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ==========================================
 # 1. Userbot 账号模型 (Account Models)
@@ -168,6 +168,9 @@ class BotDeleteResponse(BaseModel):
 
 
 class AuthStatusResponse(BaseModel):
+    browser_key_verified: bool = False
+    browser_2fa_verified: bool = False
+    browser_session_revision: str = Field("", description="非凭据的浏览器会话版本")
     auth_required: bool = Field(..., description="控制台是否启用了 API Key 身份验证")
     console_locked: bool = Field(False, description="公网入口未配置 API_KEY 时控制台锁定 (提示部署者完成配置)")
     restricted: bool = Field(False, description="是否因默认 Userbot 未绑定/未验证而处于受限引导状态")
@@ -184,8 +187,19 @@ class BootstrapAuthResponse(BaseModel):
     expires_in: int = Field(..., description="短期引导会话凭证有效期 (秒)")
 
 
+class MediaFileTicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    purpose: Literal["media"]
+    file_path: str = Field(min_length=1, max_length=32767)
+
+
+class WebSocketTicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    purpose: Literal["websocket"]
+
+
 class MediaTicketResponse(BaseModel):
-    ticket: str = Field(..., description="短时效媒体流 ticket (TTL 内可重复消费, 兼容 <video> 206 Range 复用)")
+    ticket: str = Field(..., description="指定文件的短时效媒体票据或单次 WebSocket 握手票据")
     expires_in: int = Field(..., description="ticket 有效期 (秒)")
 
 
@@ -316,3 +330,8 @@ class ChallengeCancelResponse(BaseModel):
     challenge_id: str
     state: str = "cancelled"
     message: str
+
+
+class BrowserSessionGrantResponse(BaseModel):
+    status: str = "ok"
+    revision: str

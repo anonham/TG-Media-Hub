@@ -184,7 +184,8 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             file_id=item.item_id,
             name=item.name,
             size_bytes=item.size_bytes,
-            thumbnail_link=item.thumbnail_data if isinstance(item.thumbnail_data, str) else None,
+            # 不信任任务快照里的 URL 字符串，仅由 thumbnail_link_provider 按 file_id 获取官方封面地址
+            thumbnail_link=None,
             duration_s=str(item.duration_s) if item.duration_s else None,
             width=str(item.width) if item.width else None,
             height=str(item.height) if item.height else None,

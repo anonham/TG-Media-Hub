@@ -11,15 +11,33 @@ from pathlib import Path
 from app.config import settings
 
 
+def reject_untrusted_network_or_device_path(raw_path: str) -> None:
+    """在任何文件系统 I/O (resolve/realpath/exists/stat) 之前，按词法拒绝 UNC 网络共享、设备路径与异常驱动器路径。
+
+    防止原生 Windows 在路径边界校验前触发出站 SMB 连接或访问设备命名空间 (CWE-73)。
+    """
+    if "\0" in raw_path:
+        raise ValueError("路径包含非法空字符")
+    stripped = raw_path.strip()
+    if len(stripped) >= 2 and stripped[0] in ("\\", "/") and stripped[1] in ("\\", "/"):
+        raise ValueError("禁止访问未授权的网络共享或设备路径 (UNC/Device Path)")
+    if (
+        len(stripped) >= 2
+        and stripped[0].isalpha()
+        and stripped[1] == ":"
+        and (len(stripped) == 2 or stripped[2] not in ("\\", "/"))
+    ):
+        raise ValueError("禁止使用不带根分隔符的驱动器相对路径")
+
+
 def validate_safe_folder_path(folder_path: str) -> str:
     """本地文件夹路径安全边界防护 (SEC-001 Path Traversal Guard):
-    防止通过 ../ 目录逃逸、空字节截断、系统根探测或符号链接遍历访问系统敏感目录。
+    防止通过 ../ 目录逃逸、空字节截断、UNC 网络路径探测、系统根探测或符号链接遍历访问系统敏感目录。
     校验成功返回规范化的 real_path (str)，失败抛出 ValueError。
     """
     if not folder_path or not folder_path.strip():
         raise ValueError("文件夹路径不能为空")
-    if "\0" in folder_path:
-        raise ValueError("文件夹路径包含非法空字符")
+    reject_untrusted_network_or_device_path(folder_path)
 
     # 显式禁止相对路径逃逸 (..)
     normalized_parts = folder_path.replace("\\", "/").split("/")

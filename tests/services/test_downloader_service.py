@@ -760,7 +760,7 @@ async def test_inspect_range_disk_fields(monkeypatch):
 # ==============================================================================
 # Part: test_download_disconnected_recovery.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():

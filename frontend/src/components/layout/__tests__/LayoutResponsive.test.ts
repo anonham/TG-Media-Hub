@@ -143,12 +143,11 @@ describe('Layout responsive and accessibility regressions', () => {
     wrapper.unmount()
   })
 
-  it('keeps AppLayout hard-locked until stored API key passes verification even when 2FA is cached', async () => {
+  it('keeps AppLayout hard-locked until browser session passes verification even when 2FA is unlocked', async () => {
     const authStore = useAuthStore()
     const tgAuthStore = useTelegramAuthStore()
     const taskStore = useTaskStore()
 
-    authStore.apiKey = 'stale-remembered-key'
     authStore.isAuthRequired = true
     authStore.isAuthChecked = true
     authStore.isKeyVerified = false
@@ -185,10 +184,10 @@ describe('Layout responsive and accessibility regressions', () => {
     const tgAuthStore = useTelegramAuthStore()
     const taskStore = useTaskStore()
 
-    authStore.apiKey = 'valid-key'
     authStore.isAuthRequired = true
     authStore.isAuthChecked = true
     authStore.isKeyVerified = true
+    authStore.sessionRevision = 'rev-valid'
     tgAuthStore.admissionPhase = 'admitted'
     tgAuthStore.isWeb2FAUnlocked = true
 

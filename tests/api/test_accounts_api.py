@@ -8,7 +8,7 @@ from app.core.client_manager import TelegramAccountClient, _handover_path, clien
 from app.db.account_repository import AccountRepository
 from app.main import app
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():

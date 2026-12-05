@@ -78,6 +78,8 @@ import {
   pikpakInspectApiPikpakInspectPost,
   pikpakPublishApiPikpakPublishPost,
   getAuthStatusApiAuthStatusGet,
+  createBrowserSessionApiAuthBrowserSessionPost,
+  logoutBrowserSessionApiAuthBrowserSessionDelete,
   verifyAuthTokenApiAuthVerifyGet,
   createMediaTicketApiAuthMediaTicketPost,
   authenticateBootstrapDeployerApiTelegramBootstrapAuthPost,
@@ -510,14 +512,33 @@ export const authApi = {
   getStatus() {
     return getAuthStatusApiAuthStatusGet()
   },
+  prepareBrowserSession(key: string) {
+    return createBrowserSessionApiAuthBrowserSessionPost({
+      query: { prepare: true },
+      headers: { 'X-API-Key': key },
+      authVerificationGeneration: useAuthStore().getCredentialGeneration(),
+    })
+  },
+  createBrowserSession(key: string, remember: boolean, revision: string) {
+    return createBrowserSessionApiAuthBrowserSessionPost({
+      query: { remember, expected_revision: revision },
+      headers: { 'X-API-Key': key },
+      authVerificationGeneration: useAuthStore().getCredentialGeneration(),
+    })
+  },
+  logoutBrowserSession(expectedRevision?: string) {
+    return logoutBrowserSessionApiAuthBrowserSessionDelete(
+      expectedRevision ? { query: { expected_revision: expectedRevision } } : undefined,
+    )
+  },
   verify(key: string) {
     return verifyAuthTokenApiAuthVerifyGet({
       headers: { 'X-API-Key': key },
       authVerificationGeneration: useAuthStore().getCredentialGeneration(),
     })
   },
-  issueMediaTicket() {
-    return createMediaTicketApiAuthMediaTicketPost()
+  issueWebSocketTicket() {
+    return createMediaTicketApiAuthMediaTicketPost({ body: { purpose: 'websocket' } })
   },
 }
 

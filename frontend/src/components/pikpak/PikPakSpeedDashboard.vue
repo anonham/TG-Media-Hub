@@ -126,7 +126,7 @@ function scheduleNextPoll() {
 
 async function fetchPikpakTasks() {
   if (!isMounted) return
-  if (authStore.isAuthRequired && !authStore.apiKey) return
+  if (authStore.isAuthRequired && !authStore.isKeyVerified) return
   const token = reqSeq.next()
   try {
     // 不传 page, 避免后端额外执行全库 status_counts 聚合查询
@@ -221,9 +221,9 @@ function gaugePct(speed: number | null | undefined): number {
 }
 
 watch(
-  () => authStore.apiKey,
-  (newKey) => {
-    if (isMounted && newKey) void refreshPikpakTasks()
+  () => authStore.isKeyVerified,
+  (verified) => {
+    if (isMounted && verified) void refreshPikpakTasks()
   },
 )
 

@@ -17,7 +17,7 @@ _REDACTED = "***"
 # 查询参数名清单 (大小写不敏感): ;
 # 值中含 %XX URL 编码同样被覆盖 ([^&\s] 匹配至 & 或空白前), 参数名保留仅值替换
 _SIGNED_QUERY_RE = re.compile(
-    r"([?&](?:x-sign|sign|auth_key|expires|token|access_token|api_key|api_hash)=)[^&\s\"']+",
+    r"([?&](?:x-sign|sign|auth_key|expires|ticket|token|access_token|api_key|api_hash)=)[^&\s\"']+",
     re.IGNORECASE,
 )
 
@@ -27,7 +27,7 @@ _TELEGRAM_INVITE_RE = re.compile(
 )
 # 代理或 HTTP URL 凭证敏感信息擦除 (http://user:pass@host:port -> http://***:***@host:port)
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:/?#@\s\"']+):([^/?#@\s\"']+)@",
+    r"(://)([^:/?#@\s\"']+):([^/?#@\s\"']+)@",
 )
 
 # Python printf 格式化占位符识别 (%s, %.1f, %(key)s, %% 等)

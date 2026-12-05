@@ -41,7 +41,7 @@ from app.main import app
 # ==============================================================================
 # Part: test_auth_api.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def test_auth_status_endpoint():
@@ -131,7 +131,11 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         tfa = issue_2fa_token()
 
         # 1. 签发 ticket 后 preview/download 均可凭 ticket= 直连
-        issue_resp = client.post("/api/auth/media-ticket", headers={"X-API-Key": secret, "X-2FA-Token": tfa})
+        issue_resp = client.post(
+            "/api/auth/media-ticket",
+            json={"purpose": "media", "file_path": "sample.mp4"},
+            headers={"X-API-Key": secret, "X-2FA-Token": tfa},
+        )
         assert issue_resp.status_code == 200
         ticket = issue_resp.json()["ticket"]
         assert issue_resp.json()["expires_in"] == MEDIA_TICKET_TTL_SECONDS
@@ -141,6 +145,7 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         # TTL 内可重复消费 (兼容 <video> 同 URL 多次 206 Range 分段请求)
         resp_prev_again = client.get(f"/api/storage/preview/sample.mp4?ticket={ticket}")
         assert resp_prev_again.status_code == 200
+        assert client.get(f"/api/storage/download/other.mp4?ticket={ticket}").status_code == 401
         resp_dl = client.get(f"/api/storage/download/sample.mp4?ticket={ticket}")
         assert resp_dl.status_code == 200
 
@@ -151,10 +156,10 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
         # 3. 错误/过期 ticket -> 401
         resp_bad_ticket = client.get("/api/storage/preview/sample.mp4?ticket=not_a_real_ticket")
         assert resp_bad_ticket.status_code == 401
-        _media_tickets[ticket] = 0.0  # 强制置为已过期
+        _media_tickets[ticket] = _media_tickets[ticket]._replace(expires_at=0)  # 强制置为已过期
         resp_expired = client.get(f"/api/storage/preview/sample.mp4?ticket={ticket}")
         assert resp_expired.status_code == 401
-        assert not consume_media_ticket(ticket)
+        assert not consume_media_ticket(ticket, file_path="sample.mp4")
 
         # 4. 明文 query 凭据历史豁免已收口 -> 401
         resp_legacy = client.get(f"/api/storage/preview/sample.mp4?token={secret}&two_fa_token={tfa}")
@@ -166,7 +171,7 @@ def test_media_access_ticket_and_header_paths(monkeypatch, tmp_path):
 # ==============================================================================
 # Part: test_2fa_session.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 # 统一使用 >=32 字节测试密钥, 避免 PyJWT InsecureKeyLengthWarning
 TEST_KEY = "unit_test_api_key_0123456789abcdef"
@@ -523,6 +528,16 @@ def test_native_verify_success_mints_token(monkeypatch):
     assert send_resp.status_code == 200
     cid = send_resp.json()["challenge_id"]
 
+    with monkeypatch.context() as full:
+        full.setattr("app.api.browser_session._MAX_SESSIONS", 0)
+        full_resp = client.post(
+            "/api/telegram/native/verify-code",
+            json={"challenge_id": cid, "code": "12345"},
+            headers={**bootstrap_headers, "X-Console-Request": "1"},
+        )
+        assert full_resp.status_code == 429
+        mock_tg.sign_in.assert_not_awaited()
+
     resp = client.post(
         "/api/telegram/native/verify-code",
         json={"challenge_id": cid, "code": "12345"},
@@ -553,8 +568,8 @@ def test_ws_reject_bad_or_expired_ticket_with_1008(monkeypatch):
             pass
     assert exc.value.code == 1008
 
-    expired = issue_media_ticket()
-    _media_tickets[expired] = 0.0
+    expired = issue_media_ticket(file_path=None)
+    _media_tickets[expired] = _media_tickets[expired]._replace(expires_at=0)
     with pytest.raises(WebSocketDisconnect) as exc_expired:
         with client.websocket_connect(f"/ws/progress?ticket={expired}"):
             pass
@@ -573,7 +588,7 @@ def test_ws_reject_plaintext_query_credentials_with_1008(monkeypatch):
 
 def test_ws_accept_with_ticket(monkeypatch):
     monkeypatch.setattr(settings, "API_KEY", "secret_ws_0123456789abcdef")
-    with client.websocket_connect(f"/ws/progress?ticket={issue_media_ticket()}") as websocket:
+    with client.websocket_connect(f"/ws/progress?ticket={issue_media_ticket(file_path=None)}") as websocket:
         test_msg = {"type": "progress", "task_id": "ws_ticket_t1", "percent": 50.0}
         asyncio.run(connection_manager.broadcast(test_msg))
         data = websocket.receive_json()
@@ -595,7 +610,7 @@ def test_rate_limit_returns_429_per_client(monkeypatch):
 # ==============================================================================
 # Part: test_auth_security.py
 # ==============================================================================
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 @pytest.fixture(autouse=True)
@@ -630,22 +645,22 @@ async def test_verify_api_key_constant_time(monkeypatch):
     monkeypatch.setattr(settings, "API_KEY", "super_secret_key")
 
     # 匹配通过
-    assert await verify_api_key(header_key="super_secret_key") is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key="super_secret_key") is True
 
     # 错误 Key 抛出 401
     with pytest.raises(HTTPException) as exc_info:
-        await verify_api_key(header_key="wrong_key")
+        await verify_api_key(Request({"type": "http", "headers": []}), header_key="wrong_key")
     assert exc_info.value.status_code == 401
 
     # 长度不同抛出 401
     with pytest.raises(HTTPException) as exc_info2:
-        await verify_api_key(header_key="super_secret_key_extra")
+        await verify_api_key(Request({"type": "http", "headers": []}), header_key="super_secret_key_extra")
     assert exc_info2.value.status_code == 401
 
     # 空配置时一律放行
     monkeypatch.setattr(settings, "API_KEY", "")
-    assert await verify_api_key(header_key=None) is True
-    assert await verify_api_key(header_key="any") is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key=None) is True
+    assert await verify_api_key(Request({"type": "http", "headers": []}), header_key="any") is True
 
 
 @pytest.mark.asyncio
@@ -657,20 +672,23 @@ async def test_verify_media_access_constant_time(monkeypatch):
     valid_tfa = issue_2fa_token()
 
     # 双 Header 正确
-    assert await verify_media_access(header_key="media_secret_token", header_token=valid_tfa) is True
+    assert (
+        await verify_media_access(file_path="sample.mp4", header_key="media_secret_token", header_token=valid_tfa)
+        is True
+    )
     # 有效 ticket 直连 (TTL 内可重复消费)
-    ticket = issue_media_ticket()
-    assert await verify_media_access(ticket=ticket) is True
-    assert await verify_media_access(ticket=ticket) is True
+    ticket = issue_media_ticket(file_path="sample.mp4")
+    assert await verify_media_access(file_path="sample.mp4", ticket=ticket) is True
+    assert await verify_media_access(file_path="sample.mp4", ticket=ticket) is True
 
     # 错误 Key
     with pytest.raises(HTTPException) as exc:
-        await verify_media_access(header_key="invalid_token", header_token=valid_tfa)
+        await verify_media_access(file_path="sample.mp4", header_key="invalid_token", header_token=valid_tfa)
     assert exc.value.status_code == 401
 
     # 无效 ticket 且缺 Header
     with pytest.raises(HTTPException) as exc_ticket:
-        await verify_media_access(ticket="not_a_real_ticket")
+        await verify_media_access(file_path="sample.mp4", ticket="not_a_real_ticket")
     assert exc_ticket.value.status_code == 401
 
 
@@ -798,7 +816,7 @@ async def test_verify_websocket_auth_ticket_only(monkeypatch):
         return ws
 
     # 1. 有效 ticket -> 放行
-    ws1 = make_ws({"ticket": issue_media_ticket()})
+    ws1 = make_ws({"ticket": issue_media_ticket(file_path=None)})
     assert await verify_websocket_auth(ws1) is True
 
     # 2. 明文 query 形态 (token/api_key + tfa_token/two_fa_token) 一律拒绝, 收口关闭码 1008
@@ -854,3 +872,318 @@ def test_startup_rejects_shared_console_keys(monkeypatch):
         settings.validate_required()
     monkeypatch.setattr(settings, "SECRET_KEY", "")
     settings.validate_required()
+
+
+def test_browser_httponly_session_lifecycle_rotation_and_revocation(monkeypatch):
+    """P2 + CodeQL #1: 浏览器会话全链路 (HttpOnly/SameSite Cookie、CSRF 头守卫、2FA 轮换且不返回 JWT、登出吊销旧会话)。"""
+    from app.api.browser_session import COOKIE_NAME
+
+    secret = "browser_session_secret_0123456789abcdef"
+    monkeypatch.setattr(settings, "API_KEY", secret)
+    monkeypatch.setattr(client_manager, "verify_web_2fa_code", lambda _ip, code: code == "654321")
+
+    browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    # 1. 缺少 X-Console-Request 头不得建立浏览器会话
+    assert browser.post("/api/auth/browser-session?prepare=true", headers={"X-API-Key": secret}).status_code == 403
+
+    # 2. 建立浏览器会话 → 下发 HttpOnly + SameSite=strict Cookie
+    prepared = browser.post(
+        "/api/auth/browser-session?prepare=true", headers={"X-Console-Request": "1", "X-API-Key": secret}
+    ).json()["revision"]
+    login_resp = browser.post(
+        "/api/auth/browser-session",
+        params={"expected_revision": prepared, "remember": True},
+        headers={"X-API-Key": secret, "X-Console-Request": "1"},
+    )
+    assert login_resp.status_code == 200
+    set_cookie = login_resp.headers.get("set-cookie", "").lower()
+    assert f"{COOKIE_NAME}=" in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=strict" in set_cookie
+    first_cookie = browser.cookies.get(COOKIE_NAME)
+    assert first_cookie
+
+    # 3. 刷新状态: 仅带 Cookie + X-Console-Request 即可识别 key 已验证、2FA 未验证
+    st1 = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
+    assert st1["browser_key_verified"] is True
+    assert st1["browser_2fa_verified"] is False
+    assert st1["browser_session_revision"]
+    # 未带 X-Console-Request 头时 Cookie 不会被当作会话凭据
+    assert browser.get("/api/tasks").status_code == 401
+
+    # 4. 完成 Web 2FA: 浏览器请求不返回可复用 JWT，且服务端轮换 Cookie
+    tfa_resp = browser.post(
+        "/api/telegram/web-2fa/verify",
+        json={"code": "654321"},
+        headers={"X-Console-Request": "1"},
+    )
+    assert tfa_resp.status_code == 200
+    assert tfa_resp.json().get("token") is None
+    rotated_cookie = browser.cookies.get(COOKIE_NAME)
+    assert rotated_cookie and rotated_cookie != first_cookie
+
+    # 5. 双因子会话生效: 业务路由与签发媒体票据均放行，旧 Cookie 已作废
+    assert browser.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 200
+    ticket_resp = browser.post(
+        "/api/auth/media-ticket",
+        json={"purpose": "media", "file_path": "sample.mp4"},
+        headers={"X-Console-Request": "1"},
+    )
+    assert ticket_resp.status_code == 200
+    stale_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    stale_client.cookies.set(COOKIE_NAME, first_cookie)
+    assert stale_client.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 401
+
+    # 6. 登出撤销: 旧会话立即失效，重放 rotated_cookie 返回 401
+    logout_resp = stale_client.delete("/api/auth/browser-session", headers={"X-Console-Request": "1"})
+    assert logout_resp.status_code == 200
+    replay_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    replay_client.cookies.set(COOKIE_NAME, rotated_cookie)
+    assert replay_client.get("/api/tasks", headers={"X-Console-Request": "1"}).status_code == 401
+
+
+def test_login_context_cookie_rejects_client_forged_value_and_stays_stable():
+    """CodeQL #3: 拒绝客户端自造的 tg_login_ctx Cookie，仅复用服务端签发且验签通过的上下文。"""
+    from fastapi import Request, Response
+
+    from app.api._login_helpers import LOGIN_CTX_COOKIE_NAME, read_login_context, resolve_or_issue_login_context
+
+    forged_req = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/api/telegram/native/send-code",
+            "headers": [(b"cookie", f"{LOGIN_CTX_COOKIE_NAME}=client_supplied_arbitrary_value_123456".encode())],
+        }
+    )
+    assert read_login_context(forged_req, auth_mode="bootstrap") == ""
+
+    resp1 = Response()
+    issued_ctx = resolve_or_issue_login_context(forged_req, resp1, auth_mode="bootstrap")
+    assert issued_ctx and issued_ctx != "client_supplied_arbitrary_value_123456"
+    set_cookie = resp1.headers["set-cookie"]
+    signed_val = set_cookie.split(f"{LOGIN_CTX_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
+
+    # 携带服务端签发 Cookie 的后续请求复用同一上下文，不重复下发
+    valid_req = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "method": "POST",
+            "path": "/api/telegram/native/verify-code",
+            "headers": [(b"cookie", f"{LOGIN_CTX_COOKIE_NAME}={signed_val}".encode())],
+        }
+    )
+    resp2 = Response()
+    assert read_login_context(valid_req, auth_mode="bootstrap") == issued_ctx
+    assert resolve_or_issue_login_context(valid_req, resp2, auth_mode="bootstrap") == issued_ctx
+    assert "set-cookie" not in resp2.headers
+
+
+def test_browser_cookie_auth_rejects_cross_origin_get_even_with_wildcard_cors(monkeypatch):
+    """P1: 即使 CORS_ORIGINS 包含 '*'，携带 Cookie 的跨源 GET 也必须被拒绝。"""
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["*"])
+
+    browser = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
+    prepared = browser.post(
+        "/api/auth/browser-session?prepare=true", headers={"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    ).json()["revision"]
+    login_resp = browser.post(
+        "/api/auth/browser-session",
+        params={"expected_revision": prepared, "remember": True},
+        headers={"X-API-Key": TEST_KEY, "X-Console-Request": "1"},
+    )
+    assert login_resp.status_code == 200
+
+    # 同源 GET 放行
+    assert (
+        browser.get(
+            "/api/auth/status",
+            headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1"},
+        ).json()["browser_key_verified"]
+        is True
+    )
+    # 跨源 GET（哪怕 CORS_ORIGINS=['*']）不得被识别为已认证浏览器会话
+    cross_origin_status = browser.get(
+        "/api/auth/status",
+        headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1:9999"},
+    )
+    assert cross_origin_status.status_code == 200
+    assert cross_origin_status.json()["browser_key_verified"] is False
+    assert (
+        browser.get(
+            "/api/tasks",
+            headers={"X-Console-Request": "1", "Origin": "http://127.0.0.1:9999"},
+        ).status_code
+        == 401
+    )
+
+
+def test_mixed_cors_origins_keeps_credentials_for_explicit_origins_and_drops_wildcard(tmp_path):
+    """混合 CORS_ORIGINS 中含 '*' 时，显式 Origin 保留带凭据 CORS，任意未列源不放行。"""
+    import os
+    import subprocess
+    import sys
+
+    # The real middleware stack is assembled at import time.
+    check = """
+import sys
+from fastapi.testclient import TestClient
+from app.config import settings
+settings.LOG_DIR = sys.argv[1]
+from app.main import app
+
+with_origin = TestClient(app)
+for origin, expected in [('https://console.example', 200), ('https://other.example', 400)]:
+    reply = with_origin.options('/api/auth/status', headers={
+        'Origin': origin,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'X-Console-Request',
+    })
+    assert reply.status_code == expected, reply.text
+    assert reply.headers.get('access-control-allow-origin') == (origin if expected == 200 else None)
+    if expected == 200:
+        assert reply.headers.get('access-control-allow-credentials') == 'true'
+"""
+    subprocess.run(
+        [sys.executable, "-c", check, str(tmp_path)],
+        env={**os.environ, "CORS_ORIGINS": "*,https://console.example"},
+        check=True,
+    )
+
+
+def test_prepared_login_only_confirms_its_live_cookie(monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    browser = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
+
+    def prepare():
+        return browser.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+
+    assert browser.post(url, headers=headers).status_code == 409
+    discarded = prepare()
+    assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False
+    assert browser.delete(url, headers=headers).status_code == 200
+    assert browser.post(url, params={"expected_revision": discarded}, headers=headers).status_code == 409
+    current = prepare()
+    assert browser.post(url, params={"expected_revision": current}, headers=headers).status_code == 200
+    assert browser.post(url, params={"expected_revision": discarded}, headers=headers).status_code == 409
+    assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+
+
+def test_native_qr_poll_reserves_capacity_before_claim_and_releases_pending_slot(monkeypatch):
+    from app.api import browser_session
+    from app.services.telegram_login_service import telegram_login_service
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    browser = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    url = "/api/telegram/qr/status"
+    params = {"challenge_id": "same-challenge"}
+
+    async def poll(**kwargs):
+        assert kwargs["challenge_id"] == params["challenge_id"]
+        # This in-flight operation owns the only slot.
+        with pytest.raises(HTTPException) as full:
+            browser_session._check_capacity()
+        assert full.value.status_code == 429
+        return {"challenge_id": kwargs["challenge_id"], "state": "qr_pending", "message": "pending"}
+
+    service = AsyncMock(side_effect=poll)
+    monkeypatch.setattr(telegram_login_service, "get_qr_status", service)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 0)
+    assert browser.get(url, params=params, headers=headers).status_code == 429
+    service.assert_not_awaited()
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    assert browser.get(url, params=params, headers=headers).status_code == 200
+    service.side_effect = None
+    service.return_value = {
+        "challenge_id": params["challenge_id"],
+        "state": "authenticated",
+        "authenticated": True,
+        "message": "bound",
+    }
+    assert browser.get(url, params=params, headers=headers).status_code == 200
+    status = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
+    assert status["browser_2fa_verified"] is True
+
+
+def test_default_cors_origins_rejects_cross_port_loopback_origin(tmp_path):
+    """未显式配置 CORS_ORIGINS 时，不得默认信任回环 8500 端口跨端口访问其他监听端口。"""
+    import os
+    import subprocess
+    import sys
+
+    check = """
+import os
+import sys
+
+# 隔离仓库根目录的 .env，确保即使本地 .env 配置了 CORS_ORIGINS 也真正验证默认值
+_orig_exists = os.path.exists
+os.path.exists = lambda p: False if os.path.basename(str(p)) == '.env' else _orig_exists(p)
+try:
+    from app.config import settings
+finally:
+    os.path.exists = _orig_exists
+
+settings.LOG_DIR = sys.argv[1]
+assert settings.CORS_ORIGINS == [], settings.CORS_ORIGINS
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app, base_url='http://127.0.0.1:9000', client=('127.0.0.1', 50000))
+reply = client.options('/api/auth/status', headers={
+    'Origin': 'http://127.0.0.1:8500',
+    'Access-Control-Request-Method': 'GET',
+    'Access-Control-Request-Headers': 'X-Console-Request',
+})
+assert reply.status_code == 400, reply.text
+assert reply.headers.get('access-control-allow-origin') is None
+"""
+    env = {k: v for k, v in os.environ.items() if k != "CORS_ORIGINS"}
+    subprocess.run([sys.executable, "-c", check, str(tmp_path)], env=env, check=True)
+
+
+def test_targeted_session_revoke_cancels_only_rejected_revision_without_dropping_newer_login(monkeypatch):
+    """按 expected_revision 撤销仅注销对应的延迟确认会话，不影响浏览器中较新的登录态。"""
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
+
+    tab1 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50001))
+    tab2 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50002))
+    tab3 = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50003))
+
+    # 两个无 Cookie 标签页各自创建独立会话家族 F1 / F2
+    tab1.post(url, params={"prepare": True}, headers=headers)
+    rev2 = tab2.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+
+    # 登出仅撤销 F1，随后 F2 的迟到确认落地
+    assert tab1.delete(url, headers=headers).status_code == 200
+    confirm2 = tab2.post(url, params={"expected_revision": rev2}, headers=headers)
+    assert confirm2.status_code == 200
+    confirmed_rev2 = confirm2.json()["revision"]
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+
+    # 另一标签页同时建立了更新的登录会话 F3
+    rev3 = tab3.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+    assert tab3.post(url, params={"expected_revision": rev3}, headers=headers).status_code == 200
+
+    # 使用 F3 的浏览器上下文按 expected_revision=confirmed_rev2 撤销迟到确认：
+    # 仅注销 F2，不删除 F3 的 Cookie，也不注销 F3
+    revoke_resp = tab3.delete(url, params={"expected_revision": confirmed_rev2}, headers=headers)
+    assert revoke_resp.status_code == 200
+    assert "set-cookie" not in revoke_resp.headers
+    assert tab3.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False
+
+    # 当浏览器当前正持有被拒绝确认的 Cookie 时，定向撤销仅注销服务端而不下发 delete_cookie（避免并发删掉更新的登录 Cookie）
+    rev4 = tab2.post(url, params={"prepare": True}, headers=headers).json()["revision"]
+    confirmed_rev4 = tab2.post(url, params={"expected_revision": rev4}, headers=headers).json()["revision"]
+    revoke_current = tab2.delete(url, params={"expected_revision": confirmed_rev4}, headers=headers)
+    assert revoke_current.status_code == 200
+    assert "set-cookie" not in revoke_current.headers
+    assert tab2.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is False

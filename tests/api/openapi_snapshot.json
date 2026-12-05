@@ -684,6 +684,22 @@
             "title": "Bootstrap Token Configured",
             "type": "boolean"
           },
+          "browser_2fa_verified": {
+            "default": false,
+            "title": "Browser 2Fa Verified",
+            "type": "boolean"
+          },
+          "browser_key_verified": {
+            "default": false,
+            "title": "Browser Key Verified",
+            "type": "boolean"
+          },
+          "browser_session_revision": {
+            "default": "",
+            "description": "非凭据的浏览器会话版本",
+            "title": "Browser Session Revision",
+            "type": "string"
+          },
           "console_locked": {
             "default": false,
             "description": "公网入口未配置 API_KEY 时控制台锁定 (提示部署者完成配置)",
@@ -1238,6 +1254,24 @@
           "items"
         ],
         "title": "BreakpointListResponse",
+        "type": "object"
+      },
+      "BrowserSessionGrantResponse": {
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "status": {
+            "default": "ok",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "BrowserSessionGrantResponse",
         "type": "object"
       },
       "ChallengeActionRequest": {
@@ -2915,6 +2949,28 @@
         "title": "MediaCategorySummary",
         "type": "object"
       },
+      "MediaFileTicketRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "file_path": {
+            "maxLength": 32767,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "purpose": {
+            "const": "media",
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "purpose",
+          "file_path"
+        ],
+        "title": "MediaFileTicketRequest",
+        "type": "object"
+      },
       "MediaItemInfo": {
         "properties": {
           "file_hash": {
@@ -2977,7 +3033,7 @@
             "type": "integer"
           },
           "ticket": {
-            "description": "短时效媒体流 ticket (TTL 内可重复消费, 兼容 <video> 206 Range 复用)",
+            "description": "指定文件的短时效媒体票据或单次 WebSocket 握手票据",
             "title": "Ticket",
             "type": "string"
           }
@@ -3454,6 +3510,8 @@
         "properties": {
           "device_code": {
             "description": "设备码登录 start 返回的 device_code",
+            "maxLength": 2048,
+            "minLength": 1,
             "title": "Device Code",
             "type": "string"
           },
@@ -6482,6 +6540,21 @@
         },
         "title": "Web2FAVerifyResponse",
         "type": "object"
+      },
+      "WebSocketTicketRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "purpose": {
+            "const": "websocket",
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "purpose"
+        ],
+        "title": "WebSocketTicketRequest",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -7622,10 +7695,149 @@
         ]
       }
     },
+    "/api/auth/browser-session": {
+      "delete": {
+        "operationId": "logout_browser_session_api_auth_browser_session_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "expected_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Revision"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusOkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Logout Browser Session",
+        "tags": [
+          "Auth"
+        ]
+      },
+      "post": {
+        "operationId": "create_browser_session_api_auth_browser_session_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "remember",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Remember",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prepare",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Prepare",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Revision"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserSessionGrantResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": []
+          }
+        ],
+        "summary": "Create Browser Session",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
     "/api/auth/media-ticket": {
       "post": {
-        "description": "签发短时效媒体流 ticket: 挂 X-API-Key + X-2FA-Token 双层鉴权。\nticket 为 TTL 内可重复消费 (兼容 <video> 同 URL 多次 206 Range 分段请求),\n供媒体流 preview/download 与 WS 握手经 `ticket=` query 参数鉴权,\n明文 Key / 2FA Token 从此不进任何 URL。",
+        "description": "签发指定文件的短时效票据（支持重复 Range）或一次性 WebSocket 握手票据。",
         "operationId": "create_media_ticket_api_auth_media_ticket_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MediaFileTicketRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WebSocketTicketRequest"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -7636,6 +7848,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "security": [

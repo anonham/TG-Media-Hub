@@ -47,18 +47,17 @@ describe('API Key prompt for Telegram login requests', () => {
 describe('API Key verification 401 handling', () => {
   beforeEach(() => {
     localStorage.clear()
-    sessionStorage.setItem('tg_hub_api_key_session', 'saved-key')
+    sessionStorage.clear()
     setActivePinia(createPinia())
   })
 
   it.each([
-    { requestKey: 'saved-key', replacement: undefined, shouldPrompt: true },
-    { requestKey: 'candidate-key', replacement: undefined, shouldPrompt: false },
-    { requestKey: 'saved-key', replacement: 'new-key', shouldPrompt: false },
-    { requestKey: 'saved-key', replacement: 'saved-key', shouldPrompt: false },
+    { isLoginProbe: false, replacement: undefined, shouldPrompt: true },
+    { isLoginProbe: true, replacement: undefined, shouldPrompt: false },
+    { isLoginProbe: false, replacement: 'new-key', shouldPrompt: false },
   ])(
-    'handles a 401 for $requestKey with replacement $replacement',
-    async ({ requestKey, replacement, shouldPrompt }) => {
+    'handles a 401 when isLoginProbe=$isLoginProbe and replacement=$replacement',
+    async ({ isLoginProbe, replacement, shouldPrompt }) => {
       const auth = useAuthStore()
       const handle401 = vi.spyOn(auth, 'handle401Error')
       const oldRequest = Promise.withResolvers<void>()
@@ -67,6 +66,7 @@ describe('API Key verification 401 handling', () => {
       let firstRequest = true
       client.setConfig({
         adapter: async (config) => {
+          expect(config.headers['X-Console-Request']).toBe('1')
           if (firstRequest) {
             firstRequest = false
             oldRequest.resolve()
@@ -79,12 +79,12 @@ describe('API Key verification 401 handling', () => {
               statusText: 'Unauthorized',
             })
           }
-          return { config, data: {}, headers: {}, status: 200, statusText: 'OK' }
+          return { config, data: { revision: 'prepared' }, headers: {}, status: 200, statusText: 'OK' }
         },
       })
 
       try {
-        const verification = authApi.verify(requestKey)
+        const verification = isLoginProbe ? authApi.prepareBrowserSession('candidate-key') : authApi.verify('saved-key')
         await Promise.race([oldRequest.promise, verification])
         if (replacement) {
           expect(await auth.submitAuthKey(replacement)).toBe(true)

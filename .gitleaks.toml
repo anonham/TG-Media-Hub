@@ -55,3 +55,10 @@ regexes = [
   '''^k_rate_test_123456$''',
   '''^explicit_api_key_0123456789$''',
 ]
+
+[[rules.allowlists]]
+description = "PR #39 historical synthetic media-ticket logging fixture"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]api[/\\]test_media_ticket\.py$''']
+regexes = ['''^synth_ticket_secret_9876543210$''']

@@ -23,7 +23,7 @@ from app.db.storage_repository import StorageRegistryRepository
 from app.db.task_repository import TaskQueueRepository
 from app.main import app
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def auth_headers():
@@ -261,7 +261,7 @@ def test_sec001_path_traversal_guard(tmp_dir):
     assert "检测到敏感凭据或配置目录" in resp_fake.json()["detail"]
 
 
-client = TestClient(app, client=("127.0.0.1", 50000))
+client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
 
 
 def _touch(path: str, size: int = 1024) -> str:
@@ -587,7 +587,7 @@ def test_storage_media_preview_and_download_shared_guard(tmp_dir):
     media_path = os.path.join(media_dir, "clip.mp4")
     safe_write_bytes(media_path, b"\x00\x01\x02\x03fake-media-bytes")  # 20 字节
 
-    media_qs = {"ticket": issue_media_ticket()}
+    media_qs = {"ticket": issue_media_ticket(file_path="sample/clip.mp4")}
     base = "/api/storage"
 
     # preview: 200 全量 + Range 能力 + mimetype 推断
@@ -606,6 +606,7 @@ def test_storage_media_preview_and_download_shared_guard(tmp_dir):
     assert resp.status_code == 200
     assert "attachment" in resp.headers.get("content-disposition", "")
 
+    media_qs = {"ticket": issue_media_ticket(file_path="missing.mp4")}
     # 共用 404 守卫 (两路由一致)
     assert client.get(f"{base}/preview/missing.mp4", params=media_qs).status_code == 404
     assert client.get(f"{base}/download/missing.mp4", params=media_qs).status_code == 404
@@ -749,3 +750,84 @@ def test_storage_quota_rejects_boolean():
 
     resp_zero = client.put("/api/storage/quota", json={"quota_gb": 0}, headers=auth_headers())
     assert resp_zero.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\evil-server\share\clip.mp4",
+        "//evil-server/share/clip.mp4",
+        r"\/evil-server\share\clip.mp4",
+        r"\\?\C:\Windows\System32",
+        r"\\.\PhysicalDrive0",
+        "C:relative.mp4",
+        "D:",
+        "sample.mp4\0.jpg",
+    ],
+)
+def test_windows_unc_device_and_drive_relative_paths_rejected_before_fs_io(monkeypatch, bad_path):
+    """P2 Windows 路径前置防线: UNC/设备/驱动器相对路径必须在任何 resolve/realpath/exists I/O 前被拦截。"""
+    from pathlib import Path
+
+    from fastapi import HTTPException
+
+    from app.core.path_utils import validate_safe_folder_path
+    from app.services.storage_service import StorageService, validate_safe_path
+
+    def forbid_fs_io(*_args, **_kwargs):
+        raise AssertionError(f"Filesystem I/O should never run for untrusted path: {bad_path!r}")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", forbid_fs_io)
+        mp.setattr(os.path, "exists", forbid_fs_io)
+        mp.setattr(Path, "resolve", forbid_fs_io)
+
+        with pytest.raises(ValueError, match=r"禁止|空字符"):
+            validate_safe_folder_path(bad_path)
+
+        with pytest.raises(HTTPException) as exc:
+            validate_safe_path(bad_path)
+        assert exc.value.status_code == 403
+
+    # delete_files 同样在前置阶段跳过，且不触碰目标路径的 is_symlink / resolve
+    real_resolve = Path.resolve
+
+    def guarded_resolve(self, *args, **kwargs):
+        if str(self) == bad_path or "evil-server" in str(self) or "PhysicalDrive0" in str(self):
+            raise AssertionError(f"delete_files attempted resolve on {self!r}")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", guarded_resolve)
+    res = StorageService.delete_files([bad_path])
+    assert res["deleted"] == []
+    assert len(res["skipped"]) == 1
+    assert res["skipped"][0]["path"] == bad_path
+
+
+def test_absolute_parent_segment_rejected_before_filesystem_access(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.services.storage_service import validate_safe_path
+
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    path = tmp_path / "nested" / ".." / "file.txt"
+
+    def unexpected(*_args):
+        pytest.fail("filesystem accessed before checking raw components")
+
+    monkeypatch.setattr(Path, "resolve", unexpected)
+    with pytest.raises(HTTPException) as rejected:
+        validate_safe_path(str(path))
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows root-relative path")
+def test_storage_rejects_root_relative_before_filesystem_access(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.services.storage_service import validate_safe_path
+
+    monkeypatch.setattr(Path, "resolve", lambda *_args: pytest.fail("unexpected path I/O"))
+    with pytest.raises(HTTPException) as rejected:
+        validate_safe_path(r"\outside\file.txt")
+    assert rejected.value.status_code == 403

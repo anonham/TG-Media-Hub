@@ -164,7 +164,7 @@ it('patches off-page tracked task lists on WS progress and notifies listeners on
     setActivePinia(createPinia())
     vi.spyOn(presetsApi, 'list').mockResolvedValue({ data: [] } as never)
     vi.spyOn(tasksApi, 'list').mockResolvedValue({ data: [] } as never)
-    vi.spyOn(authApi, 'issueMediaTicket').mockResolvedValue({ data: { ticket: 'tk-1' } } as never)
+    vi.spyOn(authApi, 'issueWebSocketTicket').mockResolvedValue({ data: { ticket: 'tk-1' } } as never)
     vi.spyOn(telegramAuthApi, 'getStatus').mockResolvedValue({ data: {} } as never)
 
     const store = useTaskStore()

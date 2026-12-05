@@ -17,7 +17,7 @@ vi.mock('@/api', () => ({
   },
   authApi: {
     getStatus: vi.fn(),
-    issueMediaTicket: vi.fn(),
+    issueWebSocketTicket: vi.fn(),
   },
   telegramAuthApi: {
     getStatus: vi.fn(),
@@ -317,17 +317,17 @@ describe('PikPakSpeedDashboard', () => {
     wrapper.unmount()
   })
 
-  it('defers fetching until apiKey is provided when auth is required', async () => {
+  it('defers fetching until browser session is verified when auth is required', async () => {
     const authStore = useAuthStore()
     authStore.isAuthRequired = true
-    authStore.apiKey = ''
+    authStore.isKeyVerified = false
     vi.mocked(tasksApi.list).mockResolvedValue({ data: [] } as never)
 
     const wrapper = shallowMount(PikPakSpeedDashboard, { global: { stubs } })
     await flushPromises()
     expect(tasksApi.list).not.toHaveBeenCalled()
 
-    authStore.apiKey = 'secret-key'
+    authStore.isKeyVerified = true
     await flushPromises()
     expect(tasksApi.list).toHaveBeenCalledTimes(1)
 

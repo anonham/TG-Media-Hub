@@ -279,7 +279,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `CONSOLE_REQUIRE_API_KEY` | 公网反代 | `false` | 设为 `true` 对整个实例禁用本机豁免。官方 Compose 已启用 |
 | `SECRET_KEY` | ❌ | 空 | Web 2FA 会话签名密钥。留空时使用数据目录中独立生成的密钥 |
 | `TRUSTED_PROXIES` | ❌ | `172.16.0.0/12,127.0.0.1` | 可信反代网段白名单（CIDR），透传 uvicorn `forwarded_allow_ips` 以还原真实客户端 IP；**禁止设为 `*`**（启动时直接拒绝，`run.py`） |
-| `CORS_ORIGINS` | ❌ | `http://localhost:8500,http://127.0.0.1:8500` | CORS 允许来源，逗号分隔（`app/config.py`） |
+| `CORS_ORIGINS` | ❌ | 空 | CORS 允许来源，逗号分隔；留空仅放行同源，跨域开发（如 Vite）时显式配置（`app/config.py`） |
 | `RATE_LIMIT_PER_MINUTE` | ❌ | `120` | 单 IP 滑动窗口限流阈值（次/分钟）；`<=0` 关闭 |
 
 ### 下载 / 发布引擎

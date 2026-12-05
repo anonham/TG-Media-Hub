@@ -313,10 +313,17 @@ const currentTaskInFlight = computed(() => getTaskInFlight(task.value))
 
 function readSettingsCredentials() {
   if (tgAuthStore.consoleLocked || tgAuthStore.isRestricted || tgAuthStore.admissionPhase === 'error') return null
-  const { apiKey, isKeyVerified, isAuthRequired } = authStore
-  const token = isAuthRequired && apiKey && isKeyVerified ? tgAuthStore.get2FAToken() : ''
-  if (isAuthRequired && !token) return null
-  return { apiKey, token, isAuthRequired, generation: authStore.getCredentialGeneration() }
+  const { isKeyVerified, isAuthRequired, sessionRevision } = authStore
+  const unlocked = !isAuthRequired || (isKeyVerified && tgAuthStore.isWeb2FAUnlocked)
+  if (isAuthRequired && !unlocked) return null
+  return {
+    isKeyVerified,
+    unlocked,
+    isAuthRequired,
+    sessionRevision,
+    generation: authStore.getCredentialGeneration(),
+    twoFAUnlockGeneration: tgAuthStore.twoFAUnlockGeneration,
+  }
 }
 
 // 在途设置请求需要携带 concurrency，从服务端读取可覆盖前一笔写入结果未知的情况。
@@ -330,7 +337,6 @@ function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number 
       !tgAuthStore.isRestricted &&
       tgAuthStore.admissionPhase !== 'error' &&
       authStore.isAuthRequired &&
-      authStore.apiKey &&
       authStore.isKeyVerified
     ) {
       tgAuthStore.handle403Error()
@@ -346,8 +352,10 @@ function queueSettingsUpdate(edit: { concurrency: number } | { inFlight: number 
     return (
       current?.generation === credentials.generation &&
       current.isAuthRequired === credentials.isAuthRequired &&
-      current.apiKey === credentials.apiKey &&
-      current.token === credentials.token
+      current.isKeyVerified === credentials.isKeyVerified &&
+      current.unlocked === credentials.unlocked &&
+      current.sessionRevision === credentials.sessionRevision &&
+      current.twoFAUnlockGeneration === credentials.twoFAUnlockGeneration
     )
   }
 

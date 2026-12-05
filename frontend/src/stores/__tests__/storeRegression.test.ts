@@ -58,35 +58,19 @@ describe('Store core regressions', () => {
     expect(themeStore.isDark).toBe(false)
   })
 
-  it('telegramAuthStore invalidates expired or cleared 2FA token on get2FAToken() and storage events', async () => {
+  it('telegramAuthStore unlocks 2FA without writing credentials to Web Storage and clears on 403', async () => {
     const tgAuth = useTelegramAuthStore()
     vi.mocked(telegramAuthApi.verifyWeb2FA).mockResolvedValueOnce({
-      data: { status: 'ok', token: 'jwt-token-valid-123' },
+      data: { status: 'ok' },
     } as never)
 
     await tgAuth.verifyWeb2FA('123456')
-    expect(tgAuth.get2FAToken()).toBe('jwt-token-valid-123')
     expect(tgAuth.isWeb2FAUnlocked).toBe(true)
+    expect(localStorage.getItem('tg_hub_2fa_unlocked')).toBeNull()
 
-    // Simulate cross-tab logout removing localStorage item
-    localStorage.removeItem('tg_hub_2fa_unlocked')
-    window.dispatchEvent(new StorageEvent('storage', { key: 'tg_hub_2fa_unlocked', newValue: null }))
-
+    tgAuth.handle403Error('2FA 会话已失效')
     expect(tgAuth.isWeb2FAUnlocked).toBe(false)
-    expect(tgAuth.twoFAToken).toBe('')
-    expect(tgAuth.get2FAToken()).toBe('')
-
-    // Simulate expired token in localStorage while in-memory token was set
-    vi.mocked(telegramAuthApi.verifyWeb2FA).mockResolvedValueOnce({
-      data: { status: 'ok', token: 'jwt-token-soon-expired' },
-    } as never)
-    await tgAuth.verifyWeb2FA('654321')
-    localStorage.setItem(
-      'tg_hub_2fa_unlocked',
-      JSON.stringify({ unlocked: true, expires: Date.now() - 1000, token: 'jwt-token-soon-expired' }),
-    )
-    expect(tgAuth.get2FAToken()).toBe('')
-    expect(tgAuth.isWeb2FAUnlocked).toBe(false)
+    expect(tgAuth.isModalVisible).toBe(true)
   })
 
   it('pikpakStore derives selectedFiles reactively from selectionView on toggleDir and exclusion', async () => {

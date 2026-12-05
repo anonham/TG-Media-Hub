@@ -334,7 +334,8 @@ async def pikpak_publish(req: PikPakPublishRequest):
     task_id = str(uuid.uuid4())[:8]
     task_params = {
         "target_channel": req.target_channel,
-        "remote_files": [f.model_dump() for f in req.remote_files],
+        # 封面链接一律由执行端按 file_id 向官方接口回查，不信任客户端提交的 URL (防 SSRF)
+        "remote_files": [{**f.model_dump(), "thumbnail_link": None} for f in req.remote_files],
         "auto_cleanup_mode": req.auto_cleanup_mode,
         "oversize_policy": req.oversize_policy,
         "send_placeholder_card": req.send_placeholder_card,

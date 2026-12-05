@@ -15,7 +15,7 @@ vi.mock('@/utils/discreteApi', () => ({
 
 vi.mock('@/api', () => ({
   tasksApi: { getLogs: vi.fn() },
-  authApi: { issueMediaTicket: vi.fn(async () => ({ data: { ticket: 't' } })) },
+  authApi: { issueWebSocketTicket: vi.fn(async () => ({ data: { ticket: 't' } })) },
   telegramAuthApi: { getStatus: vi.fn(async () => ({ data: {} })) },
   botsApi: { list: vi.fn() },
 }))
@@ -459,13 +459,14 @@ describe('taskRealtime 日志流竞态', () => {
   it('discards a ticket issued during credential rotation and opens only the replacement socket', async () => {
     const { handle } = makeHandle([])
     const auth = useAuthStore()
-    auth.apiKey = 'first'
+    auth.isKeyVerified = true
+    auth.sessionRevision = 'first'
     const pending = Promise.withResolvers<never>()
-    const issue = vi.mocked(authApi.issueMediaTicket)
+    const issue = vi.mocked(authApi.issueWebSocketTicket)
     issue.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ data: { ticket: 'fresh' } } as never)
     handle.startPolling()
     const handshake = handle.initWebSocket()
-    auth.apiKey = 'second'
+    auth.sessionRevision = 'second'
     await vi.advanceTimersByTimeAsync(0)
     pending.resolve({ data: { ticket: 'stale' } } as never)
     await handshake
@@ -595,7 +596,7 @@ describe('taskRealtime 日志流竞态', () => {
 
   it('retries WebSocket after transient ticket failure and stops on 401 rejection', async () => {
     const { handle } = makeHandle([])
-    const issueMock = vi.mocked(authApi.issueMediaTicket)
+    const issueMock = vi.mocked(authApi.issueWebSocketTicket)
     issueMock
       .mockRejectedValueOnce(new Error('503 temporary outage'))
       .mockResolvedValueOnce({ data: { ticket: 'recovered-ticket' } } as never)

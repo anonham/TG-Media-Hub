@@ -41,7 +41,51 @@ def is_local_request(request: Request | WebSocket) -> bool:
     client = request.client
     host = client.host if client is not None else None
     ip = _unwrap_client_ip(host) if isinstance(host, str) else None
-    return ip is not None and ip.is_loopback
+    if ip is None or not ip.is_loopback:
+        return False
+
+    # Host comes from the browser's URL. Compare it with local names at the actual listener port.
+    server = request.scope.get("server")
+    if not server or not server[1]:
+        return False
+    port = server[1]
+    names = {"localhost", "127.0.0.1", "[::1]"}
+    bound_ip = _unwrap_client_ip(settings.HOST)
+    if bound_ip is not None and bound_ip.is_loopback:
+        names.add(f"[{bound_ip}]" if bound_ip.version == 6 else str(bound_ip))
+    authorities = {f"{name}:{port}" for name in names}
+    default_port = 443 if request.scope.get("scheme") in ("https", "wss") else 80
+    if port == default_port:
+        authorities.update(names)
+    hosts = request.headers.getlist("host")
+    return len(hosts) == 1 and hosts[0].lower() in authorities
+
+
+def browser_request_origin_allowed(request: Request) -> bool:
+    """Validate browser Origin / Sec-Fetch-Site against same-origin or explicit non-wildcard CORS_ORIGINS."""
+    origins = request.headers.getlist("origin")
+    if not origins:
+        # Native HTTP clients omit browser metadata. Browsers may omit Origin on some navigations.
+        fetch_sites = [v.strip().lower() for v in request.headers.getlist("sec-fetch-site")]
+        return not fetch_sites or fetch_sites == ["same-origin"]
+    if len(origins) != 1:
+        return False
+    origin = origins[0].strip().lower()
+    if not origin.startswith(("http://", "https://")):
+        return False
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        return False
+    scheme = (request.scope.get("scheme") or "http").lower()
+    allowed_cors = {o.strip().lower() for o in settings.CORS_ORIGINS if o.strip() and o.strip() != "*"}
+    return origin == f"{scheme}://{hosts[0].strip().lower()}" or origin in allowed_cors
+
+
+def browser_write_origin_allowed(request: Request) -> bool:
+    """Reject cross-origin browser writes before dispatch, including simple HTML form submissions."""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return True
+    return browser_request_origin_allowed(request)
 
 
 def console_locked_for_request(request: Request | WebSocket) -> bool:

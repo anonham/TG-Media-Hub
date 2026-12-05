@@ -3,6 +3,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, Security, status
 
+from app.api import browser_session
 from app.api._login_helpers import (
     apply_no_cache_headers,
     clear_bootstrap_cookies,
@@ -31,6 +32,7 @@ from app.api.auth import (
     sensitive_action_rate_limiter,
     two_fa_header,
     validate_2fa_token,
+    verify_2fa_session,
     verify_api_key,
     verify_bootstrap_deployer,
     verify_bootstrap_header_token,
@@ -83,10 +85,9 @@ async def verify_native_login_access(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="未经授权的控制台访问：公网入口必须配置并携带 API Key",
         )
-    await verify_api_key(header_key)
-    if validate_2fa_token(token):
-        return "2fa"
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="2FA 会话无效或已过期，请重新完成 Web 2FA 验证")
+    await verify_api_key(request, header_key)
+    await verify_2fa_session(request, token)
+    return "2fa"
 
 
 async def _verify_status_access(
@@ -101,12 +102,15 @@ async def _verify_status_access(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="未经授权的控制台访问：公网入口必须配置并携带 API Key",
             )
-        await verify_api_key(header_key)
+        await verify_api_key(request, header_key)
 
 
-def _finalize_login_result(result: dict, auth_mode: str, response: Response) -> dict:
+def _finalize_login_result(result: dict, auth_mode: str, request: Request, response: Response) -> dict:
     if auth_mode == "bootstrap" and result.get("authenticated"):
         clear_bootstrap_cookies(response)
+    if result.get("authenticated") and settings.API_KEY and browser_session.is_browser_request(request):
+        browser_session.grant_native_if_current(request, response)
+        result = {**result, "token": None}
     return result
 
 
@@ -217,7 +221,12 @@ async def get_telegram_status(
     default_client = strict_default.client
     startup = None
     # startup 块的本机开放模式放行收窄为可证明的本机直连 (键控模式凭 2FA 会话不变)
-    if (not settings.API_KEY and is_local_request(request)) or validate_2fa_token(request.headers.get("x-2fa-token")):
+    session = browser_session.lookup(request)
+    if (
+        (not settings.API_KEY and is_local_request(request))
+        or (session and session.two_fa_verified)
+        or validate_2fa_token(request.headers.get("x-2fa-token"))
+    ):
         startup = client_manager.get_startup_status()
     return {
         "auth_state": client_manager.auth_state,
@@ -256,7 +265,9 @@ async def send_web_2fa(request: Request, api_key_valid: bool = Depends(verify_ap
 
 
 @router.post("/web-2fa/verify", response_model=Web2FAVerifyResponse)
-async def verify_web_2fa(payload: Web2FAVerifyRequest, request: Request, api_key_valid: bool = Depends(verify_api_key)):
+async def verify_web_2fa(
+    payload: Web2FAVerifyRequest, request: Request, response: Response, api_key_valid: bool = Depends(verify_api_key)
+):
     """校验 Web 2FA 验证码"""
     ensure_default_account_admitted()
     login_attempt_rate_limiter(request)
@@ -264,7 +275,9 @@ async def verify_web_2fa(payload: Web2FAVerifyRequest, request: Request, api_key
     try:
         success = client_manager.verify_web_2fa_code(client_ip, payload.code)
         if success:
-            # 签发服务端强制的 2FA 会话 JWT; 本机开放模式下为 None (前端忽略)
+            if settings.API_KEY and browser_session.is_browser_request(request):
+                browser_session.grant(request, response, two_fa=True)
+                return {"status": "ok", "message": "Web 2FA 验证成功"}
             return {"status": "ok", "message": "Web 2FA 验证成功", "token": issue_2fa_token()}
         raise HTTPException(status_code=401, detail="验证码错误")
     except Exception as e:
@@ -347,16 +360,17 @@ async def native_verify_code(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        result = await telegram_login_service.verify_otp(
-            flow="native",
-            account_id=None,
-            challenge_id=payload.challenge_id,
-            code=payload.code,
-            password=payload.password,
-            initiator_fingerprint=initiator,
-            issue_token_fn=issue_2fa_token,
-        )
-        return _finalize_login_result(result, auth_mode, response)
+        with browser_session.reserve_native_grant(request):
+            result = await telegram_login_service.verify_otp(
+                flow="native",
+                account_id=None,
+                challenge_id=payload.challenge_id,
+                code=payload.code,
+                password=payload.password,
+                initiator_fingerprint=initiator,
+                issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+            )
+            return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
         return login_error_response(exc)
 
@@ -374,16 +388,17 @@ async def native_submit_password(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        result = await telegram_login_service.submit_password(
-            flow="native",
-            account_id=None,
-            method=None,
-            challenge_id=payload.challenge_id,
-            password=payload.password,
-            initiator_fingerprint=initiator,
-            issue_token_fn=issue_2fa_token,
-        )
-        return _finalize_login_result(result, auth_mode, response)
+        with browser_session.reserve_native_grant(request):
+            result = await telegram_login_service.submit_password(
+                flow="native",
+                account_id=None,
+                method=None,
+                challenge_id=payload.challenge_id,
+                password=payload.password,
+                initiator_fingerprint=initiator,
+                issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+            )
+            return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
         return login_error_response(exc)
 
@@ -441,14 +456,15 @@ async def native_qr_status(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        result = await telegram_login_service.get_qr_status(
-            flow="native",
-            account_id=None,
-            challenge_id=challenge_id,
-            initiator_fingerprint=initiator,
-            issue_token_fn=issue_2fa_token,
-        )
-        return _finalize_login_result(result, auth_mode, response)
+        with browser_session.reserve_native_grant(request):
+            result = await telegram_login_service.get_qr_status(
+                flow="native",
+                account_id=None,
+                challenge_id=challenge_id,
+                initiator_fingerprint=initiator,
+                issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+            )
+            return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
         return login_error_response(exc)
 
@@ -466,16 +482,17 @@ async def native_qr_password(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        result = await telegram_login_service.submit_password(
-            flow="native",
-            account_id=None,
-            method="qr",
-            challenge_id=payload.challenge_id,
-            password=payload.password,
-            initiator_fingerprint=initiator,
-            issue_token_fn=issue_2fa_token,
-        )
-        return _finalize_login_result(result, auth_mode, response)
+        with browser_session.reserve_native_grant(request):
+            result = await telegram_login_service.submit_password(
+                flow="native",
+                account_id=None,
+                method="qr",
+                challenge_id=payload.challenge_id,
+                password=payload.password,
+                initiator_fingerprint=initiator,
+                issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+            )
+            return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
         return login_error_response(exc)
 

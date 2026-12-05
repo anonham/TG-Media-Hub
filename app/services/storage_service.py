@@ -106,17 +106,47 @@ def _active_path_key(path: str, *, follow_leaf: bool = True) -> str:
     return _norm(os.path.join(os.path.realpath(parent), name))
 
 
+def _reject_symlink_or_junction_components(base: Path, rel_parts: tuple[str, ...]) -> None:
+    """在 Path.resolve() 之前逐级检查符号链接与 Windows 目录联接，防止相对路径经由 symlink 触发 UNC/SMB 外联。"""
+    current = base
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        is_junction = getattr(current, "is_junction", None)
+        if os.path.islink(current) or (callable(is_junction) and is_junction()):
+            raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径")
+
+
 def validate_safe_path(raw_path: str) -> Path:
-    """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越"""
+    """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越及 Windows 网络/设备路径前置访问"""
+    from app.core.path_utils import reject_untrusted_network_or_device_path
+
     if not raw_path or not raw_path.strip():
         raise HTTPException(status_code=400, detail="文件路径不能为空")
-
-    download_root = Path(settings.DOWNLOAD_DIR).resolve()
+    try:
+        reject_untrusted_network_or_device_path(raw_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     p = Path(raw_path)
+    if (p.anchor and not p.is_absolute()) or ".." in p.parts:
+        raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
+    download_root = Path(settings.DOWNLOAD_DIR).resolve()
+    download_abs = Path(os.path.abspath(settings.DOWNLOAD_DIR))
+
     if not p.is_absolute():
+        _reject_symlink_or_junction_components(download_root, p.parts)
         resolved = (download_root / raw_path).resolve()
     else:
+        rel_parts: tuple[str, ...] | None = None
+        for root_candidate in (download_root, download_abs):
+            if p.is_relative_to(root_candidate):
+                rel_parts = p.relative_to(root_candidate).parts
+                break
+        if rel_parts is None:
+            raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
+        _reject_symlink_or_junction_components(download_root, rel_parts)
         resolved = p.resolve()
 
     if not resolved.is_relative_to(download_root):
@@ -568,8 +598,15 @@ class StorageService:
         active_paths = {_active_path_key(path) for path in active_download_paths}
         lock_breakpoints = StorageService._has_active_download_tasks()
 
+        from app.core.path_utils import reject_untrusted_network_or_device_path
+
         db_cleanup_targets: list[tuple[str, str]] = []
         for raw in paths:
+            try:
+                reject_untrusted_network_or_device_path(raw)
+            except ValueError as exc:
+                skipped.append({"path": raw, "reason": str(exc)})
+                continue
             raw_entry = Path(raw)
             is_absolute = raw_entry.is_absolute()
             if not is_absolute:

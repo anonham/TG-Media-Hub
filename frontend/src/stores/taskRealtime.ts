@@ -503,13 +503,13 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   let wsTicketRetryAttempt = 0
 
   function currentWsCreds(): string {
-    return `${authStore.apiKey || ''}|${tgAuthStore.get2FAToken() || ''}`
+    return `${authStore.isKeyVerified ? authStore.sessionRevision || 'verified' : ''}|${tgAuthStore.isWeb2FAUnlocked ? `1:${tgAuthStore.twoFAUnlockGeneration}` : '0'}|${authStore.getCredentialGeneration()}`
   }
 
   async function initWebSocket() {
     // 停机 (stopPolling) 后不得再重建连接
     if (!isPolling.value) return
-    if (authStore.isAuthRequired && !authStore.apiKey) return
+    if (authStore.isAuthRequired && !authStore.isKeyVerified) return
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
     if (wsInitInFlight) return
     wsInitInFlight = true
@@ -522,7 +522,7 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
       let ticket = ''
       let ticketAuthRejected = false
       try {
-        const res = await authApi.issueMediaTicket()
+        const res = await authApi.issueWebSocketTicket()
         ticket = res.data?.ticket || ''
       } catch (err: unknown) {
         const status = (err as { response?: { status?: number } } | null)?.response?.status
@@ -682,10 +682,10 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   // 凭证变更显式重连: 替代仅依赖 isReady 布尔间接信号 —— 修复 OPEN 态无法刷新
   // 凭证与跨 Tab 重解锁的陈旧凭证窗口; 凭证未变或生命周期未启动时 no-op。
   function reconnectWebSocket() {
-    if (authStore.isAuthRequired && !authStore.apiKey) return
+    if (authStore.isAuthRequired && !authStore.isKeyVerified) return
     if (!isPolling.value) return
     const creds = currentWsCreds()
-    if (!creds.split('|')[0]) return
+    if (authStore.isAuthRequired && !creds.split('|')[0]) return
     if (
       ws &&
       (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) &&
@@ -705,16 +705,16 @@ export function createTaskRealtime(ctx: TaskRealtimeContext): TaskRealtimeHandle
   }
 
   watch(
-    () => authStore.apiKey,
-    (newKey) => {
-      if (newKey) reconnectWebSocket()
+    () => `${authStore.isKeyVerified ? '1' : '0'}|${authStore.sessionRevision}`,
+    () => {
+      if (authStore.isKeyVerified) reconnectWebSocket()
     },
   )
 
   watch(
-    () => tgAuthStore.twoFAToken,
-    (newToken) => {
-      if (newToken) reconnectWebSocket()
+    () => `${tgAuthStore.isWeb2FAUnlocked ? '1' : '0'}|${tgAuthStore.twoFAUnlockGeneration}`,
+    () => {
+      if (tgAuthStore.isWeb2FAUnlocked) reconnectWebSocket()
     },
   )
 

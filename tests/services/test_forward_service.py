@@ -2315,7 +2315,7 @@ async def test_canonical_ledger_shared_across_username_and_numeric_id():
         tok = issue_2fa_token()
         if tok:
             headers["X-2FA-Token"] = tok
-    api_client = TestClient(app, client=("127.0.0.1", 50000))
+    api_client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1")
     cov_resp = api_client.get(
         "/api/forward/coverage",
         params={"source_chat": "@mysrcchan", "target_chat": "https://t.me/mytgtchan"},

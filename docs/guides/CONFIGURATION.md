@@ -34,7 +34,7 @@
 | `CONSOLE_REQUIRE_API_KEY` | `bool` | 公网反代 | `false` | `app/config.py` | `true` 对整个实例禁用本机豁免，回环对端和缺少来源头的反代也执行公网认证。官方 Compose 显式开启。`false`、`0`、`no` 表示关闭，其余配置值均启用 |
 | `SECRET_KEY` | `str` | 否 | `""` | `app/api/auth.py` | Web 2FA 会话 JWT (HS256) 签名密钥。留空时使用自动生成并保存到 `DATA_DIR/.web_2fa_secret` 的服务器密钥 |
 | `TRUSTED_PROXIES` | `str` | 否 | `172.16.0.0/12,127.0.0.1` | `run.py` | 可信反向代理 CIDR 白名单，用于解析 `X-Forwarded-For`。严禁设为 `*` |
-| `CORS_ORIGINS` | `str` | 否 | `http://localhost:8500,http://127.0.0.1:8500` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔 |
+| `CORS_ORIGINS` | `str` | 否 | `""` | `app/main.py` | 允许跨域的 Origin 列表，逗号分隔；默认留空仅放行同源请求。使用默认 Vite 代理开发时（`changeOrigin: true`），需填入浏览器实际访问的开发来源（如 `http://127.0.0.1:5173`），且浏览器会话必须通过代理访问同源 `/api` 与 `/ws`（`SameSite=Strict` 不支持直接跨站会话）。仅添加完全受信任的来源（同主机其他端口加入白名单后会共享浏览器会话 Cookie） |
 | `RATE_LIMIT_PER_MINUTE` | `int` | 否 | `120` | `app/api/auth.py` | 单 IP 滑动窗口限流阈值（次/分钟），$\le 0$ 表示禁用限流 |
 
 > [!WARNING]
@@ -88,7 +88,7 @@
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |
-| `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
+| `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。启用代理时跳过远程封面图片下载，发布可继续。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
 | `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/core/e2e_capture.py` | E2E 捕获/取证模式：开启后为超限流式切片发布逐条目留存三份证据（源快照 / 切分产物 / TG 镜像）到 `E2E_CAPTURE_DIR`，供离线对比（`scripts/e2e_tg_mirror.py` + `scripts/e2e_compare.py`）。生产模式语义与零盘承诺完全不变；改开关需重启服务；磁盘成本约 3 倍源体积/条目，手动清理 |
 | `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/core/e2e_capture.py` | 捕获证据根目录，布局 `<task_id>/<item_id>/`（manifest.json + source/ + parts/ + tg_mirror/） |
 | `E2E_FORCE_PAGED_PROXY` | `bool` | 否 | `false` | `app/core/pipeline/engines.py` | E2E 强制分页代理：开启后 `fmp4_universal` 直连切片通道改由 `LocalPagedRangeProxy` 供流，用于真链路验证代理路径 |

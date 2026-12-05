@@ -10,6 +10,7 @@
 import asyncio
 import io
 import subprocess
+from contextlib import nullcontext
 
 import pytest
 from aiohttp import web
@@ -287,9 +288,15 @@ async def test_extract_frame_ffmpeg_kills_process_on_cancel(monkeypatch):
 async def test_fetch_thumbnail_caps_body_and_redacts_error(caplog, monkeypatch):
     """封面下载流式限流且异常日志不打印带签名 URL."""
     import logging
-    from unittest.mock import AsyncMock, MagicMock, patch
+    import socket
+    from unittest.mock import MagicMock, patch
 
     monkeypatch.setattr(thumbnail_mod, "THUMBNAIL_MAX_BYTES", 10)
+
+    async def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
 
     class _FakeContent:
         async def iter_chunked(self, _n):
@@ -311,12 +318,12 @@ async def test_fetch_thumbnail_caps_body_and_redacts_error(caplog, monkeypatch):
     session.get = MagicMock(return_value=_FakeResp())
     base_item = _parsed_item()
     item = ParsedFileItem(**{**base_item.__dict__, "thumbnail_link": "https://cdn.test/t?sig=SECRET"})
-    with patch("app.core.cdn_transport.get_cdn_session", new_callable=AsyncMock, return_value=session):
+    with patch.object(thumbnail_mod, "_build_pinned_thumbnail_session", return_value=nullcontext(session)):
         assert await thumbnail_mod.fetch_thumbnail(item) is None
 
     session.get = MagicMock(side_effect=RuntimeError("https://cdn.test/t?sig=SECRET"))
     with (
-        patch("app.core.cdn_transport.get_cdn_session", new_callable=AsyncMock, return_value=session),
+        patch.object(thumbnail_mod, "_build_pinned_thumbnail_session", return_value=nullcontext(session)),
         caplog.at_level(logging.DEBUG, logger="app.core.pikpak.thumbnail"),
     ):
         assert await thumbnail_mod.fetch_thumbnail(item) is None

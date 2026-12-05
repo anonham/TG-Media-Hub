@@ -140,7 +140,7 @@ export const useTaskStore = defineStore('task', () => {
 
   // 1. 任务列表加载 (带防重入保护、真分页下推, 最新请求胜出)
   async function loadTasks(customParams: Record<string, unknown> = {}) {
-    if (authStore.isAuthRequired && !authStore.apiKey) return
+    if (authStore.isAuthRequired && !authStore.isKeyVerified) return
     const token = tasksReqSeq.next()
     try {
       const queryParams: Record<string, unknown> = {}

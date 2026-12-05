@@ -83,49 +83,51 @@
             :key="item.file_id"
             class="file-row"
             :class="{ 'is-dir': item.is_dir, 'audit-blocked': isAuditBlocked(item) }"
-            :role="item.is_dir ? 'button' : undefined"
-            :tabindex="item.is_dir ? 0 : undefined"
-            @click="item.is_dir && enterFolder(item)"
-            @keydown.enter.self="item.is_dir && enterFolder(item)"
-            @keydown.space.self.prevent
-            @keyup.space.self="item.is_dir && enterFolder(item)"
           >
-            <span @click.stop @keydown.space.stop @keyup.space.stop>
-              <n-checkbox
-                size="small"
-                :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"
-                :indeterminate="item.is_dir ? pikpakStore.dirCheckState(item).indeterminate : false"
-                @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
-              />
-            </span>
-            <n-icon :size="18" class="row-icon" :class="{ 'dir-icon': item.is_dir }">
-              <FolderOutline v-if="item.is_dir" />
-              <DocumentTextOutline v-else />
-            </n-icon>
-            <img
-              v-if="item.thumbnail_link && !thumbFailed[item.file_id]"
-              :src="item.thumbnail_link"
-              class="thumb"
-              alt=""
-              loading="lazy"
-              decoding="async"
-              width="46"
-              height="30"
-              @error="onThumbError(item)"
+            <n-checkbox
+              size="small"
+              :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"
+              :indeterminate="item.is_dir ? pikpakStore.dirCheckState(item).indeterminate : false"
+              v-bind="{ 'aria-label': item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}` }"
+              @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
             />
-            <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
-            <span
-              v-if="item.is_dir && pikpakStore.dirCheckState(item).loading"
-              class="dir-walk-hint text-secondary font-mono"
-            >
-              正在展开… 已发现 {{ walkFoundCount(item) }} 个
-            </span>
-            <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
-            <span class="file-meta font-mono">
-              <template v-if="!item.is_dir">{{ formatBytes(item.size_bytes) }}</template>
-              <span v-if="item.duration_s">{{ item.duration_s }}s</span>
-              <span v-if="item.width && item.height">{{ item.width }}×{{ item.height }}</span>
-            </span>
+            <button v-if="item.is_dir" type="button" class="file-row-trigger" @click="enterFolder(item)">
+              <n-icon :size="18" class="row-icon dir-icon" v-bind="{ 'aria-hidden': 'true' }">
+                <FolderOutline />
+              </n-icon>
+              <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
+              <span v-if="pikpakStore.dirCheckState(item).loading" class="dir-walk-hint text-secondary font-mono">
+                正在展开… 已发现 {{ walkFoundCount(item) }} 个
+              </span>
+              <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
+              <span class="file-meta font-mono">
+                <span v-if="item.duration_s">{{ item.duration_s }}s</span>
+                <span v-if="item.width && item.height">{{ item.width }}×{{ item.height }}</span>
+              </span>
+            </button>
+            <div v-else class="file-row-content">
+              <n-icon :size="18" class="row-icon" v-bind="{ 'aria-hidden': 'true' }">
+                <DocumentTextOutline />
+              </n-icon>
+              <img
+                v-if="item.thumbnail_link && !thumbFailed[item.file_id]"
+                :src="item.thumbnail_link"
+                class="thumb"
+                alt=""
+                loading="lazy"
+                decoding="async"
+                width="46"
+                height="30"
+                @error="onThumbError(item)"
+              />
+              <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
+              <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
+              <span class="file-meta font-mono">
+                {{ formatBytes(item.size_bytes) }}
+                <span v-if="item.duration_s">{{ item.duration_s }}s</span>
+                <span v-if="item.width && item.height">{{ item.width }}×{{ item.height }}</span>
+              </span>
+            </div>
           </div>
         </div>
       </n-spin>
@@ -477,7 +479,34 @@ watch(
 }
 
 .file-row.is-dir {
+  cursor: default;
+}
+
+.file-row-trigger,
+.file-row-content {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.file-row-trigger {
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
+}
+
+.file-row-trigger:focus-visible {
+  outline: 2px solid var(--accent-color, #2563eb);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .file-row.audit-blocked .file-name {

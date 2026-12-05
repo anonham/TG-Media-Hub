@@ -329,10 +329,16 @@ async function handleSaveSettings() {
       return
     }
   }
+  const submittedValues = new Map<string, string | number | boolean | null>()
+  for (const k of Object.keys(tabPayload)) {
+    submittedValues.set(k, formValues.value[k])
+  }
   try {
     await settingStore.updateSettings(tabPayload)
-    for (const k of Object.keys(tabPayload)) {
-      dirtyKeys.delete(k)
+    for (const [k, submittedVal] of submittedValues.entries()) {
+      if (formValues.value[k] === submittedVal) {
+        dirtyKeys.delete(k)
+      }
     }
     syncFormValues({ preserveDirty: true })
   } catch {
@@ -341,7 +347,8 @@ async function handleSaveSettings() {
 }
 
 async function handleReloadSettings() {
-  await settingStore.loadSettings()
+  const ok = await settingStore.loadSettings()
+  if (!ok) return
   dirtyKeys.clear()
   syncFormValues()
 }

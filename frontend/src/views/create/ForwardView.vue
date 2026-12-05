@@ -20,7 +20,13 @@
           <div>
             <label for="forward-priority" class="form-label">调度优先级 (1~20, 默认 10):</label>
             <div class="slider-row">
-              <n-slider v-model:value="taskPriority" :min="1" :max="20" class="flex-1" />
+              <n-slider
+                v-model:value="taskPriority"
+                :min="1"
+                :max="20"
+                class="flex-1"
+                v-bind="{ 'aria-label': '调度优先级' }"
+              />
               <n-input-number
                 :value="taskPriority"
                 :input-props="{ id: 'forward-priority' }"

@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import StorageView from '../StorageView.vue'
+import { storageApi } from '@/api'
 import { getStoragePreviewUrl } from '@/api/client'
 import { useStorageStore } from '@/stores/storageStore'
 
@@ -83,10 +84,9 @@ it('falls back to overview space info when loadMetrics fails', async () => {
   storage.overview.disk_free_bytes = 60 * 1024 ** 3
   storage.overview.effective_free_bytes = 60 * 1024 ** 3
   storage.overview.disk_used_percent = 40
-  storage.metricsError = 'metrics endpoint unavailable'
 
   vi.spyOn(storage, 'loadOverview').mockResolvedValue(undefined)
-  vi.spyOn(storage, 'loadMetrics').mockResolvedValue(undefined)
+  vi.spyOn(storageApi, 'getMetrics').mockRejectedValueOnce(new Error('metrics endpoint unavailable'))
   vi.spyOn(storage, 'loadBreakpoints').mockResolvedValue(undefined)
   vi.spyOn(storage, 'loadFiles').mockResolvedValue(undefined)
 
@@ -101,6 +101,9 @@ it('falls back to overview space info when loadMetrics fails', async () => {
     },
   })
 
+  await flushPromises()
+
+  expect(storage.metricsError).toBeTruthy()
   expect(wrapper.text()).toContain('60 GB')
   expect(wrapper.text()).toContain('40%')
 

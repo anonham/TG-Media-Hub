@@ -281,6 +281,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       const prevState = authState.value
       const prevPhase = admissionPhase.value
       syncAdmissionStatus(data, read)
+      // checking 阶段由 checkAdmission() 主导元数据同步（如 default_phone_configured），不得因 bootstrap 后的 fetchStatus 换代而丢弃
       if (data?.restricted === true && prevPhase !== 'restricted' && prevPhase !== 'checking') {
         admissionGeneration += 1
       }
@@ -353,7 +354,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   async function nativeResendCode(challengeId: string): Promise<NativeSendCodeResponse | null> {
-    const seq = nativeChallengeSeq
+    const seq = ++nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeResendCode(challengeId)
       if (seq !== nativeChallengeSeq) return null

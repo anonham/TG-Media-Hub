@@ -149,20 +149,23 @@ export const useStorageStore = defineStore('storage', () => {
     scanning.value = true
     try {
       const res = await storageApi.scan()
-      if (overviewSeq.isCurrent(token)) {
+      const overviewCurrent = overviewSeq.isCurrent(token)
+      if (overviewCurrent) {
         overview.value = (res.data as StorageOverviewResponse) || overview.value
         // 扫描成功刷新了 overview, 旧失败态必须一并清除 (此前仅刷新
         // metrics/breakpoints/files, overviewError 残留造成状态不一致)
         overviewError.value = null
       }
       message.success('downloads/ 存储扫描完成，登记缓存已刷新！')
-      await Promise.all([loadMetrics(), loadBreakpoints(), loadFiles()])
+      // 若扫描期间被其他 loadOverview() 抢占，需补拉一次已提交的扫描后 overview
+      await Promise.all([...(overviewCurrent ? [] : [loadOverview()]), loadMetrics(), loadBreakpoints(), loadFiles()])
       return res.data as StorageOverviewResponse
     } catch (err: unknown) {
       message.error(`存储扫描失败: ${errDetail(err)}`)
       throw err
     } finally {
       scanning.value = false
+      if (overviewSeq.isCurrent(token)) loadingOverview.value = false
     }
   }
 

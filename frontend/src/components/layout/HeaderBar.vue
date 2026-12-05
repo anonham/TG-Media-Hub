@@ -32,13 +32,13 @@
     <div class="header-center">
       <div class="transmission-summary-pill">
         <div class="summary-metric">
-          <span class="metric-icon">⚡</span>
+          <span class="metric-icon" aria-hidden="true">⚡</span>
           <span class="metric-label">总速率:</span>
           <span class="metric-val font-mono">{{ currentSpeed.toFixed(2) }} MB/s</span>
         </div>
         <div class="summary-divider"></div>
         <div class="summary-metric">
-          <span class="metric-icon">🚀</span>
+          <span class="metric-icon" aria-hidden="true">🚀</span>
           <span class="metric-label">活跃任务:</span>
           <span class="metric-val font-mono">{{ activeCount }}</span>
         </div>
@@ -47,28 +47,14 @@
 
     <!-- 右侧快捷操作区 -->
     <div class="header-right">
-      <n-button
-        type="primary"
-        size="small"
-        round
-        class="create-task-btn"
-        v-bind="{ 'aria-label': '新建任务' }"
-        @click="handleCreateTask"
-      >
+      <n-button type="primary" size="small" round class="create-task-btn" @click="handleCreateTask">
         <template #icon>
           <n-icon><AddOutline /></n-icon>
         </template>
         <span class="header-btn-text">新建任务</span>
       </n-button>
 
-      <n-button
-        secondary
-        size="small"
-        round
-        :loading="refreshing"
-        v-bind="{ 'aria-label': '刷新' }"
-        @click="handleGlobalRefresh"
-      >
+      <n-button secondary size="small" round :loading="refreshing" @click="handleGlobalRefresh">
         <template #icon>
           <n-icon><RefreshOutline /></n-icon>
         </template>
@@ -82,7 +68,6 @@
         size="small"
         round
         class="key-manage-btn"
-        v-bind="{ 'aria-label': '密钥管理' }"
         @click="authStore.openAuthModal('重置或管理您的 API Key 凭证')"
       >
         <template #icon>
@@ -380,7 +365,15 @@ async function handleGlobalRefresh() {
 
 @media (max-width: 640px) {
   .header-btn-text {
-    display: none;
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
   }
   .header-right {
     gap: 0.4rem;

@@ -788,7 +788,7 @@ async function handleResendOtp(): Promise<void> {
     !challengeId.value ||
     !canResend.value ||
     resendCountdown.value > 0 ||
-    challengeState.value === 'password_required'
+    challengeState.value !== 'code_sent'
   ) {
     return
   }
@@ -803,14 +803,14 @@ async function handleResendOtp(): Promise<void> {
         : props.accountId
           ? await accountStore.resendAccountCode(props.accountId, challengeId.value)
           : null
-    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value === 'password_required') {
+    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value !== 'code_sent') {
       return
     }
     if (res) {
       applySentCodeResponse(res)
     }
   } catch (err) {
-    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value === 'password_required') {
+    if (seq !== sessionSeq || !props.active || method.value !== 'otp' || challengeState.value !== 'code_sent') {
       return
     }
     applyServerError(err)

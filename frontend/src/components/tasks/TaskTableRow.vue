@@ -172,15 +172,18 @@
           "
           trigger="click"
           placement="bottom"
+          @update:show="handleConcurrencyPopoverToggle"
         >
           <template #trigger>
-            <button type="button" class="threads-adjust-trigger" title="点击调节实时并发与在途数">
+            <button ref="concurrencyTriggerRef" type="button" class="threads-adjust-trigger">
+              <span class="visually-hidden">调节实时并发与在途数：</span>
               <template v-if="isUploadTask(task)">
                 {{ task.progress.concurrency || 0 }}/{{ task.progress.concurrency_total || 2 }} 连接 ·
-                {{ getTaskInFlight(task) }} 在途 ⚙️
+                {{ getTaskInFlight(task) }} 在途 <span aria-hidden="true">⚙️</span>
               </template>
               <template v-else>
-                {{ task.progress.concurrency || 0 }}/{{ task.progress.concurrency_total || 16 }} 通道 · - ⚙️
+                {{ task.progress.concurrency || 0 }}/{{ task.progress.concurrency_total || 16 }} 通道 · -
+                <span aria-hidden="true">⚙️</span>
               </template>
             </button>
           </template>
@@ -190,8 +193,10 @@
             </div>
             <div class="popover-body">
               <div class="popover-row">
-                <span class="popover-label">并发通道:</span>
+                <label :for="`task-concurrency-${task.id}`" class="popover-label">并发通道:</label>
                 <n-input-number
+                  ref="concurrencyInputRef"
+                  :input-props="{ id: `task-concurrency-${task.id}` }"
                   :value="task.progress.concurrency_total || (isUploadTask(task) ? 2 : 16)"
                   :min="isUploadTask(task) ? 1 : 4"
                   :max="isUploadTask(task) ? 16 : 32"
@@ -213,8 +218,9 @@
                 <span class="popover-hint"> ({{ isUploadTask(task) ? '1~16' : '4~32' }}) </span>
               </div>
               <div v-if="isUploadTask(task)" class="popover-row">
-                <span class="popover-label">单连接在途:</span>
+                <label :for="`task-inflight-${task.id}`" class="popover-label">单连接在途:</label>
                 <n-input-number
+                  :input-props="{ id: `task-inflight-${task.id}` }"
                   :value="getTaskInFlight(task)"
                   :min="1"
                   :max="4"
@@ -304,8 +310,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { NButton, NTag, NProgress, NCheckbox, NPopover, NInputNumber } from 'naive-ui'
+import type { InputNumberInst } from 'naive-ui'
 import type { NormalizedTask } from '@/utils/taskNormalizer'
 import {
   calcTaskPercent,
@@ -329,6 +336,18 @@ const props = defineProps<{
   currentTime: number
   accountDisplayName: (id: number | null | undefined) => string
 }>()
+
+const concurrencyTriggerRef = ref<HTMLButtonElement | null>(null)
+const concurrencyInputRef = ref<InputNumberInst | null>(null)
+
+async function handleConcurrencyPopoverToggle(show: boolean) {
+  if (show) {
+    await nextTick()
+    concurrencyInputRef.value?.focus()
+  } else {
+    concurrencyTriggerRef.value?.focus()
+  }
+}
 
 defineEmits<{
   (e: 'select', id: string, checked: boolean): void
@@ -544,8 +563,9 @@ const itemsBadge = computed(() => {
   appearance: none;
   background: none;
   border: none;
-  padding: 0;
+  padding: 2px 0;
   margin: 0;
+  min-block-size: 24px;
   font: inherit;
   color: inherit;
   text-align: left;
@@ -556,6 +576,24 @@ const itemsBadge = computed(() => {
 
 .threads-adjust-trigger:hover {
   color: var(--accent-color);
+}
+
+.threads-adjust-trigger:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
 }
 
 .action-cell {

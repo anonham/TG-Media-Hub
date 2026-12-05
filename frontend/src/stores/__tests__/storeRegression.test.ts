@@ -3,8 +3,9 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useThemeStore } from '@/stores/themeStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { usePikpakStore } from '@/stores/pikpakStore'
+import { useStorageStore } from '@/stores/storageStore'
 import { errDetail, isAuthError } from '@/utils/errors'
-import { pikpakApi, telegramAuthApi } from '@/api'
+import { pikpakApi, storageApi, telegramAuthApi } from '@/api'
 
 vi.mock('@/api', () => ({
   authApi: {
@@ -23,6 +24,13 @@ vi.mock('@/api', () => ({
     fileList: vi.fn(),
     inspect: vi.fn(),
     publish: vi.fn(),
+  },
+  storageApi: {
+    getOverview: vi.fn(),
+    getMetrics: vi.fn(),
+    getBreakpoints: vi.fn(),
+    getFiles: vi.fn(),
+    scan: vi.fn(),
   },
 }))
 
@@ -139,5 +147,60 @@ describe('Store core regressions', () => {
         config: { url: '/api/pikpak/drive/list' },
       }),
     ).toBe(true)
+  })
+
+  it('storageStore.triggerScan clears superseded loadingOverview and reloads overview if superseded mid-scan', async () => {
+    const storage = useStorageStore()
+    let resolveInitialOverview!: (val: unknown) => void
+    let resolveScan!: (val: unknown) => void
+    let resolveMidScanOverview!: (val: unknown) => void
+
+    vi.mocked(storageApi.getOverview)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInitialOverview = resolve
+          }) as never,
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveMidScanOverview = resolve
+          }) as never,
+      )
+      .mockResolvedValueOnce({
+        data: { disk_free_bytes: 999 },
+      } as never)
+    vi.mocked(storageApi.scan).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveScan = resolve
+        }) as never,
+    )
+    vi.mocked(storageApi.getMetrics).mockResolvedValue({ data: {} } as never)
+    vi.mocked(storageApi.getBreakpoints).mockResolvedValue({ data: [] } as never)
+    vi.mocked(storageApi.getFiles).mockResolvedValue({ data: { files: [], total: 0 } } as never)
+
+    // 1. Start initial loadOverview, then supersede it with triggerScan
+    const pOverview1 = storage.loadOverview()
+    expect(storage.loadingOverview).toBe(true)
+
+    const pScan = storage.triggerScan()
+    // 2. While scan is running, another loadOverview starts and reads stale pre-scan data
+    const pOverview2 = storage.loadOverview()
+    resolveMidScanOverview({ data: { disk_free_bytes: 100 } })
+    await pOverview2
+    expect(storage.overview.disk_free_bytes).toBe(100)
+
+    // 3. Scan completes: because overviewSeq was superseded mid-scan, it reloads fresh post-scan overview
+    resolveScan({ data: { disk_free_bytes: 500 } })
+    await pScan
+    resolveInitialOverview({ data: { disk_free_bytes: 50 } })
+    await pOverview1
+
+    expect(storage.loadingOverview).toBe(false)
+    expect(storage.scanning).toBe(false)
+    expect(storage.overview.disk_free_bytes).toBe(999)
+    expect(storageApi.getOverview).toHaveBeenCalledTimes(3)
   })
 })

@@ -189,11 +189,18 @@ let modalSessionToken = 0
 
 watch(
   () => props.show,
-  (newVal) => {
+  () => {
     modalSessionToken += 1
     probeRequestSeq += 1
     probing.value = false
     saving.value = false
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => props.show,
+  (newVal) => {
     if (newVal) {
       suppressProbeInvalidation = true
       form.presetType = props.defaultType || 'target'
@@ -205,7 +212,7 @@ watch(
       presetStore.loadPresets()
     }
   },
-  { immediate: true, flush: 'sync' },
+  { immediate: true },
 )
 
 const filteredPresets = computed(() => {

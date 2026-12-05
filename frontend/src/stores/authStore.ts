@@ -94,6 +94,7 @@ export const useAuthStore = defineStore('auth', () => {
     const tgAuthStore = useTelegramAuthStore()
     const read = tgAuthStore.captureAdmissionRead()
     const credGen = credentialGeneration
+    const unlockGen = tgAuthStore.twoFAUnlockGeneration
     try {
       const res = await authApi.getStatus()
       if (!tgAuthStore.isAdmissionReadCurrent(read) || credGen !== credentialGeneration) return false
@@ -103,7 +104,9 @@ export const useAuthStore = defineStore('auth', () => {
       if (res.data?.restricted) {
         isKeyVerified.value = false
         sessionRevision.value = ''
-        tgAuthStore.syncBrowser2FAStatus(false)
+        if (tgAuthStore.twoFAUnlockGeneration === unlockGen) {
+          tgAuthStore.syncBrowser2FAStatus(false)
+        }
         isModalVisible.value = false
         isAuthChecked.value = false
         return false
@@ -121,13 +124,17 @@ export const useAuthStore = defineStore('auth', () => {
       if (res.data?.browser_key_verified) {
         isKeyVerified.value = true
         sessionRevision.value = res.data.browser_session_revision || ''
-        tgAuthStore.syncBrowser2FAStatus(Boolean(res.data.browser_2fa_verified))
+        if (tgAuthStore.twoFAUnlockGeneration === unlockGen) {
+          tgAuthStore.syncBrowser2FAStatus(Boolean(res.data.browser_2fa_verified))
+        }
         isModalVisible.value = false
         return true
       }
       isKeyVerified.value = false
       sessionRevision.value = ''
-      tgAuthStore.syncBrowser2FAStatus(false)
+      if (tgAuthStore.twoFAUnlockGeneration === unlockGen) {
+        tgAuthStore.syncBrowser2FAStatus(false)
+      }
       openAuthModal('服务已开启身份验证，请输入 API Key 进入控制台')
       return false
     } catch (err) {

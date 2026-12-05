@@ -27,24 +27,26 @@ export const useSettingStore = defineStore('setting', () => {
   // 兜底 '--' 而非硬编码版本号 —— __APP_VERSION__ 注入失败时侧栏不得显示假版本
   const appVersion = ref(typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '--')
 
-  async function loadSettings() {
+  async function loadSettings(): Promise<boolean> {
     const token = settingsSeq.next()
     loadingSettings.value = true
     try {
       const res = await settingsApi.getSettings()
-      if (!settingsSeq.isCurrent(token)) return
+      if (!settingsSeq.isCurrent(token)) return false
       const data = res.data as SystemSettingsGroupedResponse | undefined
       categories.value = data?.categories || {}
       allSettings.value = data?.all_settings || {}
       if (data?.app_version) {
         appVersion.value = data.app_version
       }
+      return true
     } catch (err) {
-      if (!settingsSeq.isCurrent(token)) return
+      if (!settingsSeq.isCurrent(token)) return false
       console.error('加载系统配置失败:', err)
       if (!isAuthError(err)) {
         message.error(`加载系统配置失败: ${errDetail(err)}`)
       }
+      return false
     } finally {
       if (settingsSeq.isCurrent(token)) {
         loadingSettings.value = false

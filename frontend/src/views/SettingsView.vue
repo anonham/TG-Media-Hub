@@ -27,7 +27,7 @@
           size="small"
           round
           :loading="settingStore.loadingSettings"
-          @click="settingStore.loadSettings()"
+          @click="handleReloadSettings"
         >
           <template #icon>
             <n-icon><RefreshOutline /></n-icon>
@@ -219,12 +219,16 @@ const sidebarOptions = [
 
 // 动态参数表单管理
 const formValues = ref<Record<string, string | number | boolean | null>>({})
+const dirtyKeys = new Set<string>()
 
 function handleSettingValueUpdate(key: string, val: string | number | boolean | null) {
   formValues.value[key] = val
+  dirtyKeys.add(key)
 }
 
-function syncFormValues() {
+function syncFormValues(options: { preserveDirty?: boolean } = {}) {
+  const preserveDirty = options.preserveDirty ?? false
+  const prev = formValues.value
   const map: Record<string, string | number | boolean | null> = {}
   for (const [k, v] of Object.entries(settingStore.allSettings || {})) {
     map[k] = isNumericKey(k) ? Number(v) : v
@@ -238,13 +242,20 @@ function syncFormValues() {
     (map.pikpak_default_split_strategy as string) ||
     settingStore.allSettings?.pikpak_default_split_strategy ||
     'vsse_with_fallback'
+  if (preserveDirty) {
+    for (const k of dirtyKeys) {
+      if (Object.prototype.hasOwnProperty.call(prev, k)) {
+        map[k] = prev[k]
+      }
+    }
+  }
   formValues.value = map
 }
 
 watch(
   () => settingStore.allSettings,
   () => {
-    syncFormValues()
+    syncFormValues({ preserveDirty: true })
   },
   { deep: true },
 )
@@ -320,14 +331,24 @@ async function handleSaveSettings() {
   }
   try {
     await settingStore.updateSettings(tabPayload)
+    for (const k of Object.keys(tabPayload)) {
+      dirtyKeys.delete(k)
+    }
+    syncFormValues({ preserveDirty: true })
   } catch {
     // 保存失败已由 settingStore toast, 此处吞掉 rejection 仅走 finally 复位 (硬规则 5 写法收敛)
   }
 }
 
+async function handleReloadSettings() {
+  await settingStore.loadSettings()
+  dirtyKeys.clear()
+  syncFormValues()
+}
+
 onMounted(async () => {
   await settingStore.loadSettings()
-  syncFormValues()
+  syncFormValues({ preserveDirty: true })
 })
 </script>
 

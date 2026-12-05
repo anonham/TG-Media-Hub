@@ -185,11 +185,15 @@ watch(
   { flush: 'sync' },
 )
 
+let modalSessionToken = 0
+
 watch(
   () => props.show,
   (newVal) => {
+    modalSessionToken += 1
     probeRequestSeq += 1
     probing.value = false
+    saving.value = false
     if (newVal) {
       suppressProbeInvalidation = true
       form.presetType = props.defaultType || 'target'
@@ -201,7 +205,7 @@ watch(
       presetStore.loadPresets()
     }
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
 
 const filteredPresets = computed(() => {
@@ -255,15 +259,19 @@ async function handleSave() {
     title: form.title || '',
   }
   if (!snapshot.name || !snapshot.channelId) return
+  const sessionToken = modalSessionToken
   saving.value = true
   try {
     const success = await presetStore.addPreset(snapshot.name, snapshot.channelId, snapshot.presetType, snapshot.title)
+    if (sessionToken !== modalSessionToken || !props.show) return
     if (success) {
       emit('saved', snapshot)
       activeTab.value = 'list'
     }
   } finally {
-    saving.value = false
+    if (sessionToken === modalSessionToken) {
+      saving.value = false
+    }
   }
 }
 

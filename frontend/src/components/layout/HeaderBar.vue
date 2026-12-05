@@ -47,14 +47,28 @@
 
     <!-- 右侧快捷操作区 -->
     <div class="header-right">
-      <n-button type="primary" size="small" round class="create-task-btn" @click="handleCreateTask">
+      <n-button
+        type="primary"
+        size="small"
+        round
+        class="create-task-btn"
+        v-bind="{ 'aria-label': '新建任务' }"
+        @click="handleCreateTask"
+      >
         <template #icon>
           <n-icon><AddOutline /></n-icon>
         </template>
         <span class="header-btn-text">新建任务</span>
       </n-button>
 
-      <n-button secondary size="small" round :loading="refreshing" @click="handleGlobalRefresh">
+      <n-button
+        secondary
+        size="small"
+        round
+        :loading="refreshing"
+        v-bind="{ 'aria-label': '刷新' }"
+        @click="handleGlobalRefresh"
+      >
         <template #icon>
           <n-icon><RefreshOutline /></n-icon>
         </template>
@@ -68,6 +82,7 @@
         size="small"
         round
         class="key-manage-btn"
+        v-bind="{ 'aria-label': '密钥管理' }"
         @click="authStore.openAuthModal('重置或管理您的 API Key 凭证')"
       >
         <template #icon>
@@ -157,14 +172,25 @@ async function handleGlobalRefresh() {
       tgAuthStore.fetchStatus(false),
     ])
     // 分流提示: store action 自身 toast 且不抛出, rejected 仅作防御;
-    // 存储 2 项的失败经新增错误态字段观测, 不再"全部失败也报成功"
+    // 各域 loader 失败通过错误态字段或显式 false 返回值观测, 不再"全部失败也报成功"
+    const [tasksResult, accountsResult, botsResult, overviewResult, metricsResult, telegramStatus] = results
     const rejected = results.filter((r) => r.status === 'rejected').length
-    const telegramStatus = results.at(-1)
-    const statusFailed = telegramStatus?.status === 'fulfilled' && telegramStatus.value === false
+    const tasksFailed = tasksResult.status === 'fulfilled' && (tasksResult.value as unknown) === false
+    const accountsFailed =
+      accountsResult.status === 'fulfilled' &&
+      ((accountsResult.value as unknown) === false || Boolean(accountStore.accountsError))
+    const botsFailed =
+      botsResult.status === 'fulfilled' && ((botsResult.value as unknown) === false || Boolean(accountStore.botsError))
+    const overviewFailed = overviewResult.status === 'fulfilled' && Boolean(storageStore.overviewError)
+    const metricsFailed = metricsResult.status === 'fulfilled' && Boolean(storageStore.metricsError)
+    const statusFailed = telegramStatus.status === 'fulfilled' && telegramStatus.value === false
     const failed =
       rejected +
-      Number(Boolean(storageStore.overviewError)) +
-      Number(Boolean(storageStore.metricsError)) +
+      Number(tasksFailed) +
+      Number(accountsFailed) +
+      Number(botsFailed) +
+      Number(overviewFailed) +
+      Number(metricsFailed) +
       Number(statusFailed)
     if (failed === 0) {
       message.success('全局控制台数据已刷新')

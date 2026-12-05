@@ -10,7 +10,7 @@
         <div class="action-btn-group">
           <n-button secondary size="small" round @click="openQuotaModal">
             ⚙️ 存储配额:
-            {{ storageStore.metrics.is_quota_active ? `${storageStore.metrics.max_storage_quota_gb} GB` : '未限制' }}
+            {{ effectiveSpace.is_quota_active ? `${effectiveSpace.max_storage_quota_gb} GB` : '未限制' }}
           </n-button>
           <n-button
             secondary
@@ -40,21 +40,13 @@
           <span class="stat-num font-mono">{{ formatBytes(storageStore.overview.total_bytes || 0) }}</span>
           <span class="stat-text">下载目录占用</span>
         </div>
-        <div class="stat-box" :class="{ 'is-quota-box': storageStore.metrics.is_quota_active }">
+        <div class="stat-box" :class="{ 'is-quota-box': effectiveSpace.is_quota_active }">
           <span class="stat-num font-mono">
-            {{
-              formatBytes(
-                storageStore.metrics.effective_free_bytes ??
-                  storageStore.overview.effective_free_bytes ??
-                  storageStore.metrics.disk_free_bytes ??
-                  storageStore.metrics.free_bytes ??
-                  0,
-              )
-            }}
+            {{ formatBytes(effectiveSpace.effective_free_bytes) }}
           </span>
           <span class="stat-text">
             有效可用空间
-            <small v-if="storageStore.metrics.is_quota_active" class="quota-badge"> (受配额限制) </small>
+            <small v-if="effectiveSpace.is_quota_active" class="quota-badge"> (受配额限制) </small>
             <small v-else class="quota-badge"> (物理磁盘) </small>
           </span>
         </div>
@@ -69,38 +61,30 @@
       </div>
 
       <!-- 存储水位与配额进度条 -->
-      <div
-        v-if="
-          storageStore.metrics.disk_total_bytes ||
-          storageStore.metrics.total_bytes ||
-          storageStore.overview.disk_total_bytes
-        "
-        class="disk-metrics-block"
-      >
+      <div v-if="effectiveSpace.disk_total_bytes" class="disk-metrics-block">
         <!-- 模式 A: 启用了存储配额 (展示下载配额使用率，并在副文本标明物理磁盘底座) -->
-        <template v-if="storageStore.metrics.is_quota_active">
+        <template v-if="effectiveSpace.is_quota_active">
           <div class="disk-meta-row">
-            <span class="quota-title"> <b>下载存储配额水位</b> ({{ storageStore.metrics.quota_used_percent }}%) </span>
+            <span class="quota-title"> <b>下载存储配额水位</b> ({{ effectiveSpace.quota_used_percent }}%) </span>
             <span class="font-mono quota-info-text">
-              已用 {{ formatBytes(storageStore.overview.total_bytes || storageStore.metrics.downloads_bytes || 0) }} /
-              配额上限 {{ storageStore.metrics.max_storage_quota_gb }} GB (有效剩余可用
-              {{ formatBytes(storageStore.metrics.effective_free_bytes || 0) }})
+              已用 {{ formatBytes(effectiveSpace.downloads_bytes) }} / 配额上限
+              {{ effectiveSpace.max_storage_quota_gb }} GB (有效剩余可用
+              {{ formatBytes(effectiveSpace.effective_free_bytes) }})
             </span>
           </div>
           <n-progress
             type="line"
-            :percentage="storageStore.metrics.quota_used_percent || 0"
-            :color="getProgressColor(storageStore.metrics.quota_used_percent || 0)"
+            :percentage="effectiveSpace.quota_used_percent"
+            :color="getProgressColor(effectiveSpace.quota_used_percent)"
             processing
           />
           <div class="disk-host-subline font-mono">
             <span>🖥️ 宿主机底层物理磁盘:</span>
             <span>
-              物理已用 {{ formatBytes(storageStore.metrics.disk_used_bytes || storageStore.metrics.used_bytes || 0) }} /
-              物理总量
-              {{ formatBytes(storageStore.metrics.disk_total_bytes || storageStore.metrics.total_bytes || 0) }}
-              (物理剩余 {{ formatBytes(storageStore.metrics.disk_free_bytes || storageStore.metrics.free_bytes || 0) }},
-              总使用率 {{ storageStore.metrics.disk_used_percent || storageStore.metrics.percent_used || 0 }}%)
+              物理已用 {{ formatBytes(effectiveSpace.disk_used_bytes) }} / 物理总量
+              {{ formatBytes(effectiveSpace.disk_total_bytes) }}
+              (物理剩余 {{ formatBytes(effectiveSpace.disk_free_bytes) }}, 总使用率
+              {{ effectiveSpace.disk_used_percent }}%)
             </span>
           </div>
         </template>
@@ -109,30 +93,19 @@
         <template v-else>
           <div class="disk-meta-row">
             <span>
-              <b>宿主机磁盘使用率</b> ({{
-                storageStore.metrics.disk_used_percent || storageStore.metrics.percent_used || 0
-              }}%)
+              <b>宿主机磁盘使用率</b> ({{ effectiveSpace.disk_used_percent }}%)
               <small class="text-secondary ml-1">— 当前未设存储配额上限，直接受物理磁盘可用空间约束</small>
             </span>
             <span class="font-mono">
-              已用 {{ formatBytes(storageStore.metrics.disk_used_bytes || storageStore.metrics.used_bytes || 0) }} /
-              总共
-              {{ formatBytes(storageStore.metrics.disk_total_bytes || storageStore.metrics.total_bytes || 0) }}
-              (剩余可用
-              {{
-                formatBytes(
-                  storageStore.metrics.effective_free_bytes ||
-                    storageStore.metrics.disk_free_bytes ||
-                    storageStore.metrics.free_bytes ||
-                    0,
-                )
-              }})
+              已用 {{ formatBytes(effectiveSpace.disk_used_bytes) }} / 总共
+              {{ formatBytes(effectiveSpace.disk_total_bytes) }}
+              (剩余可用 {{ formatBytes(effectiveSpace.effective_free_bytes) }})
             </span>
           </div>
           <n-progress
             type="line"
-            :percentage="storageStore.metrics.disk_used_percent || storageStore.metrics.percent_used || 0"
-            :color="getProgressColor(storageStore.metrics.disk_used_percent || storageStore.metrics.percent_used || 0)"
+            :percentage="effectiveSpace.disk_used_percent"
+            :color="getProgressColor(effectiveSpace.disk_used_percent)"
             processing
           />
         </template>
@@ -414,11 +387,44 @@ const currentPreviewFile = ref<FileItemResponse | null>(null)
 const previewUrl = ref('')
 const downloadingPaths = ref<Set<string>>(new Set())
 
+const effectiveSpace = computed(() => {
+  const m = storageStore.metrics
+  const o = storageStore.overview
+  const hasMetricsSpace = Boolean(m.disk_total_bytes || m.total_bytes || m.is_quota_active)
+  const hasOverviewSpace = Boolean(o.disk_total_bytes || o.effective_free_bytes || o.is_quota_active)
+  const fallbackToOverview =
+    (Boolean(storageStore.metricsError) && hasOverviewSpace) || (!hasMetricsSpace && hasOverviewSpace)
+  if (fallbackToOverview) {
+    return {
+      is_quota_active: Boolean(o.is_quota_active),
+      max_storage_quota_gb: o.max_storage_quota_gb || 0,
+      quota_used_percent: o.quota_used_percent || 0,
+      effective_free_bytes: o.effective_free_bytes ?? o.disk_free_bytes ?? 0,
+      disk_total_bytes: o.disk_total_bytes || 0,
+      disk_used_bytes: o.disk_used_bytes || 0,
+      disk_free_bytes: o.disk_free_bytes || 0,
+      disk_used_percent: o.disk_used_percent || 0,
+      downloads_bytes: o.total_bytes || 0,
+    }
+  }
+  return {
+    is_quota_active: Boolean(m.is_quota_active),
+    max_storage_quota_gb: m.max_storage_quota_gb || 0,
+    quota_used_percent: m.quota_used_percent || 0,
+    effective_free_bytes: m.effective_free_bytes ?? m.disk_free_bytes ?? m.free_bytes ?? 0,
+    disk_total_bytes: m.disk_total_bytes || m.total_bytes || 0,
+    disk_used_bytes: m.disk_used_bytes || m.used_bytes || 0,
+    disk_free_bytes: m.disk_free_bytes || m.free_bytes || 0,
+    disk_used_percent: m.disk_used_percent || m.percent_used || 0,
+    downloads_bytes: o.total_bytes || m.downloads_bytes || 0,
+  }
+})
+
 const showQuotaModal = ref(false)
 const quotaGbInput = ref<number | null>(0)
 
 function openQuotaModal() {
-  quotaGbInput.value = storageStore.metrics.max_storage_quota_gb || 0
+  quotaGbInput.value = effectiveSpace.value.max_storage_quota_gb || 0
   showQuotaModal.value = true
 }
 

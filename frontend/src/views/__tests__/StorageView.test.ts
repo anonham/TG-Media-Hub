@@ -9,8 +9,8 @@ vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
   return {
     ...actual,
-    getStoragePreviewUrl: vi.fn().mockResolvedValue('/api/storage/preview/sample.M4V?ticket=t1'),
-    getStorageDownloadUrl: vi.fn().mockResolvedValue('/api/storage/download/sample.M4V?ticket=t1'),
+    getStoragePreviewUrl: vi.fn(async (path: string) => `/api/storage/preview/${path}?ticket=t1`),
+    getStorageDownloadUrl: vi.fn(async (path: string) => `/api/storage/download/${path}?ticket=t1`),
   }
 })
 
@@ -20,6 +20,16 @@ it('treats .m4v/.M4V files as previewable video and renders the existing video p
   const storage = useStorageStore()
   storage.files = [
     {
+      abs_path: 'clip.m4v',
+      rel_path: 'clip.m4v',
+      file_name: 'clip.m4v',
+      category: 'other',
+      mime_type: 'application/octet-stream',
+      mtime: 0,
+      size_mb: 0,
+      size_bytes: 1024,
+    },
+    {
       abs_path: 'sample.M4V',
       rel_path: 'sample.M4V',
       file_name: 'sample.M4V',
@@ -27,7 +37,7 @@ it('treats .m4v/.M4V files as previewable video and renders the existing video p
       mime_type: 'application/octet-stream',
       mtime: 0,
       size_mb: 0,
-      size_bytes: 1024,
+      size_bytes: 2048,
     },
   ]
   vi.spyOn(storage, 'loadOverview').mockResolvedValue(undefined)
@@ -46,25 +56,53 @@ it('treats .m4v/.M4V files as previewable video and renders the existing video p
     },
   })
 
-  const vm = wrapper.vm as unknown as {
-    isVideo: (path?: string) => boolean
-    isPreviewable: (file: { path: string; category?: string }) => boolean
-  }
-
-  expect(vm.isVideo('clip.m4v')).toBe(true)
-  expect(vm.isVideo('CLIP.M4V')).toBe(true)
-  expect(vm.isPreviewable({ path: 'CLIP.M4V' })).toBe(true)
-
   expect(getStoragePreviewUrl).not.toHaveBeenCalled()
-  const preview = wrapper.findAll('tbody .action-cell button').find((button) => button.text().includes('预览'))
-  expect(preview).toBeDefined()
-  await preview!.trigger('click')
-  await flushPromises()
-  expect(getStoragePreviewUrl).toHaveBeenCalledExactlyOnceWith('sample.M4V')
+  const previewButtons = wrapper.findAll('tbody .action-cell button').filter((button) => button.text().includes('预览'))
+  expect(previewButtons).toHaveLength(2)
 
-  const video = wrapper.find('video.preview-video-player')
-  expect(video.exists()).toBe(true)
-  expect(video.attributes('src')).toBe('/api/storage/preview/sample.M4V?ticket=t1')
+  await previewButtons[0].trigger('click')
+  await flushPromises()
+  expect(getStoragePreviewUrl).toHaveBeenNthCalledWith(1, 'clip.m4v')
+  expect(wrapper.find('video.preview-video-player').attributes('src')).toBe('/api/storage/preview/clip.m4v?ticket=t1')
+
+  await previewButtons[1].trigger('click')
+  await flushPromises()
+  expect(getStoragePreviewUrl).toHaveBeenNthCalledWith(2, 'sample.M4V')
+  expect(wrapper.find('video.preview-video-player').attributes('src')).toBe('/api/storage/preview/sample.M4V?ticket=t1')
+
+  wrapper.unmount()
+  vi.restoreAllMocks()
+})
+
+it('falls back to overview space info when loadMetrics fails', async () => {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const storage = useStorageStore()
+  storage.overview.disk_total_bytes = 100 * 1024 ** 3
+  storage.overview.disk_used_bytes = 40 * 1024 ** 3
+  storage.overview.disk_free_bytes = 60 * 1024 ** 3
+  storage.overview.effective_free_bytes = 60 * 1024 ** 3
+  storage.overview.disk_used_percent = 40
+  storage.metricsError = 'metrics endpoint unavailable'
+
+  vi.spyOn(storage, 'loadOverview').mockResolvedValue(undefined)
+  vi.spyOn(storage, 'loadMetrics').mockResolvedValue(undefined)
+  vi.spyOn(storage, 'loadBreakpoints').mockResolvedValue(undefined)
+  vi.spyOn(storage, 'loadFiles').mockResolvedValue(undefined)
+
+  const wrapper = shallowMount(StorageView, {
+    global: {
+      plugins: [pinia],
+      stubs: {
+        RouterLink: { template: '<a><slot /></a>' },
+        Modal: { template: '<div v-if="show"><slot /></div>', props: ['show'] },
+        Button: { template: '<button><slot /></button>' },
+      },
+    },
+  })
+
+  expect(wrapper.text()).toContain('60 GB')
+  expect(wrapper.text()).toContain('40%')
 
   wrapper.unmount()
   vi.restoreAllMocks()

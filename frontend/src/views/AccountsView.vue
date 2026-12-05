@@ -362,7 +362,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted } from 'vue'
 import { NTabs, NTab, NButton, NTag, NModal, NForm, NFormItem, NInput, NInputNumber, NSwitch } from 'naive-ui'
 
 import TelegramChallengePanel from '@/components/auth/TelegramChallengePanel.vue'
@@ -410,6 +410,37 @@ const newBotForm = ref({
   bot_token: '',
   bot_name: '',
 })
+
+let addAccountModalSession = 0
+let editAccountModalSession = 0
+let addBotModalSession = 0
+
+watch(
+  showAddAccountModal,
+  () => {
+    addAccountModalSession += 1
+    submittingAccount.value = false
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  showEditAccountModal,
+  () => {
+    editAccountModalSession += 1
+    updatingAccount.value = false
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  showAddBotModal,
+  () => {
+    addBotModalSession += 1
+    submittingBot.value = false
+  },
+  { flush: 'sync' },
+)
 
 function getAccountStatusTagType(acc: AccountResponse): 'default' | 'warning' | 'success' | 'error' {
   if (!acc.is_active) return 'default'
@@ -462,6 +493,7 @@ async function handleAddAccount() {
     message.warning('请输入绑定的手机号（带国际区号）')
     return
   }
+  const sessionToken = addAccountModalSession
   submittingAccount.value = true
   try {
     const created = await accountStore.createAccount({
@@ -471,6 +503,7 @@ async function handleAddAccount() {
       api_hash: newAccountForm.value.api_hash?.trim() || undefined,
       max_concurrency: newAccountForm.value.max_concurrency || 1,
     })
+    if (sessionToken !== addAccountModalSession || !showAddAccountModal.value) return
     showAddAccountModal.value = false
     newAccountForm.value = { account_name: '', phone: '', api_id: null, api_hash: '', max_concurrency: 1 }
     // 自动连续引导：如果新建账号尚未授权，立即自动弹出登录授权窗口
@@ -481,7 +514,9 @@ async function handleAddAccount() {
   } catch {
     // 创建失败已由 accountStore toast, 此处吞掉 rejection 仅走 finally 复位 (硬规则 5 写法收敛)
   } finally {
-    submittingAccount.value = false
+    if (sessionToken === addAccountModalSession) {
+      submittingAccount.value = false
+    }
   }
 }
 
@@ -511,6 +546,7 @@ async function handleUpdateAccount() {
     message.warning('已绑定账号的手机号不能为空')
     return
   }
+  const sessionToken = editAccountModalSession
   updatingAccount.value = true
   try {
     await accountStore.updateAccount(editAccountForm.value.id, {
@@ -520,11 +556,14 @@ async function handleUpdateAccount() {
       is_active: editAccountForm.value.is_active,
       is_default: editAccountForm.value.is_default,
     })
+    if (sessionToken !== editAccountModalSession || !showEditAccountModal.value) return
     showEditAccountModal.value = false
   } catch {
     // 更新失败已由 accountStore toast
   } finally {
-    updatingAccount.value = false
+    if (sessionToken === editAccountModalSession) {
+      updatingAccount.value = false
+    }
   }
 }
 
@@ -546,18 +585,22 @@ async function handleAddBot() {
     message.warning('请输入有效的 Bot Token')
     return
   }
+  const sessionToken = addBotModalSession
   submittingBot.value = true
   try {
     await accountStore.createBot({
       bot_token: newBotForm.value.bot_token.trim(),
       bot_name: newBotForm.value.bot_name?.trim() || undefined,
     })
+    if (sessionToken !== addBotModalSession || !showAddBotModal.value) return
     showAddBotModal.value = false
     newBotForm.value = { bot_token: '', bot_name: '' }
   } catch {
     // 添加失败已由 accountStore toast
   } finally {
-    submittingBot.value = false
+    if (sessionToken === addBotModalSession) {
+      submittingBot.value = false
+    }
   }
 }
 

@@ -447,6 +447,39 @@ describe('submission race regressions', () => {
     expect(mocks.task.submitFolderPublish).not.toHaveBeenCalled()
   })
 
+  it.each([false, true])(
+    'keeps a blocking report across overlapping rechecks (newer failure arrives first: %s)',
+    async (failureFirst) => {
+      const { state } = setup(Publish)
+      Object.assign(state, { folderPath: '/media', selectedTarget: 'target' })
+      await nextTick()
+      const blocking = { valid_files_count: 0, unavailable_files_count: 1 }
+      const older = deferred<unknown>()
+      const newer = deferred<unknown>()
+      mocks.preset.inspectPresetChannel.mockResolvedValue({ has_write_permission: true })
+      mocks.task.inspectFolder.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+      const first = state.handleInspect()
+      const submission = state.handleSubmit()
+      const second = state.handleInspect()
+
+      if (failureFirst) {
+        newer.resolve(null)
+        await second
+        await nextTick()
+        expect(state.submitting).toBe(true)
+        older.resolve(blocking)
+      } else {
+        older.resolve(blocking)
+        await first
+        newer.resolve(null)
+      }
+      await Promise.all([first, second, submission])
+      expect(state.inspectResult).toEqual(blocking)
+      await state.handleSubmit()
+      expect(mocks.task.submitFolderPublish).not.toHaveBeenCalled()
+    },
+  )
+
   it('waits for the submitted folder without overwriting the next folder report', async () => {
     const { state } = setup(Publish)
     Object.assign(state, { folderPath: '/first', selectedTarget: 'target' })

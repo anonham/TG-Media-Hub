@@ -90,7 +90,7 @@
                 item.is_dir ? folderStates.get(item.file_id) === 'checked' : pikpakStore.isSelected(item.file_id)
               "
               :indeterminate="item.is_dir && folderStates.get(item.file_id) === 'indeterminate'"
-              @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
+              @update:checked="toggleBrowseItem(item)"
             >
               <span class="visually-hidden">{{
                 item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}`
@@ -289,6 +289,15 @@ const currentItems = computed(() => currentEntry.value?.items || [])
 const currentLoading = computed(() => currentEntry.value?.loading || false)
 const currentError = computed(() => currentEntry.value?.error || null)
 
+function toggleBrowseItem(item: PikPakFileItem) {
+  if (item.is_dir) {
+    const ancestorDirIds = breadcrumbStack.value.map((crumb) => crumb.id).filter(Boolean)
+    void pikpakStore.toggleDir(item, ancestorDirIds)
+  } else {
+    pikpakStore.toggleFile(item)
+  }
+}
+
 async function enterFolder(item: PikPakFileItem) {
   if (!item?.is_dir) return
   breadcrumbStack.value = [...breadcrumbStack.value, { id: item.file_id, name: item.name || '' }]
@@ -357,6 +366,14 @@ const folderStates = computed(() => {
   const states = new Map<string, SelectionTreeNode['checkState'] | 'loading'>()
   for (const row of selectedTreeRows.value) {
     if (row.type === 'dir') states.set(row.node.dirId, row.node.loading ? 'loading' : row.node.checkState)
+  }
+  for (const rule of pikpakStore.selectionRules) {
+    if (rule.kind !== 'dir' || !rule.ancestorDirIds) continue
+    const state = states.get(rule.dirId)
+    if (state !== 'checked' && state !== 'indeterminate') continue
+    for (const ancestorId of rule.ancestorDirIds) {
+      if (!states.has(ancestorId)) states.set(ancestorId, 'indeterminate')
+    }
   }
   return states
 })

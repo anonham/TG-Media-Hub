@@ -209,6 +209,7 @@ export const useTaskStore = defineStore('task', () => {
         if (wsStatus.value !== 'connected') updateMetricsData(activeTask)
       }
     } catch (err) {
+      if (!tasksReqSeq.isCurrent(token)) return
       console.error('获取任务列表异常:', err)
       return false
     }

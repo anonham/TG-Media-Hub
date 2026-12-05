@@ -148,6 +148,19 @@ describe('pikpakHealth', () => {
       expect(getPikPakChannelHealth(task).isSafePaused).toBe(false)
     })
 
+    it('preserves the earlier downshift when a task enters safe pause', () => {
+      const task = normalizeTask({
+        task_type: 'pikpak_publish',
+        status: 'paused',
+        params: { safe_paused: true, auto_downshifted: true },
+      })
+      expect(getPikPakChannelHealth(task)).toMatchObject({
+        status: 'safe_paused',
+        isSafePaused: true,
+        isAutoDownshifted: true,
+      })
+    })
+
     it('identifies downshifted when auto_downshifted is true', () => {
       const taskDownshifted = normalizeTask({
         id: 'task-ds',

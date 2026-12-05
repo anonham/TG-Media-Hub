@@ -135,6 +135,24 @@ it('returns a list failure to the global refresh caller', async () => {
   expect(await useTaskStore().loadTasks()).toBe(false)
 })
 
+it('ignores an older list failure after a newer refresh has succeeded', async () => {
+  setActivePinia(createPinia())
+  const store = useTaskStore()
+  let rejectOlder!: (error: Error) => void
+  const older = new Promise<Awaited<ReturnType<typeof tasksApi.list>>>((_, reject) => {
+    rejectOlder = reject
+  })
+  vi.spyOn(tasksApi, 'list')
+    .mockReturnValueOnce(older)
+    .mockResolvedValueOnce({ data: { items: [], total: 42 } } as never)
+
+  const stale = store.loadTasks()
+  await store.loadTasks()
+  expect(store.totalTasks).toBe(42)
+  rejectOlder(new Error('offline'))
+  expect(await stale).toBeUndefined()
+})
+
 it('does not update metrics from stale loadTasks after awaiting fetchTaskLogs', async () => {
   setActivePinia(createPinia())
   const store = useTaskStore()

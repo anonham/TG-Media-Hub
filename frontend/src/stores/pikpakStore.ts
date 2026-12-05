@@ -41,6 +41,7 @@ export interface DirSelectionRule {
   dirId: string
   dirName: string
   dirPath: string
+  ancestorDirIds?: string[]
   leaves: Map<string, PikPakFileItem>
   dirTree: Record<string, string>
   loading: boolean
@@ -585,7 +586,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
     return { leaves, truncated }
   }
 
-  async function toggleDir(item: PikPakFileItem) {
+  async function toggleDir(item: PikPakFileItem, ancestorDirIds: string[] = []) {
     if (!item || !item.file_id) return
     const existing = findDirRule(item.file_id)
     if (existing) {
@@ -601,6 +602,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       dirId: item.file_id,
       dirName: item.name || '',
       dirPath: item.name || '',
+      ancestorDirIds,
       leaves: new Map(),
       dirTree: { [item.file_id]: item.name || '' },
       loading: true,

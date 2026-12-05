@@ -1,3 +1,4 @@
+import { getActivePinia } from 'pinia'
 import { client } from './gen/client.gen'
 import { createMediaTicketApiAuthMediaTicketPost } from './gen'
 import { useAuthStore } from '@/stores/authStore'
@@ -8,6 +9,7 @@ import { errDetail } from '@/utils/errors'
 declare module 'axios' {
   interface AxiosRequestConfig {
     authVerificationGeneration?: number
+    twoFAUnlockGeneration?: number
   }
 }
 
@@ -21,6 +23,9 @@ client.instance.interceptors.request.use((config) => {
   // 浏览器会话 CSRF 防护头: 触发 CORS 预检并向后端声明本请求来自受控前端。
   // 可复用凭据 (API Key / 2FA JWT) 不再存于 Web Storage 或由前端拦截器注入。
   config.headers['X-Console-Request'] = '1'
+  if (getActivePinia() && config.twoFAUnlockGeneration === undefined) {
+    config.twoFAUnlockGeneration = useTelegramAuthStore().twoFAUnlockGeneration
+  }
   return config
 })
 
@@ -66,9 +71,9 @@ client.instance.interceptors.response.use(
         authStore.handle401Error()
       }
     } else if (resp && resp.status === 403 && String(resp.data?.detail || '').startsWith('2FA')) {
-      // 2FA 会话失效 (detail 以 "2FA" 开头为后端契约): 引导重验
+      // 2FA 会话失效 (detail 以 "2FA" 开头为后端契约): 携带请求发起时的 2FA 解锁代次，防止过期 403 清除新解锁会话
       const tgAuthStore = useTelegramAuthStore()
-      tgAuthStore.handle403Error(resp.data.detail)
+      tgAuthStore.handle403Error(resp.data.detail, error.config?.twoFAUnlockGeneration)
     }
     return Promise.reject(error)
   },

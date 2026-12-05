@@ -18,11 +18,12 @@
             />
           </div>
           <div>
-            <label class="form-label">调度优先级 (1~20, 默认 10):</label>
+            <label for="publish-priority" class="form-label">调度优先级 (1~20, 默认 10):</label>
             <div class="slider-row">
               <n-slider v-model:value="taskPriority" :min="1" :max="20" class="flex-1" />
               <n-input-number
                 :value="taskPriority"
+                :input-props="{ id: 'publish-priority' }"
                 @update:value="(v) => (taskPriority = v ?? 10)"
                 :min="1"
                 :max="20"
@@ -391,9 +392,10 @@
         </div>
 
         <div>
-          <label class="form-label">发布风控延迟 (秒/次):</label>
+          <label for="publish-delay-seconds" class="form-label">发布风控延迟 (秒/次):</label>
           <n-input-number
             :value="delaySeconds"
+            :input-props="{ id: 'publish-delay-seconds' }"
             @update:value="(v) => (delaySeconds = v ?? 3.0)"
             :min="0.5"
             :step="0.5"

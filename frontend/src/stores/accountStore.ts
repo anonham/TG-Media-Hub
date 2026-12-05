@@ -30,6 +30,8 @@ export const useAccountStore = defineStore('account', () => {
   const bots = ref<BotResponse[]>([])
   const loadingAccounts = ref(false)
   const loadingBots = ref(false)
+  const accountsError = ref<string | null>(null)
+  const botsError = ref<string | null>(null)
   const pingingBots = ref(false)
   const pingResults = ref<BotPingResult[]>([])
   let botListRequestId = 0
@@ -118,8 +120,10 @@ export const useAccountStore = defineStore('account', () => {
         // 防删除/创建/更新的刷新复用在途请求而展示旧列表
         if (gen !== loadAccountsGen) return
         accounts.value = res.data || []
+        accountsError.value = null
       } catch (err) {
         if (gen !== loadAccountsGen) return
+        accountsError.value = errDetail(err)
         console.error('加载 Userbot 账号列表失败:', err)
         if (!isAuthError(err)) {
           message.error(`加载 Userbot 失败: ${errDetail(err)}`)
@@ -316,9 +320,13 @@ export const useAccountStore = defineStore('account', () => {
     loadingBots.value = true
     try {
       const res = await botsApi.list()
-      if (requestId === botListRequestId) bots.value = res.data || []
+      if (requestId === botListRequestId) {
+        bots.value = res.data || []
+        botsError.value = null
+      }
     } catch (err) {
       if (requestId !== botListRequestId) return
+      botsError.value = errDetail(err)
       console.error('加载 Bot 令牌池失败:', err)
       if (!isAuthError(err)) {
         message.error(`加载 Bot 池失败: ${errDetail(err)}`)
@@ -375,6 +383,8 @@ export const useAccountStore = defineStore('account', () => {
     bots,
     loadingAccounts,
     loadingBots,
+    accountsError,
+    botsError,
     pingingBots,
     pingResults,
     activeAccounts,

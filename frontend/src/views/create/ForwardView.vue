@@ -18,11 +18,12 @@
             />
           </div>
           <div>
-            <label class="form-label">调度优先级 (1~20, 默认 10):</label>
+            <label for="forward-priority" class="form-label">调度优先级 (1~20, 默认 10):</label>
             <div class="slider-row">
               <n-slider v-model:value="taskPriority" :min="1" :max="20" class="flex-1" />
               <n-input-number
                 :value="taskPriority"
+                :input-props="{ id: 'forward-priority' }"
                 @update:value="(v) => (taskPriority = v ?? 10)"
                 :min="1"
                 :max="20"
@@ -80,12 +81,24 @@
 
         <div class="grid-2col">
           <div>
-            <label class="form-label">起始消息 ID (必填，点击测算可自动填入):</label>
-            <n-input-number v-model:value="startId" placeholder="例如: 1" :min="1" class="w-full" />
+            <label for="forward-start-id" class="form-label">起始消息 ID (必填，点击测算可自动填入):</label>
+            <n-input-number
+              v-model:value="startId"
+              :input-props="{ id: 'forward-start-id' }"
+              placeholder="例如: 1"
+              :min="1"
+              class="w-full"
+            />
           </div>
           <div>
-            <label class="form-label">结束消息 ID (必填，点击测算可自动填入):</label>
-            <n-input-number v-model:value="endId" placeholder="例如: 5000" :min="1" class="w-full" />
+            <label for="forward-end-id" class="form-label">结束消息 ID (必填，点击测算可自动填入):</label>
+            <n-input-number
+              v-model:value="endId"
+              :input-props="{ id: 'forward-end-id' }"
+              placeholder="例如: 5000"
+              :min="1"
+              class="w-full"
+            />
           </div>
         </div>
 
@@ -127,8 +140,15 @@
             <n-select v-model:value="batchSize" :options="batchOptions" class="w-full" />
           </div>
           <div>
-            <label class="form-label">批次发包风控延迟 (秒/每批):</label>
-            <n-input-number v-model:value="delaySeconds" :min="0.8" :step="0.5" placeholder="1.5" class="w-full" />
+            <label for="forward-delay-seconds" class="form-label">批次发包风控延迟 (秒/每批):</label>
+            <n-input-number
+              v-model:value="delaySeconds"
+              :input-props="{ id: 'forward-delay-seconds' }"
+              :min="0.8"
+              :step="0.5"
+              placeholder="1.5"
+              class="w-full"
+            />
           </div>
         </div>
 
@@ -212,8 +232,14 @@
             <n-input v-model:value="searchSourceChat" placeholder="例如: -100XXXXXXXXXX" />
           </div>
           <div>
-            <label class="form-label">源消息 ID (选填):</label>
-            <n-input-number v-model:value="searchSourceMsgId" placeholder="例如: 1738" :min="1" class="w-full" />
+            <label for="forward-search-source-msg-id" class="form-label">源消息 ID (选填):</label>
+            <n-input-number
+              v-model:value="searchSourceMsgId"
+              :input-props="{ id: 'forward-search-source-msg-id' }"
+              placeholder="例如: 1738"
+              :min="1"
+              class="w-full"
+            />
           </div>
           <div>
             <label class="form-label">目标群组 ID (选填):</label>

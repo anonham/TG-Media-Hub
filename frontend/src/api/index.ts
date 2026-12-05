@@ -481,9 +481,10 @@ export const pikpakApi = {
     return pikpakDeviceStartApiPikpakAuthDeviceStartPost()
   },
   devicePoll(payload: PikPakDevicePollRequest & { max_wait_s?: number }) {
-    // 服务端本轮长轮询会挂起 max_wait_s 秒, 全局 30s 超时会先掐断未完成授权的
+    // 服务端本轮长轮询默认挂起 30s (或按 max_wait_s), 全局 30s 超时会先掐断未完成授权的
     // 轮询, 使 store 侧 timed_out 正常过期分支不可达 —— 按等待时长覆盖超时并留传输余量。
-    const waitS = Number(payload?.max_wait_s) || 0
+    const rawWaitS = Number(payload?.max_wait_s)
+    const waitS = Number.isFinite(rawWaitS) && rawWaitS > 0 ? rawWaitS : 30
     return pikpakDevicePollApiPikpakAuthDevicePollPost({
       body: payload,
       timeout: waitS * 1000 + 5000,

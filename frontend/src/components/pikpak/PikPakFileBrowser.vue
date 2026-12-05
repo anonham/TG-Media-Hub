@@ -86,11 +86,11 @@
             :role="item.is_dir ? 'button' : undefined"
             :tabindex="item.is_dir ? 0 : undefined"
             @click="item.is_dir && enterFolder(item)"
-            @keydown.enter="item.is_dir && enterFolder(item)"
-            @keydown.space.prevent
-            @keyup.space="item.is_dir && enterFolder(item)"
+            @keydown.enter.self="item.is_dir && enterFolder(item)"
+            @keydown.space.self.prevent
+            @keyup.space.self="item.is_dir && enterFolder(item)"
           >
-            <span @click.stop>
+            <span @click.stop @keydown.space.stop @keyup.space.stop>
               <n-checkbox
                 size="small"
                 :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"

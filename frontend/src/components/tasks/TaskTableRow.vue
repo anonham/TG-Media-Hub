@@ -174,7 +174,7 @@
           placement="bottom"
         >
           <template #trigger>
-            <span class="threads-adjust-trigger" title="点击调节实时并发与在途数">
+            <button type="button" class="threads-adjust-trigger" title="点击调节实时并发与在途数">
               <template v-if="isUploadTask(task)">
                 {{ task.progress.concurrency || 0 }}/{{ task.progress.concurrency_total || 2 }} 连接 ·
                 {{ getTaskInFlight(task) }} 在途 ⚙️
@@ -182,7 +182,7 @@
               <template v-else>
                 {{ task.progress.concurrency || 0 }}/{{ task.progress.concurrency_total || 16 }} 通道 · - ⚙️
               </template>
-            </span>
+            </button>
           </template>
           <div class="quick-concurrency-popover">
             <div class="popover-title">
@@ -541,6 +541,14 @@ const itemsBadge = computed(() => {
 }
 
 .threads-adjust-trigger {
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
   text-decoration: underline dotted;
   transition: color 0.15s ease;

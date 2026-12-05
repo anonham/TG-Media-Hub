@@ -122,31 +122,9 @@ onUnmounted(() => {
   clearCountdown()
 })
 
-// Native Mode compatibility refs (exposed for legacy unit assertions)
-const nativeCode = ref('')
-const nativePassword = ref('')
-
 // Web 2FA Mode Data
 const otpSent = ref(false)
 const otpCode = ref('')
-
-async function handleNativeVerify() {
-  if (loading.value) return
-  const cleanCode = nativeCode.value.replace(/\D/g, '')
-  if (!cleanCode) return
-  loading.value = true
-  try {
-    await store.nativeVerifyCode(cleanCode, nativePassword.value || null)
-  } finally {
-    loading.value = false
-  }
-}
-
-defineExpose({
-  nativeCode,
-  nativePassword,
-  handleNativeVerify,
-})
 
 async function handleWeb2FASend() {
   if (loading.value || countdown.value > 0) return

@@ -101,46 +101,60 @@ export const useStorageStore = defineStore('storage', () => {
   const breakpointsError = ref<string | null>(null)
   const filesError = ref<string | null>(null)
 
+  const overviewSeq = createRequestSequence()
+  const metricsSeq = createRequestSequence()
+  const breakpointsSeq = createRequestSequence()
+  const quotaSeq = createRequestSequence()
+
   async function loadOverview(): Promise<void> {
+    const token = overviewSeq.next()
     loadingOverview.value = true
     try {
       const res = await storageApi.getOverview()
+      if (!overviewSeq.isCurrent(token)) return
       overview.value = (res.data as StorageOverviewResponse) || overview.value
       overviewError.value = null
     } catch (err: unknown) {
+      if (!overviewSeq.isCurrent(token)) return
       overviewError.value = errDetail(err)
       if (!isAuthError(err)) {
         message.error(`获取存储总览失败: ${errDetail(err)}`)
       }
     } finally {
-      loadingOverview.value = false
+      if (overviewSeq.isCurrent(token)) loadingOverview.value = false
     }
   }
 
   async function loadMetrics(): Promise<void> {
+    const token = metricsSeq.next()
     loadingMetrics.value = true
     try {
       const res = await storageApi.getMetrics()
+      if (!metricsSeq.isCurrent(token)) return
       metrics.value = (res.data as StorageMetricsResponse) || metrics.value
       metricsError.value = null
     } catch (err: unknown) {
+      if (!metricsSeq.isCurrent(token)) return
       metricsError.value = errDetail(err)
       if (!isAuthError(err)) {
         message.error(`获取磁盘指标失败: ${errDetail(err)}`)
       }
     } finally {
-      loadingMetrics.value = false
+      if (metricsSeq.isCurrent(token)) loadingMetrics.value = false
     }
   }
 
   async function triggerScan(): Promise<StorageOverviewResponse | undefined> {
+    const token = overviewSeq.next()
     scanning.value = true
     try {
       const res = await storageApi.scan()
-      overview.value = (res.data as StorageOverviewResponse) || overview.value
-      // 扫描成功刷新了 overview, 旧失败态必须一并清除 (此前仅刷新
-      // metrics/breakpoints/files, overviewError 残留造成状态不一致)
-      overviewError.value = null
+      if (overviewSeq.isCurrent(token)) {
+        overview.value = (res.data as StorageOverviewResponse) || overview.value
+        // 扫描成功刷新了 overview, 旧失败态必须一并清除 (此前仅刷新
+        // metrics/breakpoints/files, overviewError 残留造成状态不一致)
+        overviewError.value = null
+      }
       message.success('downloads/ 存储扫描完成，登记缓存已刷新！')
       await Promise.all([loadMetrics(), loadBreakpoints(), loadFiles()])
       return res.data as StorageOverviewResponse
@@ -210,9 +224,11 @@ export const useStorageStore = defineStore('storage', () => {
   }
 
   async function loadBreakpoints(): Promise<void> {
+    const token = breakpointsSeq.next()
     loadingBreakpoints.value = true
     try {
       const res = await storageApi.getBreakpoints()
+      if (!breakpointsSeq.isCurrent(token)) return
       breakpoints.value = (res.data as StorageBreakpointsState) || {
         total: 0,
         orphan_count: 0,
@@ -221,12 +237,13 @@ export const useStorageStore = defineStore('storage', () => {
       }
       breakpointsError.value = null
     } catch (err: unknown) {
+      if (!breakpointsSeq.isCurrent(token)) return
       breakpointsError.value = errDetail(err)
       if (!isAuthError(err)) {
         message.error(`加载断点碎片失败: ${errDetail(err)}`)
       }
     } finally {
-      loadingBreakpoints.value = false
+      if (breakpointsSeq.isCurrent(token)) loadingBreakpoints.value = false
     }
   }
 
@@ -250,18 +267,22 @@ export const useStorageStore = defineStore('storage', () => {
   const savingQuota = ref<boolean>(false)
 
   async function updateQuota(quotaGb: number): Promise<StorageQuotaResponse | undefined> {
+    const token = quotaSeq.next()
     savingQuota.value = true
     try {
       const res = await storageApi.updateQuota(quotaGb)
       const data = res.data as StorageQuotaResponse
+      if (!quotaSeq.isCurrent(token)) return data
       message.success(data?.message || '存储配额已更新！')
       await Promise.all([loadOverview(), loadMetrics()])
       return data
     } catch (err: unknown) {
-      message.error(`更新存储配额失败: ${errDetail(err)}`)
+      if (quotaSeq.isCurrent(token)) {
+        message.error(`更新存储配额失败: ${errDetail(err)}`)
+      }
       throw err
     } finally {
-      savingQuota.value = false
+      if (quotaSeq.isCurrent(token)) savingQuota.value = false
     }
   }
 

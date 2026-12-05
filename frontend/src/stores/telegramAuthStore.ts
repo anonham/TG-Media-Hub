@@ -16,8 +16,6 @@ import { errDetail } from '@/utils/errors'
 import { useAuthStore } from './authStore'
 
 const AUTH_CHANNEL_NAME = 'tg_hub_auth_channel'
-const authChannel =
-  typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null
 
 export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   const authStore = useAuthStore()
@@ -44,6 +42,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   let statusRequestId = 0
   let admissionGeneration = 0
   let bootstrapGeneration = 0
+  let nativeChallengeSeq = 0
 
   // 原生验证挑战状态 (不再存储 Telegram phone_code_hash)
   const activeChallengeId = ref<string>('')
@@ -162,6 +161,7 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     } finally {
       statusRequestId += 1
       bootstrapGeneration += 1
+      nativeChallengeSeq += 1
       bootstrapAuthorized.value = false
       activeChallengeId.value = ''
     }
@@ -181,24 +181,34 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     isModalVisible.value = true
   }
 
-  // 跨 Tab 广播监听 (仅同步状态变更，绝不传递任何令牌或可复用凭据)
+  // 跨 Tab 广播监听 (绑定到当前活跃 store 实例；仅同步状态变更，绝不传递任何令牌或可复用凭据)
   const twoFAUnlockGeneration = ref<number>(0)
+  let authChannel: BroadcastChannel | null = null
 
-  if (authChannel) {
-    authChannel.onmessage = (event: MessageEvent) => {
-      if (event.data?.type === '2FA_UNLOCKED') {
-        twoFAUnlockGeneration.value += 1
-        isWeb2FAUnlocked.value = true
-        isModalVisible.value = false
-      } else if (event.data?.type === 'AUTH_CLEARED') {
-        isWeb2FAUnlocked.value = false
-      } else if (event.data?.type === '2FA_CLEARED') {
-        isWeb2FAUnlocked.value = false
-        // 延迟到达的 2FA_CLEARED 可能晚于其他标签页的新解锁；以服务端状态为准做一次对账
-        if (authStore.isAuthRequired && authStore.isKeyVerified) {
-          void authStore.checkAuthStatus()
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME)
+      authChannel.onmessage = (event: MessageEvent) => {
+        if (event.data?.type === '2FA_UNLOCKED') {
+          twoFAUnlockGeneration.value += 1
+          isWeb2FAUnlocked.value = true
+          isModalVisible.value = false
+          // 延迟到达的 2FA_UNLOCKED 可能晚于其他标签页的登出/清除；以服务端会话状态为准做一次对账
+          if (authStore.isAuthRequired && authStore.isKeyVerified) {
+            void authStore.checkAuthStatus()
+          }
+        } else if (event.data?.type === 'AUTH_CLEARED') {
+          isWeb2FAUnlocked.value = false
+        } else if (event.data?.type === '2FA_CLEARED') {
+          isWeb2FAUnlocked.value = false
+          // 延迟到达的 2FA_CLEARED 可能晚于其他标签页的新解锁；以服务端状态为准做一次对账
+          if (authStore.isAuthRequired && authStore.isKeyVerified) {
+            void authStore.checkAuthStatus()
+          }
         }
       }
+    } catch {
+      authChannel = null
     }
   }
 
@@ -244,7 +254,14 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     }
   }
 
-  function handle403Error(msg: string = '2FA 会话已失效，请重新完成 Web 2FA 验证'): void {
+  function handle403Error(
+    msg: string = '2FA 会话已失效，请重新完成 Web 2FA 验证',
+    requestTwoFAGeneration?: number,
+  ): void {
+    // 若该 403 对应的是旧 2FA 解锁代次的在途请求，忽略以免清空较新的已解锁会话
+    if (requestTwoFAGeneration !== undefined && requestTwoFAGeneration !== twoFAUnlockGeneration.value) {
+      return
+    }
     // 守卫: 任一鉴权弹窗已打开则不再重复弹窗或刷屏
     if (isModalVisible.value || authStore.isModalVisible) return
     clear2FAStorage()
@@ -262,7 +279,11 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       if (signal?.aborted || requestId !== statusRequestId) return false
       const data = res.data
       const prevState = authState.value
+      const prevPhase = admissionPhase.value
       syncAdmissionStatus(data, read)
+      if (data?.restricted === true && prevPhase !== 'restricted' && prevPhase !== 'checking') {
+        admissionGeneration += 1
+      }
       authState.value = data?.auth_state || 'UNKNOWN'
       isConnected.value = Boolean(data?.is_connected)
       // 账号在运行中被登出 (AUTHENTICATED → UNAUTHENTICATED): 触发全局横幅引导重绑
@@ -314,22 +335,28 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
 
   // ==== 原生初次登录 / 恢复挑战逻辑 ====
   async function nativeSendCode(phone: string | null = null): Promise<NativeSendCodeResponse | null> {
+    const seq = ++nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeSendCode(phone)
+      if (seq !== nativeChallengeSeq) return null
       const data = (res.data || null) as NativeSendCodeResponse | null
       activeChallengeId.value = data?.challenge_id || ''
       currentPhone.value = phone || ''
       message.success(data?.message || 'Telegram 官方验证码已发送')
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '发送原生验证码失败')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '发送原生验证码失败')
+      }
       throw err
     }
   }
 
   async function nativeResendCode(challengeId: string): Promise<NativeSendCodeResponse | null> {
+    const seq = nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeResendCode(challengeId)
+      if (seq !== nativeChallengeSeq) return null
       const data = (res.data || null) as NativeSendCodeResponse | null
       if (data?.challenge_id) {
         activeChallengeId.value = data.challenge_id
@@ -337,12 +364,15 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       message.success(data?.message || '验证码已重新下发')
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '重发验证码失败')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '重发验证码失败')
+      }
       throw err
     }
   }
 
   async function applyNativeAuthenticated(data: { message?: string | null }): Promise<void> {
+    nativeChallengeSeq += 1
     authState.value = 'AUTHENTICATED'
     sessionInvalidMessage.value = ''
     activeChallengeId.value = ''
@@ -363,40 +393,50 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
     challengeId: string | null = null,
   ): Promise<NativeVerifyCodeResponse | null> {
     const cid = challengeId || activeChallengeId.value
+    const seq = nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeVerifyCode({
         challenge_id: cid,
         code: code || null,
         password,
       })
+      if (seq !== nativeChallengeSeq) return null
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
         await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '原生验证码或 2FA 密码错误')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '原生验证码或 2FA 密码错误')
+      }
       throw err
     }
   }
 
   async function nativeSubmitPassword(challengeId: string, password: string): Promise<NativeVerifyCodeResponse | null> {
+    const seq = nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeSubmitPassword({ challenge_id: challengeId, password })
+      if (seq !== nativeChallengeSeq) return null
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
         await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '2FA 两步验证密码错误')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '2FA 两步验证密码错误')
+      }
       throw err
     }
   }
 
   async function nativeQrStart(payload: NativeQrStartRequest): Promise<NativeQrChallengeStartResponse | null> {
+    const seq = ++nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeQrStart(payload)
+      if (seq !== nativeChallengeSeq) return null
       const data = res.data || null
       activeChallengeId.value = data?.challenge_id || ''
       if (payload.phone) {
@@ -404,13 +444,17 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
       }
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '生成登录二维码失败')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '生成登录二维码失败')
+      }
       throw err
     }
   }
 
   async function nativeQrStatus(challengeId: string): Promise<QrChallengeStatusResponse | null> {
+    const seq = nativeChallengeSeq
     const res = await telegramAuthApi.nativeQrStatus(challengeId)
+    if (seq !== nativeChallengeSeq) return null
     const data = (res.data || null) as QrChallengeStatusResponse | null
     if (data?.authenticated) {
       await applyNativeAuthenticated(data)
@@ -419,21 +463,26 @@ export const useTelegramAuthStore = defineStore('telegramAuth', () => {
   }
 
   async function nativeQrPassword(challengeId: string, password: string): Promise<NativeVerifyCodeResponse | null> {
+    const seq = nativeChallengeSeq
     try {
       const res = await telegramAuthApi.nativeQrPassword({ challenge_id: challengeId, password })
+      if (seq !== nativeChallengeSeq) return null
       const data = (res.data || null) as NativeVerifyCodeResponse | null
       if (data?.authenticated) {
         await applyNativeAuthenticated(data)
       }
       return data
     } catch (err: unknown) {
-      message.error(errDetail(err) || '2FA 两步验证密码错误')
+      if (seq === nativeChallengeSeq) {
+        message.error(errDetail(err) || '2FA 两步验证密码错误')
+      }
       throw err
     }
   }
 
   async function nativeCancelChallenge(challengeId: string): Promise<void> {
     if (!challengeId) return
+    nativeChallengeSeq += 1
     if (activeChallengeId.value === challengeId) {
       activeChallengeId.value = ''
     }

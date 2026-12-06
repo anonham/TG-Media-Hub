@@ -6,7 +6,6 @@ import io
 import json
 import logging
 import math
-import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -51,7 +50,7 @@ from app.core.pipeline.engines._remux import REMUX_TARGET_EXTENSIONS, mpegts_aud
 from app.core.pipeline.engines._types import SendFileKwargs, SplitChannel, SplitVolumePlan, VolumeJob
 from app.core.pipeline.interfaces import DEFAULT_CLIENT_REGISTRY, ClientRegistryPort, TaskStorePort
 from app.core.pipeline.models import PublishContext, PublishItem
-from app.core.pipeline.utils import build_media_attributes
+from app.core.pipeline.utils import _media_ext, build_media_attributes
 from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
 
 logger = logging.getLogger(__name__)
@@ -196,7 +195,7 @@ async def probe_fmp4_media(
     支持透传 Stage 0 的 probed_metadata 消除二次跨洋 HTTP Range 探测。
     返回 (ext, copy_audio, total_duration, keyframe_pts); 时长兜底 (size / 2MBps, 下限 10s) 在此收口。
     """
-    ext = os.path.splitext(item.name)[1].lower()
+    ext = _media_ext(item)
     audio_codec = (item.audio_codec or "").lower().strip()
     is_mp4_mov = ext in (".mp4", ".mov", ".m4v")
     copy_audio = bool(audio_codec in ("aac", "mp4a") and is_mp4_mov)
@@ -642,7 +641,7 @@ class Fmp4SplitChannel(SplitChannel):
             )
             self.inner_provider = scp_mod.PikPakStreamChunkProvider(
                 file_id=self.item.item_id,
-                file_name=self.item.name or self.item.item_id,
+                file_name=self.item.upload_name,
                 total_bytes=self.item.size_bytes,
                 url_provider=self.get_fresh_url,
                 initial_url=self.current_url,
@@ -670,7 +669,7 @@ class Fmp4SplitChannel(SplitChannel):
             threshold_bytes=self.threshold,
             total_duration_s=self.total_duration,
             keyframe_pts_s=self.keyframe_pts,
-            file_name=self.item.name,
+            file_name=self.item.upload_name,
             force_num_parts=force_parts,
         )
         self.current_plans = plans

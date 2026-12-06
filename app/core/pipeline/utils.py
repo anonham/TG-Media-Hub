@@ -5,7 +5,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from telethon.errors import FilePartInvalidError, FilePartMissingError, FilePartsInvalidError
@@ -13,7 +13,7 @@ from telethon.errors import FilePartInvalidError, FilePartMissingError, FilePart
 from app.config import settings
 from app.core.entity_resolver import parse_chat_identifier
 from app.core.fast_telethon import SpeedTracker
-from app.core.media_sniff import is_supported_local_media
+from app.core.media_sniff import local_media_extension, normalized_file_extension
 from app.core.path_utils import walk_publish_files
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,20 @@ def _media_ext(item: Any) -> str:
     禁止按 item_id 判定 —— models.PublishItem.item_id 为双语义字段 (本地=文件绝对路径,
     PikPak=file_id 无扩展名), 按其判扩展名使 PikPak 相册分组恒失效 (实机任务 8da0da5e P0)。
     """
-    return os.path.splitext(getattr(item, "name", "") or getattr(item, "item_id", ""))[1].lower()
+    name = getattr(item, "name", "") or getattr(item, "item_id", "")
+    ext = normalized_file_extension(name)
+    return ext or getattr(item, "detected_ext", None) or ""
+
+
+def is_video_item(item: Any) -> bool:
+    ext = _media_ext(item)
+    if ext in settings.VIDEO_EXTENSIONS:
+        return True
+    return (
+        bool(getattr(item, "duration_s", None))
+        and not getattr(item, "detected_ext", None)
+        and ext not in settings.AUDIO_EXTENSIONS
+    )
 
 
 def is_image_item(item: Any) -> bool:
@@ -103,7 +116,7 @@ def build_media_attributes(
 
     ext = _media_ext(item)
     is_audio = ext in settings.AUDIO_EXTENSIONS
-    is_video = (ext in settings.VIDEO_EXTENSIONS) or (bool(getattr(item, "duration_s", None)) and not is_audio)
+    is_video = is_video_item(item)
     name = getattr(item, "name", "") or os.path.basename(getattr(item, "item_id", "") or "")
     attributes = []
     if is_video:
@@ -196,24 +209,22 @@ def format_folder_tag(folder_path: str) -> str:
     return " ".join(formatted_parts) if formatted_parts else f"#{basename}"
 
 
+def scan_local_files(folder_path: str) -> Iterator[tuple[str, str | None, str | None]]:
+    """Yield each safe path with its media suffix or the reason for rejection."""
+    if os.path.exists(folder_path):
+        for root, files in walk_publish_files(folder_path):
+            for name in sorted(files, key=lambda n: (natural_sort_key(n), n)):
+                path = os.path.join(root, name)
+                ext, reason = local_media_extension(path)
+                yield path, ext, reason
+
+
 def scan_folder_grouped(folder_path: str) -> dict[str, list[str]]:
-    """按文件夹分组仅扫描有效媒体文件 (图片、视频、原生音频)"""
-    grouped_files: dict[str, list[str]] = {}
-    if not os.path.exists(folder_path):
-        return grouped_files
-
-    for root, files in walk_publish_files(folder_path):
-        folder_media = []
-        for file in files:
-            full_path = os.path.join(root, file)
-            is_media, _ = is_supported_local_media(full_path)
-            if is_media:
-                folder_media.append(full_path)
-        if folder_media:
-            folder_media.sort(key=lambda p: (natural_sort_key(os.path.basename(p)), p))
-            grouped_files[root] = folder_media
-
-    return grouped_files
+    grouped: dict[str, list[str]] = {}
+    for path, ext, _ in scan_local_files(folder_path):
+        if ext:
+            grouped.setdefault(os.path.dirname(path), []).append(path)
+    return grouped
 
 
 def safe_invoke_progress(cb: Callable[..., Any] | None, *args: Any, **kwargs: Any) -> Any:

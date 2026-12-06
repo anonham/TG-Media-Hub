@@ -9,7 +9,6 @@ VSSE/fMP4 分卷发布编排 (_publish_*_split_item)、JIT 索链与 CDN Range �
 
 import asyncio
 import logging
-import os
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -17,13 +16,21 @@ from typing import Any
 from app.core import stream_chunk_provider as scp_mod
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.iso_bmff import exceptions as ib_exc
-from app.core.media_metadata import verify_remote_mpeg_ts_head
-from app.core.media_sniff import TS_AMBIGUOUS_EXTENSIONS
+from app.core.media_metadata import read_remote_media_head, verify_remote_mpeg_ts_head
+from app.core.media_sniff import TS_AMBIGUOUS_EXTENSIONS, UNKNOWN_MEDIA_REASON, sniff_media_extension
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
+    PikPakAuthError,
+    PikPakNotFoundError,
     PikPakPublishError,
     PikPakPublishFatalError,
+    PikPakPublishRiskControlError,
+    PikPakPublishThrottledError,
+    PikPakQuotaError,
     wrap_pikpak_failure,
+)
+from app.core.pikpak.taxonomy import (
+    PikPakRiskControlError as CliPikPakRiskControlError,
 )
 from app.core.pikpak.thumbnail import make_thumb_provider
 from app.core.pipeline.engines._common import (
@@ -51,7 +58,8 @@ from app.core.pipeline.interfaces import (
     TaskStorePort,
 )
 from app.core.pipeline.models import PublishContext, PublishItem, TransportOutcome
-from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.core.pipeline.utils import _media_ext
+from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
 
 from . import single as single_mod
 
@@ -60,6 +68,18 @@ logger = logging.getLogger(__name__)
 # Local reuse window for a preflight URL, independent of the CDN's actual expiry.
 _TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S = 5.0
 TS_FAIL_OPEN_LOG_PREFIX = "⚠️ 远端 TS 头部校验未决 (fail-open 放行)"
+_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS: tuple[type[Exception], ...] = (
+    PikPakAuthError,
+    PikPakNotFoundError,
+    PikPakQuotaError,
+    CliPikPakRiskControlError,
+    scp_mod.PikPakNotFoundError,
+    scp_mod.PikPakRiskControlError,
+    scp_mod.PikPakThrottledError,
+    PikPakPublishFatalError,
+    PikPakPublishRiskControlError,
+    PikPakPublishThrottledError,
+)
 
 
 class PikPakStreamTransportEngine(MediaTransportEngine):
@@ -93,7 +113,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         # (调用期经模块属性读取, 既有测试 patch 路径保持穿透)。
         self._registry = registry if registry is not None else DEFAULT_CLIENT_REGISTRY
         self._store = store if store is not None else DEFAULT_TASK_STORE
-        self._prefetched_links: dict[str, tuple[str, float]] = {}
+        self._prefetched_links: dict[str, tuple[str, float | None]] = {}
         self._last_thumb: tuple[PublishItem, bytes | None] | None = None
 
     def pop_prefetched_link(self, item_id: str) -> str | None:
@@ -102,46 +122,75 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         if prefetched is None:
             return None
         url, acquired_at = prefetched
-        if time.monotonic() - acquired_at > _TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S:
+        if acquired_at is not None and time.monotonic() - acquired_at > _TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S:
             return None
         return url
 
+    async def _sniff_extensionless_item(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        resolve_link: Callable[[], Awaitable[str]],
+        get_prefetched: Callable[[], tuple[str, float] | None],
+    ) -> tuple[bool, str | None]:
+        try:
+            head = await read_remote_media_head(
+                resolve_link,
+                file_size=item.size_bytes,
+                is_cancelled=context.is_cancelled,
+                is_paused=context.is_paused,
+                reraise_exceptions=_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS,
+                classify_cdn_errors=True,
+            )
+        except _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS as exc:
+            if isinstance(exc, PikPakPublishError):
+                raise
+            raise self._wrap_failure(exc) from exc
+        if head is None:
+            raise RetryableTaskError(f"[{item.name}] 无后缀文件头探测未决，等待重试", is_flood_wait=False)
+        item.detected_ext = sniff_media_extension(head)
+        if not item.detected_ext:
+            return False, UNKNOWN_MEDIA_REASON
+        prefetched = get_prefetched()
+        if prefetched is not None:
+            # Keep the verified URL for the first upload request even across send delays
+            # or album assembly. Subsequent requests use the usual refresh provider.
+            self._prefetched_links[item.item_id] = (prefetched[0], None)
+        return True, None
+
     async def preflight_item(self, item: PublishItem, context: PublishContext) -> tuple[bool, str | None]:
-        """PikPak 传输前单条目预检: 对 .ts/.m2ts/.mts 执行有界文件头校验。"""
-        return await self.verify_remote_ts_item(item, context)
-
-    async def verify_remote_ts_item(self, item: PublishItem, context: PublishContext) -> tuple[bool, str | None]:
-        """对 PikPak .ts/.m2ts/.mts 条目执行独立 2048B 上限文件头 Range 校验 (不依赖官方元数据)。
-
-        仅当 HTTP 206 + Content-Range + 完整头部字节确认非法时返回 (False, reason);
-        网络/HTTP/短读异常一律 fail-open 返回 (True, None), 取消/暂停信号穿透上抛。
-        索链与头部读取共享跨任务并发信号量与总超时预算。
-        """
-        name_lower = (item.name or item.item_id or "").lower()
-        if name_lower.endswith(".d.ts"):
+        ext = _media_ext(item)
+        if (item.name or item.item_id).lower().endswith(".d.ts"):
             return False, "TypeScript 类型声明文件 (.d.ts)，跳过上传"
-        ext = os.path.splitext(name_lower)[1]
-        if ext not in TS_AMBIGUOUS_EXTENSIONS or self._link_provider is None:
-            return True, None
-
         link_provider = self._link_provider
+        if ext and (ext not in TS_AMBIGUOUS_EXTENSIONS or link_provider is None):
+            return True, None
         prefetched: tuple[str, float] | None = None
 
         async def _resolve_link() -> str:
             nonlocal prefetched
-            links = await link_provider([item.item_id])
+            links = await link_provider([item.item_id]) if link_provider else []
             url = links[0] if links else ""
             if url:
                 prefetched = (url, time.monotonic())
             return url
 
-        verified, reason = await verify_remote_mpeg_ts_head(
-            _resolve_link,
-            file_size=item.size_bytes,
-            ext=ext,
-            is_cancelled=context.is_cancelled,
-            is_paused=context.is_paused,
-        )
+        if not ext:
+            return await self._sniff_extensionless_item(item, context, _resolve_link, lambda: prefetched)
+
+        try:
+            verified, reason = await verify_remote_mpeg_ts_head(
+                _resolve_link,
+                file_size=item.size_bytes,
+                ext=ext,
+                is_cancelled=context.is_cancelled,
+                is_paused=context.is_paused,
+                reraise_exceptions=_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS,
+            )
+        except _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS as exc:
+            if isinstance(exc, PikPakPublishError):
+                raise
+            raise self._wrap_failure(exc) from exc
         if verified is False:
             return False, reason
         if verified is True and prefetched is not None:
@@ -168,6 +217,8 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
                     )
         return True, None
 
+    verify_remote_ts_item = preflight_item
+
     @classmethod
     def _wrap_failure(cls, exc: Exception) -> PikPakPublishError:
         return wrap_pikpak_failure(exc)
@@ -182,7 +233,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         )
         parsed_item = ParsedFileItem(
             file_id=item.item_id,
-            name=item.name,
+            name=item.upload_name,
             size_bytes=item.size_bytes,
             # 不信任任务快照里的 URL 字符串，仅由 thumbnail_link_provider 按 file_id 获取官方封面地址
             thumbnail_link=None,
@@ -215,19 +266,20 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         本门面方法保留为既有测试的 patch seam)。"""
         await precheck_cdn_range(stream_url)
 
-    async def _probe_and_precheck_stream_url(self, item_id: str) -> str:
-        """JIT direct link acquisition and HTTP Range 206 precheck (always fresh for VSSE)."""
+    async def _probe_and_precheck_stream_url(self, item: PublishItem) -> str:
+        """Reuse an extensionless admission link, refreshing once on expiry. Named split inputs fetch fresh."""
+        cached_url = self.pop_prefetched_link(item.item_id)
+        if item.detected_ext and cached_url:
+            try:
+                await self._precheck_cdn_range(cached_url)
+                return cached_url
+            except PikPakPublishError as exc:
+                if exc.category != "link_expired":
+                    raise
+                logger.info("无后缀准入复用直链已过期，重新 JIT 索链并预检: file_id=%s", item.item_id)
         if self._link_provider is None:
-            raise PikPakPublishFatalError(
-                "unknown",
-                "PikPakStreamTransportEngine 缺少 link_provider 注入 (门面装配缺失)",
-            )
-        # Discard any prefetched TS link to avoid stale-link failure on long split prechecks
-        self._prefetched_links.pop(item_id, None)
-        fresh_links = await self._link_provider([item_id])
-        if not fresh_links or not fresh_links[0]:
-            raise PikPakPublishFatalError("link", f"获取直链失败: file_id={item_id}")
-        url = fresh_links[0]
+            raise PikPakPublishFatalError("link", "缺少 link_provider")
+        url = await _make_pikpak_url_provider(self._link_provider, item.item_id, strict=True)()
         await self._precheck_cdn_range(url)
         return url
 
@@ -256,7 +308,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         def _make_snapshot_provider() -> scp_mod.PikPakStreamChunkProvider:
             return scp_mod.PikPakStreamChunkProvider(
                 file_id=item.item_id,
-                file_name=item.name or item.item_id,
+                file_name=item.upload_name,
                 total_bytes=item.size_bytes,
                 url_provider=_make_pikpak_url_provider(link_provider, item.item_id, strict=True),
             )
@@ -298,7 +350,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
                 "PikPakStreamTransportEngine 缺少 link_provider 注入 (门面装配缺失)",
             )
 
-        url = await self._probe_and_precheck_stream_url(item.item_id)
+        url = await self._probe_and_precheck_stream_url(item)
 
         is_huge = _is_huge_file_size(item.size_bytes)
         effective_prefetch = (
@@ -308,7 +360,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         )
         inner_provider = scp_mod.PikPakStreamChunkProvider(
             file_id=item.item_id,
-            file_name=item.name or item.item_id,
+            file_name=item.upload_name,
             total_bytes=item.size_bytes,
             url_provider=_make_pikpak_url_provider(self._link_provider, item.item_id, strict=True),
             initial_url=url,
@@ -401,10 +453,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             )
 
         get_fresh_url = _make_pikpak_url_provider(self._link_provider, item.item_id, strict=True)
-        # Discard any prefetched TS link so fMP4 split always starts from a fresh link
-        self._prefetched_links.pop(item.item_id, None)
-        url = await get_fresh_url()
-        await self._precheck_cdn_range(url)
+        url = await self._probe_and_precheck_stream_url(item)
 
         ext, copy_audio, total_duration, keyframe_pts = await probe_fmp4_media(
             url, item, context, probed_metadata=probed_metadata

@@ -1,8 +1,11 @@
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from app.core.media_sniff import normalized_file_extension
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,16 @@ class PublishItem:
     audio_codec: str | None = None  # 音频编码器名称 (如 aac, mp4a, ac3, eac3, dts 等)
     video_codec: str | None = None  # 视频编码器名称 (如 h264, hevc, vp8, vp9, av1 等)
     audio_codecs: tuple[str, ...] | None = None  # 按输入轨道顺序排列的探测结果
+
+    detected_ext: str | None = None
+
+    @property
+    def upload_name(self) -> str:
+        """Telegram filename. Keep the spelling of existing suffixes and the original source name."""
+        name = self.name or os.path.basename(self.item_id)
+        if self.detected_ext and not normalized_file_extension(name):
+            return name + self.detected_ext
+        return name
 
 
 @dataclass
@@ -169,6 +182,7 @@ class PublishContext:
     breathing: BreathingPolicy = field(default_factory=BreathingPolicy)  # 分卷间呼吸调度策略
     expansion_truncated: bool = False  # 目录展开是否触达单任务文件数上限而截断
     expansion_limit: int = 0  # 触发截断时的单任务上限值
+    ignored_files: list[dict[str, str]] = field(default_factory=list, init=False)
     cleanup_had_failures: bool = field(default=False, init=False, repr=False)
     cleanup_defer_unrelated_dirs: bool = field(default=False, init=False, repr=False)
     placeholder_cards_sent: int = field(default=0, init=False, repr=False)
@@ -384,6 +398,7 @@ class PublishResult(int):
     newly_published_count: int  # 本次任务实际新发送文件数 (用于抑制重复总结卡)
     total_files_count: int
     failed_files: list[str]
+    ignored_files: list[dict[str, str]]
     skipped_files: list[Any]
     archive_summary: str | None
     is_folder_publish: bool
@@ -407,6 +422,7 @@ class PublishResult(int):
         album_published_count: int | None = None,
         failed_details: list[dict[str, Any]] | None = None,
         dedup_skipped: list[dict[str, Any]] | None = None,
+        ignored_files: list[dict[str, str]] | None = None,
     ) -> "PublishResult":
         return super().__new__(cls, published_count)
 
@@ -424,11 +440,13 @@ class PublishResult(int):
         album_published_count: int | None = None,
         failed_details: list[dict[str, Any]] | None = None,
         dedup_skipped: list[dict[str, Any]] | None = None,
+        ignored_files: list[dict[str, str]] | None = None,
     ) -> None:
         super().__init__()
         self.published_count = published_count
         self.total_files_count = total_files_count
         self.newly_published_count = published_count if newly_published_count is None else newly_published_count
+        self.ignored_files = list(ignored_files or [])
         self.failed_files = list(failed_files or [])
         self.skipped_files = list(skipped_files or [])
         self.archive_summary = archive_summary

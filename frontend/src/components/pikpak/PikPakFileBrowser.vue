@@ -385,22 +385,23 @@ const inheritedFolderCoverage = computed(() => {
   const ancestorRules = browseAncestorIds.value
     .map((id) => rulesById.get(id))
     .filter((rule): rule is DirSelectionRule => rule !== undefined)
-    .reverse()
   const coverage = new Map<string, { fileIds: string[]; complete: boolean }>()
   for (const item of currentItems.value) {
     if (!item.is_dir) continue
+    const coveredIds = new Set<string>()
+    let complete = false
     for (const rule of ancestorRules) {
       const ids = rule.subtreeLeafIds?.get(item.file_id)
       if (!ids) continue
-      const fileIds = [...ids].filter((id) => rule.leaves.has(id))
-      if (fileIds.length === 0) continue
-      if (!rule.truncated) {
-        coverage.set(item.file_id, { fileIds, complete: true })
-        break
+      for (const id of ids) {
+        if (!rule.leaves.has(id)) continue
+        coveredIds.add(id)
+        if (!rule.truncated) complete = true
       }
-      if (!coverage.has(item.file_id) && fileIds.some(pikpakStore.isSelected)) {
-        coverage.set(item.file_id, { fileIds, complete: false })
-      }
+    }
+    const fileIds = [...coveredIds]
+    if (complete || fileIds.some(pikpakStore.isSelected)) {
+      coverage.set(item.file_id, { fileIds, complete })
     }
   }
   return coverage

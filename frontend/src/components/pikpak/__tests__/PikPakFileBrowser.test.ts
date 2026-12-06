@@ -162,6 +162,58 @@ it('shows full inherited coverage before a parent rule is removed, then shows th
   }
 })
 
+it.each([false, true])('unchecks files from all ancestor snapshots (new file: %s)', async (addFile) => {
+  const store = usePikpakStore()
+  store.authStatus = { logged_in: true, state: 'logged_in' } as never
+  const [parent, middle, child] = ['parent', 'middle', 'child'].map((file_id) => ({
+    file_id,
+    name: file_id,
+    is_dir: true,
+    size_bytes: 0,
+  }))
+  const file = { file_id: 'old', name: 'old.mp4', is_dir: false, size_bytes: 1 }
+  const newFile = { ...file, file_id: 'new', name: 'new.mp4' }
+  const sibling = { ...file, file_id: 'sibling', name: 'sibling.mp4' }
+  const directories = new Map<string, PikPakFileItem[]>([
+    ['', [parent]],
+    [parent.file_id, [middle, sibling]],
+    [middle.file_id, [child]],
+    [child.file_id, [file]],
+  ])
+  vi.mocked(pikpakApi.fileList).mockImplementation(
+    async (folderId) => ({ data: { items: directories.get(folderId ?? '') ?? [] } }) as never,
+  )
+
+  const wrapper = shallowMount(PikPakFileBrowser, { global: { stubs: { Spin: { template: '<div><slot /></div>' } } } })
+  try {
+    await flushPromises()
+    await store.toggleDir(middle, [parent.file_id])
+    if (addFile) directories.set(child.file_id, [file, newFile])
+    store.clearCache()
+    await flushPromises()
+    await store.toggleDir(parent)
+    for (let depth = 0; depth < 2; depth++) {
+      await wrapper.get('.file-row-trigger').trigger('click')
+      await flushPromises()
+    }
+
+    const checkbox = wrapper.get('.file-list').getComponent({ name: 'Checkbox' })
+    const coveredIds = addFile ? [file.file_id, newFile.file_id] : [file.file_id]
+    expect(new Set(store.selectedFiles.keys())).toEqual(new Set([...coveredIds, sibling.file_id]))
+    expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
+    checkbox.vm.$emit('update:checked', false)
+    await nextTick()
+    expect([...store.selectedFiles.keys()]).toEqual([sibling.file_id])
+    expect(checkbox.props()).toMatchObject({ checked: false, indeterminate: false })
+    checkbox.vm.$emit('update:checked', true)
+    await nextTick()
+    expect(new Set(store.selectedFiles.keys())).toEqual(new Set([...coveredIds, sibling.file_id]))
+    expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('skips pruning on multi-page refresh and reconciles the refreshed folder after navigation', async () => {
   const store = usePikpakStore()
   store.authStatus = { logged_in: true } as never

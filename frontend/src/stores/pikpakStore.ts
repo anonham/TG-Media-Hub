@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, toRaw } from 'vue'
+import { ref, computed, shallowReactive, toRaw } from 'vue'
 import type {
   PikPakAuthStatusResponse,
   PikPakFileItem,
@@ -62,6 +62,7 @@ export interface FileSelectionRule {
 export type SelectionRule = DirSelectionRule | FileSelectionRule
 
 type SelectionIntent = { order: number; selected: boolean }
+type FolderWalkProgress = Pick<DirSelectionRule, 'aborted' | 'dirTree' | 'foundCount'>
 
 export interface DirGroupItem {
   rule: DirSelectionRule
@@ -391,6 +392,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
   const selectionRules = ref<SelectionRule[]>([])
   const fileIntents = ref(new Map<string, SelectionIntent>())
   const subtreeIntents = new Map<string, SelectionIntent>()
+  const inheritedFolderChecks = shallowReactive(new Map<string, FolderWalkProgress>())
   let selectionOrder = 0
 
   const MAX_WALK_FILES = 5000
@@ -457,27 +459,28 @@ export const usePikpakStore = defineStore('pikpak', () => {
     return selectedFiles.value.has(fileId)
   }
 
+  function getRuleSubtreeFiles(rule: SelectionRule, folderId: string): Iterable<string> {
+    if (rule.kind === 'file') {
+      return rule.item.parent_id === folderId || rule.ancestorDirIds?.includes(folderId) ? [rule.fileId] : []
+    }
+    if (rule.loading) return []
+    const subtree = rule.subtreeLeafIds?.get(folderId)
+    if (subtree) return [...subtree].filter((id) => rule.leaves.has(id))
+    return rule.ancestorDirIds?.includes(folderId) ? rule.leaves.keys() : []
+  }
+
   function getBrowseFolderCoverage(folderId: string) {
     const fileIds = new Set<string>()
     let complete = false
     for (const rule of selectionRules.value) {
-      if (rule.kind === 'file') {
-        if (rule.item.parent_id === folderId || rule.ancestorDirIds?.includes(folderId)) fileIds.add(rule.fileId)
-        continue
+      if (rule.kind === 'dir' && !rule.loading && !rule.truncated && rule.subtreeLeafIds?.has(folderId)) {
+        complete = true
       }
-      if (rule.loading) continue
-      const subtree = rule.subtreeLeafIds?.get(folderId)
-      if (subtree) {
-        for (const id of subtree) {
-          if (!rule.leaves.has(id)) continue
-          fileIds.add(id)
-          if (!rule.truncated) complete = true
-        }
-      } else if (rule.ancestorDirIds?.includes(folderId)) {
-        for (const id of rule.leaves.keys()) fileIds.add(id)
+      for (const id of getRuleSubtreeFiles(rule, folderId)) {
+        fileIds.add(id)
       }
     }
-    return { fileIds: [...fileIds], complete }
+    return { fileIds: [...fileIds], complete: complete && fileIds.size > 0 }
   }
 
   const selectionTree = computed<SelectionTreeNode[]>(() => {
@@ -524,7 +527,8 @@ export const usePikpakStore = defineStore('pikpak', () => {
 
   async function walkSubtree(
     dirItem: PikPakFileItem,
-    rule: DirSelectionRule,
+    rule: FolderWalkProgress,
+    refresh = false,
   ): Promise<{ leaves: Map<string, PikPakFileItem>; subtreeLeafIds: Map<string, Set<string>>; truncated: boolean }> {
     const MAX_WALK_RESTARTS = 2
     let walkGeneration = folderCacheGeneration
@@ -536,7 +540,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
     let invalidated = false
 
     async function fetchWalkFolder(folderId: string, append = false) {
-      const entry = await fetchFolder(folderId, { append })
+      const entry = await fetchFolder(folderId, { append, force: refresh && !append })
       if (entry === undefined || folderCacheGeneration !== walkGeneration) {
         invalidated = true
         return undefined
@@ -714,6 +718,45 @@ export const usePikpakStore = defineStore('pikpak', () => {
     fileIntents.value = intents
   }
 
+  function isReselectingFolder(folderId: string) {
+    return inheritedFolderChecks.has(folderId)
+  }
+
+  async function reselectInheritedFolder(item: PikPakFileItem) {
+    const folderId = item.file_id
+    if (isReselectingFolder(folderId)) return
+    const walk = { aborted: false, dirTree: {}, foundCount: 0 }
+    const priorRules = new Set(selectionRules.value)
+    const intent = { order: ++selectionOrder, selected: true }
+    inheritedFolderChecks.set(folderId, walk)
+    try {
+      const { leaves, truncated } = await walkSubtree(item, walk, true)
+      if (walk.aborted) return
+      const intents = new Map(fileIntents.value)
+      const obsoleteSingles = new Set<FileSelectionRule>()
+      for (const rule of selectionRules.value) {
+        for (const id of getRuleSubtreeFiles(rule, folderId)) {
+          if (leaves.has(id)) {
+            applyFileIntent(intents, [id], intent)
+          } else if (!truncated && priorRules.has(rule) && (intents.get(id)?.order ?? 0) < intent.order) {
+            // Remove stale membership only from old rules in this subtree.
+            if (rule.kind === 'dir') rule.leaves.delete(id)
+            else obsoleteSingles.add(rule)
+          }
+        }
+      }
+      fileIntents.value = intents
+      if (obsoleteSingles.size) {
+        selectionRules.value = selectionRules.value.filter((rule) => rule.kind !== 'file' || !obsoleteSingles.has(rule))
+      }
+      if (truncated) message.warning('目录核对达到遍历上限，仅恢复已确认仍在此目录中的文件')
+    } catch (err: unknown) {
+      if (!walk.aborted) message.warning(`目录核对失败: ${item.name} (${errDetail(err)})`)
+    } finally {
+      if (inheritedFolderChecks.get(folderId) === walk) inheritedFolderChecks.delete(folderId)
+    }
+  }
+
   function toggleFile(item: PikPakFileItem, ancestorDirIds: string[] = []) {
     if (!item || !item.file_id || item.is_dir) return
     const selected = isSelected(item.file_id)
@@ -769,6 +812,8 @@ export const usePikpakStore = defineStore('pikpak', () => {
     selectionRules.value = []
     fileIntents.value = new Map()
     subtreeIntents.clear()
+    for (const check of inheritedFolderChecks.values()) check.aborted = true
+    inheritedFolderChecks.clear()
   }
 
   // ── 预检与发布 ───────────────────────────────────────────
@@ -843,6 +888,8 @@ export const usePikpakStore = defineStore('pikpak', () => {
     toggleFile,
     setCoveredFilesSelected,
     getBrowseFolderCoverage,
+    isReselectingFolder,
+    reselectInheritedFolder,
     dirCheckState,
     selectionTree,
     removeDirRule,

@@ -90,6 +90,7 @@
                 item.is_dir ? folderStates.get(item.file_id) === 'checked' : pikpakStore.isSelected(item.file_id)
               "
               :indeterminate="item.is_dir && folderStates.get(item.file_id) === 'indeterminate'"
+              :disabled="item.is_dir && pikpakStore.isReselectingFolder(item.file_id)"
               @update:checked="(checked) => toggleBrowseItem(item, checked)"
             >
               <span class="visually-hidden">{{
@@ -101,7 +102,13 @@
                 <FolderOutline />
               </n-icon>
               <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
-              <span v-if="folderStates.get(item.file_id) === 'loading'" class="dir-walk-hint text-secondary font-mono">
+              <span v-if="pikpakStore.isReselectingFolder(item.file_id)" class="dir-walk-hint text-secondary font-mono">
+                正在核对目录文件…
+              </span>
+              <span
+                v-else-if="folderStates.get(item.file_id) === 'loading'"
+                class="dir-walk-hint text-secondary font-mono"
+              >
                 正在展开… 已发现 {{ walkFoundCount(item) }} 个
               </span>
               <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
@@ -295,7 +302,8 @@ function toggleBrowseItem(item: PikPakFileItem, checked: boolean) {
   if (item.is_dir) {
     const coverage = inheritedFolderCoverage.value.get(item.file_id)
     if (coverage?.complete && !explicitFolderStates.value.has(item.file_id)) {
-      pikpakStore.setCoveredFilesSelected(coverage.fileIds, checked, item.file_id)
+      if (checked) void pikpakStore.reselectInheritedFolder(item)
+      else pikpakStore.setCoveredFilesSelected(coverage.fileIds, false, item.file_id)
     } else {
       void pikpakStore.toggleDir(item, browseAncestorIds.value)
     }

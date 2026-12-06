@@ -153,7 +153,7 @@ it('shows full inherited coverage before a parent rule is removed, then shows th
       parent.file_id,
     ])
     browseCheckbox().vm.$emit('update:checked', true)
-    await nextTick()
+    await flushPromises()
     expect(browseCheckbox().props()).toMatchObject({ checked: true, indeterminate: false })
 
     await goToRoot()
@@ -223,6 +223,7 @@ it.each([false, true])('unchecks files from all ancestor snapshots (new file: %s
     expect([...store.selectedFiles.keys()]).toEqual([sibling.file_id])
     expect(checkbox.props()).toMatchObject({ checked: false, indeterminate: false })
     await checkbox.trigger('click')
+    await flushPromises()
     expect(new Set(store.selectedFiles.keys())).toEqual(new Set([...coveredIds, sibling.file_id]))
     expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
   } finally {
@@ -280,17 +281,23 @@ it('selects and scans a partially covered folder when its mixed checkbox is clic
   }
 })
 
-it.each([false, true])(
-  'publishes only siblings after unchecking an inherited subtree (nested scan pending: %s)',
-  async (pending) => {
+const inheritedSelectionScenarios = [
+  { scenario: 'nested scan completed', pending: false, moved: false },
+  { scenario: 'nested scan pending', pending: true, moved: false },
+  { scenario: 'file moved before reselecting', pending: false, moved: true },
+]
+
+it.each(inheritedSelectionScenarios)(
+  'publishes the expected files after an inherited selection changes ($scenario)',
+  async ({ pending, moved }) => {
     const store = usePikpakStore()
     store.authStatus = { logged_in: true, state: 'logged_in' } as never
     const parent = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
     const middle = { ...parent, file_id: 'middle', name: 'Middle' }
     const nested = { ...parent, file_id: 'nested', name: 'Nested' }
-    const file = { file_id: 'original', name: 'original.mp4', is_dir: false, size_bytes: 1 }
-    const later = { ...file, file_id: 'later' }
-    const sibling = { ...file, file_id: 'sibling' }
+    const file = { file_id: 'original', name: 'original.mp4', is_dir: false, size_bytes: 1, parent_id: middle.file_id }
+    const later = { ...file, file_id: 'later', parent_id: nested.file_id }
+    const sibling = { ...file, file_id: 'sibling', parent_id: parent.file_id }
     const single = { ...file, file_id: 'single', parent_id: middle.file_id }
     const folders = new Map<string, PikPakFileItem[]>([
       ['', [parent]],
@@ -352,11 +359,20 @@ it.each([false, true])(
       expect(checkbox().attributes('aria-checked')).toBe('false')
       expect([...store.selectedFiles.keys()]).toEqual([sibling.file_id])
 
+      if (moved) {
+        folders.set(middle.file_id, [nested, single])
+        folders.set(parent.file_id, [middle, sibling, { ...file, parent_id: parent.file_id }])
+        await wrapper.get('.tree-toolbar button').trigger('click')
+        await flushPromises()
+        expect(store.getBrowseFolderCoverage(middle.file_id).fileIds).toContain(file.file_id)
+      }
       await checkbox().trigger('click')
-      expect(new Set(store.selectedFiles.keys())).toEqual(
-        new Set([file.file_id, later.file_id, single.file_id, sibling.file_id]),
-      )
-      await checkbox().trigger('click')
+      await flushPromises()
+      const reselected = moved ? [later, single, sibling] : [file, later, single, sibling]
+      expect(new Set(store.selectedFiles.keys())).toEqual(new Set(reselected.map((item) => item.file_id)))
+      expect(checkbox().attributes('aria-checked')).toBe('true')
+      if (!moved) await checkbox().trigger('click')
+      const expectedIds = (moved ? reselected : [sibling]).map((item) => item.file_id).sort()
 
       wrapper.getComponent(PublishConfigSharedSection).vm.$emit('update:selectedTarget', 'target')
       await nextTick()
@@ -364,13 +380,23 @@ it.each([false, true])(
       expect(submit.attributes('disabled')).toBeUndefined()
       await submit.trigger('click')
       await flushPromises()
-      expect(pikpakApi.inspect).toHaveBeenCalledExactlyOnceWith({ target_channel: 'target', remote_files: [sibling] })
+      expect(pikpakApi.inspect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target_channel: 'target' }))
+      expect(
+        vi
+          .mocked(pikpakApi.inspect)
+          .mock.lastCall?.[0].remote_files?.map((item) => item.file_id)
+          .sort(),
+      ).toEqual(expectedIds)
       expect(dialog.warning).toHaveBeenCalledWith(expect.objectContaining({ title: '确认提交 PikPak 发布任务' }))
       const confirm = vi.mocked(dialog.warning).mock.lastCall?.[0].onPositiveClick
       await confirm?.(new MouseEvent('click'))
-      expect(pikpakApi.publish).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ target_channel: 'target', remote_files: [sibling] }),
-      )
+      expect(pikpakApi.publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target_channel: 'target' }))
+      expect(
+        vi
+          .mocked(pikpakApi.publish)
+          .mock.lastCall?.[0].remote_files.map((item) => item.file_id)
+          .sort(),
+      ).toEqual(expectedIds)
     } finally {
       releaseNested()
       wrapper.unmount()

@@ -689,6 +689,26 @@ describe('pikpakStore Unit Tests', () => {
       expect(store.isSelected(later.file_id)).toBe(false)
     })
 
+    it('keeps inherited files excluded when the fresh folder check fails', async () => {
+      const store = usePikpakStore()
+      const parent: PikPakFileItem = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
+      const child: PikPakFileItem = { ...parent, file_id: 'child', name: 'Child' }
+      const file: PikPakFileItem = { file_id: 'clip', name: 'clip.mp4', is_dir: false, size_bytes: 1 }
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({ data: { items: [child] } } as never)
+        .mockResolvedValueOnce({ data: { items: [file] } } as never)
+        .mockRejectedValueOnce(new Error('offline'))
+      await store.toggleDir(parent)
+      store.setCoveredFilesSelected([file.file_id], false, child.file_id)
+
+      await store.reselectInheritedFolder(child)
+
+      expect(pikpakApi.fileList).toHaveBeenLastCalledWith(child.file_id, null, true)
+      expect(store.isSelected(file.file_id)).toBe(false)
+      expect(store.isReselectingFolder(child.file_id)).toBe(false)
+      expect(store.getBrowseFolderCoverage(child.file_id).fileIds).toEqual([file.file_id])
+    })
+
     it('keeps ancestor leaves visible when a child dir rule has an empty snapshot', () => {
       const store = usePikpakStore()
       const fileInB: PikPakFileItem = {

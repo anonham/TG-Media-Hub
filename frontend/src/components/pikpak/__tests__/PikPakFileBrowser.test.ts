@@ -77,7 +77,7 @@ it('uses subtree membership for the browse checkbox when a selected child owns t
   }
 })
 
-it('shows a removed parent as mixed while a deeper folder rule still selects files', async () => {
+it('shows full inherited coverage before a parent rule is removed, then shows the surviving child as mixed', async () => {
   const store = usePikpakStore()
   store.authStatus = { logged_in: true, state: 'logged_in' } as never
   const [parent, middle, child] = ['parent', 'middle', 'child'].map((file_id) => ({
@@ -87,11 +87,15 @@ it('shows a removed parent as mixed while a deeper folder rule still selects fil
     size_bytes: 0,
   }))
   const file = { file_id: 'clip', name: 'clip.mp4', is_dir: false, size_bytes: 1 }
+  const other = { ...file, file_id: 'other', name: 'other.mp4' }
+  const middleFile = { ...file, file_id: 'middle-clip', name: 'middle.mp4' }
+  const sibling = { ...middle, file_id: 'sibling' }
   const directories = new Map<string, PikPakFileItem[]>([
     ['', [parent]],
-    [parent.file_id, [middle]],
-    [middle.file_id, [child]],
+    [parent.file_id, [middle, sibling]],
+    [middle.file_id, [child, middleFile]],
     [child.file_id, [file]],
+    [sibling.file_id, [other]],
   ])
   vi.mocked(pikpakApi.fileList).mockImplementation(
     async (folderId) =>
@@ -101,26 +105,51 @@ it('shows a removed parent as mixed while a deeper folder rule still selects fil
   )
 
   const wrapper = shallowMount(PikPakFileBrowser, { global: { stubs: { Spin: { template: '<div><slot /></div>' } } } })
-  const browseCheckbox = () => wrapper.get('.file-list').getComponent({ name: 'Checkbox' })
+  const browseCheckbox = (index = 0) => wrapper.get('.file-list').findAllComponents({ name: 'Checkbox' })[index]
+  const enterFirstFolder = async () => {
+    await wrapper.get('.file-row-trigger').trigger('click')
+    await flushPromises()
+  }
+  const goToRoot = async () => {
+    await wrapper.get('.crumb').trigger('click')
+    await flushPromises()
+  }
   try {
     await flushPromises()
+    await enterFirstFolder()
+    await enterFirstFolder()
     browseCheckbox().vm.$emit('update:checked', true)
     await flushPromises()
-    for (let depth = 0; depth < 2; depth++) {
-      await wrapper.get('.file-row-trigger').trigger('click')
-      await flushPromises()
-    }
+    await goToRoot()
     browseCheckbox().vm.$emit('update:checked', true)
-    await flushPromises()
-    await wrapper.get('.crumb').trigger('click')
     await flushPromises()
     expect(browseCheckbox().props()).toMatchObject({ checked: true, indeterminate: false })
 
+    await enterFirstFolder()
+    expect(browseCheckbox().props()).toMatchObject({ checked: true, indeterminate: false })
+    expect(browseCheckbox(1).props()).toMatchObject({ checked: true, indeterminate: false })
+    browseCheckbox().vm.$emit('update:checked', false)
+    await nextTick()
+    expect(browseCheckbox().props()).toMatchObject({ checked: false, indeterminate: false })
+    expect([...store.selectedFiles.keys()]).toEqual([other.file_id])
+    expect(store.selectionRules.map((rule) => rule.kind === 'dir' && rule.dirId)).toEqual([
+      child.file_id,
+      parent.file_id,
+    ])
+    browseCheckbox().vm.$emit('update:checked', true)
+    await nextTick()
+    expect(browseCheckbox().props()).toMatchObject({ checked: true, indeterminate: false })
+
+    await goToRoot()
     browseCheckbox().vm.$emit('update:checked', false)
     await flushPromises()
     expect(store.selectionRules).toMatchObject([{ dirId: child.file_id }])
     expect(store.isSelected(file.file_id)).toBe(true)
     expect(browseCheckbox().props()).toMatchObject({ checked: false, indeterminate: true })
+
+    await enterFirstFolder()
+    expect(browseCheckbox().props()).toMatchObject({ checked: false, indeterminate: true })
+    expect(browseCheckbox(1).props()).toMatchObject({ checked: false, indeterminate: false })
 
     store.clearCache()
     await flushPromises()

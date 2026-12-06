@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick, type Component } from 'vue'
 import Download from '../create/DownloadView.vue'
 import Forward from '../create/ForwardView.vue'
@@ -471,12 +471,45 @@ describe('submission race regressions', () => {
       } else {
         older.resolve(blocking)
         await first
+        expect(state.inspectResult).toBeNull()
         newer.resolve(null)
       }
       await Promise.all([first, second, submission])
       expect(state.inspectResult).toEqual(blocking)
       await state.handleSubmit()
       expect(mocks.task.submitFolderPublish).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([false, true])(
+    'uses the newer valid report without waiting for an older inspection (readable: %s)',
+    async (readable) => {
+      const { state } = setup(Publish)
+      Object.assign(state, { folderPath: '/media', selectedTarget: 'target' })
+      await nextTick()
+      const older = deferred<unknown>()
+      const newer = deferred<unknown>()
+      const permission = deferred<unknown>()
+      mocks.preset.inspectPresetChannel.mockReturnValue(permission.promise)
+      mocks.task.inspectFolder.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+      const first = state.handleInspect()
+      const submission = state.handleSubmit()
+      const second = state.handleInspect()
+
+      permission.resolve({ has_write_permission: true })
+      await flushPromises()
+      await state.handleInspect()
+      expect(mocks.task.inspectFolder).toHaveBeenCalledTimes(2)
+      const report = { valid_files_count: Number(readable), unavailable_files_count: Number(!readable) }
+      newer.resolve(report)
+      await second
+      await flushPromises()
+      expect(state.submitting).toBe(false)
+      expect(mocks.task.submitFolderPublish).toHaveBeenCalledTimes(Number(readable))
+
+      older.resolve({ valid_files_count: Number(!readable), unavailable_files_count: Number(readable) })
+      await Promise.all([first, submission])
+      expect(state.inspectResult).toEqual(report)
     },
   )
 

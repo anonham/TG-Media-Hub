@@ -90,7 +90,7 @@
                 item.is_dir ? folderStates.get(item.file_id) === 'checked' : pikpakStore.isSelected(item.file_id)
               "
               :indeterminate="item.is_dir && folderStates.get(item.file_id) === 'indeterminate'"
-              @update:checked="toggleBrowseItem(item)"
+              @update:checked="(checked) => toggleBrowseItem(item, checked)"
             >
               <span class="visually-hidden">{{
                 item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}`
@@ -289,10 +289,16 @@ const currentItems = computed(() => currentEntry.value?.items || [])
 const currentLoading = computed(() => currentEntry.value?.loading || false)
 const currentError = computed(() => currentEntry.value?.error || null)
 
-function toggleBrowseItem(item: PikPakFileItem) {
+const browseAncestorIds = computed(() => breadcrumbStack.value.map((crumb) => crumb.id).filter(Boolean))
+
+function toggleBrowseItem(item: PikPakFileItem, checked: boolean) {
   if (item.is_dir) {
-    const ancestorDirIds = breadcrumbStack.value.map((crumb) => crumb.id).filter(Boolean)
-    void pikpakStore.toggleDir(item, ancestorDirIds)
+    const coverage = inheritedFolderCoverage.value.get(item.file_id)
+    if (coverage?.complete && !explicitFolderStates.value.has(item.file_id)) {
+      pikpakStore.setCoveredFilesSelected(coverage.fileIds, checked)
+    } else {
+      void pikpakStore.toggleDir(item, browseAncestorIds.value)
+    }
   } else {
     pikpakStore.toggleFile(item)
   }
@@ -362,14 +368,53 @@ const selectedTreeRows = computed<SelectedTreeRow[]>(() => {
   return rows
 })
 
-const folderStates = computed(() => {
+const explicitFolderStates = computed(() => {
   const states = new Map<string, SelectionTreeNode['checkState'] | 'loading'>()
   for (const row of selectedTreeRows.value) {
     if (row.type === 'dir') states.set(row.node.dirId, row.node.loading ? 'loading' : row.node.checkState)
   }
+  return states
+})
+
+const inheritedFolderCoverage = computed(() => {
+  const rulesById = new Map(
+    pikpakStore.selectionRules
+      .filter((rule): rule is DirSelectionRule => rule.kind === 'dir' && !rule.loading)
+      .map((rule) => [rule.dirId, rule]),
+  )
+  const ancestorRules = browseAncestorIds.value
+    .map((id) => rulesById.get(id))
+    .filter((rule): rule is DirSelectionRule => rule !== undefined)
+    .reverse()
+  const coverage = new Map<string, { fileIds: string[]; complete: boolean }>()
+  for (const item of currentItems.value) {
+    if (!item.is_dir) continue
+    for (const rule of ancestorRules) {
+      const ids = rule.subtreeLeafIds?.get(item.file_id)
+      if (!ids) continue
+      const fileIds = [...ids].filter((id) => rule.leaves.has(id))
+      if (fileIds.length === 0) continue
+      if (!rule.truncated) {
+        coverage.set(item.file_id, { fileIds, complete: true })
+        break
+      }
+      if (!coverage.has(item.file_id) && fileIds.some(pikpakStore.isSelected)) {
+        coverage.set(item.file_id, { fileIds, complete: false })
+      }
+    }
+  }
+  return coverage
+})
+
+const folderStates = computed(() => {
+  const states = new Map(explicitFolderStates.value)
+  for (const [id, { fileIds, complete }] of inheritedFolderCoverage.value) {
+    if (states.has(id) || !fileIds.some(pikpakStore.isSelected)) continue
+    states.set(id, complete && fileIds.every(pikpakStore.isSelected) ? 'checked' : 'indeterminate')
+  }
   for (const rule of pikpakStore.selectionRules) {
     if (rule.kind !== 'dir' || !rule.ancestorDirIds) continue
-    const state = states.get(rule.dirId)
+    const state = explicitFolderStates.value.get(rule.dirId)
     if (state !== 'checked' && state !== 'indeterminate') continue
     for (const ancestorId of rule.ancestorDirIds) {
       if (!states.has(ancestorId)) states.set(ancestorId, 'indeterminate')

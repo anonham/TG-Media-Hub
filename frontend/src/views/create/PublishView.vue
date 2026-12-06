@@ -497,9 +497,10 @@ const inspecting = ref(false)
 const inspectResult = ref<InspectFolderResponse | null>(null)
 type FolderInspectionContext = { folder: string; target: string | null; accountId: number | null }
 type FolderInspections = {
-  pending: Set<Promise<void>>
-  latest: { callId: number; report: InspectFolderResponse } | null
-  viewGeneration: number
+  pending: Map<number, Promise<void>>
+  latest: { generation: number; report: InspectFolderResponse } | null
+  latestGeneration: number
+  validatingSubmission: boolean
 }
 const inspectResultContext = ref<FolderInspectionContext | null>(null)
 const folderInspections = new Map<string, FolderInspections>()
@@ -519,9 +520,10 @@ function trackFolderInspections(key: string, context: FolderInspectionContext): 
   if (existing) return existing
   const report = sameInspectionContext(inspectResultContext.value, context) ? inspectResult.value : null
   const inspections: FolderInspections = {
-    pending: new Set(),
-    latest: report ? { callId: folderInspectCallId, report } : null,
-    viewGeneration: 0,
+    pending: new Map(),
+    latest: report ? { generation: folderInspectGen, report } : null,
+    latestGeneration: 0,
+    validatingSubmission: false,
   }
   folderInspections.set(key, inspections)
   return inspections
@@ -661,40 +663,41 @@ async function handleInspect() {
   const context = { folder: reqFolder, target: reqTarget, accountId: reqAccountId }
   const contextKey = inspectionContextKey(context)
   const inspections = trackFolderInspections(contextKey, context)
-  inspections.viewGeneration = ++folderInspectGen
+  if (inspections.validatingSubmission) return
+  const generation = ++folderInspectGen
+  inspections.latestGeneration = generation
   const callId = ++folderInspectCallId
   inspecting.value = true
 
-  const inspection = (async () => {
-    const res = await taskStore.inspectFolder(reqFolder, reqTarget, reqAccountId)
-    // A failed recheck cannot invalidate an earlier successful report for this context.
-    if (res && (!inspections.latest || callId > inspections.latest.callId)) {
-      inspections.latest = { callId, report: res }
-    }
-    const currentAccountId = selectedAccountId.value ? Number(selectedAccountId.value) : null
-    if (
-      inspections.viewGeneration !== folderInspectGen ||
-      folderPath.value.trim() !== reqFolder ||
-      selectedTarget.value !== reqTarget ||
-      currentAccountId !== reqAccountId
-    ) {
-      return
-    }
-    inspectResult.value = inspections.latest?.report ?? null
-    inspectResultContext.value = inspectResult.value ? context : null
-  })()
-  inspections.pending.add(inspection)
-  try {
-    await inspection
-  } finally {
-    inspections.pending.delete(inspection)
-    if (inspections.pending.size === 0 && submittingInspectionKey !== contextKey) {
-      folderInspections.delete(contextKey)
-    }
-    if (callId === folderInspectCallId) {
-      inspecting.value = false
-    }
-  }
+  const inspection = taskStore
+    .inspectFolder(reqFolder, reqTarget, reqAccountId)
+    .then((report) => {
+      if (report && (!inspections.latest || generation > inspections.latest.generation)) {
+        inspections.latest = { generation, report }
+      }
+    })
+    .finally(() => {
+      inspections.pending.delete(generation)
+      // Update the preview after the latest request settles. An older valid report can then serve as fallback.
+      const currentAccountId = selectedAccountId.value ? Number(selectedAccountId.value) : null
+      if (
+        (generation === inspections.latestGeneration || generation === inspections.latest?.generation) &&
+        inspections.latestGeneration === folderInspectGen &&
+        !inspections.pending.has(inspections.latestGeneration) &&
+        folderPath.value.trim() === reqFolder &&
+        selectedTarget.value === reqTarget &&
+        currentAccountId === reqAccountId
+      ) {
+        inspectResult.value = inspections.latest?.report ?? null
+        inspectResultContext.value = inspectResult.value ? context : null
+      }
+      if (inspections.pending.size === 0 && submittingInspectionKey !== contextKey) {
+        folderInspections.delete(contextKey)
+      }
+      if (callId === folderInspectCallId) inspecting.value = false
+    })
+  inspections.pending.set(generation, inspection)
+  await inspection
 }
 
 async function handleSubmit() {
@@ -760,9 +763,13 @@ async function handleSubmit() {
       console.warn('提交前权限检测异常，跳过硬阻断', err)
     }
 
-    while (inspections.pending.size > 0) {
-      await Promise.all(inspections.pending)
+    // Fix the set at the end of the permission check. Only newer requests can supersede a valid report.
+    inspections.validatingSubmission = true
+    for (const [generation, inspection] of [...inspections.pending].reverse()) {
+      if (inspections.latest && generation <= inspections.latest.generation) break
+      await inspection
     }
+    inspections.validatingSubmission = false
     if (folderInspectionHasNoReadableMedia(inspections.latest?.report ?? null)) {
       message.warning('该文件夹没有可读取的媒体文件，请修复路径或权限后重新巡检')
       return
@@ -792,6 +799,7 @@ async function handleSubmit() {
       showSubmitSuccessModal(res.taskId)
     }
   } finally {
+    inspections.validatingSubmission = false
     submittingInspectionKey = null
     if (inspections.pending.size === 0) folderInspections.delete(inspectionKey)
     submitting.value = false

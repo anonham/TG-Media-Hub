@@ -42,6 +42,7 @@ export interface DirSelectionRule {
   dirName: string
   dirPath: string
   ancestorDirIds?: string[]
+  subtreeLeafIds?: Map<string, Set<string>>
   leaves: Map<string, PikPakFileItem>
   dirTree: Record<string, string>
   loading: boolean
@@ -496,10 +497,11 @@ export const usePikpakStore = defineStore('pikpak', () => {
   async function walkSubtree(
     dirItem: PikPakFileItem,
     rule: DirSelectionRule,
-  ): Promise<{ leaves: Map<string, PikPakFileItem>; truncated: boolean }> {
+  ): Promise<{ leaves: Map<string, PikPakFileItem>; subtreeLeafIds: Map<string, Set<string>>; truncated: boolean }> {
     const MAX_WALK_RESTARTS = 2
     let walkGeneration = folderCacheGeneration
     let leaves = new Map<string, PikPakFileItem>()
+    let subtreeLeafIds = new Map<string, Set<string>>()
     let dirTree: Record<string, string> = { [dirItem.file_id]: dirItem.name || '' }
     let visitedFolderIds = new Set<string>()
     let truncated = false
@@ -514,9 +516,9 @@ export const usePikpakStore = defineStore('pikpak', () => {
       return entry
     }
 
-    async function crawl(folderId: string, currentPath: string, depth: number) {
+    async function crawl(folderId: string, currentPath: string, ancestors: string[]) {
       if (rule.aborted || invalidated) return
-      if (depth > MAX_WALK_DEPTH || leaves.size >= MAX_WALK_FILES) {
+      if (ancestors.length > MAX_WALK_DEPTH || leaves.size >= MAX_WALK_FILES) {
         // 显式标记截断 —— 不再把残缺遍历当作完整目录选区呈现
         truncated = true
         return
@@ -539,7 +541,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
             }
             const subPath = `${currentPath}/${item.name}`
             dirTree[item.file_id] = subPath
-            await crawl(item.file_id, subPath, depth + 1)
+            await crawl(item.file_id, subPath, [...ancestors, item.file_id])
             if (rule.aborted || invalidated) return
           } else if (!leaves.has(item.file_id)) {
             // 限额在逐页流式遍历中即时检查 —— 触顶后立即停止后续翻页拉取
@@ -548,6 +550,14 @@ export const usePikpakStore = defineStore('pikpak', () => {
               return
             }
             leaves.set(item.file_id, item)
+            for (const ancestorId of ancestors) {
+              let ids = subtreeLeafIds.get(ancestorId)
+              if (!ids) {
+                ids = new Set()
+                subtreeLeafIds.set(ancestorId, ids)
+              }
+              ids.add(item.file_id)
+            }
             rule.foundCount = leaves.size
           }
         }
@@ -570,20 +580,21 @@ export const usePikpakStore = defineStore('pikpak', () => {
     for (let attempt = 0; attempt <= MAX_WALK_RESTARTS; attempt++) {
       walkGeneration = folderCacheGeneration
       leaves = new Map()
+      subtreeLeafIds = new Map()
       dirTree = { [dirItem.file_id]: dirItem.name || '' }
       visitedFolderIds = new Set()
       truncated = false
       invalidated = false
       rule.dirTree = dirTree
       rule.foundCount = 0
-      await crawl(dirItem.file_id, dirItem.name || '', 1)
+      await crawl(dirItem.file_id, dirItem.name || '', [dirItem.file_id])
       if (rule.aborted) throw new Error('aborted')
       if (folderCacheGeneration !== walkGeneration) invalidated = true
       if (!invalidated) break
     }
     if (invalidated) throw new Error('目录缓存持续失效，请重试')
     rule.dirTree = dirTree
-    return { leaves, truncated }
+    return { leaves, subtreeLeafIds, truncated }
   }
 
   async function toggleDir(item: PikPakFileItem, ancestorDirIds: string[] = []) {
@@ -614,10 +625,11 @@ export const usePikpakStore = defineStore('pikpak', () => {
     const reactiveRule = findDirRule(item.file_id) || initialRule
     const isStillCurrent = () => !reactiveRule.aborted && selectionRules.value.includes(reactiveRule)
     try {
-      const { leaves, truncated } = await walkSubtree(item, reactiveRule)
+      const { leaves, subtreeLeafIds, truncated } = await walkSubtree(item, reactiveRule)
       if (!isStillCurrent()) return
       excludedFileIds.value = new Set([...excludedFileIds.value].filter((id) => !leaves.has(id)))
       reactiveRule.leaves = leaves
+      reactiveRule.subtreeLeafIds = subtreeLeafIds
       reactiveRule.loading = false
       reactiveRule.truncated = truncated
       selectionRules.value = [...selectionRules.value]
@@ -645,6 +657,15 @@ export const usePikpakStore = defineStore('pikpak', () => {
       if (r.kind === 'dir' && r.dirId === dirId) r.aborted = true
     }
     selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'dir' && r.dirId === dirId))
+  }
+
+  function setCoveredFilesSelected(fileIds: Iterable<string>, selected: boolean) {
+    const exclusions = new Set(excludedFileIds.value)
+    for (const fileId of fileIds) {
+      if (selected) exclusions.delete(fileId)
+      else exclusions.add(fileId)
+    }
+    excludedFileIds.value = exclusions
   }
 
   function toggleFile(item: PikPakFileItem) {
@@ -777,6 +798,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
     selectionView,
     toggleDir,
     toggleFile,
+    setCoveredFilesSelected,
     dirCheckState,
     selectionTree,
     removeDirRule,

@@ -105,7 +105,7 @@ def normalized_file_extension(name: str) -> str:
     ext = os.path.splitext(name)[1].lower()
     if not ext:
         return ""
-    if ext in settings.VALID_MEDIA_EXTENSIONS or _FILE_EXTENSION_RE.fullmatch(ext):
+    if ext in settings.VALID_MEDIA_EXTENSIONS or (_FILE_EXTENSION_RE.fullmatch(ext) and not ext[1:].isdigit()):
         return ext
     return ""
 

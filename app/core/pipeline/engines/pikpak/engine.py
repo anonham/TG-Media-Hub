@@ -25,6 +25,7 @@ from app.core.pikpak.taxonomy import (
     PikPakPublishError,
     PikPakPublishFatalError,
     PikPakPublishRiskControlError,
+    PikPakPublishThrottledError,
     PikPakQuotaError,
     wrap_pikpak_failure,
 )
@@ -67,13 +68,17 @@ logger = logging.getLogger(__name__)
 # Local reuse window for a preflight URL, independent of the CDN's actual expiry.
 _TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S = 5.0
 TS_FAIL_OPEN_LOG_PREFIX = "⚠️ 远端 TS 头部校验未决 (fail-open 放行)"
-_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS: tuple[type[BaseException], ...] = (
+_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS: tuple[type[Exception], ...] = (
     PikPakAuthError,
     PikPakNotFoundError,
     PikPakQuotaError,
     CliPikPakRiskControlError,
+    scp_mod.PikPakNotFoundError,
+    scp_mod.PikPakRiskControlError,
+    scp_mod.PikPakThrottledError,
     PikPakPublishFatalError,
     PikPakPublishRiskControlError,
+    PikPakPublishThrottledError,
 )
 
 
@@ -135,6 +140,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
                 is_cancelled=context.is_cancelled,
                 is_paused=context.is_paused,
                 reraise_exceptions=_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS,
+                classify_cdn_errors=True,
             )
         except _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS as exc:
             if isinstance(exc, PikPakPublishError):
@@ -172,13 +178,19 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         if not ext:
             return await self._sniff_extensionless_item(item, context, _resolve_link, lambda: prefetched)
 
-        verified, reason = await verify_remote_mpeg_ts_head(
-            _resolve_link,
-            file_size=item.size_bytes,
-            ext=ext,
-            is_cancelled=context.is_cancelled,
-            is_paused=context.is_paused,
-        )
+        try:
+            verified, reason = await verify_remote_mpeg_ts_head(
+                _resolve_link,
+                file_size=item.size_bytes,
+                ext=ext,
+                is_cancelled=context.is_cancelled,
+                is_paused=context.is_paused,
+                reraise_exceptions=_PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS,
+            )
+        except _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS as exc:
+            if isinstance(exc, PikPakPublishError):
+                raise
+            raise self._wrap_failure(exc) from exc
         if verified is False:
             return False, reason
         if verified is True and prefetched is not None:
@@ -255,14 +267,19 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         await precheck_cdn_range(stream_url)
 
     async def _probe_and_precheck_stream_url(self, item: PublishItem) -> str:
-        """Reuse an extensionless admission link. Named split inputs retain fresh-link prechecks."""
+        """Reuse an extensionless admission link, refreshing once on expiry. Named split inputs fetch fresh."""
         cached_url = self.pop_prefetched_link(item.item_id)
         if item.detected_ext and cached_url:
-            url = cached_url
-        else:
-            if self._link_provider is None:
-                raise PikPakPublishFatalError("link", "缺少 link_provider")
-            url = await _make_pikpak_url_provider(self._link_provider, item.item_id, strict=True)()
+            try:
+                await self._precheck_cdn_range(cached_url)
+                return cached_url
+            except PikPakPublishError as exc:
+                if exc.category != "link_expired":
+                    raise
+                logger.info("无后缀准入复用直链已过期，重新 JIT 索链并预检: file_id=%s", item.item_id)
+        if self._link_provider is None:
+            raise PikPakPublishFatalError("link", "缺少 link_provider")
+        url = await _make_pikpak_url_provider(self._link_provider, item.item_id, strict=True)()
         await self._precheck_cdn_range(url)
         return url
 

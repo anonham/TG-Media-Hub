@@ -641,7 +641,7 @@ class PublishPipeline:
     ) -> None:
         singles_seen = 0
         leftovers: list[PublishItem] = []
-        async for group in self._pikpak_groups(publishable, context):
+        async for group in self._pikpak_groups(publishable, context, counters, b):
             if context.album_mode and is_image_item(group[0]):
                 leftovers.extend(await self._transport_pikpak_album(group, context, counters, b, all_skipped))
                 continue
@@ -653,16 +653,19 @@ class PublishPipeline:
             singles_seen += 1
 
     async def _pikpak_groups(
-        self, items: list[PublishItem], context: PublishContext
+        self,
+        items: list[PublishItem],
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
     ) -> AsyncIterator[list[PublishItem]]:
         images: list[PublishItem] = []
         pending: list[PublishItem] = []
         for item in items:
             check_signals(context)
-            if not _media_ext(item):
-                if not await self._admit_remote_item(item, context):
-                    continue
-            elif context.album_mode and not is_image_item(item):
+            if not _media_ext(item) and not await self._admit_remote_item(item, context, counters, b):
+                continue
+            if context.album_mode and not is_image_item(item):
                 pending.append(item)
                 continue
             if context.album_mode and is_image_item(item):
@@ -684,13 +687,38 @@ class PublishPipeline:
         if context.task_id:
             await TaskQueueRepository.append_log_async(context.task_id, msg)
 
-    async def _admit_remote_item(self, item: PublishItem, context: PublishContext) -> bool:
-        valid, reason = await self.engine.preflight_item(item, context)
+    async def _admit_remote_item(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
+    ) -> bool:
+        try:
+            valid, reason = await self.engine.preflight_item(item, context)
+        except PikPakPublishError as exc:
+            if exc.category == "not_found":
+                await self._handle_transport_failure(exc, item, context, b, is_pikpak=True)
+                return False
+            raise
         if valid:
             return True
         entry = {"file_name": item.name or item.item_id, "reason": reason or "非有效媒体格式，已自动过滤"}
         context.ignored_files.append(entry)
+        counters.total_files = max(0, counters.total_files - 1)
+        context.total_files_count = counters.total_files
+        context.total_bytes_sum = max(0, context.total_bytes_sum - max(0, int(item.size_bytes or 0)))
         await self._log_media_skip(context, entry)
+        emit_progress(
+            context,
+            current=counters.published,
+            total=counters.total_files,
+            name=f"⏭️ [已过滤] {entry['file_name']}",
+            percent=counters.percent(),
+            force_db=True,
+            done_bytes=counters.done_bytes,
+            all_bytes=context.total_bytes_sum,
+        )
         return False
 
     async def _transport_pikpak_album(
@@ -780,7 +808,7 @@ class PublishPipeline:
             not item.detected_ext
             and _media_ext(item) in TS_AMBIGUOUS_EXTENSIONS
             and isinstance(self.engine, MediaTransportEngine)
-            and not await self._admit_remote_item(item, context)
+            and not await self._admit_remote_item(item, context, counters, b)
         ):
             return
         # PikPak 超限治理 (历史顺序: 防重之后; 与本地共用 filtering.handle_oversize)。

@@ -111,15 +111,27 @@ describe('Task components drawer and batch regressions', () => {
     vi.restoreAllMocks()
   })
 
-  it('shows filtered media separately from upload failures', () => {
+  it('shows filtered media separately from upload failures and displays truncation note', () => {
     const task = {
       ...makeTask('task-filtered', 'pikpak_publish'),
-      params: { ignored_files: { items: [{ file_name: 'notes', reason: '文件头未匹配' }], total: 1 } },
+      params: {
+        ignored_files: { items: [{ file_name: 'notes', reason: '文件头未匹配' }], total: 55 },
+        failed_files: { items: [{ file_name: 'broken.mp4', reason: '网络超时' }], total: 1 },
+      },
     }
     const wrapper = mount(TaskDiagnosisTab, { props: { task } })
-    const table = wrapper.findAll('table').find((element) => element.text().includes('已过滤文件'))
-    expect(table?.text()).toContain('notes')
-    expect(table?.text()).toContain('文件头未匹配')
+    const tables = wrapper.findAll('table')
+    const ignoredTable = tables.find((element) => element.text().includes('已过滤文件'))
+    const failedTable = tables.find((element) => element.text().includes('broken.mp4'))
+    expect(ignoredTable).toBeDefined()
+    expect(failedTable).toBeDefined()
+    expect(ignoredTable).not.toBe(failedTable)
+    expect(ignoredTable?.text()).toContain('notes')
+    expect(ignoredTable?.text()).toContain('文件头未匹配')
+    expect(ignoredTable?.text()).not.toContain('broken.mp4')
+    expect(failedTable?.text()).toContain('网络超时')
+    expect(failedTable?.text()).not.toContain('notes')
+    expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
     wrapper.unmount()
   })
 

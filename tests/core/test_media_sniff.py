@@ -294,6 +294,8 @@ def test_sniff_media_extension(head, extension):
     [
         "【1歳の娘がいるママが久しぶりに旦...   雄 -YUU-",
         "2026.12.06 婚礼现场",
+        "2026.12",
+        "Ep.01",
         "Vol.1 完整版",
     ],
 )

@@ -1549,7 +1549,7 @@ async def test_extensionless_split_routes_and_reuses_link(head, channel):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["429", "503", "200", "short", "link_timeout", "empty_link"])
+@pytest.mark.parametrize("failure", ["200", "short", "link_timeout", "empty_link"])
 async def test_extensionless_inconclusive_probe_is_retryable_without_side_effects(failure):
     async def handler(request):
         assert request.headers["Range"] == "bytes=0-2047"
@@ -1586,6 +1586,60 @@ async def test_extensionless_inconclusive_probe_is_retryable_without_side_effect
         cleanup.archive_single_item.assert_not_awaited()
         ctx.userbot_client.send_message.assert_not_awaited()
         ctx.userbot_client.send_file.assert_not_awaited()
+        assert ctx.ignored_files == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "headers", "expected_cls_name", "expected_category", "expected_retry_after", "expected_data_plane"),
+    [
+        (429, {"Retry-After": "37"}, "PikPakPublishThrottledError", "throttled", 37.0, None),
+        (503, {}, "PikPakPublishThrottledError", "throttled", None, None),
+        (
+            200,
+            {"Content-Type": "text/html; charset=utf-8"},
+            "PikPakPublishRiskControlError",
+            "risk_control",
+            None,
+            True,
+        ),
+    ],
+)
+async def test_extensionless_probe_preserves_cdn_throttling_and_risk_control(
+    status, headers, expected_cls_name, expected_category, expected_retry_after, expected_data_plane
+):
+    from app.core.pikpak import taxonomy
+
+    async def handler(request):
+        assert request.headers["Range"] == "bytes=0-2047"
+        return web.Response(status=status, body=b"<html>challenge</html>", headers=headers)
+
+    expected_type = getattr(taxonomy, expected_cls_name)
+    async with _RangeHttpServer(handler) as srv:
+        links = AsyncMock(return_value=[srv.base_url + "/item"])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        cleanup = AsyncMock()
+        pipe = PublishPipeline(PikPakSnapshotSource([PublishItem("fid", "large", 8192)]), engine, cleanup=cleanup)
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            video_split_threshold_bytes=4096,
+            oversize_policy="split",
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", new_callable=AsyncMock) as send,
+            pytest.raises(expected_type) as exc_info,
+        ):
+            await pipe.execute(ctx)
+        assert exc_info.value.category == expected_category
+        assert exc_info.value.retry_after == expected_retry_after
+        if expected_data_plane is not None:
+            assert exc_info.value.is_data_plane is expected_data_plane
+        send.assert_not_awaited()
+        cleanup.cleanup.assert_not_awaited()
         assert ctx.ignored_files == []
 
 
@@ -1714,9 +1768,7 @@ async def test_detected_local_name_reaches_bot_upload_and_placeholder_edit(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_type", ["local", "pikpak"])
-async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext(
-    source_type, tmp_path, monkeypatch
-):
+async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext(source_type, tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.DOWNLOAD_DIR", str(tmp_path))
     title = "【1歳の娘がいるママ...   雄 -YUU-"
     mp4_head = b"\0\0\0\x18ftypisom".ljust(4096, b"\0")
@@ -1756,6 +1808,7 @@ async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("item_name", ["no_suffix_video", "sample.ts"])
 @pytest.mark.parametrize(
     ("exc_cls_name", "expected_cls_name", "expected_category"),
     [
@@ -1765,8 +1818,8 @@ async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext
         ("PikPakRiskControlError", "PikPakPublishRiskControlError", "risk_control"),
     ],
 )
-async def test_pikpak_extensionless_probe_propagates_fatal_and_risk_control_errors(
-    exc_cls_name, expected_cls_name, expected_category
+async def test_pikpak_preflight_propagates_fatal_and_risk_control_errors(
+    item_name, exc_cls_name, expected_cls_name, expected_category
 ):
     from app.core.pikpak import taxonomy
 
@@ -1774,9 +1827,172 @@ async def test_pikpak_extensionless_probe_propagates_fatal_and_risk_control_erro
     expected_type = getattr(taxonomy, expected_cls_name)
     links = AsyncMock(side_effect=raw_exc)
     engine = PikPakStreamTransportEngine(link_provider=links)
-    item = PublishItem("fid-err", "no_suffix_video", 4096)
+    item = PublishItem("fid-err", item_name, 4096)
     ctx = PublishContext(task_id="", target_chat_id=-1001, source_type="pikpak", userbot_client=AsyncMock())
 
     with pytest.raises(expected_type) as exc_info:
         await engine.preflight_item(item, ctx)
     assert exc_info.value.category == expected_category
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_mode", ["cli_not_found", "cdn_404", "ts_cli_not_found"])
+async def test_pikpak_admission_not_found_is_isolated_to_failed_item(missing_mode):
+    from app.core.pikpak.taxonomy import PikPakNotFoundError
+
+    async def handler(request):
+        return web.Response(status=404)
+
+    async with _RangeHttpServer(handler) as srv:
+        missing_name = "gone.ts" if missing_mode == "ts_cli_not_found" else "gone_clip"
+
+        async def _links(ids: list[str]) -> list[str]:
+            if ids == ["fid-missing"]:
+                if missing_mode == "cdn_404":
+                    return [srv.base_url + "/gone"]
+                raise PikPakNotFoundError("file deleted")
+            return [srv.base_url + "/ok.mp4"]
+
+        engine = PikPakStreamTransportEngine(link_provider=_links)
+        items = [
+            PublishItem("fid-missing", missing_name, 4096, source_type="pikpak"),
+            PublishItem("fid-ok", "survivor.mp4", 4096, source_type="pikpak"),
+        ]
+        sent_ids: list[str] = []
+
+        async def _fake_send(item, context):
+            sent_ids.append(item.item_id)
+            return TransportOutcome(message_ids=[88], speed_mb_s=1.0, client_label="mock")
+
+        pipe = PublishPipeline(PikPakSnapshotSource(items), engine, notifier=AsyncMock())
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            delay_seconds=0,
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", side_effect=_fake_send),
+        ):
+            result = await pipe.execute(ctx)
+
+    assert sent_ids == ["fid-ok"]
+    assert result.published_count == 1
+    assert result.ignored_files == []
+    assert any(missing_name in f for f in result.failed_files)
+
+
+@pytest.mark.asyncio
+async def test_pikpak_album_defers_sniffed_video_and_preserves_send_delay():
+    mp4_payload = b"\0\0\0\x18ftypisom".ljust(4096, b"\0")
+    events: list[str] = []
+
+    async with _RangeHttpServer(_make_byte_range_handler(mp4_payload)) as srv:
+        engine = PikPakStreamTransportEngine(link_provider=AsyncMock(return_value=[srv.base_url + "/vid"]))
+        items = [
+            PublishItem("fid-vid", "clip_no_ext", len(mp4_payload), source_type="pikpak"),
+            PublishItem("fid-img1", "p1.jpg", 1024, source_type="pikpak"),
+            PublishItem("fid-img2", "p2.jpg", 1024, source_type="pikpak"),
+        ]
+
+        async def _fake_album(chunk, context):
+            events.append("album:" + ",".join(i.name for i in chunk))
+            return [TransportOutcome(message_ids=[10 + idx]) for idx, _ in enumerate(chunk)]
+
+        async def _fake_send(item, context):
+            events.append("single:" + item.upload_name)
+            return TransportOutcome(message_ids=[99])
+
+        async def _fake_wait(context, delay):
+            events.append(f"wait:{delay}")
+
+        pipe = PublishPipeline(PikPakSnapshotSource(items), engine, notifier=AsyncMock())
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            album_mode=True,
+            delay_seconds=3.0,
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch("app.core.pipeline.pipeline.wait_with_signals", side_effect=_fake_wait),
+            patch.object(engine, "send_album", side_effect=_fake_album),
+            patch.object(engine, "send_item", side_effect=_fake_send),
+        ):
+            result = await pipe.execute(ctx)
+
+    assert result.published_count == 3
+    assert events == ["album:p1.jpg,p2.jpg", "wait:3.0", "single:clip_no_ext.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_pikpak_ignored_remote_item_adjusts_progress_totals():
+    text_payload = b"plain text".ljust(4096, b"x")
+    progress_calls: list[dict[str, object]] = []
+
+    def _progress_cb(current, total, speed, eta, name, **kwargs):
+        progress_calls.append({"current": current, "total": total, "name": name, **kwargs})
+
+    async with _RangeHttpServer(_make_byte_range_handler(text_payload)) as srv:
+        engine = PikPakStreamTransportEngine(link_provider=AsyncMock(return_value=[srv.base_url + "/notes"]))
+        items = [
+            PublishItem("fid-ok", "video.mp4", 2048, source_type="pikpak"),
+            PublishItem("fid-bad", "notes", 4096, source_type="pikpak"),
+        ]
+        pipe = PublishPipeline(PikPakSnapshotSource(items), engine, notifier=AsyncMock())
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            delay_seconds=0,
+            progress_callback=_progress_cb,
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", new=AsyncMock(return_value=TransportOutcome(message_ids=[7]))),
+        ):
+            result = await pipe.execute(ctx)
+
+    assert result.published_count == 1
+    assert result.total_files_count == 1
+    assert len(result.ignored_files) == 1
+    assert progress_calls[-1]["current"] == 1
+    assert progress_calls[-1]["total"] == 1
+    assert progress_calls[-1]["percent"] == 100.0
+    assert progress_calls[-1]["total_bytes_done"] == 2048
+    assert progress_calls[-1]["total_bytes_all"] == 2048
+
+
+@pytest.mark.asyncio
+async def test_extensionless_split_refreshes_expired_prefetched_link():
+    from app.core.pikpak.taxonomy import PikPakPublishRetryableError
+
+    links = AsyncMock(return_value=["http://127.0.0.1:9/fresh_split"])
+    engine = PikPakStreamTransportEngine(link_provider=links)
+    engine._prefetched_links["fid-split"] = ("http://127.0.0.1:9/expired_split", None)
+    item = PublishItem("fid-split", "recording", 8192, detected_ext=".mp4")
+    precheck = AsyncMock(side_effect=[PikPakPublishRetryableError("link_expired", "expired"), None])
+
+    with patch.object(engine, "_precheck_cdn_range", precheck):
+        url = await engine._probe_and_precheck_stream_url(item)
+
+    assert url == "http://127.0.0.1:9/fresh_split"
+    links.assert_awaited_once_with(["fid-split"])
+    assert [c.args[0] for c in precheck.await_args_list] == [
+        "http://127.0.0.1:9/expired_split",
+        "http://127.0.0.1:9/fresh_split",
+    ]
+
+
+def test_local_detected_upload_name_falls_back_to_basename_when_name_empty(tmp_path):
+    from app.core.pipeline.engines.local_disk import _detected_upload_name
+
+    src = tmp_path / "untitled_photo"
+    item = PublishItem(str(src), "", 128, detected_ext=".png")
+    assert _detected_upload_name(item, str(tmp_path / "normalized.jpg")) == "untitled_photo.jpg"
+    assert _detected_upload_name(item, str(src)) == "untitled_photo.png"

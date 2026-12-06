@@ -501,6 +501,33 @@ def _validate_range_response(
     return declared_len
 
 
+def _raise_if_classified_cdn_error(resp: aiohttp.ClientResponse, safe_target: str) -> None:
+    """Propagate classified CDN failures (404/throttling/HTML risk-control) before generic Range rejection."""
+    from app.core.stream_chunk_provider import (
+        PikPakNotFoundError as ProviderPikPakNotFoundError,
+    )
+    from app.core.stream_chunk_provider import (
+        PikPakRiskControlError as ProviderPikPakRiskControlError,
+    )
+    from app.core.stream_chunk_provider import (
+        PikPakThrottledError,
+        _parse_retry_after,
+    )
+
+    if resp.status == 404:
+        raise ProviderPikPakNotFoundError(f"远端源文件不存在 ({safe_target}, status=404)")
+    if resp.status in (429, 502, 503, 504):
+        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+        raise PikPakThrottledError(
+            f"CDN 节点频控/过载 ({safe_target}, status={resp.status})",
+            status=resp.status,
+            retry_after=retry_after,
+        )
+    ct = (resp.headers.get("Content-Type") or "").lower()
+    if "text/html" in ct:
+        raise ProviderPikPakRiskControlError(f"CDN 返回风控页 ({safe_target}, status={resp.status})")
+
+
 class BudgetedRangeReader:
     """Strict HTTP 206 Range reader enforcing a hard cumulative byte cap and total deadline."""
 
@@ -513,6 +540,7 @@ class BudgetedRangeReader:
         file_size: int = 0,
         is_cancelled: Callable[[], bool] | None = None,
         is_paused: Callable[[], bool] | None = None,
+        classify_cdn_errors: bool = False,
     ) -> None:
         self.url = url
         self.max_bytes = max(0, int(max_bytes))
@@ -523,6 +551,7 @@ class BudgetedRangeReader:
         self.requests_made = 0
         self._is_cancelled = is_cancelled
         self._is_paused = is_paused
+        self._classify_cdn_errors = classify_cdn_errors
 
     @property
     def remaining_bytes(self) -> int:
@@ -580,6 +609,8 @@ class BudgetedRangeReader:
         headers = {"Range": f"bytes={start}-{clamped_end}", "Accept-Encoding": "identity"}
         try:
             async with session.get(self.url, headers=headers, timeout=timeout, auto_decompress=False) as resp:
+                if self._classify_cdn_errors:
+                    _raise_if_classified_cdn_error(resp, safe_target)
                 declared_len = _validate_range_response(
                     resp,
                     start=start,
@@ -788,7 +819,8 @@ async def read_remote_media_head(
     timeout_s: float = REMOTE_TS_VERIFY_TIMEOUT_S,
     is_cancelled: Callable[[], bool] | None = None,
     is_paused: Callable[[], bool] | None = None,
-    reraise_exceptions: tuple[type[BaseException], ...] = (),
+    reraise_exceptions: tuple[type[Exception], ...] = (),
+    classify_cdn_errors: bool = False,
 ) -> bytes | None:
     """Read the complete bounded prefix under one queue, link and strict HTTP 206 budget."""
     _check_control_signals(is_cancelled, is_paused)
@@ -819,6 +851,7 @@ async def read_remote_media_head(
                 file_size=file_size,
                 is_cancelled=is_cancelled,
                 is_paused=is_paused,
+                classify_cdn_errors=classify_cdn_errors,
             )
             head = await reader.fetch_range(0, expected_len - 1)
             return head if len(head) == expected_len else None
@@ -852,6 +885,7 @@ async def verify_remote_mpeg_ts_head(
     timeout_s: float = REMOTE_TS_VERIFY_TIMEOUT_S,
     is_cancelled: Callable[[], bool] | None = None,
     is_paused: Callable[[], bool] | None = None,
+    reraise_exceptions: tuple[type[Exception], ...] = (),
 ) -> tuple[bool | None, str | None]:
     """Verify remote .ts/.m2ts/.mts file head (<= 2048 bytes) via shared strict 206 Range reader.
 
@@ -873,6 +907,7 @@ async def verify_remote_mpeg_ts_head(
         timeout_s=timeout_s,
         is_cancelled=is_cancelled,
         is_paused=is_paused,
+        reraise_exceptions=reraise_exceptions,
     )
     if head is None:
         return None, None

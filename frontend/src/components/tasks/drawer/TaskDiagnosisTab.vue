@@ -196,6 +196,9 @@
             </tbody>
           </n-table>
         </div>
+        <div v-if="ignoredTotal > ignoredFiles.length" class="diag-cap-note font-mono">
+          共 {{ ignoredTotal }} 条，仅显示前 {{ ignoredFiles.length }} 条
+        </div>
       </div>
 
       <div class="card glass-card section-box">

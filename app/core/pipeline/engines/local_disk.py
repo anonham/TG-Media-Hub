@@ -113,7 +113,7 @@ async def _prepare_image_cancelled_safe(file_path: str) -> tuple[str, str | None
 
 def _detected_upload_name(item: PublishItem, upload_path: str) -> str:
     # A normalized photo is an actual JPEG, even when the source sniffed as PNG or WebP.
-    return item.upload_name if upload_path == item.item_id else item.name + ".jpg"
+    return item.upload_name if upload_path == item.item_id else (item.name or os.path.basename(item.item_id)) + ".jpg"
 
 
 def _stat_size(file_path: str) -> int:

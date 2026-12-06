@@ -6,10 +6,14 @@
 
 import codecs
 import os
+import re
 
 from app.config import settings
 
 TS_AMBIGUOUS_EXTENSIONS: tuple[str, ...] = (".ts", ".m2ts", ".mts")
+MEDIA_HEAD_BYTES = 2048
+UNKNOWN_MEDIA_REASON = "无后缀且文件头未匹配受支持的媒体格式，已自动过滤"
+_FILE_EXTENSION_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
 _MPEG_TS_PACKET_SIZES = (188, 192, 204)
 _MPEG_TS_MIN_SYNC_PACKETS = 4
 MPEG_TS_MIN_PROBE_BYTES = min(_MPEG_TS_PACKET_SIZES) * _MPEG_TS_MIN_SYNC_PACKETS
@@ -58,6 +62,63 @@ def is_valid_mpeg_ts_buffer(head: bytes, min_sync_packets: int = _MPEG_TS_MIN_SY
     return False
 
 
+def sniff_media_extension(head: bytes) -> str | None:
+    """Return the logical media suffix for a bounded file prefix."""
+    head = head[:MEDIA_HEAD_BYTES]
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        # Only the supported MP4/QuickTime family. Other ftyp brands include still images.
+        if brand.startswith(b"iso") or brand in (b"mp41", b"mp42", b"avc1", b"dash", b"MSNV"):
+            brand = b"mp4 "
+        return {b"qt  ": ".mov", b"M4A ": ".m4a", b"M4V ": ".m4v", b"mp4 ": ".mp4"}.get(brand)
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return ".webm" if b"\x42\x82\x84webm" in head else ".mkv"
+    if head.startswith(b"RIFF"):
+        return {b"AVI ": ".avi", b"WEBP": ".webp", b"WAVE": ".wav"}.get(head[8:12])
+    for signature, ext in (
+        (b"FLV", ".flv"),
+        (b"\xff\xd8\xff", ".jpg"),
+        (b"\x89PNG\r\n\x1a\n", ".png"),
+        (b"GIF87a", ".gif"),
+        (b"GIF89a", ".gif"),
+        (b"ID3", ".mp3"),
+        (b"fLaC", ".flac"),
+        (b"OggS", ".ogg"),
+    ):
+        if head.startswith(signature):
+            return ext
+    # MPEG audio sync, non-reserved version, Layer III, non-free/non-bad bitrate and valid sample rate.
+    if (
+        len(head) >= 4
+        and head[0] == 0xFF
+        and head[1] & 0xE6 == 0xE2
+        and head[1] & 0x18 != 0x08
+        and head[2] >> 4 not in (0, 15)
+        and head[2] & 0x0C != 0x0C
+    ):
+        return ".mp3"
+    return ".ts" if is_valid_mpeg_ts_buffer(head) else None
+
+
+def normalized_file_extension(name: str) -> str:
+    """Return a plausible ASCII file suffix (e.g. '.mp4', '.txt'), or '' when a dot belongs to title prose."""
+    ext = os.path.splitext(name)[1].lower()
+    if not ext:
+        return ""
+    if ext in settings.VALID_MEDIA_EXTENSIONS or _FILE_EXTENSION_RE.fullmatch(ext):
+        return ext
+    return ""
+
+
+def media_suffix_rejection(name: str) -> str | None:
+    if name.lower().endswith(".d.ts"):
+        return "TypeScript 类型声明文件 (.d.ts)，已自动过滤"
+    ext = normalized_file_extension(name)
+    if ext and ext not in settings.VALID_MEDIA_EXTENSIONS:
+        return f"非有效媒体格式 ({ext})，已自动过滤"
+    return None
+
+
 def is_valid_mpeg_ts_file(file_path: str) -> bool:
     """校验本地文件是否为合法的 MPEG-TS 视频文件。"""
     fname = os.path.basename(file_path).lower()
@@ -65,29 +126,30 @@ def is_valid_mpeg_ts_file(file_path: str) -> bool:
         return False
     try:
         with open(file_path, "rb") as f:
-            head = f.read(2048)
+            head = f.read(MEDIA_HEAD_BYTES)
         return is_valid_mpeg_ts_buffer(head)
     except OSError:
         return False
 
 
+def local_media_extension(file_path: str) -> tuple[str | None, str | None]:
+    """Resolve the media suffix once during scanning, or explain why the file was skipped."""
+    name = os.path.basename(file_path)
+    if reason := media_suffix_rejection(name):
+        return None, reason
+    ext = normalized_file_extension(name)
+    if ext:
+        if ext in TS_AMBIGUOUS_EXTENSIONS and not is_valid_mpeg_ts_file(file_path):
+            return None, f"非有效 MPEG-TS 视频格式 ({ext} 疑似文本源码或不合规封包)，已自动过滤"
+        return ext, None
+    try:
+        with open(file_path, "rb") as f:
+            detected = sniff_media_extension(f.read(MEDIA_HEAD_BYTES))
+    except OSError as exc:
+        return None, f"无法读取文件头 ({exc.strerror})"
+    return (detected, None) if detected else (None, UNKNOWN_MEDIA_REASON)
+
+
 def is_supported_local_media(file_path: str) -> tuple[bool, str | None]:
-    """综合校验本地文件是否为受支持的媒体文件，返回 (is_media, ignore_reason)。"""
-    fname = os.path.basename(file_path)
-    lower = fname.lower()
-    ext = os.path.splitext(lower)[1]
-
-    if lower.endswith(".d.ts"):
-        return False, "TypeScript 类型声明文件 (.d.ts)，已自动过滤"
-
-    if ext in settings.IMAGE_EXTENSIONS or ext in settings.AUDIO_EXTENSIONS:
-        return True, None
-
-    if ext in settings.VIDEO_EXTENSIONS:
-        if ext in TS_AMBIGUOUS_EXTENSIONS:
-            if not is_valid_mpeg_ts_file(file_path):
-                return False, f"非有效 MPEG-TS 视频格式 ({ext} 疑似文本源码或不合规封包)，已自动过滤"
-            return True, None
-        return True, None
-
-    return False, f"非有效媒体格式 ({ext or '无后缀'})，已自动过滤"
+    ext, reason = local_media_extension(file_path)
+    return bool(ext), reason

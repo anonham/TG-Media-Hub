@@ -7,6 +7,7 @@ from app.core.media_sniff import (
     is_supported_local_media,
     is_valid_mpeg_ts_buffer,
     is_valid_mpeg_ts_file,
+    sniff_media_extension,
 )
 
 
@@ -252,3 +253,72 @@ def test_aligned_typescript_with_utf8_comment_is_rejected(tmp_path, stride):
     is_media, reason = is_supported_local_media(str(path))
     assert not is_media
     assert "疑似文本源码" in str(reason)
+
+
+@pytest.mark.parametrize(
+    ("head", "extension"),
+    [
+        (b"\0\0\0\x18ftypisom", ".mp4"),
+        (b"\0\0\0\x14ftypqt  ", ".mov"),
+        (b"\x1a\x45\xdf\xa3", ".mkv"),
+        (b"\x1a\x45\xdf\xa3\x42\x82\x84webm", ".webm"),
+        (_make_synthetic_ts(), ".ts"),
+        (b"FLV\x01", ".flv"),
+        (b"RIFF\0\0\0\0AVI ", ".avi"),
+        (b"\xff\xd8\xff\xe0", ".jpg"),
+        (b"\x89PNG\r\n\x1a\n", ".png"),
+        (b"RIFF\0\0\0\0WEBP", ".webp"),
+        (b"GIF87a", ".gif"),
+        (b"GIF89a", ".gif"),
+        (b"ID3", ".mp3"),
+        (b"\xff\xfb\x90\x64", ".mp3"),
+        (b"\xff\xfb\x00\x64", None),
+        (b"fLaC", ".flac"),
+        (b"OggS", ".ogg"),
+        (b"RIFF\0\0\0\0WAVE", ".wav"),
+        (b"\xff\xf1\x50\x80", None),
+        (b"\0\0\0\x18ftypavif", None),
+        (b"", None),
+        (b"hello world", None),
+        (b"\xff" * 2048, None),
+        (b"RIFF", None),
+        (b"PK\x03\x04", None),
+    ],
+)
+def test_sniff_media_extension(head, extension):
+    assert sniff_media_extension(head) == extension
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "【1歳の娘がいるママが久しぶりに旦...   雄 -YUU-",
+        "2026.12.06 婚礼现场",
+        "Vol.1 完整版",
+    ],
+)
+def test_dotted_title_without_real_suffix_falls_through_to_sniff(tmp_path, title):
+    from app.core.media_sniff import (
+        UNKNOWN_MEDIA_REASON,
+        local_media_extension,
+        media_suffix_rejection,
+        normalized_file_extension,
+    )
+
+    assert normalized_file_extension(title) == ""
+    assert media_suffix_rejection(title) is None
+
+    mp4_path = tmp_path / title
+    mp4_path.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
+    assert local_media_extension(str(mp4_path)) == (".mp4", None)
+
+    txt_path = tmp_path / (title + " nonmedia")
+    txt_path.write_bytes(b"just plain text")
+    assert local_media_extension(str(txt_path)) == (None, UNKNOWN_MEDIA_REASON)
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "archive.zip", "pack.7z", "types.d.ts"])
+def test_real_nonmedia_suffixes_are_still_rejected(name):
+    from app.core.media_sniff import media_suffix_rejection
+
+    assert media_suffix_rejection(name) is not None

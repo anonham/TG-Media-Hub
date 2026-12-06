@@ -111,6 +111,18 @@ describe('Task components drawer and batch regressions', () => {
     vi.restoreAllMocks()
   })
 
+  it('shows filtered media separately from upload failures', () => {
+    const task = {
+      ...makeTask('task-filtered', 'pikpak_publish'),
+      params: { ignored_files: { items: [{ file_name: 'notes', reason: '文件头未匹配' }], total: 1 } },
+    }
+    const wrapper = mount(TaskDiagnosisTab, { props: { task } })
+    const table = wrapper.findAll('table').find((element) => element.text().includes('已过滤文件'))
+    expect(table?.text()).toContain('notes')
+    expect(table?.text()).toContain('文件头未匹配')
+    wrapper.unmount()
+  })
+
   it('keeps the confirmed file and version on retry and ignores duplicate clicks', async () => {
     const taskStore = useTaskStore()
     const firstPost = deferred<'failed'>()

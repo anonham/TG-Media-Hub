@@ -40,6 +40,7 @@ from app.core.keyframe_prober import (
     _sanitize_err_with_url,
 )
 from app.core.media_sniff import (
+    MEDIA_HEAD_BYTES,
     MPEG_TS_MIN_PROBE_BYTES,
     MPEG_TS_MIN_REJECTION_BYTES,
     TS_AMBIGUOUS_EXTENSIONS,
@@ -61,7 +62,7 @@ LOCAL_FFPROBE_TIMEOUT_S = 4.0
 _FFPROBE_CLEANUP_RESERVE_S = 0.25
 
 # Remote MPEG-TS head verification limits
-REMOTE_TS_HEAD_MAX_BYTES = 2048
+REMOTE_TS_HEAD_MAX_BYTES = MEDIA_HEAD_BYTES
 REMOTE_TS_VERIFY_TIMEOUT_S = 4.0
 
 REMOTE_METADATA_PROBE_EXTENSIONS: frozenset[str] = frozenset(
@@ -779,6 +780,69 @@ async def probe_remote_video_metadata(
     return result
 
 
+async def read_remote_media_head(
+    url_or_provider: UrlOrProvider,
+    *,
+    file_size: int,
+    max_bytes: int = REMOTE_TS_HEAD_MAX_BYTES,
+    timeout_s: float = REMOTE_TS_VERIFY_TIMEOUT_S,
+    is_cancelled: Callable[[], bool] | None = None,
+    is_paused: Callable[[], bool] | None = None,
+    reraise_exceptions: tuple[type[BaseException], ...] = (),
+) -> bytes | None:
+    """Read the complete bounded prefix under one queue, link and strict HTTP 206 budget."""
+    _check_control_signals(is_cancelled, is_paused)
+    if file_size <= 0:
+        return None
+    if isinstance(url_or_provider, str) and not url_or_provider.startswith(("http://", "https://")):
+        return None
+
+    cap = min(max(1, int(max_bytes)), REMOTE_TS_HEAD_MAX_BYTES)
+    expected_len = min(cap, int(file_size))
+    budget_s = max(0.1, float(timeout_s))
+    deadline_mono = time.monotonic() + budget_s
+    sem = _get_remote_probe_semaphore()
+    resolved_url = url_or_provider if isinstance(url_or_provider, str) else ""
+
+    async def _run() -> bytes | None:
+        nonlocal resolved_url
+        async with sem:
+            _check_control_signals(is_cancelled, is_paused)
+            url = await _resolve_remote_url(url_or_provider)
+            if not url:
+                return None
+            resolved_url = url
+            reader = BudgetedRangeReader(
+                url,
+                max_bytes=expected_len,
+                deadline_monotonic=deadline_mono,
+                file_size=file_size,
+                is_cancelled=is_cancelled,
+                is_paused=is_paused,
+            )
+            head = await reader.fetch_range(0, expected_len - 1)
+            return head if len(head) == expected_len else None
+
+    try:
+        result = await asyncio.wait_for(_run(), timeout=budget_s)
+    except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+        raise
+    except reraise_exceptions:
+        raise
+    except TimeoutError:
+        logger.debug("远端媒体头部读取超时 (%.1fs): %s", budget_s, _safe_url_for_log(resolved_url or "remote"))
+        result = None
+    except Exception as exc:
+        logger.debug(
+            "远端媒体头部读取异常: %s (%s)",
+            _sanitize_err_with_url(str(exc), resolved_url),
+            _safe_url_for_log(resolved_url or "remote"),
+        )
+        result = None
+    _check_control_signals(is_cancelled, is_paused)
+    return result
+
+
 async def verify_remote_mpeg_ts_head(
     url_or_provider: UrlOrProvider,
     *,
@@ -800,62 +864,20 @@ async def verify_remote_mpeg_ts_head(
         (None, None)    - Inconclusive response or insufficient sample: fail-open.
     """
     _check_control_signals(is_cancelled, is_paused)
-    if file_size <= 0:
+    if min(file_size, max_bytes) < MPEG_TS_MIN_PROBE_BYTES:
         return None, None
-    if isinstance(url_or_provider, str) and not url_or_provider.startswith(("http://", "https://")):
+    head = await read_remote_media_head(
+        url_or_provider,
+        file_size=file_size,
+        max_bytes=max_bytes,
+        timeout_s=timeout_s,
+        is_cancelled=is_cancelled,
+        is_paused=is_paused,
+    )
+    if head is None:
         return None, None
-
-    cap = min(max(1, int(max_bytes)), REMOTE_TS_HEAD_MAX_BYTES)
-    expected_len = min(cap, int(file_size))
-    if expected_len < MPEG_TS_MIN_PROBE_BYTES:
+    if is_valid_mpeg_ts_buffer(head):
+        return True, None
+    if len(head) < MPEG_TS_MIN_REJECTION_BYTES or (len(head) < file_size and not is_plain_utf8_text(head)):
         return None, None
-    budget_s = max(0.1, float(timeout_s))
-    deadline_mono = time.monotonic() + budget_s
-    sem = _get_remote_probe_semaphore()
-    resolved_url = url_or_provider if isinstance(url_or_provider, str) else ""
-
-    async def _run() -> tuple[bool | None, str | None]:
-        nonlocal resolved_url
-        async with sem:
-            _check_control_signals(is_cancelled, is_paused)
-            url = await _resolve_remote_url(url_or_provider)
-            if not url:
-                return None, None
-            resolved_url = url
-            reader = BudgetedRangeReader(
-                url,
-                max_bytes=expected_len,
-                deadline_monotonic=deadline_mono,
-                file_size=file_size,
-                is_cancelled=is_cancelled,
-                is_paused=is_paused,
-            )
-            head = await reader.fetch_range(0, expected_len - 1)
-            if len(head) != expected_len:
-                return None, None
-            if is_valid_mpeg_ts_buffer(head):
-                return True, None
-            if len(head) < MPEG_TS_MIN_REJECTION_BYTES:
-                return None, None
-            if len(head) < file_size and not is_plain_utf8_text(head):
-                return None, None
-            return False, f"非有效 MPEG-TS 视频格式 ({ext} 疑似文本源码或不合规封包)，已自动过滤"
-
-    try:
-        result = await asyncio.wait_for(_run(), timeout=budget_s)
-    except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
-        raise
-    except TimeoutError:
-        logger.debug(
-            "远端 TS 头部校验超时 (%.1fs, fail-open): %s", budget_s, _safe_url_for_log(resolved_url or "remote")
-        )
-        result = None, None
-    except Exception as exc:
-        logger.debug(
-            "远端 TS 头部校验异常 (fail-open): %s (%s)",
-            _sanitize_err_with_url(str(exc), resolved_url),
-            _safe_url_for_log(resolved_url or "remote"),
-        )
-        result = None, None
-    _check_control_signals(is_cancelled, is_paused)
-    return result
+    return False, f"非有效 MPEG-TS 视频格式 ({ext} 疑似文本源码或不合规封包)，已自动过滤"

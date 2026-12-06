@@ -386,7 +386,8 @@ export const usePikpakStore = defineStore('pikpak', () => {
   // ── 选择规则层与单一派生已选清单 ──
   const publishSubmitting = ref(false)
   const selectionRules = ref<SelectionRule[]>([])
-  const excludedFileIds = ref<Set<string>>(new Set())
+  const fileExclusions = ref(new Map<string, number>())
+  let selectionIntent = 0
 
   const MAX_WALK_FILES = 5000
   const MAX_WALK_DEPTH = 10
@@ -396,7 +397,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
   }
 
   const selectionView = computed<SelectionViewResult>(() => {
-    const excluded = excludedFileIds.value
+    const excluded = fileExclusions.value
     const dirRules = (selectionRules.value.filter((r) => r.kind === 'dir') as DirSelectionRule[]).sort(
       (a, b) => a.dirPath.split('/').length - b.dirPath.split('/').length,
     )
@@ -624,10 +625,14 @@ export const usePikpakStore = defineStore('pikpak', () => {
     // 通过 findDirRule 获取 Vue 响应式 Proxy，确保递归遍历与完成赋值全部触发响应式依赖通知
     const reactiveRule = findDirRule(item.file_id) || initialRule
     const isStillCurrent = () => !reactiveRule.aborted && selectionRules.value.includes(reactiveRule)
+    const walkIntent = ++selectionIntent
     try {
       const { leaves, subtreeLeafIds, truncated } = await walkSubtree(item, reactiveRule)
       if (!isStillCurrent()) return
-      excludedFileIds.value = new Set([...excludedFileIds.value].filter((id) => !leaves.has(id)))
+      // Selecting a folder restores earlier exclusions. A late walk must respect newer deselections.
+      fileExclusions.value = new Map(
+        [...fileExclusions.value].filter(([id, intent]) => !leaves.has(id) || intent > walkIntent),
+      )
       reactiveRule.leaves = leaves
       reactiveRule.subtreeLeafIds = subtreeLeafIds
       reactiveRule.loading = false
@@ -660,28 +665,25 @@ export const usePikpakStore = defineStore('pikpak', () => {
   }
 
   function setCoveredFilesSelected(fileIds: Iterable<string>, selected: boolean) {
-    const exclusions = new Set(excludedFileIds.value)
+    const intent = ++selectionIntent
+    const exclusions = new Map(fileExclusions.value)
     for (const fileId of fileIds) {
       if (selected) exclusions.delete(fileId)
-      else exclusions.add(fileId)
+      else exclusions.set(fileId, intent)
     }
-    excludedFileIds.value = exclusions
+    fileExclusions.value = exclusions
   }
 
   function toggleFile(item: PikPakFileItem) {
     if (!item || !item.file_id || item.is_dir) return
-    if (selectedFiles.value.has(item.file_id)) {
-      const covered = selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))
-      if (covered) {
-        excludedFileIds.value = new Set([...excludedFileIds.value, item.file_id])
-      } else {
-        selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'file' && r.fileId === item.file_id))
-      }
+    const selected = isSelected(item.file_id)
+    const covered = selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))
+    setCoveredFilesSelected([item.file_id], !selected)
+    if (covered) return
+    if (selected) {
+      selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'file' && r.fileId === item.file_id))
     } else {
-      excludedFileIds.value = new Set([...excludedFileIds.value].filter((id) => id !== item.file_id))
-      if (!selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))) {
-        selectionRules.value = [...selectionRules.value, { kind: 'file', fileId: item.file_id, item }]
-      }
+      selectionRules.value = [...selectionRules.value, { kind: 'file', fileId: item.file_id, item }]
     }
   }
 
@@ -704,7 +706,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
         for (const [fid, item] of Array.from(rule.leaves.entries())) {
           if (item.parent_id === folderId && !freshIds.has(fid)) {
             rule.leaves.delete(fid)
-            excludedFileIds.value.delete(fid)
+            fileExclusions.value.delete(fid)
             pruned++
           }
         }
@@ -714,7 +716,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       }
     }
     if (pruned > 0) {
-      excludedFileIds.value = new Set(excludedFileIds.value)
+      fileExclusions.value = new Map(fileExclusions.value)
       selectionRules.value = [...selectionRules.value]
     }
     return pruned
@@ -725,7 +727,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       if (r.kind === 'dir') r.aborted = true
     }
     selectionRules.value = []
-    excludedFileIds.value = new Set()
+    fileExclusions.value = new Map()
   }
 
   // ── 预检与发布 ───────────────────────────────────────────

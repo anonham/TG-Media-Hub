@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { shallowMount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
+import { NCheckbox } from 'naive-ui'
 import PikPakFileBrowser from '../PikPakFileBrowser.vue'
 import { usePikpakStore } from '@/stores/pikpakStore'
 import { pikpakApi } from '@/api'
@@ -184,7 +185,9 @@ it.each([false, true])('unchecks files from all ancestor snapshots (new file: %s
     async (folderId) => ({ data: { items: directories.get(folderId ?? '') ?? [] } }) as never,
   )
 
-  const wrapper = shallowMount(PikPakFileBrowser, { global: { stubs: { Spin: { template: '<div><slot /></div>' } } } })
+  const wrapper = shallowMount(PikPakFileBrowser, {
+    global: { stubs: { NCheckbox: false, Checkbox: false, Spin: { template: '<div><slot /></div>' } } },
+  })
   try {
     await flushPromises()
     await store.toggleDir(middle, [parent.file_id])
@@ -197,18 +200,66 @@ it.each([false, true])('unchecks files from all ancestor snapshots (new file: %s
       await flushPromises()
     }
 
-    const checkbox = wrapper.get('.file-list').getComponent({ name: 'Checkbox' })
+    const checkbox = wrapper.get('.file-list').getComponent(NCheckbox)
     const coveredIds = addFile ? [file.file_id, newFile.file_id] : [file.file_id]
     expect(new Set(store.selectedFiles.keys())).toEqual(new Set([...coveredIds, sibling.file_id]))
     expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
-    checkbox.vm.$emit('update:checked', false)
-    await nextTick()
+    await checkbox.trigger('click')
     expect([...store.selectedFiles.keys()]).toEqual([sibling.file_id])
     expect(checkbox.props()).toMatchObject({ checked: false, indeterminate: false })
-    checkbox.vm.$emit('update:checked', true)
-    await nextTick()
+    await checkbox.trigger('click')
     expect(new Set(store.selectedFiles.keys())).toEqual(new Set([...coveredIds, sibling.file_id]))
     expect(checkbox.props()).toMatchObject({ checked: true, indeterminate: false })
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('selects and scans a partially covered folder when its mixed checkbox is clicked', async () => {
+  const store = usePikpakStore()
+  store.authStatus = { logged_in: true, state: 'logged_in' } as never
+  const parent = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
+  const child = { ...parent, file_id: 'child', name: 'Child' }
+  const first = { file_id: 'first', name: 'first.mp4', is_dir: false, size_bytes: 1 }
+  const second = { ...first, file_id: 'second', name: 'second.mp4' }
+  const directories = new Map<string, PikPakFileItem[]>([
+    ['', [parent]],
+    [parent.file_id, [child]],
+    [child.file_id, [first, second]],
+  ])
+  vi.mocked(pikpakApi.fileList).mockImplementation(
+    async (folderId) => ({ data: { items: directories.get(folderId ?? '') ?? [] } }) as never,
+  )
+  store.selectionRules = [
+    {
+      kind: 'dir',
+      dirId: parent.file_id,
+      dirName: parent.name,
+      dirPath: parent.name,
+      dirTree: { [parent.file_id]: parent.name, [child.file_id]: child.name },
+      subtreeLeafIds: new Map([[child.file_id, new Set([first.file_id])]]),
+      leaves: new Map([[first.file_id, first]]),
+      loading: false,
+      foundCount: 1,
+      aborted: false,
+      truncated: true,
+    },
+  ]
+
+  const wrapper = shallowMount(PikPakFileBrowser, {
+    global: { stubs: { NCheckbox: false, Checkbox: false, Spin: { template: '<div><slot /></div>' } } },
+  })
+  try {
+    await flushPromises()
+    await wrapper.get('.file-row-trigger').trigger('click')
+    await flushPromises()
+    const checkbox = wrapper.get('.file-list').getComponent(NCheckbox)
+    expect(checkbox.attributes('aria-checked')).toBe('mixed')
+    await checkbox.trigger('click')
+    await flushPromises()
+    expect(vi.mocked(pikpakApi.fileList).mock.lastCall?.[0]).toBe(child.file_id)
+    expect(new Set(store.selectedFiles.keys())).toEqual(new Set([first.file_id, second.file_id]))
+    expect(checkbox.attributes('aria-checked')).toBe('true')
   } finally {
     wrapper.unmount()
   }

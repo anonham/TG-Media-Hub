@@ -630,6 +630,38 @@ describe('pikpakStore Unit Tests', () => {
       expect(store.selectedFiles.size).toBe(2)
     })
 
+    it.each(['directory', 'file'])('preserves a newer %s deselection when an older walk finishes', async (kind) => {
+      const store = usePikpakStore()
+      const parent: PikPakFileItem = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
+      const child: PikPakFileItem = { ...parent, file_id: 'child', name: 'Child' }
+      const file: PikPakFileItem = { file_id: 'clip', name: 'clip.mp4', is_dir: false, size_bytes: 1 }
+      const sibling: PikPakFileItem = { ...file, file_id: 'sibling', name: 'sibling.mp4' }
+      const childPage = { data: { items: [file] } } as Awaited<ReturnType<typeof pikpakApi.fileList>>
+      const parentPage = { data: { items: [child, sibling] } } as Awaited<ReturnType<typeof pikpakApi.fileList>>
+      let finishWalk!: (page: typeof parentPage) => void
+      const pendingPage = new Promise<typeof parentPage>((resolve) => {
+        finishWalk = resolve
+      })
+      vi.mocked(pikpakApi.fileList).mockResolvedValueOnce(childPage).mockReturnValueOnce(pendingPage)
+      await store.toggleDir(child, [parent.file_id])
+      const walk = store.toggleDir(parent)
+      expect(store.isSelected(file.file_id)).toBe(true)
+
+      if (kind === 'directory') store.setCoveredFilesSelected([file.file_id], false)
+      else store.toggleFile(file)
+      finishWalk(parentPage)
+      await walk
+
+      expect([...store.selectedFiles.values()]).toEqual([sibling])
+      vi.mocked(pikpakApi.inspect).mockResolvedValueOnce({ data: {} } as never)
+      await store.inspectSelection('target')
+      expect(pikpakApi.inspect).toHaveBeenCalledExactlyOnceWith({ target_channel: 'target', remote_files: [sibling] })
+
+      store.removeDirRule(parent.file_id)
+      await store.toggleDir(parent)
+      expect(store.isSelected(file.file_id)).toBe(true)
+    })
+
     it('keeps ancestor leaves visible when a child dir rule has an empty snapshot', () => {
       const store = usePikpakStore()
       const fileInB: PikPakFileItem = {

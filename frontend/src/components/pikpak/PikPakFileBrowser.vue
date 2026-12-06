@@ -295,12 +295,12 @@ function toggleBrowseItem(item: PikPakFileItem, checked: boolean) {
   if (item.is_dir) {
     const coverage = inheritedFolderCoverage.value.get(item.file_id)
     if (coverage?.complete && !explicitFolderStates.value.has(item.file_id)) {
-      pikpakStore.setCoveredFilesSelected(coverage.fileIds, checked)
+      pikpakStore.setCoveredFilesSelected(coverage.fileIds, checked, item.file_id)
     } else {
       void pikpakStore.toggleDir(item, browseAncestorIds.value)
     }
   } else {
-    pikpakStore.toggleFile(item)
+    pikpakStore.toggleFile(item, browseAncestorIds.value)
   }
 }
 
@@ -377,31 +377,10 @@ const explicitFolderStates = computed(() => {
 })
 
 const inheritedFolderCoverage = computed(() => {
-  const rulesById = new Map(
-    pikpakStore.selectionRules
-      .filter((rule): rule is DirSelectionRule => rule.kind === 'dir' && !rule.loading)
-      .map((rule) => [rule.dirId, rule]),
-  )
-  const ancestorRules = browseAncestorIds.value
-    .map((id) => rulesById.get(id))
-    .filter((rule): rule is DirSelectionRule => rule !== undefined)
   const coverage = new Map<string, { fileIds: string[]; complete: boolean }>()
   for (const item of currentItems.value) {
-    if (!item.is_dir) continue
-    const coveredIds = new Set<string>()
-    let complete = false
-    for (const rule of ancestorRules) {
-      const ids = rule.subtreeLeafIds?.get(item.file_id)
-      if (!ids) continue
-      for (const id of ids) {
-        if (!rule.leaves.has(id)) continue
-        coveredIds.add(id)
-        if (!rule.truncated) complete = true
-      }
-    }
-    const fileIds = [...coveredIds]
-    if (complete || fileIds.some(pikpakStore.isSelected)) {
-      coverage.set(item.file_id, { fileIds, complete })
+    if (item.is_dir && !explicitFolderStates.value.has(item.file_id)) {
+      coverage.set(item.file_id, pikpakStore.getBrowseFolderCoverage(item.file_id))
     }
   }
   return coverage

@@ -1,17 +1,32 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { shallowMount, flushPromises } from '@vue/test-utils'
+import { mount, shallowMount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import { NCheckbox } from 'naive-ui'
 import PikPakFileBrowser from '../PikPakFileBrowser.vue'
+import PikPakPublishView from '@/views/PikPakPublishView.vue'
+import PublishConfigSharedSection from '@/components/publish/PublishConfigSharedSection.vue'
 import { usePikpakStore } from '@/stores/pikpakStore'
 import { pikpakApi } from '@/api'
+import { dialog } from '@/utils/discreteApi'
 import type { PikPakFileItem } from '@/api/gen'
 
-vi.mock('@/api', () => ({ pikpakApi: { fileList: vi.fn() } }))
-vi.mock('@/utils/discreteApi', () => ({ message: { success: vi.fn(), info: vi.fn() } }))
+vi.mock('@/api', () => ({ pikpakApi: { fileList: vi.fn(), inspect: vi.fn(), publish: vi.fn() } }))
+vi.mock('@/utils/discreteApi', () => ({
+  dialog: { warning: vi.fn() },
+  message: { success: vi.fn(), info: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}))
+vi.mock('@/stores/accountStore', () => ({
+  useAccountStore: () => ({ loadAccounts: vi.fn(), userbotSelectOptions: [] }),
+}))
+vi.mock('@/stores/settingStore', () => ({ useSettingStore: () => ({ loadSettings: vi.fn() }) }))
+vi.mock('@/stores/taskStore', () => ({
+  useTaskStore: () => ({ loadTasks: vi.fn(), selectTask: vi.fn(), scheduleNextPoll: vi.fn() }),
+}))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 beforeEach(() => {
   setActivePinia(createPinia())
+  vi.clearAllMocks()
   vi.mocked(pikpakApi.fileList)
     .mockReset()
     .mockResolvedValue({ data: { items: [] } } as never)
@@ -264,6 +279,104 @@ it('selects and scans a partially covered folder when its mixed checkbox is clic
     wrapper.unmount()
   }
 })
+
+it.each([false, true])(
+  'publishes only siblings after unchecking an inherited subtree (nested scan pending: %s)',
+  async (pending) => {
+    const store = usePikpakStore()
+    store.authStatus = { logged_in: true, state: 'logged_in' } as never
+    const parent = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
+    const middle = { ...parent, file_id: 'middle', name: 'Middle' }
+    const nested = { ...parent, file_id: 'nested', name: 'Nested' }
+    const file = { file_id: 'original', name: 'original.mp4', is_dir: false, size_bytes: 1 }
+    const later = { ...file, file_id: 'later' }
+    const sibling = { ...file, file_id: 'sibling' }
+    const single = { ...file, file_id: 'single', parent_id: middle.file_id }
+    const folders = new Map<string, PikPakFileItem[]>([
+      ['', [parent]],
+      [parent.file_id, [middle, sibling]],
+      [middle.file_id, [file]],
+      [nested.file_id, [later]],
+    ])
+    let releaseNested!: () => void
+    const pauseNested = new Promise<void>((resolve) => {
+      releaseNested = resolve
+    })
+    vi.mocked(pikpakApi.fileList).mockImplementation(async (folderId) => {
+      if (pending && folderId === nested.file_id) await pauseNested
+      return { data: { items: folders.get(folderId ?? '') ?? [] } } as never
+    })
+    vi.mocked(pikpakApi.inspect).mockResolvedValueOnce({
+      data: { accessible: true, has_write_permission: true },
+    } as never)
+    vi.mocked(pikpakApi.publish).mockResolvedValueOnce({ data: { task_id: 'published' } } as never)
+    vi.mocked(dialog.warning).mockReturnValue({ destroy: vi.fn() } as never)
+
+    const wrapper = mount(PikPakPublishView, {
+      global: {
+        stubs: {
+          PikPakAuthCard: true,
+          PikPakSpeedDashboard: true,
+          PublishConfigSharedSection: true,
+        },
+      },
+    })
+    const checkbox = (index = 0) => wrapper.get('.file-list').findAllComponents(NCheckbox)[index]
+    const enterFirstFolder = async () => {
+      await wrapper.get('.file-row-trigger').trigger('click')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await checkbox().trigger('click')
+      await flushPromises()
+      expect(new Set(store.selectedFiles.keys())).toEqual(new Set([file.file_id, sibling.file_id]))
+
+      folders.set(middle.file_id, [nested, file, single])
+      store.clearCache()
+      await flushPromises()
+      await enterFirstFolder()
+      await enterFirstFolder()
+      await checkbox(2).trigger('click')
+      await checkbox().trigger('click')
+      await flushPromises()
+      expect(store.isSelected(later.file_id)).toBe(!pending)
+      expect(store.isSelected(single.file_id)).toBe(true)
+
+      await wrapper.findAll('.crumb')[1].trigger('click')
+      await flushPromises()
+      expect(checkbox().attributes('aria-checked')).toBe('true')
+      await checkbox().trigger('click')
+      releaseNested()
+      await flushPromises()
+      expect(checkbox().attributes('aria-checked')).toBe('false')
+      expect([...store.selectedFiles.keys()]).toEqual([sibling.file_id])
+
+      await checkbox().trigger('click')
+      expect(new Set(store.selectedFiles.keys())).toEqual(
+        new Set([file.file_id, later.file_id, single.file_id, sibling.file_id]),
+      )
+      await checkbox().trigger('click')
+
+      wrapper.getComponent(PublishConfigSharedSection).vm.$emit('update:selectedTarget', 'target')
+      await nextTick()
+      const submit = wrapper.get('.btn-wrapper button:last-child')
+      expect(submit.attributes('disabled')).toBeUndefined()
+      await submit.trigger('click')
+      await flushPromises()
+      expect(pikpakApi.inspect).toHaveBeenCalledExactlyOnceWith({ target_channel: 'target', remote_files: [sibling] })
+      expect(dialog.warning).toHaveBeenCalledWith(expect.objectContaining({ title: '确认提交 PikPak 发布任务' }))
+      const confirm = vi.mocked(dialog.warning).mock.lastCall?.[0].onPositiveClick
+      await confirm?.(new MouseEvent('click'))
+      expect(pikpakApi.publish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ target_channel: 'target', remote_files: [sibling] }),
+      )
+    } finally {
+      releaseNested()
+      wrapper.unmount()
+    }
+  },
+)
 
 it('skips pruning on multi-page refresh and reconciles the refreshed folder after navigation', async () => {
   const store = usePikpakStore()

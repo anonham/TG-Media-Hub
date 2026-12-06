@@ -662,6 +662,33 @@ describe('pikpakStore Unit Tests', () => {
       expect(store.isSelected(file.file_id)).toBe(true)
     })
 
+    it('applies a newer subtree exclusion inside an older ancestor walk while honoring a later file selection', async () => {
+      const store = usePikpakStore()
+      const parent: PikPakFileItem = { file_id: 'parent', name: 'Parent', is_dir: true, size_bytes: 0 }
+      const child: PikPakFileItem = { ...parent, file_id: 'child', name: 'Child' }
+      const file: PikPakFileItem = { file_id: 'original', name: 'original.mp4', is_dir: false, size_bytes: 1 }
+      const later = { ...file, file_id: 'later' }
+      const sibling = { ...file, file_id: 'sibling' }
+      let finishChild!: (response: Awaited<ReturnType<typeof pikpakApi.fileList>>) => void
+      const childPage = new Promise<Awaited<ReturnType<typeof pikpakApi.fileList>>>((resolve) => {
+        finishChild = resolve
+      })
+      vi.mocked(pikpakApi.fileList)
+        .mockResolvedValueOnce({ data: { items: [file] } } as never)
+        .mockResolvedValueOnce({ data: { items: [child, sibling] } } as never)
+        .mockReturnValueOnce(childPage)
+      await store.toggleDir(child, [parent.file_id])
+      store.clearCache()
+      const walk = store.toggleDir(parent)
+      store.setCoveredFilesSelected([file.file_id], false, child.file_id)
+      store.toggleFile(file)
+      finishChild({ data: { items: [file, later] } } as never)
+      await walk
+
+      expect(new Set(store.selectedFiles.keys())).toEqual(new Set([file.file_id, sibling.file_id]))
+      expect(store.isSelected(later.file_id)).toBe(false)
+    })
+
     it('keeps ancestor leaves visible when a child dir rule has an empty snapshot', () => {
       const store = usePikpakStore()
       const fileInB: PikPakFileItem = {

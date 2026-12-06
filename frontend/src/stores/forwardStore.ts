@@ -192,6 +192,9 @@ export const useForwardStore = defineStore('forward', () => {
     historyLoading.value = true
     lastHistoryParams = params
     historyPage.value = 1
+    historyList.value = []
+    historyHasMore.value = false
+    historyError.value = null
     try {
       const query = { ...params, page: historyPage.value, limit: historyPageSize }
       const res = await forwardApi.getHistory(query)

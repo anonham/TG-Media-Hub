@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, toRaw } from 'vue'
+import { ref, computed, shallowReactive, toRaw } from 'vue'
 import type {
   PikPakAuthStatusResponse,
   PikPakFileItem,
@@ -41,6 +41,8 @@ export interface DirSelectionRule {
   dirId: string
   dirName: string
   dirPath: string
+  ancestorDirIds?: string[]
+  subtreeLeafIds?: Map<string, Set<string>>
   leaves: Map<string, PikPakFileItem>
   dirTree: Record<string, string>
   loading: boolean
@@ -54,9 +56,13 @@ export interface FileSelectionRule {
   kind: 'file'
   fileId: string
   item: PikPakFileItem
+  ancestorDirIds?: string[]
 }
 
 export type SelectionRule = DirSelectionRule | FileSelectionRule
+
+type SelectionIntent = { order: number; selected: boolean }
+type FolderWalkProgress = Pick<DirSelectionRule, 'aborted' | 'dirTree' | 'foundCount'>
 
 export interface DirGroupItem {
   rule: DirSelectionRule
@@ -384,7 +390,10 @@ export const usePikpakStore = defineStore('pikpak', () => {
   // ── 选择规则层与单一派生已选清单 ──
   const publishSubmitting = ref(false)
   const selectionRules = ref<SelectionRule[]>([])
-  const excludedFileIds = ref<Set<string>>(new Set())
+  const fileIntents = ref(new Map<string, SelectionIntent>())
+  const subtreeIntents = new Map<string, SelectionIntent>()
+  const inheritedFolderChecks = shallowReactive(new Map<string, FolderWalkProgress>())
+  let selectionOrder = 0
 
   const MAX_WALK_FILES = 5000
   const MAX_WALK_DEPTH = 10
@@ -394,7 +403,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
   }
 
   const selectionView = computed<SelectionViewResult>(() => {
-    const excluded = excludedFileIds.value
+    const intents = fileIntents.value
     const dirRules = (selectionRules.value.filter((r) => r.kind === 'dir') as DirSelectionRule[]).sort(
       (a, b) => a.dirPath.split('/').length - b.dirPath.split('/').length,
     )
@@ -407,7 +416,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
     for (const rule of dirRules) {
       const files = new Map<string, PikPakFileItem>()
       for (const [fid, item] of rule.leaves) {
-        if (attribution.get(fid) !== rule || excluded.has(fid)) continue
+        if (attribution.get(fid) !== rule || intents.get(fid)?.selected === false) continue
         files.set(fid, item)
         selected.set(fid, item)
       }
@@ -415,7 +424,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
     }
     const singles: PikPakFileItem[] = []
     for (const rule of selectionRules.value) {
-      if (rule.kind !== 'file' || excluded.has(rule.fileId)) continue
+      if (rule.kind !== 'file' || intents.get(rule.fileId)?.selected === false) continue
       if (selected.has(rule.fileId)) continue
       selected.set(rule.fileId, rule.item)
       singles.push(rule.item)
@@ -448,6 +457,30 @@ export const usePikpakStore = defineStore('pikpak', () => {
 
   function isSelected(fileId: string): boolean {
     return selectedFiles.value.has(fileId)
+  }
+
+  function getRuleSubtreeFiles(rule: SelectionRule, folderId: string): Iterable<string> {
+    if (rule.kind === 'file') {
+      return rule.item.parent_id === folderId || rule.ancestorDirIds?.includes(folderId) ? [rule.fileId] : []
+    }
+    if (rule.loading) return []
+    const subtree = rule.subtreeLeafIds?.get(folderId)
+    if (subtree) return [...subtree].filter((id) => rule.leaves.has(id))
+    return rule.ancestorDirIds?.includes(folderId) ? rule.leaves.keys() : []
+  }
+
+  function getBrowseFolderCoverage(folderId: string) {
+    const fileIds = new Set<string>()
+    let complete = false
+    for (const rule of selectionRules.value) {
+      if (rule.kind === 'dir' && !rule.loading && !rule.truncated && rule.subtreeLeafIds?.has(folderId)) {
+        complete = true
+      }
+      for (const id of getRuleSubtreeFiles(rule, folderId)) {
+        fileIds.add(id)
+      }
+    }
+    return { fileIds: [...fileIds], complete: complete && fileIds.size > 0 }
   }
 
   const selectionTree = computed<SelectionTreeNode[]>(() => {
@@ -494,18 +527,20 @@ export const usePikpakStore = defineStore('pikpak', () => {
 
   async function walkSubtree(
     dirItem: PikPakFileItem,
-    rule: DirSelectionRule,
-  ): Promise<{ leaves: Map<string, PikPakFileItem>; truncated: boolean }> {
+    rule: FolderWalkProgress,
+    refresh = false,
+  ): Promise<{ leaves: Map<string, PikPakFileItem>; subtreeLeafIds: Map<string, Set<string>>; truncated: boolean }> {
     const MAX_WALK_RESTARTS = 2
     let walkGeneration = folderCacheGeneration
     let leaves = new Map<string, PikPakFileItem>()
+    let subtreeLeafIds = new Map<string, Set<string>>()
     let dirTree: Record<string, string> = { [dirItem.file_id]: dirItem.name || '' }
     let visitedFolderIds = new Set<string>()
     let truncated = false
     let invalidated = false
 
     async function fetchWalkFolder(folderId: string, append = false) {
-      const entry = await fetchFolder(folderId, { append })
+      const entry = await fetchFolder(folderId, { append, force: refresh && !append })
       if (entry === undefined || folderCacheGeneration !== walkGeneration) {
         invalidated = true
         return undefined
@@ -513,9 +548,9 @@ export const usePikpakStore = defineStore('pikpak', () => {
       return entry
     }
 
-    async function crawl(folderId: string, currentPath: string, depth: number) {
+    async function crawl(folderId: string, currentPath: string, ancestors: string[]) {
       if (rule.aborted || invalidated) return
-      if (depth > MAX_WALK_DEPTH || leaves.size >= MAX_WALK_FILES) {
+      if (ancestors.length > MAX_WALK_DEPTH || leaves.size >= MAX_WALK_FILES) {
         // 显式标记截断 —— 不再把残缺遍历当作完整目录选区呈现
         truncated = true
         return
@@ -538,7 +573,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
             }
             const subPath = `${currentPath}/${item.name}`
             dirTree[item.file_id] = subPath
-            await crawl(item.file_id, subPath, depth + 1)
+            await crawl(item.file_id, subPath, [...ancestors, item.file_id])
             if (rule.aborted || invalidated) return
           } else if (!leaves.has(item.file_id)) {
             // 限额在逐页流式遍历中即时检查 —— 触顶后立即停止后续翻页拉取
@@ -547,6 +582,14 @@ export const usePikpakStore = defineStore('pikpak', () => {
               return
             }
             leaves.set(item.file_id, item)
+            for (const ancestorId of ancestors) {
+              let ids = subtreeLeafIds.get(ancestorId)
+              if (!ids) {
+                ids = new Set()
+                subtreeLeafIds.set(ancestorId, ids)
+              }
+              ids.add(item.file_id)
+            }
             rule.foundCount = leaves.size
           }
         }
@@ -569,23 +612,24 @@ export const usePikpakStore = defineStore('pikpak', () => {
     for (let attempt = 0; attempt <= MAX_WALK_RESTARTS; attempt++) {
       walkGeneration = folderCacheGeneration
       leaves = new Map()
+      subtreeLeafIds = new Map()
       dirTree = { [dirItem.file_id]: dirItem.name || '' }
       visitedFolderIds = new Set()
       truncated = false
       invalidated = false
       rule.dirTree = dirTree
       rule.foundCount = 0
-      await crawl(dirItem.file_id, dirItem.name || '', 1)
+      await crawl(dirItem.file_id, dirItem.name || '', [dirItem.file_id])
       if (rule.aborted) throw new Error('aborted')
       if (folderCacheGeneration !== walkGeneration) invalidated = true
       if (!invalidated) break
     }
     if (invalidated) throw new Error('目录缓存持续失效，请重试')
     rule.dirTree = dirTree
-    return { leaves, truncated }
+    return { leaves, subtreeLeafIds, truncated }
   }
 
-  async function toggleDir(item: PikPakFileItem) {
+  async function toggleDir(item: PikPakFileItem, ancestorDirIds: string[] = []) {
     if (!item || !item.file_id) return
     const existing = findDirRule(item.file_id)
     if (existing) {
@@ -601,6 +645,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       dirId: item.file_id,
       dirName: item.name || '',
       dirPath: item.name || '',
+      ancestorDirIds,
       leaves: new Map(),
       dirTree: { [item.file_id]: item.name || '' },
       loading: true,
@@ -611,11 +656,24 @@ export const usePikpakStore = defineStore('pikpak', () => {
     // 通过 findDirRule 获取 Vue 响应式 Proxy，确保递归遍历与完成赋值全部触发响应式依赖通知
     const reactiveRule = findDirRule(item.file_id) || initialRule
     const isStillCurrent = () => !reactiveRule.aborted && selectionRules.value.includes(reactiveRule)
+    const walkIntent = { order: ++selectionOrder, selected: true }
     try {
-      const { leaves, truncated } = await walkSubtree(item, reactiveRule)
+      const { leaves, subtreeLeafIds, truncated } = await walkSubtree(item, reactiveRule)
       if (!isStillCurrent()) return
-      excludedFileIds.value = new Set([...excludedFileIds.value].filter((id) => !leaves.has(id)))
+      const intents = new Map(fileIntents.value)
+      applyFileIntent(intents, leaves.keys(), walkIntent)
+      // Check both the path to the walked root and the subtrees discovered during this walk.
+      for (const ancestorId of ancestorDirIds) {
+        const intent = subtreeIntents.get(ancestorId)
+        if (intent && intent.order > walkIntent.order) applyFileIntent(intents, leaves.keys(), intent)
+      }
+      for (const [dirId, fileIds] of subtreeLeafIds) {
+        const intent = subtreeIntents.get(dirId)
+        if (intent && intent.order > walkIntent.order) applyFileIntent(intents, fileIds, intent)
+      }
+      fileIntents.value = intents
       reactiveRule.leaves = leaves
+      reactiveRule.subtreeLeafIds = subtreeLeafIds
       reactiveRule.loading = false
       reactiveRule.truncated = truncated
       selectionRules.value = [...selectionRules.value]
@@ -645,20 +703,70 @@ export const usePikpakStore = defineStore('pikpak', () => {
     selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'dir' && r.dirId === dirId))
   }
 
-  function toggleFile(item: PikPakFileItem) {
+  function applyFileIntent(intents: Map<string, SelectionIntent>, fileIds: Iterable<string>, intent: SelectionIntent) {
+    for (const fileId of fileIds) {
+      const previous = intents.get(fileId)
+      if (!previous || previous.order < intent.order) intents.set(fileId, intent)
+    }
+  }
+
+  function setCoveredFilesSelected(fileIds: Iterable<string>, selected: boolean, folderId?: string) {
+    const intent = { order: ++selectionOrder, selected }
+    if (folderId) subtreeIntents.set(folderId, intent)
+    const intents = new Map(fileIntents.value)
+    applyFileIntent(intents, fileIds, intent)
+    fileIntents.value = intents
+  }
+
+  function isReselectingFolder(folderId: string) {
+    return inheritedFolderChecks.has(folderId)
+  }
+
+  async function reselectInheritedFolder(item: PikPakFileItem) {
+    const folderId = item.file_id
+    if (isReselectingFolder(folderId)) return
+    const walk = { aborted: false, dirTree: {}, foundCount: 0 }
+    const priorRules = new Set(selectionRules.value)
+    const intent = { order: ++selectionOrder, selected: true }
+    inheritedFolderChecks.set(folderId, walk)
+    try {
+      const { leaves, truncated } = await walkSubtree(item, walk, true)
+      if (walk.aborted) return
+      const intents = new Map(fileIntents.value)
+      const obsoleteSingles = new Set<FileSelectionRule>()
+      for (const rule of selectionRules.value) {
+        for (const id of getRuleSubtreeFiles(rule, folderId)) {
+          if (leaves.has(id)) {
+            applyFileIntent(intents, [id], intent)
+          } else if (!truncated && priorRules.has(rule) && (intents.get(id)?.order ?? 0) < intent.order) {
+            // Remove stale membership only from old rules in this subtree.
+            if (rule.kind === 'dir') rule.leaves.delete(id)
+            else obsoleteSingles.add(rule)
+          }
+        }
+      }
+      fileIntents.value = intents
+      if (obsoleteSingles.size) {
+        selectionRules.value = selectionRules.value.filter((rule) => rule.kind !== 'file' || !obsoleteSingles.has(rule))
+      }
+      if (truncated) message.warning('目录核对达到遍历上限，仅恢复已确认仍在此目录中的文件')
+    } catch (err: unknown) {
+      if (!walk.aborted) message.warning(`目录核对失败: ${item.name} (${errDetail(err)})`)
+    } finally {
+      if (inheritedFolderChecks.get(folderId) === walk) inheritedFolderChecks.delete(folderId)
+    }
+  }
+
+  function toggleFile(item: PikPakFileItem, ancestorDirIds: string[] = []) {
     if (!item || !item.file_id || item.is_dir) return
-    if (selectedFiles.value.has(item.file_id)) {
-      const covered = selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))
-      if (covered) {
-        excludedFileIds.value = new Set([...excludedFileIds.value, item.file_id])
-      } else {
-        selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'file' && r.fileId === item.file_id))
-      }
-    } else {
-      excludedFileIds.value = new Set([...excludedFileIds.value].filter((id) => id !== item.file_id))
-      if (!selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))) {
-        selectionRules.value = [...selectionRules.value, { kind: 'file', fileId: item.file_id, item }]
-      }
+    const selected = isSelected(item.file_id)
+    const covered = selectionRules.value.some((r) => r.kind === 'dir' && r.leaves.has(item.file_id))
+    setCoveredFilesSelected([item.file_id], !selected)
+    if (covered) return
+    if (selected) {
+      selectionRules.value = selectionRules.value.filter((r) => !(r.kind === 'file' && r.fileId === item.file_id))
+    } else if (!selectionRules.value.some((r) => r.kind === 'file' && r.fileId === item.file_id)) {
+      selectionRules.value = [...selectionRules.value, { kind: 'file', fileId: item.file_id, item, ancestorDirIds }]
     }
   }
 
@@ -681,7 +789,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
         for (const [fid, item] of Array.from(rule.leaves.entries())) {
           if (item.parent_id === folderId && !freshIds.has(fid)) {
             rule.leaves.delete(fid)
-            excludedFileIds.value.delete(fid)
+            fileIntents.value.delete(fid)
             pruned++
           }
         }
@@ -691,7 +799,7 @@ export const usePikpakStore = defineStore('pikpak', () => {
       }
     }
     if (pruned > 0) {
-      excludedFileIds.value = new Set(excludedFileIds.value)
+      fileIntents.value = new Map(fileIntents.value)
       selectionRules.value = [...selectionRules.value]
     }
     return pruned
@@ -702,7 +810,10 @@ export const usePikpakStore = defineStore('pikpak', () => {
       if (r.kind === 'dir') r.aborted = true
     }
     selectionRules.value = []
-    excludedFileIds.value = new Set()
+    fileIntents.value = new Map()
+    subtreeIntents.clear()
+    for (const check of inheritedFolderChecks.values()) check.aborted = true
+    inheritedFolderChecks.clear()
   }
 
   // ── 预检与发布 ───────────────────────────────────────────
@@ -775,6 +886,10 @@ export const usePikpakStore = defineStore('pikpak', () => {
     selectionView,
     toggleDir,
     toggleFile,
+    setCoveredFilesSelected,
+    getBrowseFolderCoverage,
+    isReselectingFolder,
+    reselectInheritedFolder,
     dirCheckState,
     selectionTree,
     removeDirRule,

@@ -86,9 +86,12 @@
           >
             <n-checkbox
               size="small"
-              :checked="item.is_dir ? pikpakStore.dirCheckState(item).checked : pikpakStore.isSelected(item.file_id)"
-              :indeterminate="item.is_dir ? pikpakStore.dirCheckState(item).indeterminate : false"
-              @update:checked="() => (item.is_dir ? pikpakStore.toggleDir(item) : pikpakStore.toggleFile(item))"
+              :checked="
+                item.is_dir ? folderStates.get(item.file_id) === 'checked' : pikpakStore.isSelected(item.file_id)
+              "
+              :indeterminate="item.is_dir && folderStates.get(item.file_id) === 'indeterminate'"
+              :disabled="item.is_dir && pikpakStore.isReselectingFolder(item.file_id)"
+              @update:checked="(checked) => toggleBrowseItem(item, checked)"
             >
               <span class="visually-hidden">{{
                 item.is_dir ? `选择文件夹 ${item.name}` : `选择文件 ${item.name}`
@@ -99,7 +102,13 @@
                 <FolderOutline />
               </n-icon>
               <span class="file-name" :title="auditTooltip(item)">{{ item.name }}</span>
-              <span v-if="pikpakStore.dirCheckState(item).loading" class="dir-walk-hint text-secondary font-mono">
+              <span v-if="pikpakStore.isReselectingFolder(item.file_id)" class="dir-walk-hint text-secondary font-mono">
+                正在核对目录文件…
+              </span>
+              <span
+                v-else-if="folderStates.get(item.file_id) === 'loading'"
+                class="dir-walk-hint text-secondary font-mono"
+              >
                 正在展开… 已发现 {{ walkFoundCount(item) }} 个
               </span>
               <n-tag v-if="isAuditBlocked(item)" size="small" type="error" round>审核未通过</n-tag>
@@ -287,6 +296,22 @@ const currentItems = computed(() => currentEntry.value?.items || [])
 const currentLoading = computed(() => currentEntry.value?.loading || false)
 const currentError = computed(() => currentEntry.value?.error || null)
 
+const browseAncestorIds = computed(() => breadcrumbStack.value.map((crumb) => crumb.id).filter(Boolean))
+
+function toggleBrowseItem(item: PikPakFileItem, checked: boolean) {
+  if (item.is_dir) {
+    const coverage = inheritedFolderCoverage.value.get(item.file_id)
+    if (coverage?.complete && !explicitFolderStates.value.has(item.file_id)) {
+      if (checked) void pikpakStore.reselectInheritedFolder(item)
+      else pikpakStore.setCoveredFilesSelected(coverage.fileIds, false, item.file_id)
+    } else {
+      void pikpakStore.toggleDir(item, browseAncestorIds.value)
+    }
+  } else {
+    pikpakStore.toggleFile(item, browseAncestorIds.value)
+  }
+}
+
 async function enterFolder(item: PikPakFileItem) {
   if (!item?.is_dir) return
   breadcrumbStack.value = [...breadcrumbStack.value, { id: item.file_id, name: item.name || '' }]
@@ -349,6 +374,41 @@ const selectedTreeRows = computed<SelectedTreeRow[]>(() => {
   }
   for (const root of pikpakStore.selectionTree) walk(root, 0)
   return rows
+})
+
+const explicitFolderStates = computed(() => {
+  const states = new Map<string, SelectionTreeNode['checkState'] | 'loading'>()
+  for (const row of selectedTreeRows.value) {
+    if (row.type === 'dir') states.set(row.node.dirId, row.node.loading ? 'loading' : row.node.checkState)
+  }
+  return states
+})
+
+const inheritedFolderCoverage = computed(() => {
+  const coverage = new Map<string, { fileIds: string[]; complete: boolean }>()
+  for (const item of currentItems.value) {
+    if (item.is_dir && !explicitFolderStates.value.has(item.file_id)) {
+      coverage.set(item.file_id, pikpakStore.getBrowseFolderCoverage(item.file_id))
+    }
+  }
+  return coverage
+})
+
+const folderStates = computed(() => {
+  const states = new Map(explicitFolderStates.value)
+  for (const [id, { fileIds, complete }] of inheritedFolderCoverage.value) {
+    if (states.has(id) || !fileIds.some(pikpakStore.isSelected)) continue
+    states.set(id, complete && fileIds.every(pikpakStore.isSelected) ? 'checked' : 'indeterminate')
+  }
+  for (const rule of pikpakStore.selectionRules) {
+    if (rule.kind !== 'dir' || !rule.ancestorDirIds) continue
+    const state = explicitFolderStates.value.get(rule.dirId)
+    if (state !== 'checked' && state !== 'indeterminate') continue
+    for (const ancestorId of rule.ancestorDirIds) {
+      if (!states.has(ancestorId)) states.set(ancestorId, 'indeterminate')
+    }
+  }
+  return states
 })
 
 function onDirCheckboxClick(node: SelectionTreeNode) {

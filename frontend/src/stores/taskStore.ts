@@ -139,8 +139,8 @@ export const useTaskStore = defineStore('task', () => {
   })
 
   // 1. 任务列表加载 (带防重入保护、真分页下推, 最新请求胜出)
-  async function loadTasks(customParams: Record<string, unknown> = {}) {
-    if (authStore.isAuthRequired && !authStore.isKeyVerified) return
+  async function loadTasks(customParams: Record<string, unknown> = {}): Promise<false | void> {
+    if (authStore.isAuthRequired && !authStore.isKeyVerified) return false
     const token = tasksReqSeq.next()
     try {
       const queryParams: Record<string, unknown> = {}
@@ -209,7 +209,9 @@ export const useTaskStore = defineStore('task', () => {
         if (wsStatus.value !== 'connected') updateMetricsData(activeTask)
       }
     } catch (err) {
+      if (!tasksReqSeq.isCurrent(token)) return
       console.error('获取任务列表异常:', err)
+      return false
     }
   }
 
@@ -222,7 +224,7 @@ export const useTaskStore = defineStore('task', () => {
   async function selectTask(taskId: string) {
     selectedTaskId.value = taskId
     const task = tasks.value.find((t) => t.id === taskId)
-    if (task) updateMetricsData(task)
+    updateMetricsData(task)
     // 切换任务: 重置水位并拉取该任务日志 (初始页 + 追平)
     await fetchTaskLogs(taskId, { reset: true })
   }

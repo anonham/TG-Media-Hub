@@ -59,7 +59,39 @@ describe('PikPakAuthCard timer lifecycle regressions', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2)
   })
 
-  it('cancels the 900ms device success close timer when modal closes or unmounts', async () => {
+  it('continues reprobes with backoff after mounting with an unchanged not_bound status', async () => {
+    const store = usePikpakStore()
+    store.authStatus = { logged_in: false, state: 'not_bound' } as never
+    const fetch = vi.spyOn(store, 'fetchAuthStatus').mockResolvedValue(store.authStatus)
+    const wrapper = shallowMount(PikPakAuthCard)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(fetch.mock.calls).toEqual([[]])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetch.mock.calls).toEqual([[], [true]])
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(fetch.mock.calls).toEqual([[], [true], [true]])
+    wrapper.unmount()
+  })
+
+  it('clears a pending device success timer on unmount', async () => {
+    const store = usePikpakStore()
+    store.authStatus = { logged_in: true, state: 'logged_in' } as never
+    vi.spyOn(store, 'fetchAuthStatus').mockResolvedValue(store.authStatus)
+    const stop = vi.spyOn(store, 'stopDeviceFlow')
+    const wrapper = shallowMount(PikPakAuthCard)
+    await flushPromises()
+    const timers = vi.getTimerCount()
+    store.deviceFlow.phase = 'success'
+    await nextTick()
+    expect(vi.getTimerCount()).toBe(timers + 1)
+    wrapper.unmount()
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(timers)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels the 900ms device success close timer when the modal closes', async () => {
     const store = usePikpakStore()
     vi.spyOn(store, 'fetchAuthStatus').mockResolvedValue({ logged_in: false, state: 'not_bound' } as never)
     vi.spyOn(store, 'startDeviceLogin').mockResolvedValue(undefined as never)

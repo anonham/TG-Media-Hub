@@ -54,6 +54,7 @@ export function normalizeTask(raw: unknown): NormalizedTask {
     total_bytes: toNum(prog.total_bytes),
     processed_items: toNum(prog.processed_items),
     total_items: toNum(prog.total_items),
+    // 缺省百分比归零；表头与行均由 calcTaskPercent 按字节或条目计算展示值。
     percent: toNum(prog.percent),
     speed_mb_s: toNum(prog.speed_mb_s),
     eta_s: toNum(prog.eta_s),

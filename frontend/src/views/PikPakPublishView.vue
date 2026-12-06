@@ -255,6 +255,7 @@ const canSubmitBase = computed(
 let inspectGen = 0
 let inspectCallId = 0
 let isMounted = true
+let publishConfirmation: ReturnType<typeof dialog.warning> | null = null
 
 function currentSelectionKey(): string {
   return [...pikpakStore.selectedFiles.keys()].sort().join('\n')
@@ -398,7 +399,7 @@ async function handleInspect() {
 }
 
 async function handleSubmit() {
-  if (pikpakStore.publishSubmitting || inspecting.value) return
+  if (pikpakStore.publishSubmitting || inspecting.value || publishConfirmation) return
   if (pikpakStore.selectedFiles.size === 0) {
     message.warning('请先勾选待发布的远端文件')
     return
@@ -444,17 +445,21 @@ async function handleSubmit() {
   }
 
   // 2. 确认对话框 (基于冻结快照展示，含 auto_cleanup 模式展示与删除模式额外警示)
-  dialog.warning({
+  publishConfirmation = dialog.warning({
     title: '确认提交 PikPak 发布任务',
     content: snapshot.confirmText,
     contentStyle: { whiteSpace: 'pre-line' },
     positiveText: '确认发布',
     negativeText: '取消',
     onPositiveClick: () => doPublish(snapshot),
+    onAfterLeave: () => {
+      publishConfirmation = null
+    },
   })
 }
 
 async function doPublish(snapshot: PikPakPublishSnapshot) {
+  if (!isMounted) return
   const res = await pikpakStore.publishPikpak(snapshot.payload)
   // 路由跳转由组件消费返回结果触发，且仅在视图仍挂载时跳转
   if (res?.success && res.taskId && isMounted) {
@@ -470,6 +475,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   isMounted = false
+  publishConfirmation?.destroy()
+  publishConfirmation = null
   inspectGen += 1
 })
 </script>

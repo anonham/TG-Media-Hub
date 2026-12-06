@@ -5,6 +5,7 @@ import { authApi, downloadApi, presetsApi, tasksApi, telegramAuthApi } from '@/a
 import { useTaskStore } from '@/stores/taskStore'
 import { message } from '@/utils/discreteApi'
 import { normalizeTask } from '@/utils/taskNormalizer'
+import { calcTaskPercent } from '@/utils/taskHelpers'
 
 vi.mock('@/utils/discreteApi', () => ({
   message: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -100,6 +101,56 @@ it('displays the active task message on retry and preserves it in batch results'
   expect(await store.batchAction('retry', ['original'])).toEqual(batch)
   expect(message.warning).toHaveBeenCalledWith('批量重试完成，成功 0/1')
   expect(message.error).not.toHaveBeenCalled()
+})
+
+it.each([
+  {
+    status: 'running',
+    progress: { processed_bytes: 1, total_bytes: 3, processed_items: 1, total_items: 4 },
+    expected: 33.3,
+  },
+  { status: 'running', progress: { processed_items: 1, total_items: 4 }, expected: 25 },
+  { status: 'completed', progress: {}, expected: 100 },
+])(
+  'matches row progress ($expected%) and clears metrics on off-page selection',
+  async ({ status, progress, expected }) => {
+    setActivePinia(createPinia())
+    const store = useTaskStore()
+    const emptyMetrics = { ...store.currentMetrics }
+    const task = normalizeTask({ id: 'listed', status, progress })
+    store.tasks = [task]
+    vi.spyOn(tasksApi, 'getLogs').mockResolvedValue({ data: { logs: [], has_more: false } } as never)
+    await store.selectTask(task.id)
+    expect(calcTaskPercent(task)).toBe(expected)
+    expect(store.currentMetrics.percent).toBe(expected)
+    const selecting = store.selectTask('off-page')
+    expect(store.currentMetrics).toEqual(emptyMetrics)
+    await selecting
+  },
+)
+
+it('returns a list failure to the global refresh caller', async () => {
+  setActivePinia(createPinia())
+  vi.spyOn(tasksApi, 'list').mockRejectedValue(new Error('offline'))
+  expect(await useTaskStore().loadTasks()).toBe(false)
+})
+
+it('ignores an older list failure after a newer refresh has succeeded', async () => {
+  setActivePinia(createPinia())
+  const store = useTaskStore()
+  let rejectOlder!: (error: Error) => void
+  const older = new Promise<Awaited<ReturnType<typeof tasksApi.list>>>((_, reject) => {
+    rejectOlder = reject
+  })
+  vi.spyOn(tasksApi, 'list')
+    .mockReturnValueOnce(older)
+    .mockResolvedValueOnce({ data: { items: [], total: 42 } } as never)
+
+  const stale = store.loadTasks()
+  await store.loadTasks()
+  expect(store.totalTasks).toBe(42)
+  rejectOlder(new Error('offline'))
+  expect(await stale).toBeUndefined()
 })
 
 it('does not update metrics from stale loadTasks after awaiting fetchTaskLogs', async () => {

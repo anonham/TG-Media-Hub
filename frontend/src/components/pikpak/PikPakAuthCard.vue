@@ -269,6 +269,7 @@ function formatExpiry(ts: number): string {
 // 鉴权探测最先执行 (教训: 任何前置异常不得阻断鉴权卡渲染)
 onMounted(async () => {
   await pikpakStore.fetchAuthStatus()
+  if (!isUnmounted && authStatus.value?.state !== 'logged_in' && !reprobeTimer) scheduleReprobe()
 })
 
 onUnmounted(() => {

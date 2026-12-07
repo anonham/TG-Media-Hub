@@ -83,8 +83,8 @@
 | `PIKPAK_NO_LOG` | `int` | 否 | `1` | `app/services/pikpak_service.py` | 禁用 PikPak CLI 冗余调试日志文件输出 |
 | `PIKPAK_CLI_BIN` | `str` | 否 | `pikpak` | `app/services/pikpak_service.py` | PikPak CLI 可执行二进制文件路径或命令名 |
 | `PIKPAK_STREAM_PREFETCH_MB` | `int` | 否 | `32` | `app/config.py` | 保留配置。当前传输引擎尚未读取此值，调整它不会改变预读窗口。 |
-| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/pipeline/engines.py` | L1 环形内存容灾缓存开关（低内存环境可置 `false`） |
-| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/pipeline/engines.py` | L1 环形内存容灾缓存字节预算（MB，默认 50MB） |
+| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py` | L1 环形内存容灾缓存开关（用于 PikPak 单发/`raw`/VSSE 的 Provider 上传，按次分配，与 fMP4 有界上传队列独立；低内存环境可置 `false`） |
+| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/stream_chunk_provider.py` | L1 环形内存容灾缓存字节预算（按 MiB 计费即 `* 1024 * 1024`，默认 `50` MiB；运行时可经设置中心 `pikpak_ring_buffer_mb` 在 `10~1024` 间覆盖；仅作用于 Provider 上传路径，不计入 `fmp4_universal` 队列） |
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |

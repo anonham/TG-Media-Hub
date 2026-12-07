@@ -52,7 +52,7 @@ graph TD
    - **断言**：频道原占位卡被 Telegram Edit API 原地更新为正式视频，**原消息 ID 保持不变**；频道底部无孤儿消息。
 3. **场景 3：PikPak 免落盘零磁盘流式发布**
    - **操作**：在 PikPak 工作台选择远程文件夹，选择结构化归档并提交发布；监控宿主机。
-   - **断言**：宿主机 `/app/downloads` 零临时文件暴涨；内存增量稳定在预算内（单任务 < 35MB）；发布后远端网盘文件移动至归档目录并保留层级。
+   - **断言**：宿主机 `/app/downloads` 零临时文件暴涨；内存增量按通道分别受控（PikPak 单发/`raw`/VSSE 按所配 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB`）及预读缓冲核算，fMP4 通道按独立有界上传队列（默认 12 块 = `6 MiB`，最高并发 64 块 = `32 MiB`）加 FFmpeg 子进程内存核算，详见 [STREAMING_AND_SPLITTING.md](../architecture/STREAMING_AND_SPLITTING.md)）；发布后远端网盘文件移动至归档目录并保留层级。
 4. **场景 4：超限大文件流式切片发布**
    - **操作**：准备超过 Telegram 单文件限制（普通号 `2000 MiB (1.95 GiB)` / Premium `4000 MiB (3.91 GiB)`）的大文件提交流式发布。
    - **断言**：自动切分且各分卷以原生视频卡片形态呈现（非裸二进制文件）；分卷标题规范标注序号与总数。
@@ -127,7 +127,7 @@ E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 | `E2E-VSSE-07` | P0 | 切点音画同步与帧级连续性 | **H** | 承接为 H-02 实机感官体验 |
 | `E2E-VSSE-08` | P2 | 分卷封面继承与元数据提取 | **待验证** | 待补充能验证此场景的断言及运行记录 |
 | `E2E-VSSE-09` | P1 | 512KB 分块缓存失效自愈重拉 | **待验证** | 待补充能验证此场景的断言及运行记录 |
-| `E2E-VSSE-10` | P1 | VSSE 内存预算红线（增量 < 15MB） | **待验证** | 待补充能验证此场景的断言及运行记录 |
+| `E2E-VSSE-10` | P1 | VSSE 样本表解析与合成内存微基准（100k+100k AV 生命周期 `tracemalloc` 峰值 < 15 MiB，不含上传侧独立 Ring Buffer） | **R** | `tests/pipeline/test_vsse_acceptance_benchmark.py::test_benchmark_peak_memory_single_task_av_under_15mb` + `scripts/benchmarks/bench_iso_bmff.py` / `bench_vsse_pipeline.py`（见 [STREAMING_AND_SPLITTING.md §3.1](../architecture/STREAMING_AND_SPLITTING.md#31-vsse--iso-bmff-可复现微基准实测)） |
 
 ### 模块 C：fMP4 全能保底通道 (`E2E-FMP4`)
 | 编号 | 优先级 | 目标与场景 | 处置 | 覆盖与判定依据 |

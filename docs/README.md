@@ -50,7 +50,7 @@ mindmap
 - 📦 [**统一发布流水线、全链路时序与占位卡自愈 (PUBLISH_PIPELINE.md)**](architecture/PUBLISH_PIPELINE.md)
   *模板方法与四正交策略体系（`ItemSource` / `MediaTransportEngine` / `CleanupStrategy` / `NotificationStrategy`）、六阶段生命周期、4.5GB 超限视频端到端时序图、`engines/` 内部分层以及 `PlaceholderSlotCoordinator` 16:9 占位海报卡原地编辑自愈机制。*
 - 🎬 [**零落地流媒体中继与可播分卷切片引擎 (STREAMING_AND_SPLITTING.md)**](architecture/STREAMING_AND_SPLITTING.md)
-  *PikPak 零磁盘内存流式中继（HTTP Range 预取 + L1 环形缓存 + JIT 换链 + 三态鉴权 + `dir_tree` 结构化归档）与双轨可播分卷切片规范（`vsse_with_fallback` 纯 Python 虚拟外包络 + `fmp4_universal` 零落盘管道 + $S=K$ 音画同步对齐）。*
+  *PikPak 零磁盘内存流式中继（HTTP Range 预取 + L1 环形缓存与 fMP4 队列独立内存核算 + JIT 换链 + 三态鉴权 + `dir_tree` 结构化归档）与双轨可播分卷切片规范（`vsse_with_fallback` 纯 Python 虚拟外包络与可复现微基准 + `fmp4_universal` 零落盘管道 + 关键帧对齐与时间切分降级边界）。*
 - 💾 [**数据持久化与存储治理架构 (DATABASE_AND_STORAGE.md)**](architecture/DATABASE_AND_STORAGE.md)
   *SQLite WAL 模式、三层写并发治理体系（`db_cursor` / `db_immediate_tx` / `submit_db_write`）、300s 定时 Checkpoint、Baseline-Only Schema 治理（`task_logs` 独立分表与级联解绑）与断点沙箱。*
 - 🎨 [**前端工程与 Pinia 状态架构 (FRONTEND.md)**](architecture/FRONTEND.md)

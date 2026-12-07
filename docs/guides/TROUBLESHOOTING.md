@@ -190,7 +190,7 @@ docker compose restart
 
 - **零落盘架构保护**：PikPak 云端流式发布与超限视频双轨切片（`vsse_with_fallback` / `fmp4_universal`）全程通过内存有界队列与 `pipe:1` 传输，媒体字节 0 落盘，避免廉价机械盘 I/O Wait 飙升导致 SQLite 锁死；
 - **低内存环境调优**：
-  1. 若空闲物理内存不足 512MB，可在 `.env` 中将 `PIKPAK_RING_BUFFER_MB` 从默认的 `50` 调低至 `16`（或设 `PIKPAK_ENABLE_RING_BUFFER=false`）；
+  1. 若空闲物理内存不足 512MB，可在 `.env` 中将 `PIKPAK_RING_BUFFER_MB` 从默认的 `50`（MiB）调低至 `16`（或在设置中心调整动态项 `pikpak_ring_buffer_mb`，范围 `10~1024`；也可设 `PIKPAK_ENABLE_RING_BUFFER=false` 关闭）。该环形缓存按次分配于 PikPak 单发、`raw` 分卷及 VSSE 虚拟分卷上传；`fmp4_universal` 通道独立使用有界上传队列（`max(12, workers * in_flight * 2)` × 512 KiB，默认 12 块 = `6 MiB`，上限 64 块 = `32 MiB`）与 FFmpeg 子进程内存，两者需分别核算；
   2. 全局并发 FFmpeg 切片进程已由代码级 `asyncio.Semaphore(2)` 硬性封顶，建议将全局并发任务数 `max_global_concurrency` 维持在 `2` 以内，避免多路并发榨干双核 CPU。
 
 ---

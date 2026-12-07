@@ -11,24 +11,36 @@
 ### 1.1 设计背景与零落盘内存流管线
 在低配 VPS（如 2C2G + 机械硬盘 + 空闲内存 $< 600\text{MB}$）上，传统的“先全量下载至磁盘再上传”方案会导致机械盘 I/O Wait 飙升至 80%+（锁死 SQLite）且磁盘容量迅速耗尽；若写入 `/dev/shm` 内存盘则会直接触发内核 OOM-Killer。
 
-为此，系统实现了 **媒体字节零落盘（Zero-Disk Storage）内存流式中继架构**，严格遵循四条物理红线：**媒体数据 0 落盘、单任务内存受控在 35MB 以内、视频 0 重编码（`-c:v copy`）、产物 100% 即点即播且进度条秒开拖动**：
+为此，系统实现了 **媒体字节零落盘（Zero-Disk Storage）内存流式中继架构**，遵循四条工程目标：**生产模式媒体主体零落盘、按通道独立核算有界内存预算、视频零重编码（`-c:v copy`）、分卷产物可播且可拖动**（关键帧对齐条件与降级边界见 §5）：
 
 ```mermaid
 flowchart LR
     PikPak["PikPak 远端云盘 (CDN)"]
     subgraph Hub["TG-Media-Hub 内存流式中继引擎"]
-        RangePrefetch["HTTP Range 预拉取队列"]
-        RingBuffer["L1 容灾环形内存缓存 (Ring Buffer)"]
-        StreamAdapter["流式块生成器 (StreamChunkProvider)"]
-        RangePrefetch --> RingBuffer --> StreamAdapter
+        RangePrefetch["HTTP Range 预拉取队列 (AdaptivePrefetchQueue)"]
+        RingBuffer["L1 容灾环形内存缓存 (SlidingWindowRingBuffer)"]
+        StreamAdapter["流式块供给器 (PikPakStreamChunkProvider)"]
+        StreamAdapter --> RingBuffer --> RangePrefetch
     end
     TG["Telegram 服务器 (MTProto)"]
 
-    PikPak -->|HTTP Range 206 流| RangePrefetch
-    StreamAdapter -->|MTProto saveBigFilePart| TG
+    PikPak -->|HTTP Range 206 流| StreamAdapter
+    RangePrefetch -->|MTProto saveBigFilePart| TG
 ```
 
-- **自适应 Range 预取与 L1 环形内存缓存 (`RingBuffer`)**：在内存中开辟严格有界的环形滑动窗口（默认 50MB），根据下行与 Telegram 上行 ACK 速率差发起 `Range: bytes=start-end` 预读；当上行拥塞时有界队列自然反压阻塞上游 HTTP 读取，杜绝 OOM；
+- **自适应 Range 预取与 L1 环形内存缓存 (`SlidingWindowRingBuffer`)**：
+  - 仅用于经 `upload_file_parallel` 传入 `BaseChunkProvider` 的上传路径（**PikPak 单文件直传、`raw` 分卷与 `VSSE` 虚拟分卷**），由 `app/core/fast_telethon/prefetch.py` 在每次分块上传调用时独立创建并在 `release_resources()` 中清空；**`fmp4_universal` 通道不经过 `upload_file_parallel`，因此不分配该环形缓存**；
+  - 开关为 `PIKPAK_ENABLE_RING_BUFFER`（默认 `true`），容量预算环境变量为 `PIKPAK_RING_BUFFER_MB`（默认 `50`，按 MiB 计费即 `50 × 1024 × 1024` 字节），运行时可经设置中心动态项 `pikpak_ring_buffer_mb` 覆盖（允许范围 `10 ~ 1024` MiB）；
+  - 配合 `AdaptivePrefetchQueue`（Provider 路径 `24 ~ 48` 块 × 512 KiB = `12 ~ 24 MiB`，与环形窗口命中同一批 `bytes` 对象时共享引用；关闭环形缓存后仍保留预读队列与保序窗口 `min(16, max(8, prefetch_concurrency * 2))` × 512 KiB = `4 ~ 8 MiB`）实现自然反压，避免无界堆积；注：`PIKPAK_STREAM_PREFETCH_MB`（默认 `32`）当前为保留配置项，传输引擎尚未消费；
+- **单任务内存预算独立核算（PikPak 环形缓存 vs fMP4 有界队列）**：由于两条上传路径互不共享缓冲结构，描述单任务内存时必须分别核算，不可将 fMP4 队列预算误当作全局单任务上限：
+
+| 内存组件 | 适用通道 | 对应配置与默认值 | 单次上传内存核算（Python 侧） |
+| :--- | :--- | :--- | :--- |
+| **L1 容灾环形缓存** (`SlidingWindowRingBuffer`) | PikPak 单发 / `raw` 分卷 / **VSSE 分卷** | `PIKPAK_ENABLE_RING_BUFFER=true`；`PIKPAK_RING_BUFFER_MB=50`（动态项 `pikpak_ring_buffer_mb`，`10~1024`） | 默认上限 **`50 MiB`** / 活跃上传（设 `PIKPAK_ENABLE_RING_BUFFER=false` 时为 `0`）；与预读队列处于同一窗口内时共享 `bytes` 引用 |
+| **Provider 预读与保序缓冲** (`AdaptivePrefetchQueue` + `reorder_buffer`) | PikPak 单发 / `raw` 分卷 / **VSSE 分卷** | `PIKPAK_PREFETCH_CONCURRENCY=3`（> 2000 MiB 超大文件封顶 `2`） | `prefetch_queue` `24~48` 块（`12~24 MiB`）+ `reorder_buffer` `8~16` 块（`4~8 MiB`）；开启 L1 环形缓存时大多共享引用，关闭环形缓存时为主要内存占用 |
+| **fMP4 有界上传队列** (`ZeroDiskFmp4StreamUploader.chunk_queue`) | **`fmp4_universal` 分卷** / MPEG-TS 重封装 | 类默认 `queue_size=12`；引擎按 `max(12, workers * in_flight * 2)` 计算（默认 `2 × 1` → `12`，上限 `8 × 4` → `64`） | **不分配 PikPak 环形缓存**；默认 `12 × 512 KiB = 6 MiB`（最高并发档 `64 × 512 KiB = 32 MiB`），另加 `part_0_buffer`（`512 KiB`）、`pending_chunk`（`512 KiB`）、在途分块与 `fragments_meta`（2 小时 @ 2s 分片约 `150 KiB`）；FFmpeg 子进程内存另计（全局并发信号量 `<= 2`） |
+| **可选分页代理 / 侧车缓冲** (`LocalPagedRangeProxy` / `SidecarAudioBundle`) | VSSE 熔断降级至 fMP4、`E2E_FORCE_PAGED_PROXY=true`、VSSE Tier 2 旁路音频 | 固定代码常量：`video/main` `4 × 2 MiB`、`audio` `4 × 128 KiB`、`moov` 抓取上限 `32 MiB` | L0 钉死元数据（头 `128 KiB` + `moov` `<= 32 MiB`）+ L1 分页缓存（`video` 最多 `8 MiB` + `audio` 最多 `512 KiB`）；VSSE Tier 2 另含内存中转码后的 AAC 侧车净荷（2 小时影片约 `11~14 MiB`）及短生命周期音频临时文件（优先 `/dev/shm`，`finally` 中立即删除） |
+
 - **CDN 直链 JIT 动态续约与双时钟 TTL**：在每个大文件或独立分卷开始前动态向 PikPak 索取最新直链；传输中若遇 403 / 410 / 网络瞬断，自动触发原地索链刷新（最多重试 3 次）并从断点字节继续 Range 请求；结合 `monotonic` 单调时钟与绝对时间防止系统时钟漂移误判过期。
 
 ### 1.2 PikPak 鉴权三态状态机 (`GET /api/pikpak/auth/status`)
@@ -77,14 +89,14 @@ flowchart TD
     VSSE -->|遇到非标语法抛异常 / 自动降级| FMP4
 
     subgraph VSSE_Details["VSSE v2 纯 Python 引擎"]
-        V1["0% CPU 开销 (纯索引重组)"]
-        V2["内存峰值 < 15MB (紧凑型 array)"]
-        V3["媒体落盘: 0 Byte"]
+        V1["Tier 1 无 FFmpeg 视频转码 (Python 索引重组)"]
+        V2["元数据内存随样本表缩放 (上传侧另计 RingBuffer)"]
+        V3["Tier 1 媒体落盘: 0 Byte"]
     end
 
     subgraph FMP4_Details["fMP4 全能管道"]
         F1["FFmpeg pipe:1 管道直通"]
-        F2["内存峰值 < 35MB (12 块有界队列)"]
+        F2["独立有界队列 (默认 12 块 = 6 MiB，上限 64 块 = 32 MiB)"]
         F3["MTProto 乱序上传 + 尾块前瞻保护"]
     end
 
@@ -96,20 +108,49 @@ flowchart TD
 
 ## 3. 主通道：虚拟流式 MP4 重构引擎 (`VSSE v2`)
 
-针对标准 MP4 / MOV 容器，`app/core/vsse_provider.py` 与 `app/core/iso_bmff/` 提供纯 Python 的内存指针映射，无需启动 FFmpeg 进程：
+针对标准 MP4 / MOV 容器，`app/core/vsse_provider.py` 与 `app/core/iso_bmff/` 提供纯 Python 的内存样本表解析与虚拟包络重构（Tier 1 无需启动 FFmpeg 进程，避免视频/音频重编码）：
 
-1. **紧凑型内存模型 (`< 15MB`)**：采用 `array.array('I')` 连续内存存储样本大小与偏移量，3 小时 60fps 视频的元数据驻留增量仅约 4.6MB；
-2. **虚拟外包络切片 (`VirtualEnvelopeChunkProvider`)**：计算目标分卷对应的样本索引区间 $[i_{start}, i_{end}]$，提取物理区间外包络 $[O_{min}, O_{max}]$ 直接映射为 HTTP Range 请求；
+1. **按样本表规模线性缩放的紧凑内存模型与 CPU 开销**：
+   - `app/core/iso_bmff/box_parser.py` 使用紧凑原生数组降低每个样本的对象头开销：变长 `stsz` 使用 `array.array('I')`（4 B/样本），等长 `stsz` 使用 O(1) `UniformStszTable`（对象仅 `48 B`）；`stco`/`co64` 使用 `array.array('Q')`（8 B/chunk）；`stss` 使用 `array.array('I')`（4 B/关键帧）；`stts`/`ctts` 使用紧凑数组 `CompactSttsTable` / `CompactCttsTable`（8 B/条）；
+   - **重要边界**：VSSE 并非“0% CPU”或“固定 `< 15 MB` 绝对上限”。`parse_moov`、`plan_vsse_volumes` 与 `synthesize_faststart_envelope_header` 在 Python 线程中执行盒树解析、二分规划与 `moov` 序列化，会消耗单核 Python CPU，且元数据解析与信封头合成的内存随输入 `moov` 样本表/分块表规模与分卷数缩放（单次前置/后置 `moov` 抓取硬上限 `MAX_FRONT_MOOV_BYTES = 32 MiB`，后置阶梯 `4 -> 16 -> 32 MiB`）。此外，实际上传阶段经 `upload_file_parallel` 还会**独立分配** L1 环形缓存（默认 `PIKPAK_RING_BUFFER_MB = 50` MiB，见 §1.1）；Tier 2（`HYBRID_AUDIO_SIDECAR`）会额外启动 FFmpeg（`-vn`）转码旁路 AAC 音轨并常驻内存 `SidecarAudioBundle.aac_payload`（临时纯音频 MP4 优先写入 `/dev/shm`，解析后在 `finally` 中删除）；
+2. **虚拟外包络切片 (`VirtualEnvelopeChunkProvider`)**：计算目标分卷对应的样本索引区间 $[i_{start}, i_{end}]$，提取物理区间外包络 $[O_{min}, O_{max}]$ 直接映射为 HTTP Range 请求；流式读取 512 KiB 分块本身为 O(1) 常数内存增量；
 3. **标准 32 字节 `ftyp` 头与双层音画对齐（Tier 1 / Tier 2）**：
    - 合成头部严格对齐 32 字节 `ftyp` 盒与重写后的 `moov`（强制使用 64 位 `co64` 块偏移与 1-based `stss` 关键帧表）；
    - 提取源音轨预滚延迟（Priming Delay），通过 `moov.trak.edts.elst`（含 Empty Edit 与 Media Rate 精确补偿）消除跨卷切口处的音画偏差；
-4. **盒跨度跳跃探测与零延迟熔断降级**：扫描顶层 Box 跨度时若发现多 `mdat`、`mvex` 碎片盒或无法处理的非标布局，立即抛出 `UnsupportedMp4LayoutError`，流水线无缝回退至 `fmp4_universal` 通道。
+4. **盒跨度跳跃探测与熔断降级**：扫描顶层 Box 跨度时若发现多 `mdat`、`mvex` 碎片盒、无法定位 `moov` 或无合法关键帧切分点满足阈值，立即抛出 `IsoBmffError` / `UnsupportedMp4LayoutError`，流水线无缝回退至 `fmp4_universal` 通道（若已解析出 `moov` 则透传 `probed_metadata` 与 `pinned_regions` 复用）。
+
+### 3.1 VSSE / ISO-BMFF 可复现微基准实测
+
+下表数据来自仓库内两个独立基准脚本的实测结果，用于替代未经限定的“0% CPU / `< 15 MB`”固定声明：
+
+- **复现命令**：
+  ```bash
+  uv run python scripts/benchmarks/bench_iso_bmff.py
+  uv run python scripts/benchmarks/bench_vsse_pipeline.py
+  ```
+- **实测环境**：Python `3.12.9`（CPython 64-bit, MSC v.1942），Windows 11（`AMD64`），AMD Ryzen 9 7945HX（32 逻辑核心）。不同 CPU（如 2C2G VPS）上单核 Python 耗时将按硬件性能同比变化。
+- **测量方法与口径**：
+  - 在 `pytest` 覆盖率与 `xdist` 之外独立运行，且将内存采样与耗时计时**完全解耦**（先经 `gc.collect()` + `tracemalloc.start()` 单次暖态采样记录 Python 堆峰值 `peak`，关闭 `tracemalloc` 后再经 `warmup` + `iterations` 次 `time.perf_counter()` 采样记录单线程 Python CPU/墙钟耗时）；
+  - 使用纯内存合成样本表与零拷贝模拟源（无网络 I/O 等待），**不包含**操作系统/C 扩展分配与上传阶段独立分配的 `SlidingWindowRingBuffer`（默认 `50 MiB`）；除 `vsse_peak_memory_100k_av` 在被测闭包内构造样本表外，其余用例测量的是给定预构造 `moov` / `Mp4Metadata` 时的解析、规划与合成增量。
+
+| 基准脚本与用例 | 输入形态与样本表规模 | 耗时 `min / median / p95` (ms) | `tracemalloc` 峰值 | 脚本参考门槛 |
+| :--- | :--- | :---: | :---: | :--- |
+| `bench_iso_bmff.py` :: `uniform_stsz_350m` | 合成 `moov`（`511 B`），单视频轨 `350,000,000` 个等长样本（`stsz.uniform_size=4`，走 `UniformStszTable`），`parse_moov`（warmup=3, iter=20） | `0.016 / 0.016 / 0.020` | `7.20 KiB`（表对象 `48 B`） | `< 1.0 ms`、`< 10 KiB` |
+| `bench_iso_bmff.py` :: `compact_ctts_3h_60fps` | 合成 `moov`（`5,184,527 B` ≈ `4.94 MiB`），单视频轨 `648,000` 条 `ctts`（模拟 3 小时 60fps B 帧，等长 `stsz`），`parse_moov`（warmup=1, iter=5） | `5.604 / 5.831 / 6.175` | `13,137.74 KiB`（≈ `12.83 MiB`） | `< 100.0 ms`、`< 15 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_large_envelope` | 单视频轨 `60,000` 样本（`array('I')` `stsz`、2,000 chunk、`stss` 100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `85,239 B`），规划 + 首卷合成 + 首 512 KiB 读取（warmup=2, iter=5） | `5.125 / 5.350 / 5.353` | `1.006 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_av_bframes` | 音视频双轨各 `60,000` 样本（含 `60,000` 条视频 `CttsEntry`、每轨 2,000 chunk、100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `328,564 B`），规划 + 首卷合成 + 首块读取 | `25.500 / 25.630 / 26.303` | `2.073 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_multi_volume` | 单视频轨 `30,000` 样本（1,000 chunk、100 关键帧，阈值 `200 MiB` 规划 4 卷），全 4 卷规划 + 逐卷合成 + 逐卷首块读取 | `7.857 / 7.909 / 7.931` | `1.506 MiB` | 总 `< 100.0 ms`、单卷 `< 50.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_peak_memory_100k_av` | 音视频双轨各 `100,000` 样本（`array('I')` `stsz`、每轨 3,334 chunk、167 关键帧，阈值 `500 MiB` 规划 6 卷），全生命周期（含轨道构造 + 规划 + 全 6 卷合成 + 每卷 3×512 KiB 读取） | `97.643 / 152.212 / 158.859` | `2.228 MiB` | `< 1000.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_streaming_50mib_o1` | `VirtualEnvelopeChunkProvider` 顺序读取 `50 MiB`（100 × 512 KiB）模拟流 | `0.720 / 0.843 / 0.854` | `1.001 MiB` | `< 5.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_circuit_breaker_corrupt_moov` | 损坏 `moov` 头（3,000 MiB 模拟文件）触发熔断并路由至 mock fMP4 通道 | `0.789 / 0.882 / 1.092` | `0.089 MiB` | `< 100.0 ms` |
 
 ---
 
 ## 4. 全能保底通道：`ZeroDiskFmp4StreamUploader` (`fmp4_universal`)
 
 针对 MKV / WebM / TS 容器或含 DTS / AC3 等非标音轨的媒体，`ZeroDiskFmp4StreamUploader` 将视频流 `-c:v copy`、音频按需转码为 AAC 输出至 `pipe:1`，并利用 MTProto `upload.saveBigFilePart` 支持 `file_total_parts = -1` 与分块乱序上传的特性实现零落盘直传。
+
+> 💡 **队列与内存边界**：`ZeroDiskFmp4StreamUploader` **不分配** `SlidingWindowRingBuffer`，其 Python 侧核心缓冲为有界上传队列 `chunk_queue`（类默认 `queue_size=12`；引擎调用点按 `max(12, workers_count * in_flight_count * 2)` 计算，在默认 PikPak 参数 `2 × 1` 下为 `12 × 512 KiB = 6 MiB`，在最高并发档 `8 × 4` 下为 `64 × 512 KiB = 32 MiB`），另加 `part_0_buffer`（512 KiB）、`pending_chunk`（512 KiB）、在途分块、`fragments_meta` 及独立 FFmpeg 子进程内存；单文件 MPEG-TS 重封装开启 `auto_small_file_mode=True` 时，总输出 $\le 10\text{ MiB}$ 前会先暂存分块以判定走小文件 RPC。若由 VSSE 熔断降级透传 `pinned_regions` 或开启 `E2E_FORCE_PAGED_PROXY=true`，还会叠加 `LocalPagedRangeProxy` 的 L0 钉死元数据与 L1 分页缓存（见 §1.1 核算表）。
 
 ### 4.1 六项生产级安全保障机制
 1. **单块前瞻缓冲（1-Chunk Lookahead）**：始终在内存中扣留最新 1 个 512 KiB 分块（`pending_chunk`），仅当后续读到新字节时才将前一块以 `file_total_parts = -1` 发出；遇到 EOF 时将该 `pending_chunk` 作为尾块声明真实 `total_parts`，彻底根除流大小恰为 512 KiB 整数倍时触发的 `FILE_PARTS_INVALID`；
@@ -125,15 +166,41 @@ flowchart TD
 
 ---
 
-## 5. 音画同步（A/V Sync）机理：切点对齐 ($S = K$) 与正向超调量
+## 5. 音画同步（A/V Sync）与关键帧切分边界（对齐条件与时间切分降级）
 
-在不重编码视频（`-c:v copy`）的硬约束下，视频切点受限于关键帧（GOP 量化，精度 1~5s），而音频转码精确到采样点（毫秒级）。若按纯时间盲切，视频自动回退到前一个关键帧 $K$，音频从时间戳 $S$ 截取，必然产生 $|S - K|$ 的音画错位。
+在不重编码视频（`-c:v copy`）的硬约束下，视频切点受限于关键帧（GOP 量化，通常为 1~5s），而音频转码精确到采样点（毫秒级）。若直接按纯时间切分，视频解码起点可能回退至前一个关键帧 $K$，从而在切口处产生 $|S - K|$ 的音画错位风险。系统优先对齐真实关键帧，但在探测不支持、缺失、超时、失败或窗口内无关键帧时会显式降级为按时间切分（`is_blind=True`），**并非在所有输入条件下都能保证切点落于真实关键帧上**。
 
-系统通过双重机制从根源消除错位：
-1. **预探测真实关键帧 ($S = K$)**：规划期通过 `MkvCuesProber`（MKV/WebM）或 `Mp4StssProber`（MP4/MOV）提取远程媒体的关键帧时间戳表，将分卷切点强制选定在真实关键帧上；
-2. **`-noaccurate_seek` 与正向超调量 $\epsilon = +0.18\text{s}$**：
-   - `-noaccurate_seek` 消除 FFmpeg 默认精准 Seek 引入的约 150ms 解码端音频前置修剪延迟；
-   - `seek_sec = start_sec + 0.18` 正向超调量彻底防止 MKV 解复用器因浮点精度在关键帧边界回退至上一关键帧（Demuxer N-1 fallback）引发的数秒画面重复或空洞。
+### 5.1 关键帧探测路径与对齐条件（何时对齐 $S = K$）
+
+1. **VSSE 通道 (`app/core/vsse_provider.py` :: `plan_vsse_volumes`)**：
+   - 解析 `moov` 后直接使用视频轨 `stss`（1-based 同步样本表），强制每个分卷起始样本落于 `stss` 关键帧上；
+   - 若 `stss` 缺失或为空，按 ISO/IEC 14496-12 语义视为全帧均为同步样本（`range(1, total_v + 1)`，常见于全 I 帧编码）；
+   - 若 `moov` 无法定位/损坏或剩余区间超出阈值且无合法关键帧切点，抛出 `IsoBmffError` / `UnsupportedMp4LayoutError` 熔断降级至 fMP4 通道。
+2. **fMP4 通道 (`app/core/pipeline/engines/pikpak/fmp4.py` :: `probe_fmp4_media` + `app/core/iso_bmff/fragmented.py` :: `plan_video_fmp4_parts`)**：
+   - **关键帧时间轴来源（按优先级）**：
+     - **复用 VSSE Stage 0 元数据**：若由 VSSE 熔断降级并透传了 `probed_metadata`，直接基于其 `stss` / `stts` / `elst` / 首条 `ctts` 计算 `keyframe_pts_s`；
+     - **MKV / WebM (`.mkv` / `.webm`)**：调用 `MkvCuesProber.probe_from_url`，通过 HTTP Range 读取头部 `64 KiB`（`0..65535`）定位 `SeekHead` → `Cues`，再读取 `Cues` 块（初始 `64 KiB`，硬上限 **`16 MiB`**）提取 `CueTime`；
+     - **MP4 / MOV / M4V (`.mp4` / `.mov` / `.m4v`)**：调用 `Mp4StssProber.probe_from_url`，先读头部 `128 KiB`（`0..131071`）查找前置 `moov`（抓取上限 **`16 MiB`**）；若未命中则按尾部窗口（`> 500 MiB` 文件起手 `4 MiB`，否则 `1 MiB`，倍增至上限 **`16 MiB`**，候选预算 64 个）定位后置 `moov`，综合 `stss` + `stts` + `ctts` + `elst` 计算关键帧 PTS；
+   - **切点对齐生效条件**：规划器按 10% VBR 安全余量（`safe_threshold = int(threshold_bytes * 0.90)`）确定目标分卷数与允许时间窗口 `[min_allowed_time, max_allowed_time]`（距上一卷起点与片尾均至少留出 `2.0s`）。**仅当** `keyframe_pts_s` 非空**且**该窗口内至少存在一个候选关键帧（`valid_cues` 非空）时，才选取距 `target_candidate` 最近的关键帧作为切点（$S = K$，`is_blind=False`）。
+
+### 5.2 何时降级为按时间切分（Time-Based / Blind Cuts）
+
+以下任一条件触发时，fMP4 规划器不会中止任务，而是降级为基于时间的候选切点 `target_candidate`：
+
+1. **全片降级为按时间切分（全部分卷 `is_blind=True`）**：
+   - **容器不受关键帧探测器支持**：如 `.ts` / `.m2ts` / `.mts` / `.avi` / `.wmv` / `.flv` 等不走 `MkvCuesProber` 或 `Mp4StssProber`（`keyframe_pts_s` 恒为 `None`；MPEG-TS 仅补齐时长与音视频编码元数据）；
+   - **网络请求超时或失败**：Range 读取受 `cdn_bulk_timeout`（`connect=5.0s`, `sock_read=15.0s`, `total=None`）约束，`HEAD` 取文件大小受 `cdn_liveness_timeout`（`total=10.0s`, `connect=5.0s`）约束；超时、`aiohttp.ClientError`、非 200/206 状态或 CDN 忽略 Range 返回过大响应体（`> expected * 4`）均被非致命捕获并返回 `has_cues=False`；
+   - **索引缺失、超限或解析异常**：MKV 缺少 `SeekHead`/`Cues`、MP4 缺少 `stss` 或 `moov` 超过 `16 MiB` 探测上限 / 尾部扫描未命中、或解析抛出任意异常，均返回 `keyframe_pts_s=None`（若连时长也缺失，则按 `max(10.0, size_bytes / 2 MiB/s)` 兜底估算总时长）。
+2. **单切口局部降级为未对齐时间切分（对应分卷 `is_blind=True`）**：
+   - 即使全片成功探测出 `keyframe_pts_s`，若某个内部切点的允许窗口 `[min_allowed_time, max_allowed_time]` 内没有任何关键帧（例如超大 GOP 或窗口过窄导致 `valid_cues` 为空），该切口回退到未对齐的 `target_candidate` 并记录告警日志；凡 `start_sec > 0.0` 且距最近探测关键帧超过 `0.05s` 的分卷都会被单独标记为 `is_blind=True`。
+
+### 5.3 Seek 护栏、时长校验与断点隔离
+
+- **`-noaccurate_seek` 与 MKV/WebM 正向超调量 $\epsilon = +0.18\text{s}$**：
+  - 凡 `start_sec > 0.0`（无论对齐还是盲切），FFmpeg 均附加 `-noaccurate_seek`，消除默认精准 Seek 引入的约 150ms 解码端音频前置修剪延迟，并作为时间盲切时的基础护栏；
+  - 正向超调量 `seek_sec = start_sec + 0.18` **仅在 `start_sec > 0.0` 且输入为 MKV/WebM（`is_mkv=True`）时启用**，用于规避 MKV 解复用器在关键帧边界因浮点精度回退至上一关键帧（Demuxer N-1 fallback）导致的数秒画面重复或空洞；MP4/MOV/TS 等非 MKV 输入保持 `seek_sec = start_sec`。
+- **分卷时长容差差异 (`_validate_part_duration`)**：关键帧对齐分卷（`is_blind=False`）的时长上界容差为 `+max(2.0s, 5%)`；盲切分卷（`is_blind=True`）放宽至 `+max(30.0s, 15%)` 以容忍无关键帧表时的 GOP 吸附漂移；若仍触发 `PartDurationInflatedError` 或 `PartOversizeError`，编排层会回滚已发分卷并递增分卷数重规划（最多 3 次）。
+- **断点规划签名防混拼 (`compute_fmp4_plan_signature`)**：将每个分卷的 `(part_index, start_sec, end_sec, is_blind)` 纳入 SHA-256 规划签名，避免断点恢复时因探测降级为时间盲切而与先前关键帧对齐的分卷检查点错位拼接。
 
 ---
 

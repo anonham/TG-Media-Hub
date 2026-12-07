@@ -129,11 +129,11 @@ flowchart TD
 | **连接池与传输** | **Bot 池 (Bot Pool)** | 多个辅助 Bot Token 组成的并发轮询池，利用独立配额分担本地小文件（$\le 30\text{MB}$）发布与联合下载压力。 |
 | **连接池与传输** | **全局下载线程水门** | `TaskScheduler` 内置的 `MAX_GLOBAL_DOWNLOAD_THREADS = 32` 总闸，限制所有活跃下载任务叠加的 MTProto 线程总数 $\le 32$。 |
 | **连接池与传输** | **静默中转群借壳加速** | `TransitBridgeService`：主 Userbot 将受限大文件转发至私密中转群，`1 Userbot + N Bots` 并发从群内拉取分片，完成后在 `finally` 中物理删除中转消息。 |
-| **流媒体与切片** | **零磁盘落地 (Zero-Disk)** | 从上游（PikPak CDN）读取的数据流经有界内存队列直接转发至 Telegram MTProto，全程不在宿主机磁盘或 `/dev/shm` 落盘媒体文件。 |
-| **流媒体与切片** | **L1 容灾环形缓存** | 内存中开辟的有界滑动窗口（默认 50MB），用于吸收网络 ACK 抖动，并在短暂 `FloodWait` 或断线重连期间保护已读未确认的数据块。 |
-| **流媒体与切片** | **VSSE v2** | 虚拟流式 MP4 外包络重构引擎。纯 Python 在内存中基于 ISO-BMFF 盒树重写样本表与 HTTP Range 映射，0% CPU 占用、内存 $< 15\text{MB}$。 |
-| **流媒体与切片** | **fMP4 全能保底 (`fmp4_universal`)** | 基于 FFmpeg `pipe:1` 的零落盘分卷管道（`-c:v copy`、音频转 AAC），在第 0 块预留 64 KiB 回填全局 `sidx` 索引与四处时长，确保全平台秒开拖动。 |
-| **流媒体与切片** | **音画同步 SAP/RAP 对齐** | 探测真实关键帧使切分点与关键帧重合（$S = K$），配合 `-noaccurate_seek` 与 $+0.18\text{s}$ Demuxer 正向超调量，彻底消除跨卷切口声画错位。 |
+| **流媒体与切片** | **零磁盘落地 (Zero-Disk)** | 从上游（PikPak CDN）读取的数据流经有界内存缓冲直接转发至 Telegram MTProto，常规单发、VSSE Tier 1 与 `fmp4_universal` 生产模式下媒体主体不落宿主机磁盘或 `/dev/shm`（仅 VSSE Tier 2 旁路音频转码会写入短生命周期纯音频临时文件并在 `finally` 中立即删除）。 |
+| **流媒体与切片** | **L1 容灾环形缓存** | `SlidingWindowRingBuffer`：内存中开辟的有界滑动窗口（`PIKPAK_ENABLE_RING_BUFFER=true`，默认 `PIKPAK_RING_BUFFER_MB=50` MiB，运行时可由 `pikpak_ring_buffer_mb` 在 `10~1024` MiB 间调整），用于 PikPak 单发、`raw` 分卷及 VSSE 虚拟分卷上传（按次独立分配），与 `fmp4_universal` 队列互不共享。 |
+| **流媒体与切片** | **VSSE v2** | 虚拟流式 MP4 外包络重构引擎。Tier 1 通过纯 Python 解析/重写 ISO-BMFF 样本表与 HTTP Range 映射（免除 FFmpeg 视频重编码，但解析与合成会消耗单核 Python CPU，且内存随样本表规模缩放；实测 `bench_iso_bmff.py` 648k 条 `ctts` 耗时中位数约 `5.8 ms`、`tracemalloc` 峰值 `12.83 MiB`，`bench_vsse_pipeline.py` 100k+100k 双轨全生命周期中位数约 `152.2 ms`、峰值 `2.23 MiB`，不含上传侧独立分配的 L1 环形缓存；详见 [STREAMING_AND_SPLITTING.md](STREAMING_AND_SPLITTING.md)）。 |
+| **流媒体与切片** | **fMP4 全能保底 (`fmp4_universal`)** | 基于 FFmpeg `pipe:1` 的零落盘分卷管道（`-c:v copy`、音频转 AAC），使用独立有界上传队列（`max(12, workers * in_flight * 2)` × 512 KiB，默认 `12` 块 = `6 MiB`、最高 `64` 块 = `32 MiB`，不分配 PikPak 环形缓存），在第 0 块预留 64 KiB 回填全局 `sidx` 索引与四处时长。 |
+| **流媒体与切片** | **关键帧对齐与时间切分降级** | 当容器受支持且探测成功（`Mp4StssProber` / `MkvCuesProber`）并在允许时间窗内命中关键帧时，将切点对齐至真实关键帧（$S = K$），配合 `-noaccurate_seek`（MKV/WebM 另加 `+0.18s` 正向超调量）；当格式不支持、索引缺失、探测超时/失败或窗口内无关键帧时，显式降级为按时间切分（`is_blind=True`）并放宽时长容差（详见 [STREAMING_AND_SPLITTING.md](STREAMING_AND_SPLITTING.md)）。 |
 | **流水线与转发** | **占位卡与原地回填** | 多集发布中途单集失败时，先发 16:9 暗底 ⏳ 海报卡锁定集数槽位；重试成功时通过 CAS 抢锁（`placeholder_sent -> editing`）并调用 `editMessageMedia` 原位替换为正式视频。 |
 | **流水线与转发** | **覆盖区间账本与二分隔离** | `ForwardService` 记录已转发消息 ID 连续区间（如 `[1-500, 601-1000]`）以计算遗漏断档（Gaps）；批量转发遇坏消息时按 $O(\log N)$ 递归二分隔离问题消息 ID。 |
 | **流水线与转发** | **结构化保留式归档 (`dir_tree`)** | PikPak 发布完成后，按源目录相对路径映射在远端网盘 `[已发布归档]` 下递归创建镜像目录并移动文件，自底向上清理空源目录。 |

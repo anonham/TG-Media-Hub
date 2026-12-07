@@ -108,13 +108,13 @@ sequenceDiagram
         Pipe->>Pipe: BatchFilter.filter_batch 查询历史防重
         Pipe->>Split: 4.5GB > 3,900 MiB (Premium 4000 MiB (3.91 GiB) 预留 2.5% 余量)
         Split->>Split: 探测真实关键帧 (Mp4StssProber / MkvCuesProber) 并经 build_media_attributes 构建属性
-        Split-->>Engine: 规划为 Part 1 + Part 2 (关键帧对齐切点)
+        Split-->>Engine: 规划为 Part 1 + Part 2 (命中关键帧对齐，缺失/失败时回退时间切分)
     end
 
     rect rgb(240, 255, 240)
         Note over Pipe,Proto: 阶段 4: 双轨传输、All-or-Nothing 回滚与占位卡自愈
         Pipe->>Engine: 启动流式传输 (vsse_with_fallback 优先, 异常降级 fMP4)
-        Engine->>Proto: Range 预取 -> L1 环形缓存 -> MTProto 乱序上传
+        Engine->>Proto: Provider/VSSE 经 L1 环形缓存；fMP4 经独立有界队列 -> MTProto 上传
         Proto-->>Engine: Part 1 上传成功 (msg_id = 1001)
 
         alt 多分卷 Part 2 终态失败 (All-or-Nothing 原子回滚)

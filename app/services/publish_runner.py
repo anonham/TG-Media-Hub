@@ -109,6 +109,7 @@ async def _persist_publish_diagnostics(task_id: str, res, target_channel: str) -
         task_id,
         {
             "dedup_skipped": _cap_param(dedup_skipped),
+            "ignored_files": _cap_param(getattr(res, "ignored_files", []) or []),
             "newly_published_count": getattr(res, "newly_published_count", None),
         },
     )
@@ -178,6 +179,10 @@ async def _finalize_publish_result(task_id: str, res, target_channel: str, progr
                 summary_log = f"🎉 成功发布 {published_count} 个文件/媒体到目标频道！"
             if skipped_files:
                 summary_log += f" (跳过超限 {len(skipped_files)} 个文件)"
+
+        ignored_files = getattr(res, "ignored_files", [])
+        if ignored_files:
+            summary_log += f" (已过滤并保留原位 {len(ignored_files)} 个文件)"
 
         final_last_done, final_all_bytes = progress_cb.last_progress_bytes()
         if pikpak:

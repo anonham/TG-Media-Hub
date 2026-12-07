@@ -40,6 +40,7 @@ from app.core.pipeline.engines import LocalDiskTransportEngine, PikPakStreamTran
 from app.core.pipeline.engines._common import _backfill_media_metadata_to_item
 from app.core.pipeline.engines.pikpak import engine as pik_engine
 from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+from app.core.pipeline.engines.pikpak import single as pik_single
 from app.core.pipeline.models import (
     OVERSIZE_POLICY_SKIP_AND_REPORT,
     PublishContext,
@@ -1644,6 +1645,61 @@ async def test_extensionless_probe_preserves_cdn_throttling_and_risk_control(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 410])
+async def test_extensionless_probe_refreshes_expired_html_link(status):
+    payload = b"\0\0\0\x18ftypisom".ljust(8192, b"\0")
+    read_range = _make_byte_range_handler(payload)
+    requests: list[tuple[str, str]] = []
+
+    async def handler(request):
+        requests.append((request.path, request.headers["Range"]))
+        if request.path == "/expired":
+            return web.Response(status=status, text="<html>expired</html>", content_type="text/html")
+        return await read_range(request)
+
+    async with _RangeHttpServer(handler) as srv:
+        fresh_url = f"{srv.base_url}/fresh"
+        links = AsyncMock(side_effect=[[f"{srv.base_url}/expired"], [fresh_url]])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        item = PublishItem("fid", "recording", len(payload))
+        context = PublishContext(task_id="", target_chat_id=-1001)
+
+        assert await engine.preflight_item(item, context) == (True, None)
+        assert item.detected_ext == ".mp4"
+        assert engine.pop_prefetched_link(item.item_id) == fresh_url
+
+    assert links.await_count == 2
+    assert requests == [("/expired", "bytes=0-2047"), ("/fresh", "bytes=0-2047")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["text/html", "text/plain"])
+async def test_extensionless_probe_still_expired_after_single_refresh_is_retryable(content_type):
+    from app.core.pikpak.taxonomy import PikPakPublishRetryableError
+
+    requests: list[str] = []
+
+    async def handler(request):
+        requests.append(request.path)
+        return web.Response(status=410, text="expired", content_type=content_type)
+
+    async with _RangeHttpServer(handler) as srv:
+        links = AsyncMock(side_effect=[[f"{srv.base_url}/first"], [f"{srv.base_url}/second"]])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        item = PublishItem("fid", "recording", 8192)
+        context = PublishContext(task_id="", target_chat_id=-1001)
+
+        with pytest.raises(PikPakPublishRetryableError) as exc_info:
+            await engine.preflight_item(item, context)
+        assert exc_info.value.category == "link_expired"
+        assert not item.detected_ext
+        assert engine.pop_prefetched_link(item.item_id) is None
+
+    assert links.await_count == 2
+    assert requests == ["/first", "/second"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_type", ["local", "pikpak"])
 async def test_nonmedia_stays_in_place_before_oversize_and_cleanup(source_type, tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.DOWNLOAD_DIR", str(tmp_path))
@@ -1974,7 +2030,7 @@ async def test_extensionless_split_refreshes_expired_prefetched_link():
 
     links = AsyncMock(return_value=["http://127.0.0.1:9/fresh_split"])
     engine = PikPakStreamTransportEngine(link_provider=links)
-    engine._prefetched_links["fid-split"] = ("http://127.0.0.1:9/expired_split", None)
+    engine._prefetched_links["fid-split"] = ("http://127.0.0.1:9/expired_split", pik_engine.time.monotonic())
     item = PublishItem("fid-split", "recording", 8192, detected_ext=".mp4")
     precheck = AsyncMock(side_effect=[PikPakPublishRetryableError("link_expired", "expired"), None])
 
@@ -1987,6 +2043,54 @@ async def test_extensionless_split_refreshes_expired_prefetched_link():
         "http://127.0.0.1:9/expired_split",
         "http://127.0.0.1:9/fresh_split",
     ]
+
+
+@pytest.mark.asyncio
+async def test_extensionless_split_gets_fresh_link_after_prefetch_window(monkeypatch):
+    clock_s = 10.0
+    monkeypatch.setattr(pik_engine, "time", SimpleNamespace(monotonic=lambda: clock_s))
+    payload = b"\0\0\0\x18ftypisom".ljust(8192, b"\0")
+    read_range = _make_byte_range_handler(payload)
+    requests: list[tuple[str, str]] = []
+
+    async def handler(request):
+        requests.append((request.path, request.headers["Range"]))
+        return await read_range(request)
+
+    async with _RangeHttpServer(handler) as srv:
+        fresh_url = f"{srv.base_url}/upload"
+        links = AsyncMock(side_effect=[[f"{srv.base_url}/probe"], [fresh_url]])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        item = PublishItem("fid", "recording", len(payload))
+        context = PublishContext(task_id="", target_chat_id=-1001)
+
+        assert await engine.preflight_item(item, context) == (True, None)
+        clock_s += 6.0
+        assert await engine._probe_and_precheck_stream_url(item) == fresh_url
+
+    assert links.await_count == 2
+    assert requests == [("/probe", "bytes=0-2047"), ("/upload", "bytes=0-0")]
+
+
+@pytest.mark.asyncio
+async def test_extensionless_ts_remux_fallback_preserves_prefetch_age(monkeypatch):
+    clock_s = 14.0
+    monkeypatch.setattr(pik_engine, "time", SimpleNamespace(monotonic=lambda: clock_s))
+    monkeypatch.setattr(pik_single.shutil, "which", lambda _name: None)
+    url = "http://127.0.0.1:9/timestamped"
+    engine = PikPakStreamTransportEngine(link_provider=AsyncMock())
+    item = PublishItem("fid", "recording", 8192, detected_ext=".ts")
+    engine._prefetched_links[item.item_id] = (url, 10.0)
+    context = PublishContext(task_id="", target_chat_id=-1001)
+
+    async def enrich(_item, _context, shared_initial_url, *_args, **_kwargs):
+        nonlocal clock_s
+        clock_s += 2.0
+        return shared_initial_url
+
+    with patch.object(pik_single, "_maybe_enrich_pikpak_video_metadata", side_effect=enrich):
+        assert await pik_single._remux_and_upload_pikpak_ts(engine, AsyncMock(), item, context) is None
+    assert engine.pop_prefetched_link(item.item_id) is None
 
 
 def test_local_detected_upload_name_falls_back_to_basename_when_name_empty(tmp_path):

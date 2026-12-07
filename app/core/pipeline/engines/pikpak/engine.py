@@ -66,7 +66,7 @@ from . import single as single_mod
 logger = logging.getLogger(__name__)
 
 # Local reuse window for a preflight URL, independent of the CDN's actual expiry.
-_TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S = 5.0
+_PREFLIGHT_LINK_REUSE_MAX_AGE_S = 5.0
 TS_FAIL_OPEN_LOG_PREFIX = "⚠️ 远端 TS 头部校验未决 (fail-open 放行)"
 _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS: tuple[type[Exception], ...] = (
     PikPakAuthError,
@@ -74,6 +74,7 @@ _PIKPAK_PREFLIGHT_PASSTHROUGH_ERRORS: tuple[type[Exception], ...] = (
     PikPakQuotaError,
     CliPikPakRiskControlError,
     scp_mod.PikPakNotFoundError,
+    scp_mod.PikPakLinkExpiredError,
     scp_mod.PikPakRiskControlError,
     scp_mod.PikPakThrottledError,
     PikPakPublishFatalError,
@@ -113,16 +114,16 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         # (调用期经模块属性读取, 既有测试 patch 路径保持穿透)。
         self._registry = registry if registry is not None else DEFAULT_CLIENT_REGISTRY
         self._store = store if store is not None else DEFAULT_TASK_STORE
-        self._prefetched_links: dict[str, tuple[str, float | None]] = {}
+        self._prefetched_links: dict[str, tuple[str, float]] = {}
         self._last_thumb: tuple[PublishItem, bytes | None] | None = None
 
     def pop_prefetched_link(self, item_id: str) -> str | None:
-        """取出并消费 TS 头部校验阶段已获取的 JIT 签名直链 (仅内存驻留, 永不落日志)。"""
+        """取出并消费文件头探测阶段已获取的 JIT 签名直链 (仅内存驻留, 永不落日志)。"""
         prefetched = self._prefetched_links.pop(item_id, None)
         if prefetched is None:
             return None
         url, acquired_at = prefetched
-        if acquired_at is not None and time.monotonic() - acquired_at > _TS_PREFLIGHT_LINK_REUSE_MAX_AGE_S:
+        if time.monotonic() - acquired_at > _PREFLIGHT_LINK_REUSE_MAX_AGE_S:
             return None
         return url
 
@@ -153,9 +154,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             return False, UNKNOWN_MEDIA_REASON
         prefetched = get_prefetched()
         if prefetched is not None:
-            # Keep the verified URL for the first upload request even across send delays
-            # or album assembly. Subsequent requests use the usual refresh provider.
-            self._prefetched_links[item.item_id] = (prefetched[0], None)
+            self._prefetched_links[item.item_id] = prefetched
         return True, None
 
     async def preflight_item(self, item: PublishItem, context: PublishContext) -> tuple[bool, str | None]:

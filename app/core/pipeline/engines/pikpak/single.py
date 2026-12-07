@@ -10,6 +10,7 @@ raw 分卷上传 _upload_parts / 单文件发布 _publish_single_item。
 import asyncio
 import logging
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any, cast
@@ -373,7 +374,7 @@ async def upload_parts(
 
 
 def _pop_engine_prefetched_link(engine: Any, item_id: str) -> str | None:
-    """安全消费引擎暂存的 TS 校验直链 (仅读真实类方法, 兼容测试 MagicMock engine)。"""
+    """安全消费引擎暂存的文件头探测直链 (仅读真实类方法, 兼容测试 MagicMock engine)。"""
     if getattr(type(engine), "pop_prefetched_link", None) is None:
         return None
     val = engine.pop_prefetched_link(item_id)
@@ -853,10 +854,14 @@ async def _remux_and_upload_pikpak_ts(
         raise PikPakPublishFatalError("unknown", "PikPakStreamTransportEngine 缺少 link_provider 注入 (门面装配缺失)")
 
     raw_url_provider = _make_pikpak_url_provider(engine._link_provider, item.item_id, strict=False)
+    cached_link = engine._prefetched_links.get(item.item_id) if item.detected_ext else None
+    initial_url = _pop_engine_prefetched_link(engine, item.item_id)
+    # A new link acquired during metadata probing can be at most as old as the probe.
+    acquired_at = cached_link[1] if initial_url and cached_link else time.monotonic()
     shared_initial_url = await _maybe_enrich_pikpak_video_metadata(
         item,
         context,
-        _pop_engine_prefetched_link(engine, item.item_id),
+        initial_url,
         raw_url_provider,
         label="回填重封装" if msg_id is not None else "单发重封装",
         require_codecs=True,
@@ -864,7 +869,7 @@ async def _remux_and_upload_pikpak_ts(
     decision = decide_mpegts_remux(item, ffmpeg_available=bool(shutil.which("ffmpeg")), require_known_vcodec=False)
     if not decision.should_remux:
         if item.detected_ext and shared_initial_url:
-            engine._prefetched_links[item.item_id] = (shared_initial_url, None)
+            engine._prefetched_links[item.item_id] = (shared_initial_url, acquired_at)
         await _log_remux_fallback(engine, context, f"[{item.name}] {decision.skip_reason}")
         return None
 

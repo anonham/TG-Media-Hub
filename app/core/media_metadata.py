@@ -48,6 +48,7 @@ from app.core.media_sniff import (
     is_valid_mpeg_ts_buffer,
 )
 from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.core.stream_chunk_provider import PikPakLinkExpiredError
 
 logger = logging.getLogger(__name__)
 
@@ -502,7 +503,7 @@ def _validate_range_response(
 
 
 def _raise_if_classified_cdn_error(resp: aiohttp.ClientResponse, safe_target: str) -> None:
-    """Propagate classified CDN failures (404/throttling/HTML risk-control) before generic Range rejection."""
+    """Propagate classified CDN failures before generic Range rejection."""
     from app.core.stream_chunk_provider import (
         PikPakNotFoundError as ProviderPikPakNotFoundError,
     )
@@ -514,6 +515,8 @@ def _raise_if_classified_cdn_error(resp: aiohttp.ClientResponse, safe_target: st
         _parse_retry_after,
     )
 
+    if resp.status in (403, 410):
+        raise PikPakLinkExpiredError(f"直链过期 ({safe_target}, status={resp.status})")
     if resp.status == 404:
         raise ProviderPikPakNotFoundError(f"远端源文件不存在 ({safe_target}, status=404)")
     if resp.status in (429, 502, 503, 504):
@@ -836,25 +839,35 @@ async def read_remote_media_head(
     sem = _get_remote_probe_semaphore()
     resolved_url = url_or_provider if isinstance(url_or_provider, str) else ""
 
-    async def _run() -> bytes | None:
+    async def _read() -> bytes | None:
         nonlocal resolved_url
+        _check_control_signals(is_cancelled, is_paused)
+        url = await _resolve_remote_url(url_or_provider)
+        if not url:
+            return None
+        resolved_url = url
+        reader = BudgetedRangeReader(
+            url,
+            max_bytes=expected_len,
+            deadline_monotonic=deadline_mono,
+            file_size=file_size,
+            is_cancelled=is_cancelled,
+            is_paused=is_paused,
+            classify_cdn_errors=classify_cdn_errors,
+        )
+        head = await reader.fetch_range(0, expected_len - 1)
+        return head if len(head) == expected_len else None
+
+    async def _run() -> bytes | None:
         async with sem:
-            _check_control_signals(is_cancelled, is_paused)
-            url = await _resolve_remote_url(url_or_provider)
-            if not url:
-                return None
-            resolved_url = url
-            reader = BudgetedRangeReader(
-                url,
-                max_bytes=expected_len,
-                deadline_monotonic=deadline_mono,
-                file_size=file_size,
-                is_cancelled=is_cancelled,
-                is_paused=is_paused,
-                classify_cdn_errors=classify_cdn_errors,
-            )
-            head = await reader.fetch_range(0, expected_len - 1)
-            return head if len(head) == expected_len else None
+            try:
+                return await _read()
+            except PikPakLinkExpiredError:
+                if not classify_cdn_errors or not callable(url_or_provider):
+                    raise
+                # The expiry response is rejected before reading its body. Share the
+                # original probe deadline and semaphore slot with the refreshed request.
+                return await _read()
 
     try:
         result = await asyncio.wait_for(_run(), timeout=budget_s)

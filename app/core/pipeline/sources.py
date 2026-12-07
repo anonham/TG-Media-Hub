@@ -6,13 +6,15 @@ import logging
 import mimetypes
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
+from app.core.media_sniff import media_suffix_rejection, normalized_file_extension
 from app.core.pikpak.expander import ParsedFileItem, items_from_snapshot, notify_expansion_truncation
 from app.core.pikpak.taxonomy import audit_blocked_reason
 from app.core.pipeline.interfaces import ItemSource
 from app.core.pipeline.models import DedupQuery, PublishBatch, PublishContext, PublishItem
-from app.core.pipeline.utils import format_folder_tag, natural_sort_key, scan_folder_grouped
+from app.core.pipeline.utils import format_folder_tag, natural_sort_key, scan_local_files
 from app.db.download_repository import DownloadHistoryRepository
 from app.db.task_repository import TaskQueueRepository
 
@@ -23,7 +25,7 @@ class LocalFolderSource(ItemSource):
     """本地文件夹数据源。
 
     扫描指定本地目录（或 context.folder_path / context.folder_name），
-    调用 scan_folder_grouped 获取按子目录分组的有效媒体文件，
+    按子目录归集扫描时识别出的有效媒体文件，
     归一化为 List[PublishBatch]，保留子目录分组，并设置 is_folder_publish 与 folder_name。
     """
 
@@ -43,7 +45,12 @@ class LocalFolderSource(ItemSource):
             logger.warning("LocalFolderSource: 目录安全校验未通过: %s", err)
             return []
 
-        grouped_files: dict[str, list[str]] = scan_folder_grouped(folder)
+        grouped_files: dict[str, list[tuple[str, str]]] = {}
+        for path, ext, reason in scan_local_files(folder):
+            if ext:
+                grouped_files.setdefault(os.path.dirname(path), []).append((path, ext))
+            elif reason:
+                context.ignored_files.append({"file_name": os.path.relpath(path, folder), "reason": reason})
         if not grouped_files:
             logger.info("LocalFolderSource: 在目录 %s 中未找到可发布的媒体文件", folder)
             return []
@@ -67,14 +74,15 @@ class LocalFolderSource(ItemSource):
                 batch_id = os.path.basename(os.path.abspath(folder)) or "root"
 
             items: list[PublishItem] = []
-            for file_path in files:
+            for file_path, ext in files:
                 fname = os.path.basename(file_path)
                 try:
                     fsize = os.path.getsize(file_path)
                 except OSError:
                     fsize = 0
                 file_rel = os.path.relpath(file_path, folder).replace("\\", "/")
-                mime, _ = mimetypes.guess_type(file_path)
+                detected_ext = None if normalized_file_extension(fname) else ext
+                mime, _ = mimetypes.guess_type(file_path + (detected_ext or ""))
                 items.append(
                     PublishItem(
                         item_id=file_path,
@@ -84,6 +92,7 @@ class LocalFolderSource(ItemSource):
                         parent_folder_id=subfolder,
                         source_type="local",
                         mime_type=mime,
+                        detected_ext=detected_ext,
                         is_dir=False,
                     )
                 )
@@ -202,7 +211,7 @@ class PikPakSnapshotSource(ItemSource):
         items: list[PublishItem] = []
         for raw in raw_files:
             if isinstance(raw, PublishItem):
-                item = raw
+                item = replace(raw, detected_ext=None)
             elif isinstance(raw, dict):
                 fid = str(raw.get("file_id") or "").strip()
                 if not fid:
@@ -300,6 +309,9 @@ class PikPakSnapshotSource(ItemSource):
         # - 根级直含文件: parent = 选中根 (dir_tree 有根条目) → 拥有自己的批次卡。
         by_parent: dict[str, list[PublishItem]] = {}
         for item in items:
+            if not item.is_dir and (reason := media_suffix_rejection(item.name or item.item_id)):
+                context.ignored_files.append({"file_name": item.name or item.item_id, "reason": reason})
+                continue
             by_parent.setdefault(item.parent_folder_id or "", []).append(item)
 
         default_name = context.folder_name or ("PikPak批量发布" if not context.is_folder_publish else "PikPak目录发布")
@@ -338,9 +350,8 @@ class PikPakSnapshotSource(ItemSource):
             return f"{item.name or item.item_id}: 目录不支持流式发布"
         if item.size_bytes <= 0:
             return f"{item.name or item.item_id}: 零字节文件, 跳过上传"
-        name_lower = (item.name or item.item_id).lower()
-        if name_lower.endswith(".d.ts"):
-            return f"{item.name or item.item_id}: TypeScript 类型声明文件 (.d.ts)，跳过上传"
+        if reason := media_suffix_rejection(item.name or item.item_id):
+            return f"{item.name or item.item_id}: {reason}"
         return None
 
     def audit_block_reason(self, item: PublishItem, context: PublishContext) -> str | None:

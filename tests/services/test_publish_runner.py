@@ -317,11 +317,13 @@ async def test_publish_diagnostics_persist_latest_results():
             newly_published_count=0,
             failed_details=[{"file_name": "a.mp4", "reason": "网络"}],
             dedup_skipped=[{"file_name": "d.mp4", "size_bytes": 1}],
+            ignored_files=[{"file_name": "notes.txt", "reason": "非有效媒体格式 (.txt)"}],
         )
         await pr._persist_publish_diagnostics(task_id, res, "-100123")
         params = TaskQueueRepository.get_by_id(task_id)["params"]
         assert [s["file_name"] for s in params["skipped_files"]] == ["big.mp4"]
         assert params["failed_files"]["total"] == 1
+        assert params["ignored_files"] == {"items": res.ignored_files, "total": 1}
         assert params["dedup_skipped"]["total"] == 1
         assert params["newly_published_count"] == 0
     finally:

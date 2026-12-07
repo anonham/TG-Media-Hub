@@ -1257,10 +1257,9 @@ async def test_single_part_plain_caption_and_streaming_flag(publisher_env):
 
     # 非视频文件 (如压缩包)
     publisher_env.client.send_file.reset_mock()
-    await _publish(publisher_env, [_make_item(file_id="F3", name="archive.zip", duration_s=None)])
-    send_calls = publisher_env.client.send_file.await_args_list
-    assert send_calls[0].kwargs["supports_streaming"] is False
-    assert "attributes" not in send_calls[0].kwargs
+    result = await _publish(publisher_env, [_make_item(file_id="F3", name="archive.zip", duration_s=None)])
+    publisher_env.client.send_file.assert_not_awaited()
+    assert result.ignored_files[0]["file_name"] == "archive.zip"
 
 
 async def test_file_parts_invalid_retries_force_fresh(publisher_env, monkeypatch):

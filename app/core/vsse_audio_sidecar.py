@@ -13,9 +13,10 @@ SidecarAudioBundle。
    完全交由 FFmpeg 原生 libavformat/mov.c 处理复杂的 QuickTime 与非标音频扩展原子，
    免除手搓伪造容器头带来的脆弱性与协议解析风险。
 3. 纯内存 / 短生命周期临时文件管理:
-   生成的纯音频 MP4 (2 小时非 AAC 音轨按 128 kb/s 转码约 ~110 MiB，直接复制 AAC 时取决于源音轨码率，
-   均远低于 2000 MiB (1.95 GiB) 与 4000 MiB (3.91 GiB) 阈值；提取与分卷头合成阶段的临时峰值内存
-   核算见 docs/architecture/STREAMING_AND_SPLITTING.md) 在解析出 aac_track 及 mdat 净荷后，
+   2 小时音轨按 128 kb/s 转码时，AAC 净荷约 110 MiB，远低于 2000 MiB (1.95 GiB)
+   与 4000 MiB (3.91 GiB) 阈值。直接复制 AAC 时，输出大小取决于源音轨码率和时长，
+   可能超过上述阈值。提取与分卷头合成阶段的临时峰值内存核算见
+   docs/architecture/STREAMING_AND_SPLITTING.md。解析出 aac_track 及 mdat 净荷后，
    临时文件在 finally 块中尝试删除回收。
 """
 

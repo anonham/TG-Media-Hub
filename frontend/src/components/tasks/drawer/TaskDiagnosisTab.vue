@@ -175,6 +175,32 @@
         </div>
       </div>
 
+      <div v-if="ignoredFiles.length" class="card glass-card section-box">
+        <div class="table-responsive-wrapper">
+          <n-table size="small" :bordered="false" :single-line="false">
+            <caption>
+              已过滤文件 ({{ ignoredTotal
+              }})
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">文件名</th>
+                <th scope="col">跳过原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(file, index) in ignoredFiles" :key="index">
+                <td class="font-mono">{{ file.file_name }}</td>
+                <td>{{ file.reason }}</td>
+              </tr>
+            </tbody>
+          </n-table>
+        </div>
+        <div v-if="ignoredTotal > ignoredFiles.length" class="diag-cap-note font-mono">
+          共 {{ ignoredTotal }} 条，仅显示前 {{ ignoredFiles.length }} 条
+        </div>
+      </div>
+
       <div class="card glass-card section-box">
         <div class="box-header">
           <span class="box-title">⏭️ 超限跳过文件 ({{ skippedFilesCount }})</span>
@@ -459,6 +485,12 @@ const relatedFiles = ref<FileItemResponse[]>([])
 const loadingRelatedFiles = ref(false)
 
 const isPublishTask = computed(() => ['publish_folder', 'pikpak_publish'].includes(props.task.task_type))
+
+const ignored = computed(
+  () => props.task?.params?.ignored_files as { items?: FailedFileItem[]; total?: number } | undefined,
+)
+const ignoredFiles = computed(() => (Array.isArray(ignored.value?.items) ? ignored.value.items : []))
+const ignoredTotal = computed(() => ignored.value?.total ?? ignoredFiles.value.length)
 
 const skippedFiles = computed(() => {
   const sf = props.task?.params?.skipped_files

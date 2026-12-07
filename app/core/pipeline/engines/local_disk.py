@@ -47,6 +47,7 @@ from app.core.pipeline.interfaces import (
 from app.core.pipeline.models import PublishContext, PublishItem, TransportOutcome
 from app.core.pipeline.utils import (
     UploadSpeedTracker,
+    _media_ext,
     build_media_attributes,
     is_file_parts_invalid,
     is_image_item,
@@ -110,10 +111,9 @@ async def _prepare_image_cancelled_safe(file_path: str) -> tuple[str, str | None
     return upload_path, temp_copy_path
 
 
-def _is_normalizable_image(file_path: str, item: PublishItem) -> bool:
-    """判定是否为静态图片 (排除 GIF 动图, 防破坏动画)."""
-    ext = os.path.splitext(file_path)[1].lower()
-    return (ext in settings.IMAGE_EXTENSIONS and ext != ".gif") or is_image_item(item)
+def _detected_upload_name(item: PublishItem, upload_path: str) -> str:
+    # A normalized photo is an actual JPEG, even when the source sniffed as PNG or WebP.
+    return item.upload_name if upload_path == item.item_id else (item.name or os.path.basename(item.item_id)) + ".jpg"
 
 
 def _stat_size(file_path: str) -> int:
@@ -234,7 +234,7 @@ class LocalDiskTransportEngine(MediaTransportEngine):
         异常 logger.debug 静默降级, 绝不阻断发布。
         结果按 (path, size, mtime) 模块级缓存, edit_item 复用零重复 IO。
         """
-        ext = os.path.splitext(item.item_id)[1].lower()
+        ext = _media_ext(item)
         if ext not in settings.VIDEO_EXTENSIONS:
             return
         try:
@@ -377,6 +377,8 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                     is_paused=context.is_paused,
                     force_fresh=(attempt > 0),
                 )
+                if item.detected_ext:
+                    uploaded_media.name = _detected_upload_name(item, file_path)
                 _raise_if_control_signal(context)
                 send_kwargs = self._build_local_send_kwargs(
                     progress,
@@ -465,7 +467,13 @@ class LocalDiskTransportEngine(MediaTransportEngine):
         send_kwargs["progress_callback"] = single_progress_hook
 
         _raise_if_control_signal(context)
-        sent_msg = await client.send_file(context.target_chat_id, file_path, **send_kwargs)
+        media = file_path
+        if item.detected_ext:
+            media = await client.upload_file(
+                file_path, file_name=_detected_upload_name(item, file_path), progress_callback=single_progress_hook
+            )
+            _raise_if_control_signal(context)
+        sent_msg = await client.send_file(context.target_chat_id, media, **send_kwargs)
         msg_id = getattr(sent_msg, "id", 0)
         return TransportOutcome(
             message_ids=[int(msg_id or 0)], speed_mb_s=progress["last_speed"], client_label=mode_str
@@ -676,10 +684,10 @@ class LocalDiskTransportEngine(MediaTransportEngine):
         probed_size = await asyncio.to_thread(_validate_local_file_sync, file_path, need_size=not item.size_bytes)
         file_size = item.size_bytes or probed_size
 
-        ext = os.path.splitext(file_path)[1].lower()
+        ext = _media_ext(item)
         is_video = ext in settings.VIDEO_EXTENSIONS
-        is_image = _is_normalizable_image(file_path, item)
-        file_name = item.name or os.path.basename(file_path)
+        is_image = is_image_item(item)
+        file_name = item.upload_name
         remux_candidate = is_video and is_mpegts_remux_candidate(file_name, context)
         # PLAYBACK_QUALITY 包3: 本地视频探测补齐 duration/宽高 (假路径/失败静默保持缺省)
         thumb_bytes: bytes | None = None
@@ -824,7 +832,7 @@ class LocalDiskTransportEngine(MediaTransportEngine):
             if temp_copy_path is not None:
                 effective_size = await asyncio.to_thread(_stat_size, upload_path) or sub_size
                 tracker = UploadSpeedTracker(effective_size)
-            return await ft_mod.upload_file_parallel(
+            media = await ft_mod.upload_file_parallel(
                 client,
                 upload_path,
                 progress_callback=upload_progress_hook,
@@ -835,6 +843,9 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                 is_cancelled=context.is_cancelled,
                 is_paused=context.is_paused,
             )
+            if item.detected_ext:
+                media.name = _detected_upload_name(item, upload_path)
+            return media
         finally:
             _discard_album_temp_file(temp_copy_path)
 
@@ -1040,14 +1051,14 @@ class LocalDiskTransportEngine(MediaTransportEngine):
         FILE_PARTS_INVALID 自愈照 send_item 先例 (清 meta + force_fresh 全量重传)。
         """
         file_path = item.item_id
-        file_name = item.name or os.path.basename(file_path)
+        file_name = item.upload_name
         await asyncio.to_thread(_validate_local_file_sync, file_path, need_size=False)
         client = context.userbot_client or self._registry.userbot
         if client is None:
             raise RuntimeError("未就绪的 TelegramClient: 回填恒走 Userbot, 无可用客户端")
-        ext = os.path.splitext(file_path)[1].lower()
+        ext = _media_ext(item)
         is_video = ext in settings.VIDEO_EXTENSIONS
-        is_image = _is_normalizable_image(file_path, item)
+        is_image = is_image_item(item)
         remux_candidate = is_video and is_mpegts_remux_candidate(file_name, context)
         # PLAYBACK_QUALITY 包3: 探测缓存命中 (send_item 已探测同文件), 无重复 IO
         if is_video:
@@ -1119,6 +1130,8 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                         force_fresh=(attempt > 0),
                     )
                     _raise_if_control_signal(context)
+                    if item.detected_ext:
+                        uploaded_media.name = _detected_upload_name(item, upload_path)
                     thumb_bytes = await self._resolve_local_video_thumb(item, context) if is_video else None
                     edit_kwargs: dict[str, Any] = {
                         "file": uploaded_media,

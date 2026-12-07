@@ -335,6 +335,7 @@ def test_dotted_title_without_real_suffix_falls_through_to_sniff(tmp_path, title
         "metadata.JSON",
         "index.html",
         "manifest.csv",
+        "player.JS",
     ],
 )
 def test_real_nonmedia_suffixes_are_still_rejected(name):

@@ -24,6 +24,7 @@ _NON_MEDIA_EXTENSIONS = frozenset(
         ".gz",
         ".html",
         ".idx",
+        ".js",
         ".json",
         ".md",
         ".nfo",

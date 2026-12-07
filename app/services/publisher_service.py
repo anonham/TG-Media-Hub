@@ -5,7 +5,7 @@ from typing import Any
 
 from app.config import settings
 from app.core.client_manager import client_manager
-from app.core.media_sniff import is_supported_local_media
+from app.core.media_sniff import local_media_extension
 from app.core.path_utils import walk_publish_files
 from app.core.pipeline.models import (
     OVERSIZE_POLICY_SKIP_AND_REPORT,
@@ -56,7 +56,7 @@ class PublisherService:
             raise FileNotFoundError(f"本地文件夹路径不存在: {folder_path}")
 
         total_scanned_files = 0
-        all_media_files: list[str] = []
+        all_media_files: list[tuple[str, str]] = []
         ignored_files: list[dict[str, Any]] = []
 
         images_count = 0
@@ -78,9 +78,10 @@ class PublisherService:
                 except Exception:
                     fsize = 0
 
-                is_media, ignore_reason = is_supported_local_media(full_path)
-                if is_media:
-                    all_media_files.append(full_path)
+                resolved_ext, ignore_reason = local_media_extension(full_path)
+                if resolved_ext:
+                    ext = resolved_ext
+                    all_media_files.append((full_path, ext))
                     if ext in IMAGE_EXTENSIONS:
                         images_count += 1
                         images_size_bytes += fsize
@@ -101,7 +102,7 @@ class PublisherService:
                         }
                     )
 
-        all_media_files.sort(key=lambda p: (natural_sort_key(os.path.relpath(p, folder_path).replace("\\", "/")), p))
+        all_media_files.sort(key=lambda p: (natural_sort_key(os.path.relpath(p[0], folder_path).replace("\\", "/")), p))
         total_media_files = len(all_media_files)
         total_media_size_bytes = sum(images_size_bytes + videos_size_bytes + audios_size_bytes for _ in [0])
 
@@ -132,7 +133,7 @@ class PublisherService:
             max_limit = client_manager.effective_max_file_size_bytes()
 
         unavailable_files: list[dict[str, Any]] = []
-        for file_path in all_media_files:
+        for file_path, ext in all_media_files:
             try:
                 file_size = os.path.getsize(file_path)
             except OSError:
@@ -148,7 +149,6 @@ class PublisherService:
                 continue
             file_name = os.path.basename(file_path)
             rel_path = os.path.relpath(file_path, folder_path).replace("\\", "/")
-            ext = os.path.splitext(file_path)[1].lower()
 
             if ext in IMAGE_EXTENSIONS:
                 media_type = "image"
@@ -343,6 +343,7 @@ class PublisherService:
             published_count=res.published_count,
             total_files_count=res.total_files_count,
             failed_files=res.failed_files,
+            ignored_files=res.ignored_files,
             skipped_files=res.skipped_files,
             archive_summary=res.archive_summary,
             is_folder_publish=res.is_folder_publish,

@@ -227,6 +227,7 @@ class PikPakPublisherService:
             published_count=res.published_count,
             total_files_count=res.total_files_count,
             failed_files=res.failed_files,
+            ignored_files=res.ignored_files,
             skipped_files=res.skipped_files,
             archive_summary=res.archive_summary,
             is_folder_publish=res.is_folder_publish,

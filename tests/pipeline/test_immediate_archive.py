@@ -800,7 +800,7 @@ async def test_album_ignores_confirmed_extensionless_non_media(pik_env, monkeypa
     pik_env.client.send_file.assert_not_awaited()
     pik_env.client.send_message.assert_not_awaited()
     logs, _, _ = TaskQueueRepository.get_task_logs("p0_guard")
-    assert sum("无后缀且文件头未匹配" in e["message"] for e in logs) == 2
+    assert sum("文件头也未匹配受支持的媒体格式" in e["message"] for e in logs) == 2
 
 
 @pytest.mark.asyncio

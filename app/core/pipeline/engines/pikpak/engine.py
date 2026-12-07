@@ -17,7 +17,12 @@ from app.core import stream_chunk_provider as scp_mod
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.iso_bmff import exceptions as ib_exc
 from app.core.media_metadata import read_remote_media_head, verify_remote_mpeg_ts_head
-from app.core.media_sniff import TS_AMBIGUOUS_EXTENSIONS, UNKNOWN_MEDIA_REASON, sniff_media_extension
+from app.core.media_sniff import (
+    TS_AMBIGUOUS_EXTENSIONS,
+    UNKNOWN_MEDIA_REASON,
+    media_suffix_rejection,
+    sniff_media_extension,
+)
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
     PikPakAuthError,
@@ -148,7 +153,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
                 raise
             raise self._wrap_failure(exc) from exc
         if head is None:
-            raise RetryableTaskError(f"[{item.name}] 无后缀文件头探测未决，等待重试", is_flood_wait=False)
+            raise RetryableTaskError(f"[{item.name}] 文件头探测未决，等待重试", is_flood_wait=False)
         item.detected_ext = sniff_media_extension(head)
         if not item.detected_ext:
             return False, UNKNOWN_MEDIA_REASON
@@ -158,9 +163,9 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         return True, None
 
     async def preflight_item(self, item: PublishItem, context: PublishContext) -> tuple[bool, str | None]:
+        if reason := media_suffix_rejection(item.name or item.item_id):
+            return False, reason
         ext = _media_ext(item)
-        if (item.name or item.item_id).lower().endswith(".d.ts"):
-            return False, "TypeScript 类型声明文件 (.d.ts)，跳过上传"
         link_provider = self._link_provider
         if ext and (ext not in TS_AMBIGUOUS_EXTENSIONS or link_provider is None):
             return True, None

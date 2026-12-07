@@ -297,6 +297,9 @@ def test_sniff_media_extension(head, extension):
         "2026.12",
         "Ep.01",
         "Vol.1 完整版",
+        "Show.S01.E02",
+        "Title.Vol.II",
+        "movie.mp",
     ],
 )
 def test_dotted_title_without_real_suffix_falls_through_to_sniff(tmp_path, title):
@@ -314,12 +317,26 @@ def test_dotted_title_without_real_suffix_falls_through_to_sniff(tmp_path, title
     mp4_path.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
     assert local_media_extension(str(mp4_path)) == (".mp4", None)
 
-    txt_path = tmp_path / (title + " nonmedia")
-    txt_path.write_bytes(b"just plain text")
-    assert local_media_extension(str(txt_path)) == (None, UNKNOWN_MEDIA_REASON)
+    mp4_path.write_bytes(b"just plain text")
+    assert local_media_extension(str(mp4_path)) == (None, UNKNOWN_MEDIA_REASON)
 
 
-@pytest.mark.parametrize("name", ["notes.txt", "archive.zip", "pack.7z", "types.d.ts"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "notes.txt",
+        "index.nfo",
+        "sub.srt",
+        "paper.PDF",
+        "archive.zip",
+        "archive.RAR",
+        "pack.7z",
+        "types.d.ts",
+        "metadata.JSON",
+        "index.html",
+        "manifest.csv",
+    ],
+)
 def test_real_nonmedia_suffixes_are_still_rejected(name):
     from app.core.media_sniff import media_suffix_rejection
 

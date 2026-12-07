@@ -13,7 +13,7 @@ import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from aiohttp import ClientConnectionError, web
@@ -1668,7 +1668,7 @@ async def test_extensionless_probe_refreshes_expired_html_link(status):
         assert item.detected_ext == ".mp4"
         assert engine.pop_prefetched_link(item.item_id) == fresh_url
 
-    assert links.await_count == 2
+    assert links.await_args_list == [call(["fid"]), call(["fid"])]
     assert requests == [("/expired", "bytes=0-2047"), ("/fresh", "bytes=0-2047")]
 
 
@@ -1695,7 +1695,7 @@ async def test_extensionless_probe_still_expired_after_single_refresh_is_retryab
         assert not item.detected_ext
         assert engine.pop_prefetched_link(item.item_id) is None
 
-    assert links.await_count == 2
+    assert links.await_args_list == [call(["fid"]), call(["fid"])]
     assert requests == ["/first", "/second"]
 
 
@@ -1703,7 +1703,18 @@ async def test_extensionless_probe_still_expired_after_single_refresh_is_retryab
 @pytest.mark.parametrize("source_type", ["local", "pikpak"])
 async def test_nonmedia_stays_in_place_before_oversize_and_cleanup(source_type, tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.DOWNLOAD_DIR", str(tmp_path))
-    names = ["notes", "poster.txt", "index.nfo", "sub.srt", "archive.zip", "paper.pdf"]
+    names = [
+        "notes",
+        "poster.txt",
+        "index.nfo",
+        "sub.srt",
+        "archive.zip",
+        "archive.RAR",
+        "paper.pdf",
+        "metadata.JSON",
+        "page.html",
+        "manifest.csv",
+    ]
     payload = b"plain text".ljust(4096, b"x")
     ranges = []
     async with _RangeHttpServer(_make_byte_range_handler(payload, recorded_ranges=ranges)) as srv:
@@ -1824,23 +1835,29 @@ async def test_detected_local_name_reaches_bot_upload_and_placeholder_edit(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_type", ["local", "pikpak"])
-async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext(source_type, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("title", "is_media"),
+    [("【1歳の娘がいるママ...   雄 -YUU-", True), ("Show.S01.E02", True), ("Show.S01.E02", False)],
+)
+async def test_dotted_title_publish_uses_file_header(source_type, title, is_media, tmp_path, monkeypatch):
     monkeypatch.setattr("app.config.settings.DOWNLOAD_DIR", str(tmp_path))
-    title = "【1歳の娘がいるママ...   雄 -YUU-"
-    mp4_head = b"\0\0\0\x18ftypisom".ljust(4096, b"\0")
+    marker = b"\0\0\0\x18ftypisom" if is_media else b"Just plain text"
+    payload = marker.ljust(4096, b" ")
     uploaded_names: list[str] = []
 
-    async with _RangeHttpServer(_make_byte_range_handler(mp4_head)) as srv:
+    async with _RangeHttpServer(_make_byte_range_handler(payload)) as srv:
         links = AsyncMock(return_value=[srv.base_url + "/dotted"])
         if source_type == "local":
-            (tmp_path / title).write_bytes(mp4_head)
+            (tmp_path / title).write_bytes(payload)
             source = LocalFolderSource(str(tmp_path))
             engine = LocalDiskTransportEngine()
         else:
-            source = PikPakSnapshotSource([PublishItem("fid-dotted", title, len(mp4_head))])
+            source = PikPakSnapshotSource([PublishItem("fid-dotted", title, len(payload))])
             engine = PikPakStreamTransportEngine(link_provider=links)
 
         async def _fake_send(item, context):
+            assert item.name == title
+            assert item.detected_ext == ".mp4"
             uploaded_names.append(item.upload_name)
             return TransportOutcome(message_ids=[77], speed_mb_s=1.0, client_label="mock")
 
@@ -1858,9 +1875,11 @@ async def test_dotted_title_without_real_suffix_is_sniffed_and_uploaded_with_ext
         ):
             result = await pipe.execute(ctx)
 
-    assert result.published_count == 1
-    assert result.ignored_files == []
-    assert uploaded_names == [f"{title}.mp4"]
+    if source_type == "pikpak":
+        links.assert_awaited_once_with(["fid-dotted"])
+    assert result.published_count == int(is_media)
+    assert [row["file_name"] for row in result.ignored_files] == ([] if is_media else [title])
+    assert uploaded_names == ([f"{title}.mp4"] if is_media else [])
 
 
 @pytest.mark.asyncio
@@ -2068,7 +2087,7 @@ async def test_extensionless_split_gets_fresh_link_after_prefetch_window(monkeyp
         clock_s += 6.0
         assert await engine._probe_and_precheck_stream_url(item) == fresh_url
 
-    assert links.await_count == 2
+    assert links.await_args_list == [call(["fid"]), call(["fid"])]
     assert requests == [("/probe", "bytes=0-2047"), ("/upload", "bytes=0-0")]
 
 

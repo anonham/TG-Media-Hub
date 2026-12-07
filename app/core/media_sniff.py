@@ -6,14 +6,41 @@
 
 import codecs
 import os
-import re
 
 from app.config import settings
 
 TS_AMBIGUOUS_EXTENSIONS: tuple[str, ...] = (".ts", ".m2ts", ".mts")
 MEDIA_HEAD_BYTES = 2048
-UNKNOWN_MEDIA_REASON = "无后缀且文件头未匹配受支持的媒体格式，已自动过滤"
-_FILE_EXTENSION_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+UNKNOWN_MEDIA_REASON = "文件名无可识别后缀，文件头也未匹配受支持的媒体格式，已自动过滤"
+_NON_MEDIA_EXTENSIONS = frozenset(
+    {
+        ".7z",
+        ".ass",
+        ".bz2",
+        ".csv",
+        ".doc",
+        ".docx",
+        ".exe",
+        ".gz",
+        ".html",
+        ".idx",
+        ".json",
+        ".md",
+        ".nfo",
+        ".pdf",
+        ".py",
+        ".rar",
+        ".srt",
+        ".ssa",
+        ".sub",
+        ".tar",
+        ".torrent",
+        ".txt",
+        ".vtt",
+        ".xz",
+        ".zip",
+    }
+)
 _MPEG_TS_PACKET_SIZES = (188, 192, 204)
 _MPEG_TS_MIN_SYNC_PACKETS = 4
 MPEG_TS_MIN_PROBE_BYTES = min(_MPEG_TS_PACKET_SIZES) * _MPEG_TS_MIN_SYNC_PACKETS
@@ -101,19 +128,20 @@ def sniff_media_extension(head: bytes) -> str | None:
 
 
 def normalized_file_extension(name: str) -> str:
-    """Return a plausible ASCII file suffix (e.g. '.mp4', '.txt'), or '' when a dot belongs to title prose."""
-    ext = os.path.splitext(name)[1].lower()
-    if not ext:
-        return ""
-    if ext in settings.VALID_MEDIA_EXTENSIONS or (_FILE_EXTENSION_RE.fullmatch(ext) and not ext[1:].isdigit()):
+    """Return a recognized media or non-media suffix, or '' when the file needs sniffing."""
+    name = name.lower()
+    if name.endswith(".d.ts"):
+        return ".d.ts"
+    ext = os.path.splitext(name)[1]
+    if ext in settings.VALID_MEDIA_EXTENSIONS or ext in _NON_MEDIA_EXTENSIONS:
         return ext
     return ""
 
 
 def media_suffix_rejection(name: str) -> str | None:
-    if name.lower().endswith(".d.ts"):
-        return "TypeScript 类型声明文件 (.d.ts)，已自动过滤"
     ext = normalized_file_extension(name)
+    if ext == ".d.ts":
+        return "TypeScript 类型声明文件 (.d.ts)，已自动过滤"
     if ext and ext not in settings.VALID_MEDIA_EXTENSIONS:
         return f"非有效媒体格式 ({ext})，已自动过滤"
     return None

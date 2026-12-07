@@ -52,7 +52,7 @@ graph TD
    - **断言**：频道原占位卡被 Telegram Edit API 原地更新为正式视频，**原消息 ID 保持不变**；频道底部无孤儿消息。
 3. **场景 3：PikPak 免落盘零磁盘流式发布**
    - **操作**：在 PikPak 工作台选择远程文件夹，选择结构化归档并提交发布；监控宿主机。
-   - **断言**：宿主机 `/app/downloads` 零临时文件暴涨；内存增量按通道分别受控（PikPak 单发/`raw`/VSSE 按所配 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB`）及预读缓冲核算，fMP4 通道按独立有界上传队列（默认 12 块 = `6 MiB`，最高并发 64 块 = `32 MiB`）加 FFmpeg 子进程内存核算，详见 [STREAMING_AND_SPLITTING.md](../architecture/STREAMING_AND_SPLITTING.md)）；发布后远端网盘文件移动至归档目录并保留层级。
+   - **断言**：宿主机 `/app/downloads` 零临时文件暴涨；内存增量按通道分别受控（PikPak 单发/`raw`/VSSE 按所配 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB`）及预读缓冲核算，fMP4 通道按独立有界上传队列（默认 12 块 = `6 MiB`，最高并发 64 块 = `32 MiB`）、`part_0_buffer`、`pending_chunk`、在途分块、`fragments_meta`、小文件模式最多 `10 MiB` 的暂存缓冲及 FFmpeg 子进程内存核算，详见 [STREAMING_AND_SPLITTING.md](../architecture/STREAMING_AND_SPLITTING.md)）；发布后远端网盘文件移动至归档目录并保留层级。
 4. **场景 4：超限大文件流式切片发布**
    - **操作**：准备超过 Telegram 单文件限制（普通号 `2000 MiB (1.95 GiB)` / Premium `4000 MiB (3.91 GiB)`）的大文件提交流式发布。
    - **断言**：自动切分且各分卷以原生视频卡片形态呈现（非裸二进制文件）；分卷标题规范标注序号与总数。

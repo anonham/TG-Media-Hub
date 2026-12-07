@@ -1715,6 +1715,7 @@ async def test_nonmedia_stays_in_place_before_oversize_and_cleanup(source_type, 
         "page.html",
         "manifest.csv",
         "player.js",
+        "movie.mp4.PART",
     ]
     payload = b"plain text".ljust(4096, b"x")
     ranges = []

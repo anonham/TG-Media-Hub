@@ -28,6 +28,7 @@ _NON_MEDIA_EXTENSIONS = frozenset(
         ".json",
         ".md",
         ".nfo",
+        ".part",
         ".pdf",
         ".py",
         ".rar",

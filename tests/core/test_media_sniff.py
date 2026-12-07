@@ -298,6 +298,7 @@ def test_sniff_media_extension(head, extension):
         "Ep.01",
         "Vol.1 完整版",
         "Show.S01.E02",
+        "Show.part.E02",
         "Title.Vol.II",
         "movie.mp",
     ],

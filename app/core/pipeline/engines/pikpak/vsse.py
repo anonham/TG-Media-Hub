@@ -156,7 +156,7 @@ async def _plan_vsse_mode(
             plans = vp_mod.plan_vsse_volumes(
                 meta=metadata,
                 threshold_bytes=threshold,
-                file_name=item.name or item.item_id,
+                file_name=item.upload_name,
                 sidecar_audio=False,
             )
         except ib_exc.NonInterleavedMp4Error as nie:
@@ -212,7 +212,7 @@ async def _plan_vsse_mode(
             plans = vp_mod.plan_vsse_volumes(
                 meta=effective_metadata,
                 threshold_bytes=threshold,
-                file_name=item.name or item.item_id,
+                file_name=item.upload_name,
                 sidecar_audio=True,
             )
         except (

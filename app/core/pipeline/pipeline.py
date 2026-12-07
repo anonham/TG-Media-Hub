@@ -13,10 +13,9 @@ Phase 6: 批次清理; Phase 5: 批次告示。
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from app.config import settings
 from app.core.failure_logger import FailureLogger
 from app.core.media_sniff import TS_AMBIGUOUS_EXTENSIONS
 from app.core.pikpak.taxonomy import PikPakPublishError
@@ -640,144 +639,198 @@ class PublishPipeline:
         b: BatchState,
         all_skipped: list[Any],
     ) -> None:
-        # D1/D6 相册分支: album_mode 开启时, 同批次图片合成相册 (photo 形态, 整组失败全员
-        # failed 零入库 —— 对齐本地相册语义); 其余条目走单文件循环。相册只在同批次/同
-        # 文件夹图片内组成 (逐文件夹批次天然咬合); 单图组走单文件路径语义更简 (caption=图名)。
-        pending: list[PublishItem] = list(publishable)
-        if context.album_mode:
-            # P0 修复: 按 item.name 扩展名判图片 (is_image_item, 两侧统一) —— 旧实现按
-            # item_id (PikPak 为 file_id, 无扩展名) 判定, 恒不命中, 相册分支整体静默失效。
-            # 单趟分区 (对齐 _transport_local), 替代旧 O(n²) 按值相等剔除。
-            images: list[PublishItem] = []
-            pending = []
-            for it in publishable:
-                (images if is_image_item(it) else pending).append(it)
-            # 防回归护栏: album_mode 开启却 0 张识别为图 + 存在扩展名无法归类的条目
-            # (file_id/空扩展名形态) → 疑似识别失效, 记 warning 任务日志 (视频等已知
-            # 媒体批次不误报)。
-            if len(publishable) >= 2 and not images:
-                unclassified = [it for it in publishable if _media_ext(it) not in settings.VALID_MEDIA_EXTENSIONS]
-                if unclassified and context.task_id:
-                    guard_msg = (
-                        f"⚠️ 相册模式已开启但本批次未识别到图片 (共 {len(publishable)} 项)，"
-                        "请核查文件扩展名识别逻辑 (is_image_item)"
-                    )
-                    await TaskQueueRepository.append_log_async(context.task_id, guard_msg)
-            chunk_size = 10
-            for i in range(0, len(images), chunk_size):
-                check_signals(context)
-                chunk = images[i : i + chunk_size]
-                # 门槛 (编排侧): 超限图片绝不入组 —— 先走占位卡/跳过路径。force_skip:
-                # 相册 photo 形态与虚拟分卷互斥, 即使任务策略为 split 也一律跳过 (引擎侧
-                # 门槛为二次防御); strict_fail 对相册超限图片同样走占位卡。
-                # 门槛谓词为 >= (等值即拒) = D1 "单文件必须低于分卷阈值才可入组" 的严格
-                # 语义; 与单文件超限谓词 > (等值可不分卷直传, 见 _transport_local 单文件
-                # 循环 / filtering.filter_batch) 是两个有意不同的谓词, 勿"统一" (J2)。
-                groupable = []
-                for sitm in chunk:
-                    limit_bytes = self._batch_filter.source.oversize_limit_bytes(sitm, context)
-                    if limit_bytes and sitm.size_bytes >= limit_bytes:
-                        # force_skip=True: handle_oversize 恒返回 True (filtering 双短路),
-                        # 超限图片必经占位卡/跳过, 绝不入组 —— 返回值无需判断 (J3)。
-                        await self._batch_filter.handle_oversize(
-                            sitm,
-                            context,
-                            limit_bytes,
-                            is_pikpak=True,
-                            counters=counters,
-                            b=b,
-                            all_skipped=all_skipped,
-                            force_skip=True,
-                        )
-                    else:
-                        groupable.append(sitm)
-                chunk = groupable
-                if len(chunk) < 2 or getattr(type(self.engine), "send_album", None) is MediaTransportEngine.send_album:
-                    # 单图不组相册 (避免 caption/形态歧义), 走单文件循环
-                    pending.extend(chunk)
-                    continue
-                try:
-                    outcomes = await self.engine.send_album(chunk, context)
-                except (UnconfirmedAlbumError, UploadCancelledError, UploadPausedError, RetryableTaskError):
-                    raise
-                except Exception as exc:
-                    # 包4 (K4): 三处口径统一 not_found / 执行器兜底 (publish_executor_service
-                    # getattr 同款先例) —— taxonomy 异常 str(exc)==user_detail 恒成立
-                    # (taxonomy.py __init__), 原始域 (CLI/Provider/Telethon) 无 user_detail
-                    # 回落 str(exc); 防未来 __str__ 携带技术前缀时三处漂移。非文案重写。
-                    detail = getattr(exc, "user_detail", None) or str(exc)
-                    logger.error("❌ PikPak 图片相册发布失败 (%s): %s", [s.name for s in chunk], detail)
-                    if context.task_id:
-                        album_err = f"❌ PikPak 图片相册发布失败 ({[s.name for s in chunk]}): {detail}"
-                        await TaskQueueRepository.append_log_async(context.task_id, album_err)
-                    for sitm in chunk:
-                        b.failed.append(f"{sitm.name or sitm.item_id}: {detail}")
-                        # 包4 (J7): 相册组失败逐条明细 (client_label = 主账号)
-                        b.failed_details.append(
-                            {
-                                "file_name": sitm.name or sitm.item_id,
-                                "reason": detail,
-                                "client_label": context.account_display,
-                            }
-                        )
-                    # 整组失败 → 合并 1 张文本汇总卡 (group_summary 槽)
-                    sender = self._placeholder_sender
-                    if sender is not None:
-                        try:
-                            await sender.send_group_summary_card(chunk, context, detail)
-                        except Exception as card_err:
-                            logger.warning("整组失败汇总卡发送异常: %s", card_err)
-                else:
-                    # 逐项 outcome 统一路由 (部分失败逐条卡 / 全组失败汇总卡)
-                    await self._route_album_outcomes(chunk, outcomes, context, counters, b, is_pikpak=True)
-                await wait_with_signals(context, await context.get_current_send_delay_seconds())
+        singles_seen = 0
+        leftovers: list[PublishItem] = []
+        async for group in self._pikpak_groups(publishable, context, counters, b):
+            if context.album_mode and is_image_item(group[0]):
+                leftovers.extend(await self._transport_pikpak_album(group, context, counters, b, all_skipped))
+                continue
+            item = group[0]
+            await self._transport_pikpak_single(item, context, counters, b, all_skipped, singles_seen)
+            singles_seen += 1
+        for item in leftovers:
+            await self._transport_pikpak_single(item, context, counters, b, all_skipped, singles_seen)
+            singles_seen += 1
 
-        for index, item in enumerate(pending):
+    async def _pikpak_groups(
+        self,
+        items: list[PublishItem],
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
+    ) -> AsyncIterator[list[PublishItem]]:
+        images: list[PublishItem] = []
+        pending: list[PublishItem] = []
+        for item in items:
             check_signals(context)
-            # 远端 .ts/.m2ts/.mts 独立 2048B 文件头校验 (早于超限治理与占位回填, 杜绝无效条目触发发卡/建槽/归档副作用)
-            if _media_ext(item) in TS_AMBIGUOUS_EXTENSIONS and isinstance(self.engine, MediaTransportEngine):
-                is_valid_ts, invalid_ts_reason = await self.engine.preflight_item(item, context)
-                if not is_valid_ts:
-                    reason_text = invalid_ts_reason or "非有效 MPEG-TS 视频格式，已自动过滤"
-                    logger.warning(
-                        "⏭️ 跳过无效远端 TS 文件: file_id=%s name=%s reason=%s",
-                        item.item_id,
-                        item.name,
-                        reason_text,
-                    )
-                    if context.task_id:
-                        await TaskQueueRepository.append_log_async(
-                            context.task_id, f"⏭️ 跳过 [{item.name or item.item_id}]: {reason_text}"
-                        )
-                    b.failed.append(f"{item.name or item.item_id}: {reason_text}")
-                    b.failed_details.append(
-                        {
-                            "file_name": item.name or item.item_id,
-                            "reason": reason_text,
-                            "client_label": context.account_display,
-                        }
-                    )
-                    continue
-            # PikPak 超限治理 (历史顺序: 防重之后; 与本地共用 filtering.handle_oversize)。
-            # 单文件超限谓词为 > (等值文件可不分卷直传) —— 与相册入组门槛 >= (D1 严格
-            # "低于"语义, 见上方相册分支) 是两个有意不同的谓词, 勿"统一" (J2)。
-            limit_bytes = self._batch_filter.source.oversize_limit_bytes(item, context)
-            if limit_bytes and item.size_bytes > limit_bytes:
-                skipped = await self._batch_filter.handle_oversize(
-                    item,
+            if not _media_ext(item) and not await self._admit_remote_item(item, context, counters, b):
+                continue
+            if context.album_mode and not is_image_item(item):
+                pending.append(item)
+                continue
+            if context.album_mode and is_image_item(item):
+                images.append(item)
+                if len(images) == 10:
+                    yield images
+                    images = []
+            else:
+                yield [item]
+        if images:
+            yield images
+        for item in pending:
+            yield [item]
+
+    @staticmethod
+    async def _log_media_skip(context: PublishContext, skipped: dict[str, str]) -> None:
+        msg = f"⏭️ 跳过 [{skipped['file_name']}]: {skipped['reason']}"
+        logger.info("%s", msg)
+        if context.task_id:
+            await TaskQueueRepository.append_log_async(context.task_id, msg)
+
+    async def _admit_remote_item(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
+    ) -> bool:
+        try:
+            valid, reason = await self.engine.preflight_item(item, context)
+        except PikPakPublishError as exc:
+            if exc.category == "not_found":
+                await self._handle_transport_failure(exc, item, context, b, is_pikpak=True)
+                return False
+            raise
+        if valid:
+            return True
+        entry = {"file_name": item.name or item.item_id, "reason": reason or "非有效媒体格式，已自动过滤"}
+        context.ignored_files.append(entry)
+        counters.total_files = max(0, counters.total_files - 1)
+        context.total_files_count = counters.total_files
+        context.total_bytes_sum = max(0, context.total_bytes_sum - max(0, int(item.size_bytes or 0)))
+        await self._log_media_skip(context, entry)
+        emit_progress(
+            context,
+            current=counters.published,
+            total=counters.total_files,
+            name=f"⏭️ [已过滤] {entry['file_name']}",
+            percent=counters.percent(),
+            force_db=True,
+            done_bytes=counters.done_bytes,
+            all_bytes=context.total_bytes_sum,
+        )
+        return False
+
+    async def _transport_pikpak_album(
+        self,
+        chunk: list[PublishItem],
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
+        all_skipped: list[Any],
+    ) -> list[PublishItem]:
+        # 门槛 (编排侧): 超限图片绝不入组 —— 先走占位卡/跳过路径。force_skip:
+        # 相册 photo 形态与虚拟分卷互斥, 即使任务策略为 split 也一律跳过 (引擎侧
+        # 门槛为二次防御); strict_fail 对相册超限图片同样走占位卡。
+        # 门槛谓词为 >= (等值即拒) = D1 "单文件必须低于分卷阈值才可入组" 的严格
+        # 语义; 与单文件超限谓词 > (等值可不分卷直传, 见 _transport_local 单文件
+        # 循环 / filtering.filter_batch) 是两个有意不同的谓词, 勿"统一" (J2)。
+        groupable = []
+        for sitm in chunk:
+            limit_bytes = self._batch_filter.source.oversize_limit_bytes(sitm, context)
+            if limit_bytes and sitm.size_bytes >= limit_bytes:
+                # force_skip=True: handle_oversize 恒返回 True (filtering 双短路),
+                # 超限图片必经占位卡/跳过, 绝不入组 —— 返回值无需判断 (J3)。
+                await self._batch_filter.handle_oversize(
+                    sitm,
                     context,
                     limit_bytes,
                     is_pikpak=True,
                     counters=counters,
                     b=b,
                     all_skipped=all_skipped,
+                    force_skip=True,
                 )
-                if skipped:
-                    continue
-            if index > 0:
-                await wait_with_signals(context, await context.get_current_send_delay_seconds())
-                check_signals(context)
-            await self._transport_single(item, context, counters, b, is_pikpak=True)
+            else:
+                groupable.append(sitm)
+        chunk = groupable
+        if len(chunk) < 2 or getattr(type(self.engine), "send_album", None) is MediaTransportEngine.send_album:
+            # 单图不组相册 (避免 caption/形态歧义), 走单文件循环
+            return chunk
+        try:
+            outcomes = await self.engine.send_album(chunk, context)
+        except (UnconfirmedAlbumError, UploadCancelledError, UploadPausedError, RetryableTaskError):
+            raise
+        except Exception as exc:
+            # 包4 (K4): 三处口径统一 not_found / 执行器兜底 (publish_executor_service
+            # getattr 同款先例) —— taxonomy 异常 str(exc)==user_detail 恒成立
+            # (taxonomy.py __init__), 原始域 (CLI/Provider/Telethon) 无 user_detail
+            # 回落 str(exc); 防未来 __str__ 携带技术前缀时三处漂移。非文案重写。
+            detail = getattr(exc, "user_detail", None) or str(exc)
+            logger.error("❌ PikPak 图片相册发布失败 (%s): %s", [s.name for s in chunk], detail)
+            if context.task_id:
+                album_err = f"❌ PikPak 图片相册发布失败 ({[s.name for s in chunk]}): {detail}"
+                await TaskQueueRepository.append_log_async(context.task_id, album_err)
+            for sitm in chunk:
+                b.failed.append(f"{sitm.name or sitm.item_id}: {detail}")
+                # 包4 (J7): 相册组失败逐条明细 (client_label = 主账号)
+                b.failed_details.append(
+                    {
+                        "file_name": sitm.name or sitm.item_id,
+                        "reason": detail,
+                        "client_label": context.account_display,
+                    }
+                )
+            # 整组失败 → 合并 1 张文本汇总卡 (group_summary 槽)
+            sender = self._placeholder_sender
+            if sender is not None:
+                try:
+                    await sender.send_group_summary_card(chunk, context, detail)
+                except Exception as card_err:
+                    logger.warning("整组失败汇总卡发送异常: %s", card_err)
+        else:
+            # 逐项 outcome 统一路由 (部分失败逐条卡 / 全组失败汇总卡)
+            await self._route_album_outcomes(chunk, outcomes, context, counters, b, is_pikpak=True)
+        await wait_with_signals(context, await context.get_current_send_delay_seconds())
+        return []
+
+    async def _transport_pikpak_single(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        counters: Counters,
+        b: BatchState,
+        all_skipped: list[Any],
+        index: int,
+    ) -> None:
+        check_signals(context)
+        if (
+            not item.detected_ext
+            and _media_ext(item) in TS_AMBIGUOUS_EXTENSIONS
+            and isinstance(self.engine, MediaTransportEngine)
+            and not await self._admit_remote_item(item, context, counters, b)
+        ):
+            return
+        # PikPak 超限治理 (历史顺序: 防重之后; 与本地共用 filtering.handle_oversize)。
+        # 单文件超限谓词为 > (等值文件可不分卷直传) —— 与相册入组门槛 >= (D1 严格
+        # "低于"语义, 见上方相册分支) 是两个有意不同的谓词, 勿"统一" (J2)。
+        limit_bytes = self._batch_filter.source.oversize_limit_bytes(item, context)
+        if limit_bytes and item.size_bytes > limit_bytes:
+            skipped = await self._batch_filter.handle_oversize(
+                item,
+                context,
+                limit_bytes,
+                is_pikpak=True,
+                counters=counters,
+                b=b,
+                all_skipped=all_skipped,
+            )
+            if skipped:
+                return
+        if index > 0:
+            await wait_with_signals(context, await context.get_current_send_delay_seconds())
+            check_signals(context)
+        await self._transport_single(item, context, counters, b, is_pikpak=True)
 
     async def _transport_local(
         self, publishable: list[PublishItem], context: PublishContext, counters: Counters, b: BatchState
@@ -870,6 +923,7 @@ class PublishPipeline:
             task = await TaskQueueRepository.get_by_id_async(context.task_id)
             if task and (task.get("params") or {}).get("pending_album_delivery"):
                 raise UnconfirmedAlbumError()
+        context.ignored_files.clear()
         batches = await self.source.get_batches(context)
         # 包3 (K3): medium 标识唯一权威 = context.source_type (两门面装配显式设置, 见
         # models.PublishContext 字段注释)。旧的 isinstance 双查 + 死条件 getattr +
@@ -883,9 +937,15 @@ class PublishPipeline:
         context.total_bytes_sum = sum(b.total_size_bytes for b in batches)
         context.completed_bytes = 0
 
+        for skipped in context.ignored_files:
+            await self._log_media_skip(context, skipped)
+
         if total_files_count == 0:
             if is_pikpak:
-                logger.info("PikPak 发布: 未选择任何远端文件")
+                if context.ignored_files:
+                    logger.info("PikPak 发布: 所选文件均已过滤")
+                else:
+                    logger.info("PikPak 发布: 未选择任何远端文件")
             else:
                 logger.info("提示: 在 %s 中未找到可发布的媒体文件。", context.folder_path or context.folder_name)
                 if context.task_id:
@@ -894,7 +954,7 @@ class PublishPipeline:
             return PublishResult(
                 published_count=0,
                 total_files_count=0,
-                failed_files=[],
+                ignored_files=context.ignored_files,
                 skipped_files=[],
                 is_folder_publish=context.is_folder_publish,
                 folder_name=context.folder_name or "",
@@ -902,6 +962,7 @@ class PublishPipeline:
 
         preflight_res = await phase1_preflight(context, is_pikpak, self.channel_probe)
         if preflight_res is not None:
+            preflight_res.ignored_files.extend(context.ignored_files)
             return preflight_res
 
         counters = Counters(total_files_count)
@@ -921,11 +982,18 @@ class PublishPipeline:
             for batch_idx, batch in enumerate(batches):
                 check_signals(context)
                 b = BatchState()
+                ignored_before = len(context.ignored_files)
                 publishable = await self._batch_filter.filter_batch(batch, context, is_pikpak, counters, b, all_skipped)
                 if is_pikpak:
                     await self._transport_pikpak(publishable, context, counters, b, all_skipped)
                 else:
                     await self._transport_local(publishable, context, counters, b)
+
+                media_count = len(batch.items) - (len(context.ignored_files) - ignored_before)
+                # A batch consisting entirely of filtered files has no cleanup or notification work.
+                # A previous successful batch can still need the deferred final directory sweep.
+                if media_count == 0 and not counters.newly:
+                    continue
 
                 # Phase 6: 批内清理 (失败不影响终态)
                 archive_summary, archive_failed = "", False
@@ -944,7 +1012,7 @@ class PublishPipeline:
                 # Phase 5: 批次告示 (发送异常仅落日志)
                 batch_result = PublishResult(
                     published_count=b.published,
-                    total_files_count=len(batch.items),
+                    total_files_count=media_count,
                     failed_files=b.failed,
                     skipped_files=b.skipped,
                     archive_summary=archive_summary,
@@ -1001,7 +1069,8 @@ class PublishPipeline:
         combined_archive = " · ".join(all_archive_summaries) if all_archive_summaries else None
         return PublishResult(
             published_count=counters.published,
-            total_files_count=total_files_count,
+            total_files_count=sum(report.total_files_count for report in batch_reports),
+            ignored_files=context.ignored_files,
             failed_files=all_failed,
             skipped_files=all_skipped,
             archive_summary=combined_archive,

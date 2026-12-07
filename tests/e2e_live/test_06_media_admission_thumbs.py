@@ -7,7 +7,7 @@
   与 .m4v 正常准入发布 (默认开启 auto_remux_mpegts_to_mp4 时, H.264/AAC
   真 .ts 在发布前零落盘重封装为 MP4, 与 .m4v 同以可流播视频卡片形态落库,
   publish_history 仍以原始 .ts file_path 入库);
-- PikPak 通道: 无效远端 .ts 在上传/超限/归档之前被拒 (failed_files, Range 校验
+- PikPak 通道: 无效远端 .ts 在上传/超限/归档之前被拒 (ignored_files, Range 校验
   fail-open 时 skip), 不发包位卡、无归档副作用; 真远端 .ts 正常发布 (skip-if-absent)。
 
 封面断言通道 = Telethon 只读 thumb 下载 + PIL 均值 (信息性): Telegram 会为带视频
@@ -407,7 +407,7 @@ async def test_pikpak_remote_ts_admission_gate(
     live_api, tg_reader, target_chat, live_cleanup, scratch_data_dir
 ) -> None:
     """E2E-LIVE-27 (skip-if-absent): PikPak 远端无效 .ts 在上传/超限/归档之前被拒
-    (failed_files, 无占位卡), 真远端 .ts 正常发布。
+    (ignored_files, 无占位卡), 真远端 .ts 正常发布。
 
     前置: 远端测试目录预置 *fake*.ts (≥816B 文本伪装件) 与真 .ts (ffmpeg mpegts) 各一;
     任一缺失即 skip (远端样本不随仓库制备, 同 E2E-LIVE-24 真实世界 .mov 先例)。
@@ -467,23 +467,23 @@ async def test_pikpak_remote_ts_admission_gate(
     fake_name = str(picked_fake.get("name"))
     genuine_name = str(picked_genuine.get("name"))
     params = snapshot.get("params") or {}
-    failed_reasons = {
+    ignored_reasons = {
         str(d.get("file_name") or ""): str(d.get("reason") or "")
-        for d in ((params.get("failed_files") or {}).get("items") or [])
+        for d in ((params.get("ignored_files") or {}).get("items") or [])
     }
     logs = pikpak_probe.logs_text(live_api, task_id)
-    # 仅以准入拒绝产物 failed_files 且 reason 明确为 MPEG-TS 过滤判定拒绝,
+    # 仅以准入拒绝产物 ignored_files 且 reason 明确为 MPEG-TS 过滤判定拒绝,
     # 避免无关上传失败或常规文件名命中掩盖门禁缺失; fail-open 降级时必须有本文件标记才 skip
-    fake_rejected = fake_name in failed_reasons and "MPEG-TS" in failed_reasons[fake_name]
+    fake_rejected = fake_name in ignored_reasons and "MPEG-TS" in ignored_reasons[fake_name]
     fail_open_marker = f"{TS_FAIL_OPEN_LOG_PREFIX} [{fake_name}]"
     if not fake_rejected:
         if fail_open_marker in logs:
             pytest.skip(f"远端 TS 门禁触发 fail-open 降级 ({fail_open_marker}); 拒绝语义无法在当前网络条件验证")
         pytest.fail(
-            f"无效 .ts ({fake_name}) 未被 MPEG-TS 准入门禁拒绝进 failed_files, 且任务日志无 fail-open 标记 "
-            f"(疑似远端准入门禁缺失或回归): failed={failed_reasons}; logs={logs[-800:]}"
+            f"无效 .ts ({fake_name}) 未被 MPEG-TS 准入门禁拒绝进 ignored_files, 且任务日志无 fail-open 标记 "
+            f"(疑似远端准入门禁缺失或回归): ignored={ignored_reasons}; logs={logs[-800:]}"
         )
-    assert genuine_name not in failed_reasons, f"真 .ts 不应失败: failed={failed_reasons}; logs={logs[-600:]}"
+    assert genuine_name not in ignored_reasons, f"真 .ts 不应被过滤: ignored={ignored_reasons}; logs={logs[-600:]}"
 
     msgs = await tg_reader.collect_messages_after(chat, mark)
     videos = [m for m in msgs if is_video_message(m)]

@@ -9,8 +9,8 @@ raw 分卷上传 _upload_parts / 单文件发布 _publish_single_item。
 
 import asyncio
 import logging
-import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any, cast
@@ -69,9 +69,11 @@ from app.core.pipeline.engines.part_delivery import UnconfirmedPartError, part_r
 from app.core.pipeline.engines.pikpak.split_loop import get_saved_checkpoints
 from app.core.pipeline.models import PublishContext, PublishItem, TransportOutcome
 from app.core.pipeline.utils import (
+    _media_ext,
     build_media_attributes,
     get_meta_path,
     is_file_parts_invalid,
+    is_video_item,
 )
 from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
 
@@ -124,12 +126,11 @@ def _consume_checkpoint_hit(part: Any, delivered_parts: dict[int, int], total_pa
 
 def _build_raw_send_kwargs(item: PublishItem, part: Any, total_parts: int, thumb_bytes: bytes | None) -> SendFileKwargs:
     """raw 分卷发送参数构建: 分卷 caption + 音频优先判定属性 + 封面注入。"""
-    ext = os.path.splitext(item.name)[1].lower()
+    ext = _media_ext(item)
     is_single_part = total_parts <= 1
     # 音频判定优先 (P0): PikPak 会为 MP3/FLAC 等返回媒体时长, 若 duration 直接参与
     # 视频判定, 音频将误挂 DocumentAttributeVideo (黑屏播放器) 且音频分支沦为死代码
-    is_audio = ext in settings.AUDIO_EXTENSIONS
-    is_video = (ext in settings.VIDEO_EXTENSIONS) or (bool(item.duration_s) and not is_audio)
+    is_video = is_video_item(item)
 
     # 属性构建收口共享函数 (eligible=is_single_part —— 多分卷
     # 视频不注流媒体属性, 加固收窄语义保持)
@@ -373,7 +374,7 @@ async def upload_parts(
 
 
 def _pop_engine_prefetched_link(engine: Any, item_id: str) -> str | None:
-    """安全消费引擎暂存的 TS 校验直链 (仅读真实类方法, 兼容测试 MagicMock engine)。"""
+    """安全消费引擎暂存的文件头探测直链 (仅读真实类方法, 兼容测试 MagicMock engine)。"""
     if getattr(type(engine), "pop_prefetched_link", None) is None:
         return None
     val = engine.pop_prefetched_link(item_id)
@@ -394,9 +395,8 @@ async def _maybe_enrich_pikpak_video_metadata(
     JIT 索链在 probe_remote_video_metadata 的跨任务并发信号量与总超时预算内执行；
     若成功取链则返回供后续首次上传/回填复用。
     """
-    ext = os.path.splitext(item.name or item.item_id)[1].lower()
-    is_audio = ext in settings.AUDIO_EXTENSIONS
-    is_video = (ext in settings.VIDEO_EXTENSIONS) or (bool(item.duration_s) and not is_audio)
+    ext = _media_ext(item)
+    is_video = is_video_item(item)
     if not (
         is_video
         and ext in REMOTE_METADATA_PROBE_EXTENSIONS
@@ -479,7 +479,7 @@ async def publish_single_item(
 
     inner_provider = chunk_provider_cls(
         file_id=item.item_id,
-        file_name=item.name or item.item_id,
+        file_name=item.upload_name,
         total_bytes=item.size_bytes,
         url_provider=_provider_url_provider,
         prefetch_concurrency=effective_prefetch,
@@ -688,7 +688,7 @@ async def _stream_pikpak_ts_remux(
                 pikpak_url=url,
                 start_sec=0.0,
                 end_sec=float(item.duration_s or 0.0),
-                file_name=remux_output_filename(item.name),
+                file_name=remux_output_filename(item.upload_name),
                 copy_audio=decision.copy_audio,
                 part_index=1,
                 max_part_bytes=max_bytes,
@@ -854,16 +854,22 @@ async def _remux_and_upload_pikpak_ts(
         raise PikPakPublishFatalError("unknown", "PikPakStreamTransportEngine 缺少 link_provider 注入 (门面装配缺失)")
 
     raw_url_provider = _make_pikpak_url_provider(engine._link_provider, item.item_id, strict=False)
+    cached_link = engine._prefetched_links.get(item.item_id) if item.detected_ext else None
+    initial_url = _pop_engine_prefetched_link(engine, item.item_id)
+    # A new link acquired during metadata probing can be at most as old as the probe.
+    acquired_at = cached_link[1] if initial_url and cached_link else time.monotonic()
     shared_initial_url = await _maybe_enrich_pikpak_video_metadata(
         item,
         context,
-        _pop_engine_prefetched_link(engine, item.item_id),
+        initial_url,
         raw_url_provider,
         label="回填重封装" if msg_id is not None else "单发重封装",
         require_codecs=True,
     )
     decision = decide_mpegts_remux(item, ffmpeg_available=bool(shutil.which("ffmpeg")), require_known_vcodec=False)
     if not decision.should_remux:
+        if item.detected_ext and shared_initial_url:
+            engine._prefetched_links[item.item_id] = (shared_initial_url, acquired_at)
         await _log_remux_fallback(engine, context, f"[{item.name}] {decision.skip_reason}")
         return None
 
@@ -925,9 +931,8 @@ async def send_item(engine: Any, item: PublishItem, context: PublishContext) -> 
         )
         return TransportOutcome(message_ids=[], speed_mb_s=0.0, client_label=context.account_display)
 
-    ext = os.path.splitext(item.name)[1].lower()
-    is_audio = ext in settings.AUDIO_EXTENSIONS
-    is_video = (ext in settings.VIDEO_EXTENSIONS) or (bool(item.duration_s) and not is_audio)
+    ext = _media_ext(item)
+    is_video = is_video_item(item)
     strategy = context.split_strategy or settings.SPLIT_STRATEGY
     vcodec = (item.video_codec or "").lower().strip()
 
@@ -948,7 +953,7 @@ async def send_item(engine: Any, item: PublishItem, context: PublishContext) -> 
             vcodec,
         )
 
-    if len(parts) == 1 and is_mpegts_remux_candidate(item.name, context):
+    if len(parts) == 1 and is_mpegts_remux_candidate(item.upload_name, context):
         if context.task_id:
             await get_saved_checkpoints(
                 context.task_id,
@@ -1129,7 +1134,7 @@ async def _upload_one_album_member(
 
     inner_provider = scp_mod.PikPakStreamChunkProvider(
         file_id=item.item_id,
-        file_name=item.name or item.item_id,
+        file_name=item.upload_name,
         total_bytes=item.size_bytes,
         url_provider=url_provider,
     )
@@ -1165,7 +1170,12 @@ async def _upload_album_members(
 ) -> tuple[list[tuple[int, Any]], Exception | None]:
     """预取窗口 + 逐项隔离上传 (F2: 单张失败记 error_detail outcome 绝不熔断整组)。
     返回 (handles, first_failure_exc)。"""
-    prefetch = _AlbumLinkPrefetchWindow(link_provider, context.album_pipeline_slots or 1)
+
+    async def album_links(ids: list[str]) -> list[str]:
+        cached = _pop_engine_prefetched_link(engine, ids[0])
+        return [cached] if cached else await link_provider(ids)
+
+    prefetch = _AlbumLinkPrefetchWindow(album_links, context.album_pipeline_slots or 1)
     prefetch.advance(pending, 0)
 
     handles: list[tuple[int, Any]] = []
@@ -1182,7 +1192,7 @@ async def _upload_album_members(
                     item=item,
                     prefetch=prefetch,
                     progress=progress,
-                    link_provider=link_provider,
+                    link_provider=album_links,
                 )
             except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
                 raise
@@ -1253,7 +1263,7 @@ async def _try_edit_pikpak_remux(
     context: PublishContext,
     msg_id: int,
 ) -> TransportOutcome | None:
-    if not is_mpegts_remux_candidate(item.name, context):
+    if not is_mpegts_remux_candidate(item.upload_name, context):
         return None
     try:
         return await _remux_and_upload_pikpak_ts(engine, client, item, context, msg_id=int(msg_id))
@@ -1308,7 +1318,7 @@ async def edit_item(engine: Any, item: PublishItem, context: PublishContext, msg
 
     inner_provider = scp_mod.PikPakStreamChunkProvider(
         file_id=item.item_id,
-        file_name=item.name or item.item_id,
+        file_name=item.upload_name,
         total_bytes=item.size_bytes,
         url_provider=_edit_provider_url_provider,
     )

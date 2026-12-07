@@ -779,8 +779,10 @@ async def test_pikkap_album_groups_by_name_extension_p0_fix(pik_env):
 
 
 @pytest.mark.asyncio
-async def test_album_guard_warning_on_unclassified_items(pik_env):
-    """护栏: album_mode 开 + 批内 0 张识别为图 + 存在无扩展名条目 → warning 任务日志。"""
+async def test_album_ignores_confirmed_extensionless_non_media(pik_env, monkeypatch):
+    monkeypatch.setattr(
+        "app.core.pipeline.engines.pikpak.engine.read_remote_media_head", AsyncMock(return_value=b"x" * 1024)
+    )
     TaskQueueRepository.create("p0_guard", "pikpak_publish", {"target_channel": TARGET})
     raw = [
         _make_item(file_id="fid_nox1", name="nox1", size_bytes=1024, parent_id="R"),
@@ -793,9 +795,12 @@ async def test_album_guard_warning_on_unclassified_items(pik_env):
         album_mode=True,
         send_delay_seconds=0,
     )
-    assert res.published_count == 2, "护栏只记日志, 条目照常降级单发"
+    assert res.published_count == 0
+    assert {row["file_name"] for row in res.ignored_files} == {"nox1", "nox2"}
+    pik_env.client.send_file.assert_not_awaited()
+    pik_env.client.send_message.assert_not_awaited()
     logs, _, _ = TaskQueueRepository.get_task_logs("p0_guard")
-    assert any("相册模式已开启但本批次未识别到图片" in e["message"] for e in logs)
+    assert sum("文件头也未匹配受支持的媒体格式" in e["message"] for e in logs) == 2
 
 
 @pytest.mark.asyncio

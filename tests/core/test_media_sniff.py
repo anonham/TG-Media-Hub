@@ -326,20 +326,70 @@ def test_dotted_title_without_real_suffix_falls_through_to_sniff(tmp_path, title
     "name",
     [
         "notes.txt",
+        "draft.rtf",
+        "slides.PPTX",
+        "sheet.xlsx",
         "index.nfo",
         "sub.srt",
+        "bluray.sup",
         "paper.PDF",
+        "book.epub",
+        "book.mobi",
+        "book.azw3",
         "archive.zip",
         "archive.RAR",
         "pack.7z",
+        "bundle.tar.gz",
+        "bundle.tgz",
+        "installer.ISO",
+        "macos.dmg",
+        "app.apk",
+        "app.ipa",
+        "setup.msi",
         "types.d.ts",
         "metadata.JSON",
         "index.html",
+        "legacy.htm",
+        "feed.xml",
+        "dump.sql",
+        "main.cpp",
         "manifest.csv",
         "player.JS",
+        "poster.psd",
+        "vector.ai",
+        "blueprint.dwg",
+        "promo.url",
+        "shortcut.lnk",
+        "playlist.m3u8",
+        "movie.mp4.part",
+        "movie.mp4.crdownload",
+        "movie.mp4.aria2",
+        "movie.mp4.!qb",
+        "movie.mp4.bc!",
+        "movie.mp4.tmp",
     ],
 )
 def test_real_nonmedia_suffixes_are_still_rejected(name):
     from app.core.media_sniff import media_suffix_rejection
 
     assert media_suffix_rejection(name) is not None
+
+
+def test_non_media_extensions_disjoint_from_valid_media_extensions():
+    from app.config import settings
+    from app.core.media_sniff import _NON_MEDIA_EXTENSIONS
+
+    assert _NON_MEDIA_EXTENSIONS.isdisjoint(settings.VALID_MEDIA_EXTENSIONS)
+    assert all(ext.startswith(".") and ext == ext.lower() for ext in _NON_MEDIA_EXTENSIONS)
+
+
+@pytest.mark.parametrize("name", ["movie.mp4.part", "movie.mp4.crdownload", "movie.mp4.!qb", "movie.mp4.tmp"])
+def test_incomplete_download_with_mp4_header_is_rejected_before_sniff(tmp_path, name):
+    from app.core.media_sniff import local_media_extension
+
+    path = tmp_path / name
+    path.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
+    ext, reason = local_media_extension(str(path))
+    assert ext is None
+    assert reason is not None
+    assert "非有效媒体格式" in reason

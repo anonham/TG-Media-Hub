@@ -125,24 +125,25 @@ flowchart TD
 
 - **复现命令**：
   ```bash
-  uv run python scripts/benchmarks/bench_iso_bmff.py
-  uv run python scripts/benchmarks/bench_vsse_pipeline.py
+  uv run python scripts/benchmarks/bench_iso_bmff.py --iterations 20
+  uv run python scripts/benchmarks/bench_vsse_pipeline.py --iterations 20
   ```
 - **实测环境**：Python `3.12.9`（CPython 64-bit, MSC v.1942），Windows 11（`AMD64`），AMD Ryzen 9 7945HX（32 逻辑核心）。不同 CPU（如 2C2G VPS）上单核 Python 耗时将按硬件性能同比变化。
 - **测量方法与口径**：
-  - 在 `pytest` 覆盖率与 `xdist` 之外独立运行，且将内存采样与耗时计时**完全解耦**（先经 `gc.collect()` + `tracemalloc.start()` 单次暖态采样记录 Python 堆峰值 `peak`，关闭 `tracemalloc` 后再经 `warmup` + `iterations` 次 `time.perf_counter()` 采样记录墙钟耗时（包含可能的调度等待，不是线程 CPU 时间））；
+  - 在 `pytest` 覆盖率与 `xdist` 之外独立运行，且将内存采样与耗时计时**完全解耦**（先经 `gc.collect()` + `tracemalloc.start()` 单次暖态采样记录 Python 堆峰值 `peak`，关闭 `tracemalloc` 后再经 `warmup` + `iterations=20` 次 `time.perf_counter()` 采样记录墙钟耗时（包含可能的调度等待，不是线程 CPU 时间））；
+  - **p95 统计口径**：两脚本均按离散序位索引计算 `p95_ms`（`bench_iso_bmff.py` 取 `int(n * 0.95) - 1`，`bench_vsse_pipeline.py` 取 `int(0.95 * (n - 1))`）。脚本默认 `iterations=5` 时该字段仅取排序后第 `4/5` 个样本，不构成严格 95 百分位；因此本表统一以 `--iterations 20` 复测，使两脚本均取排序后第 `19/20` 个样本（`ordered[18]`）作为离散 95 百分位；
   - 使用纯内存合成样本表与零拷贝模拟源（无网络 I/O 等待），**不包含**操作系统/C 扩展分配与上传阶段独立分配的 `SlidingWindowRingBuffer`（默认 `50 MiB`）；除 `vsse_peak_memory_100k_av` 在被测闭包内构造样本表外，其余用例测量的是给定预构造 `moov` / `Mp4Metadata` 时的解析、规划与合成增量。
 
-| 基准脚本与用例 | 输入形态与样本表规模 | 耗时 `min / median / p95` (ms) | `tracemalloc` 峰值 | 脚本参考门槛 |
+| 基准脚本与用例 | 输入形态与样本表规模 | 墙钟耗时 `min / median / p95` (ms, `iter=20`) | `tracemalloc` 峰值 | 脚本参考门槛 |
 | :--- | :--- | :---: | :---: | :--- |
-| `bench_iso_bmff.py` :: `uniform_stsz_350m` | 合成 `moov`（`511 B`），单视频轨 `350,000,000` 个等长样本（`stsz.uniform_size=4`，走 `UniformStszTable`），`parse_moov`（warmup=3, iter=20） | `0.016 / 0.016 / 0.020` | `7.20 KiB`（表对象 `48 B`） | `< 1.0 ms`、`< 10 KiB` |
-| `bench_iso_bmff.py` :: `compact_ctts_3h_60fps` | 合成 `moov`（`5,184,527 B` ≈ `4.94 MiB`），单视频轨 `648,000` 条 `ctts`（模拟 3 小时 60fps B 帧，等长 `stsz`），`parse_moov`（warmup=1, iter=5） | `5.604 / 5.831 / 6.175` | `13,137.74 KiB`（≈ `12.83 MiB`） | `< 100.0 ms`、`< 15 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_ttfb_large_envelope` | 单视频轨 `60,000` 样本（`array('I')` `stsz`、2,000 chunk、`stss` 100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `85,239 B`），规划 + 首卷合成 + 首 512 KiB 读取（warmup=2, iter=5） | `5.125 / 5.350 / 5.353` | `1.006 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_ttfb_av_bframes` | 音视频双轨各 `60,000` 样本（含 `60,000` 条视频 `CttsEntry`、每轨 2,000 chunk、100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `328,564 B`），规划 + 首卷合成 + 首块读取 | `25.500 / 25.630 / 26.303` | `2.073 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_ttfb_multi_volume` | 单视频轨 `30,000` 样本（1,000 chunk、100 关键帧，阈值 `200 MiB` 规划 4 卷），全 4 卷规划 + 逐卷合成 + 逐卷首块读取 | `7.857 / 7.909 / 7.931` | `1.506 MiB` | 总 `< 100.0 ms`、单卷 `< 50.0 ms`、`< 15.0 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_peak_memory_100k_av` | 音视频双轨各 `100,000` 样本（`array('I')` `stsz`、每轨 3,334 chunk、167 关键帧，阈值 `500 MiB` 规划 6 卷），全生命周期（含轨道构造 + 规划 + 全 6 卷合成 + 每卷 3×512 KiB 读取） | `97.643 / 152.212 / 158.859` | `2.228 MiB` | `< 1000.0 ms`、`< 15.0 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_streaming_50mib_o1` | `VirtualEnvelopeChunkProvider` 顺序读取 `50 MiB`（100 × 512 KiB）模拟流 | `0.720 / 0.843 / 0.854` | `1.001 MiB` | `< 5.0 MiB` |
-| `bench_vsse_pipeline.py` :: `vsse_circuit_breaker_corrupt_moov` | 损坏 `moov` 头（3,000 MiB 模拟文件）触发熔断并路由至 mock fMP4 通道 | `0.789 / 0.882 / 1.092` | `0.089 MiB` | `< 100.0 ms` |
+| `bench_iso_bmff.py` :: `uniform_stsz_350m` | 合成 `moov`（`511 B`），单视频轨 `350,000,000` 个等长样本（`stsz.uniform_size=4`，走 `UniformStszTable`），`parse_moov`（warmup=3, iter=20） | `0.016 / 0.017 / 0.021` | `7.20 KiB`（表对象 `48 B`） | `< 1.0 ms`、`< 10 KiB` |
+| `bench_iso_bmff.py` :: `compact_ctts_3h_60fps` | 合成 `moov`（`5,184,527 B` ≈ `4.94 MiB`），单视频轨 `648,000` 条 `ctts`（模拟 3 小时 60fps B 帧，等长 `stsz`），`parse_moov`（warmup=1, iter=20） | `5.398 / 5.509 / 5.645` | `13,137.74 KiB`（≈ `12.83 MiB`） | `< 100.0 ms`、`< 15 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_large_envelope` | 单视频轨 `60,000` 样本（`array('I')` `stsz`、2,000 chunk、`stss` 100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `85,239 B`），规划 + 首卷合成 + 首 512 KiB 读取（warmup=2, iter=20） | `5.050 / 5.121 / 5.340` | `1.006 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_av_bframes` | 音视频双轨各 `60,000` 样本（含 `60,000` 条视频 `CttsEntry`、每轨 2,000 chunk、100 关键帧，阈值 `500 MiB` 规划 4 卷，首卷头 `328,564 B`），规划 + 首卷合成 + 首块读取（warmup=2, iter=20） | `23.178 / 23.498 / 24.576` | `2.073 MiB` | `< 100.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_ttfb_multi_volume` | 单视频轨 `30,000` 样本（1,000 chunk、100 关键帧，阈值 `200 MiB` 规划 4 卷），全 4 卷规划 + 逐卷合成 + 逐卷首块读取（warmup=2, iter=20） | `7.419 / 7.514 / 7.651` | `1.506 MiB` | 总 `< 100.0 ms`、单卷 `< 50.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_peak_memory_100k_av` | 音视频双轨各 `100,000` 样本（`array('I')` `stsz`、每轨 3,334 chunk、167 关键帧，阈值 `500 MiB` 规划 6 卷），全生命周期（含轨道构造 + 规划 + 全 6 卷合成 + 每卷 3×512 KiB 读取，warmup=2, iter=20） | `61.157 / 75.054 / 90.143` | `2.228 MiB` | `< 1000.0 ms`、`< 15.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_streaming_50mib_o1` | `VirtualEnvelopeChunkProvider` 顺序读取 `50 MiB`（100 × 512 KiB）模拟流（warmup=2, iter=20） | `0.579 / 0.588 / 0.655` | `1.001 MiB` | `< 5.0 MiB` |
+| `bench_vsse_pipeline.py` :: `vsse_circuit_breaker_corrupt_moov` | 损坏 `moov` 头（3,000 MiB 模拟文件）触发熔断并路由至 mock fMP4 通道（warmup=2, iter=20） | `0.594 / 0.752 / 1.008` | `0.089 MiB` | `< 100.0 ms` |
 
 ---
 

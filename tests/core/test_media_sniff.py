@@ -464,6 +464,16 @@ def test_sniff_asf_wmv_video_headers():
     large_wmv = _asf_header(video_obj, big_meta)
     assert len(large_wmv) > 2048
     assert sniff_media_extension(large_wmv) == ".wmv"
+    assert sniff_media_extension(large_wmv, file_size=len(large_wmv)) == ".wmv"
+
+    # Large ASF Header with a 3rd child starting past the 2048 B probe window (early break on object header)
+    large_wmv_with_later_child = _asf_header(
+        video_obj,
+        big_meta,
+        _asf_stream_props(_ASF_AUDIO_MEDIA_GUID, type_data=b"\x00" * 28),
+    )
+    assert sniff_media_extension(large_wmv_with_later_child) == ".wmv"
+    assert sniff_media_extension(large_wmv_with_later_child, file_size=len(large_wmv_with_later_child)) == ".wmv"
 
 
 def test_sniff_asf_rejects_audio_only_wma_and_non_stream_guid_spoof():
@@ -534,10 +544,59 @@ def test_sniff_asf_rejects_audio_only_wma_and_non_stream_guid_spoof():
             ),
             id="stream-props-data-lengths-overflow-object",
         ),
+        pytest.param(
+            _asf_header(
+                _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 16),
+                header_size=30 + 78 + 16 + 16,
+            )
+            + b"\x00" * 16,
+            id="trailing-bytes-inside-full-header",
+        ),
+        pytest.param(
+            (
+                _asf_header(
+                    _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 16),
+                    header_size=3000,
+                )
+            ).ljust(2048, b"\x00"),
+            id="trailing-bytes-inside-large-header",
+        ),
+        pytest.param(
+            _asf_header(
+                _asf_stream_props(
+                    _ASF_VIDEO_MEDIA_GUID,
+                    type_data=b"\x00" * 2900,
+                    declared_size=3000,
+                ),
+                header_size=3030,
+            )[:2048],
+            id="video-stream-object-truncated-at-2048",
+        ),
     ],
 )
 def test_sniff_asf_rejects_truncated_and_malformed_headers(head):
     assert sniff_media_extension(head) is None
+
+
+def test_sniff_asf_rejects_exact_2048_byte_truncated_file_with_known_file_size(tmp_path):
+    from app.core.media_sniff import UNKNOWN_MEDIA_REASON, local_media_extension
+
+    video_obj = _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 32)
+    big_meta = _asf_obj(_ASF_CONTENT_DESC_GUID, b"\x00" * 3000)
+    large_wmv = _asf_header(video_obj, big_meta)
+    truncated_2048 = large_wmv[:2048]
+    assert len(truncated_2048) == 2048
+
+    assert sniff_media_extension(truncated_2048, file_size=len(large_wmv)) == ".wmv"
+    assert sniff_media_extension(truncated_2048, file_size=2048) is None
+
+    truncated_file = tmp_path / "truncated_asf"
+    truncated_file.write_bytes(truncated_2048)
+    assert local_media_extension(str(truncated_file)) == (None, UNKNOWN_MEDIA_REASON)
+
+    valid_file = tmp_path / "valid_large_asf"
+    valid_file.write_bytes(large_wmv)
+    assert local_media_extension(str(valid_file)) == (".wmv", None)
 
 
 def test_sniff_real_ffmpeg_wmv_and_wma_extensionless_files(tmp_path):

@@ -2372,3 +2372,30 @@ async def test_skip_and_report_oversized_unknown_suffix_valid_media_sends_placeh
     ctx.userbot_client.send_message.assert_awaited_once()
     assert [c.args[0].item_id for c in cleanup.archive_single_item.await_args_list] == ["fid-ok"]
     assert [it.item_id for it in cleanup.cleanup.await_args.args[0]] == ["fid-ok"]
+
+
+@pytest.mark.asyncio
+async def test_pikpak_preflight_rejects_exact_2048_byte_truncated_asf_header():
+    from app.core.media_sniff import UNKNOWN_MEDIA_REASON
+
+    asf_header_guid = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+    stream_props_guid = b"\x91\x07\xdc\xb7\xb7\xa9\xcf\x11\x8e\xe6\x00\xc0\x0c\x20\x53\x65"
+    video_media_guid = b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+    content_desc_guid = b"\x33\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+    stream_payload = video_media_guid + (b"\x00" * 16) + struct.pack("<QIIHI", 0, 16, 0, 1, 0) + (b"\x00" * 16)
+    stream_obj = stream_props_guid + struct.pack("<Q", 24 + len(stream_payload)) + stream_payload
+    big_meta = content_desc_guid + struct.pack("<Q", 24 + 3000) + (b"\x00" * 3000)
+    full_wmv = (
+        asf_header_guid
+        + struct.pack("<QIBB", 30 + len(stream_obj) + len(big_meta), 2, 0x01, 0x02)
+        + stream_obj
+        + big_meta
+    )
+    truncated = full_wmv[:2048]
+
+    async with _RangeHttpServer(_make_byte_range_handler(truncated)) as srv:
+        engine = PikPakStreamTransportEngine(link_provider=AsyncMock(return_value=[srv.base_url + "/trunc"]))
+        ctx = PublishContext(task_id="", target_chat_id=-1001, source_type="pikpak", userbot_client=AsyncMock())
+        item = PublishItem("fid-trunc", "clip_no_ext", len(truncated), source_type="pikpak")
+        assert await engine.preflight_item(item, ctx) == (False, UNKNOWN_MEDIA_REASON)
+        assert item.detected_ext is None

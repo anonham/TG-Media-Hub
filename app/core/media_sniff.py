@@ -179,20 +179,24 @@ def _inspect_asf_stream_properties(head: bytes, offset: int, obj_size: int, buf_
     type_data_len, ec_data_len = struct.unpack_from("<II", head, offset + 64)
     if _ASF_STREAM_PROPERTIES_MIN_SIZE + type_data_len + ec_data_len > obj_size:
         return "invalid"
+    if offset + obj_size > buf_end:
+        return "truncated"
     return "video" if head[offset + 24 : offset + 40] == _ASF_VIDEO_MEDIA_GUID else "other"
 
 
-def _is_asf_video_header(head: bytes) -> bool:
+def _is_asf_video_header(head: bytes, *, file_size: int | None = None) -> bool:
     """Inspect an ASF Header Object within the bounded head buffer for a video stream."""
     if len(head) < _ASF_HEADER_MIN_SIZE or not head.startswith(_ASF_HEADER_OBJECT_GUID):
         return False
     header_size, num_objects, _reserved1, reserved2 = struct.unpack_from("<QIBB", head, 16)
-    # Buffers shorter than MEDIA_HEAD_BYTES were not capped by the read budget, so
-    # an ASF Header Object declaring a larger size than the available bytes is truncated.
+    # When total file size is known (or the probe buffer is shorter than MEDIA_HEAD_BYTES,
+    # meaning EOF was reached before the read budget), a declared header larger than the
+    # available file length is truncated.
+    known_eof_size = file_size if file_size is not None else (len(head) if len(head) < MEDIA_HEAD_BYTES else None)
     if (
         header_size < _ASF_HEADER_MIN_SIZE
         or reserved2 != 0x02
-        or (len(head) < MEDIA_HEAD_BYTES and header_size > len(head))
+        or (known_eof_size is not None and header_size > known_eof_size)
     ):
         return False
 
@@ -217,6 +221,8 @@ def _is_asf_video_header(head: bytes) -> bool:
             if status == "video":
                 has_video = True
         offset += obj_size
+    else:
+        has_video = has_video and offset == header_size
     return has_video
 
 
@@ -232,7 +238,7 @@ def _is_mpeg_audio_frame(head: bytes) -> bool:
     )
 
 
-def sniff_media_extension(head: bytes) -> str | None:
+def sniff_media_extension(head: bytes, *, file_size: int | None = None) -> str | None:
     """Return the logical media suffix for a bounded file prefix."""
     head = head[:MEDIA_HEAD_BYTES]
     if len(head) >= 12 and head[4:8] == b"ftyp":
@@ -242,7 +248,7 @@ def sniff_media_extension(head: bytes) -> str | None:
             brand = b"mp4 "
         return {b"qt  ": ".mov", b"M4A ": ".m4a", b"M4V ": ".m4v", b"mp4 ": ".mp4"}.get(brand)
     if head.startswith(_ASF_HEADER_OBJECT_GUID):
-        return ".wmv" if _is_asf_video_header(head) else None
+        return ".wmv" if _is_asf_video_header(head, file_size=file_size) else None
     if head.startswith(b"\x1a\x45\xdf\xa3"):
         return ".webm" if b"\x42\x82\x84webm" in head else ".mkv"
     if head.startswith(b"RIFF"):
@@ -307,7 +313,9 @@ def local_media_extension(file_path: str) -> tuple[str | None, str | None]:
         return ext, None
     try:
         with open(file_path, "rb") as f:
-            detected = sniff_media_extension(f.read(MEDIA_HEAD_BYTES))
+            head = f.read(MEDIA_HEAD_BYTES)
+            file_size = os.fstat(f.fileno()).st_size
+        detected = sniff_media_extension(head, file_size=file_size)
     except OSError as exc:
         return None, f"无法读取文件头 ({exc.strerror})"
     return (detected, None) if detected else (None, UNKNOWN_MEDIA_REASON)

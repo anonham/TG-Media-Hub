@@ -154,7 +154,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             raise self._wrap_failure(exc) from exc
         if head is None:
             raise RetryableTaskError(f"[{item.name}] 文件头探测未决，等待重试", is_flood_wait=False)
-        item.detected_ext = sniff_media_extension(head)
+        item.detected_ext = sniff_media_extension(head, file_size=item.size_bytes)
         if not item.detected_ext:
             return False, UNKNOWN_MEDIA_REASON
         prefetched = get_prefetched()

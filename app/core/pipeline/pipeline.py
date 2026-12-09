@@ -55,6 +55,10 @@ from app.db.task_repository import TaskQueueRepository
 logger = logging.getLogger(__name__)
 
 
+class PublishReceiptCommitError(FatalTaskError):
+    """Telegram accepted the send, but the local publish receipt could not be saved."""
+
+
 class PublishPipeline:
     """统一发布流水线编排器 (Template Method)"""
 
@@ -253,7 +257,7 @@ class PublishPipeline:
                 break
 
         if last_err is not None:
-            raise FatalTaskError(
+            raise PublishReceiptCommitError(
                 f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，但本地发布历史与待清理账本提交失败 "
                 f"({last_err})；已中止自动重试以防重复发送，请核对目标频道消息后处理"
             ) from last_err
@@ -272,7 +276,7 @@ class PublishPipeline:
                     task_id=context.task_id or "",
                 )
             except Exception as hist_err:
-                raise FatalTaskError(
+                raise PublishReceiptCommitError(
                     f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，任务记录缺失且防重历史写入失败 "
                     f"({hist_err})；已中止自动重试以防重复发送"
                 ) from hist_err

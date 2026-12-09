@@ -58,10 +58,14 @@ class PikPakArchiveMoveError(PikPakCliError):
         *,
         suspect_stale_target: bool = False,
         unconfirmed: bool = False,
+        folder_id: str = "",
+        task_id: str | None = None,
     ):
         super().__init__(message)
         self.suspect_stale_target = suspect_stale_target
         self.unconfirmed = unconfirmed
+        self.folder_id = folder_id
+        self.task_id = task_id
 
 
 class PikPakCliTimeoutError(PikPakCliError):

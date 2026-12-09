@@ -1106,3 +1106,28 @@ async def test_fake_pikpak_deleted_folder_overrides_allowlist(fake_pikpak):
         await svc.get_file_raw("fldA")
     with pytest.raises(PikPakArchiveTargetNotFoundError):
         await archive_files_to_folder(["file-001"], folder_id="fldA", source_parent_id="p1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out_id", ["file-001", "fldA"])
+async def test_archive_metadata_timeout_keeps_move_unconfirmed(fake_pikpak, monkeypatch, timed_out_id):
+    from app.core.pikpak.taxonomy import PikPakCliTimeoutError
+
+    fake_pikpak.set_scenario("mv_no_task_id")
+    monkeypatch.setattr(svc, "_MV_VERIFY_INTERVALS_S", (0.0,))
+
+    async def read_file(file_id, *, timeout_s):
+        if file_id == timed_out_id:
+            raise PikPakCliTimeoutError("verification timed out")
+        if file_id == "fldA":
+            return {"kind": "drive#folder", "trashed": False}
+        return {"parent_id": "source"}
+
+    monkeypatch.setattr(svc, "get_file_raw", read_file)
+    with pytest.raises(PikPakArchiveMoveError) as error:
+        await archive_files_to_folder(["file-001"], folder_id="fldA", source_parent_id="source")
+
+    assert error.value.unconfirmed
+    assert error.value.folder_id == "fldA"
+    assert error.value.task_id is None
+    assert fake_pikpak.spawn_count("mv") == 1

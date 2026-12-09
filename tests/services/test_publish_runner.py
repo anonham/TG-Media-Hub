@@ -516,3 +516,35 @@ async def test_claim_and_mark_running_rejects_deleted_task(monkeypatch):
         assert active_task_controls[task_id]["scheduler_managed"] is True
     finally:
         active_task_controls.pop(task_id, None)
+
+
+@pytest.mark.asyncio
+async def test_receipt_failure_keeps_diagnostics_without_classifying_session(monkeypatch):
+    from app.core.pipeline.pipeline import PublishReceiptCommitError
+
+    task_id = "pr_receipt_commit"
+    detail = "文件 [unauthorized.mp4] 已发送至 Telegram (msg_id=9001)，但本地发布历史与待清理账本提交失败"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": "-100123"})
+    set_task_control(task_id)
+    classifier = AsyncMock()
+    report = AsyncMock()
+    monkeypatch.setattr(pr, "is_session_invalid_error", classifier)
+    monkeypatch.setattr(pr, "report_session_invalid", report)
+    monkeypatch.setattr(pr, "try_claim_executor_entry", lambda tid: True)
+    monkeypatch.setattr(pr, "_resolve_pikpak_run_config", AsyncMock(return_value=dict(_CFG_STUB)))
+    monkeypatch.setattr(
+        pr, "_expand_pikpak_remote_files", AsyncMock(return_value=([SimpleNamespace(size_bytes=0)], {}))
+    )
+    monkeypatch.setattr(
+        pr.PikPakPublisherService, "publish_pikpak_files", AsyncMock(side_effect=PublishReceiptCommitError(detail))
+    )
+    try:
+        with pytest.raises(PublishReceiptCommitError):
+            await pr.run_publish_pikpak_task(task_id, "-100123", [{"file_id": "f1", "is_dir": False}])
+        classifier.assert_not_called()
+        report.assert_not_awaited()
+        assert TaskQueueRepository.get_by_id(task_id)["error_detail"] == detail
+        assert task_id not in active_task_controls
+    finally:
+        active_task_controls.pop(task_id, None)
+        TaskQueueRepository.delete(task_id)

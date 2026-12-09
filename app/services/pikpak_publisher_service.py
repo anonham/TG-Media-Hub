@@ -155,6 +155,7 @@ class PikPakPublisherService:
                 resolve_archive_folder=pikpak_service.resolve_archive_folder,
                 archive_files_to_folder=pikpak_service.archive_files_to_folder,
                 archive_files=pikpak_service.archive_files,
+                reconcile_archive_move=pikpak_service.reconcile_archive_move,
                 list_files_raw=pikpak_service.list_files_raw,
                 delete_files=pikpak_service.delete_files,
                 invalidate_archive_folder_cache=pikpak_service.invalidate_archive_folder_cache,

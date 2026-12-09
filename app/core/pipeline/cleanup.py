@@ -177,6 +177,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         list_files_raw: Callable[..., Any] | None = None,
         delete_files: Callable[..., Any] | None = None,
         invalidate_archive_folder_cache: Callable[..., Any] | None = None,
+        reconcile_archive_move: Callable[..., Any] | None = None,
     ):
         self._resolve_archive_folder = resolve_archive_folder
         self._archive_files_to_folder = archive_files_to_folder
@@ -185,6 +186,8 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         self._delete_files = delete_files
         self._invalidate_archive_folder_cache = invalidate_archive_folder_cache
         self._archived_item_ids: set[str] = set()
+        self._reconcile_archive_move = reconcile_archive_move
+        self._unconfirmed_moves: dict[str, tuple[str, str | None]] = {}
 
     def _invalidate_archive_cache(self, folder_id: str | None = None) -> None:
         if self._invalidate_archive_folder_cache is None:
@@ -294,8 +297,35 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             logger.info("📦 单文件即时归档成功: %s -> %s", item.name, rel or "根目录")
             return True
         except Exception as e:
+            if isinstance(e, PikPakArchiveMoveError) and e.unconfirmed:
+                self._unconfirmed_moves[item.item_id] = (e.folder_id, e.task_id)
             logger.warning("单文件即时归档失败 (保留待收尾对账重试): file=%s err=%s", item.name, e)
             return False
+
+    async def _reconcile_immediate_move(self, item: PublishItem, context: PublishContext, failures: list[str]) -> None:
+        folder_id, task_id = self._unconfirmed_moves[item.item_id]
+        if self._reconcile_archive_move is not None and folder_id:
+            try:
+                await self._reconcile_archive_move(
+                    item.item_id, folder_id=folder_id, source_parent_id=item.parent_folder_id or "", task_id=task_id
+                )
+            except PikPakArchiveTargetNotFoundError:
+                self._invalidate_archive_cache(folder_id)
+                del self._unconfirmed_moves[item.item_id]
+                return
+            except PikPakArchiveMoveError as exc:
+                if not exc.unconfirmed:
+                    del self._unconfirmed_moves[item.item_id]
+                    return
+            except Exception as exc:
+                logger.warning("即时归档结果核验失败: file=%s err=%s", item.name, exc)
+            else:
+                del self._unconfirmed_moves[item.item_id]
+                self._archived_item_ids.add(item.item_id)
+                await _mark_cleanup_done(context, [item.item_id])
+                return
+
+        failures.append(f"文件 {item.name}: 即时归档结果未确认 —— 已保留待后续核对")
 
     async def _archive_group_structured(
         self,
@@ -433,13 +463,18 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         self._require_deps()
 
         # 终态兜底对账：过滤尚未即时归档移动的文件
-        unarchived_items = [i for i in items if i.item_id not in self._archived_item_ids]
+        failures: list[str] = []
+        for item in items:
+            if item.item_id in self._unconfirmed_moves:
+                await self._reconcile_immediate_move(item, context, failures)
+        unarchived_items = [
+            i for i in items if i.item_id not in self._archived_item_ids and i.item_id not in self._unconfirmed_moves
+        ]
         already_moved_count = len(self._archived_item_ids.intersection({i.item_id for i in items}))
         archived_total = already_moved_count
         summary_parts: list[str] = []
         if already_moved_count > 0:
             summary_parts.append(f"即时归档 {already_moved_count}")
-        failures: list[str] = []
 
         if unarchived_items:
             by_parent: dict[str, list[PublishItem]] = {}

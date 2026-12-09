@@ -917,7 +917,11 @@ async def _probe_unconfirmed_moved_files(
         if remaining <= 0:
             still_pending.extend(unconfirmed[idx:])
             return still_pending, True
-        info = await get_file_raw(fid, timeout_s=min(remaining, 10.0))
+        try:
+            info = await get_file_raw(fid, timeout_s=min(remaining, 10.0))
+        except PikPakCliTimeoutError:
+            still_pending.append(fid)
+            continue
         if bool(info.get("trashed")):
             raise PikPakNotFoundError(f"PikPak 源文件已进入回收站，无法归档 ({redact_text(fid)})")
         if str(info.get("parent_id") or "") != target_id:
@@ -930,6 +934,7 @@ async def _verify_files_moved(
     folder_id: str,
     *,
     deadline: float,
+    task_id: str | None = None,
 ) -> int:
     """无 task_id 或异步轮询未见终态时，经 `get <file_id> --raw` 逐项核验全部文件是否已落地到目标目录。"""
     unconfirmed = list(dict.fromkeys(file_ids))
@@ -961,13 +966,17 @@ async def _verify_files_moved(
                 folder_info = await get_file_raw(target_id, timeout_s=min(remaining, 10.0))
             except PikPakNotFoundError as exc:
                 raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录不存在或已被删除") from exc
-            if bool(folder_info.get("trashed")) or str(folder_info.get("kind") or "") != "drive#folder":
-                raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录已进入回收站或不再是有效目录")
+            except PikPakCliTimeoutError as exc:
+                logger.debug("归档目标目录核验超时: %s", exc)
+            else:
+                if bool(folder_info.get("trashed")) or str(folder_info.get("kind") or "") != "drive#folder":
+                    raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录已进入回收站或不再是有效目录")
 
     raise PikPakArchiveMoveError(
-        "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
-        suspect_stale_target=False,
+        "PikPak 归档移动未在核验窗口内确认",
         unconfirmed=True,
+        folder_id=target_id,
+        task_id=task_id,
     )
 
 
@@ -1040,6 +1049,12 @@ async def _mv_and_verify(
     _raise_if_inline_mv_error(payload)
 
     task_id = _extract_mv_task_id(raw_output, payload)
+    return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
+
+
+async def _verify_submitted_move(
+    file_ids: Sequence[str], target_id: str, *, task_id: str | None, deadline: float
+) -> int:
     if task_id:
         try:
             if await _poll_mv_task(task_id, deadline=deadline):
@@ -1049,7 +1064,22 @@ async def _mv_and_verify(
         except PikPakError as poll_err:
             logger.debug("PikPak mv 异步任务轮询降级为文件落地核验: task_id=%s err=%s", redact_text(task_id), poll_err)
 
-    return await _verify_files_moved(file_ids, target_id, deadline=deadline)
+    return await _verify_files_moved(file_ids, target_id, deadline=deadline, task_id=task_id)
+
+
+async def reconcile_archive_move(
+    file_id: str,
+    *,
+    folder_id: str,
+    source_parent_id: str,
+    task_id: str | None,
+    timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+) -> None:
+    """Verify a previously submitted archive move without issuing another mv."""
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    await _verify_submitted_move([file_id], folder_id, task_id=task_id, deadline=deadline)
+    invalidate_folder_cache(source_parent_id)
+    invalidate_folder_cache(folder_id)
 
 
 async def resolve_archive_folder(

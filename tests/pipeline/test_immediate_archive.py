@@ -2045,7 +2045,7 @@ def test_prepare_task_resume_holds_off_completion_while_pending_cleanup_exists()
 @pytest.mark.asyncio
 async def test_single_item_publish_history_and_pending_cleanup_commit_atomically():
     """回归: 单文件发布历史与 pending_cleanup_ids 同事务原子提交; 任务表写入失败时整体回滚、保持 retry_count 并抛 FatalTaskError 防重复发送。"""
-    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.pipeline import PublishPipeline, PublishReceiptCommitError
     from app.core.pipeline.runtime import BatchState, Counters
     from app.core.scheduler import FatalTaskError
     from app.db.database import get_db
@@ -2089,7 +2089,9 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
     )
     conn.commit()
     try:
-        with pytest.raises(FatalTaskError, match=r"msg_id=9001.*simulated task_queue write failure"):
+        with pytest.raises(
+            PublishReceiptCommitError, match=r"atomic\.mp4.*msg_id=9001.*simulated task_queue write failure"
+        ) as error:
             await pipeline._record_success(
                 item,
                 ctx,
@@ -2103,6 +2105,7 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
         conn.execute("DROP TRIGGER IF EXISTS fail_task_queue_update")
         conn.commit()
 
+    assert isinstance(error.value, FatalTaskError)
     assert (
         PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is False
     )
@@ -2305,3 +2308,45 @@ async def test_cleanup_skips_flat_fallback_when_structured_move_is_unconfirmed()
     assert ctx.cleanup_had_failures is True
     assert "f_slow" in ctx.pending_cleanup_ids
     assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["f_slow"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "mv_task_id"), [("complete", None), ("failed", "mv-42"), ("pending", "mv-42")])
+async def test_cleanup_reconciles_immediate_move_before_resubmitting(state, mv_task_id):
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+
+    move_error = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="original", task_id=mv_task_id)
+    move = AsyncMock(side_effect=[move_error, {"moved": 1}])
+    verification = AsyncMock(
+        side_effect={"complete": None, "failed": PikPakArchiveMoveError("task failed"), "pending": move_error}[state]
+    )
+    flat = AsyncMock()
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=AsyncMock(side_effect=["root", "original", "new-root", "new-target"]),
+        archive_files_to_folder=move,
+        archive_files=flat,
+        reconcile_archive_move=verification,
+    )
+    item = PublishItem(item_id="file", name="file.mp4", size_bytes=100, parent_folder_id="source")
+    task_id = f"t_reconcile_immediate_{state}"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"pending_cleanup_ids": ["file"]})
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"source": "Season"},
+        pending_cleanup_ids={"file"},
+    )
+
+    assert await strategy.archive_single_item(item, ctx) is False
+    assert ctx.pending_cleanup_ids == {"file"}
+    await strategy.cleanup([item], ctx)
+
+    verification.assert_awaited_once_with("file", folder_id="original", task_id=mv_task_id, source_parent_id="source")
+    flat.assert_not_awaited()
+    assert move.await_count == (2 if state == "failed" else 1)
+    assert ctx.cleanup_had_failures is (state == "pending")
+    pending_ids = {"file"} if state == "pending" else set()
+    assert ctx.pending_cleanup_ids == pending_ids
+    assert set(TaskQueueRepository.get_by_id(task_id)["params"].get("pending_cleanup_ids") or []) == pending_ids

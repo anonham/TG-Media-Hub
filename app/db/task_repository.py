@@ -15,7 +15,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable, Collection, Coroutine
+from collections.abc import Callable, Collection, Coroutine, Sequence
 from contextlib import AbstractContextManager, ExitStack
 from typing import Any, ClassVar, Literal
 
@@ -213,6 +213,8 @@ class TaskQueueRepository:
         "forget_missing_part",
         "reconcile_unconfirmed_part",
         "clear_part_checkpoint",
+        "add_pending_cleanup_ids",
+        "remove_pending_cleanup_ids",
     )
 
     @staticmethod
@@ -885,6 +887,7 @@ class TaskQueueRepository:
         *,
         finish: Callable[[sqlite3.Cursor], None] | None = None,
         keep_pending: list[str] | None = None,
+        add_pending_cleanup_ids: Sequence[str] | None = None,
     ) -> bool:
         """Reserve a send, or commit its returned receipts and release confirmed members in one transaction."""
         with db_immediate_tx() as cursor:
@@ -905,6 +908,84 @@ class TaskQueueRepository:
                     params["pending_album_delivery"] = keep_pending
                 else:
                     del params["pending_album_delivery"]
+                if add_pending_cleanup_ids:
+                    cleaned_ids = [str(fid).strip() for fid in add_pending_cleanup_ids if str(fid or "").strip()]
+                    if cleaned_ids:
+                        raw_existing = params.get("pending_cleanup_ids")
+                        existing = (
+                            [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
+                            if isinstance(raw_existing, list)
+                            else []
+                        )
+                        params["pending_cleanup_ids"] = list(dict.fromkeys([*existing, *cleaned_ids]))
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
+
+    @staticmethod
+    def add_pending_cleanup_ids(task_id: str, item_ids: Sequence[str]) -> bool:
+        """原子追加待清理 (delete/archive) 的远端 file_id 到 params_json.pending_cleanup_ids。"""
+        cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
+        if not task_id or not cleaned:
+            return False
+        with db_immediate_tx() as cursor:
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            raw_existing = params.get("pending_cleanup_ids")
+            existing = (
+                [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
+                if isinstance(raw_existing, list)
+                else []
+            )
+            merged = list(dict.fromkeys([*existing, *cleaned]))
+            if merged == existing and "pending_cleanup_ids" in params:
+                return True
+            params["pending_cleanup_ids"] = merged
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
+
+    @staticmethod
+    def remove_pending_cleanup_ids(task_id: str, item_ids: Sequence[str]) -> bool:
+        """原子移除已完成清理的远端 file_id; 列表清空时移除键保持 params_json 整洁。"""
+        doomed = {str(fid).strip() for fid in item_ids if str(fid or "").strip()}
+        if not task_id or not doomed:
+            return False
+        with db_immediate_tx() as cursor:
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                return False
+            raw_existing = params.get("pending_cleanup_ids")
+            if not isinstance(raw_existing, list):
+                return False
+            remaining = [
+                str(fid).strip() for fid in raw_existing if str(fid or "").strip() and str(fid).strip() not in doomed
+            ]
+            if len(remaining) == len(raw_existing):
+                return False
+            if remaining:
+                params["pending_cleanup_ids"] = remaining
+            else:
+                params.pop("pending_cleanup_ids", None)
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1485,5 +1566,7 @@ class TaskQueueRepository:
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)
     clear_part_checkpoint_async = _AsyncFace(clear_part_checkpoint)
+    add_pending_cleanup_ids_async = _AsyncFace(add_pending_cleanup_ids)
+    remove_pending_cleanup_ids_async = _AsyncFace(remove_pending_cleanup_ids)
     get_ids_by_statuses_async = _AsyncFace(get_ids_by_statuses)
     set_error_detail_async = _AsyncFace(set_error_detail)

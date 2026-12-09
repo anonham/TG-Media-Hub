@@ -33,6 +33,8 @@ from typing import Any
 from app.config import settings
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
+    PikPakArchiveMoveError,
+    PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
     PikPakCliTimeoutError,
@@ -419,6 +421,14 @@ class _LruCache:
             self._store.pop(k, None)
         return len(doomed)
 
+    def remove_key(self, key) -> bool:
+        """移除精确命中的单个缓存键, 返回是否命中"""
+        return self._store.pop(key, None) is not None
+
+    def items_snapshot(self) -> list[tuple[Any, Any]]:
+        """返回当前缓存 (key, value) 快照 (供定向失效遍历, 避免迭代期修改)"""
+        return [(k, v) for k, (_expire_at, v) in self._store.items()]
+
     def clear(self) -> None:
         self._store.clear()
 
@@ -554,13 +564,29 @@ def _parse_ls_item(raw: dict) -> ParsedFileItem:
 
 
 DEFAULT_FILES_CACHE_TTL_S = 60.0
+DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S = 300.0
+# 异步 mv 任务终态与落地核验的有界轮询退避 (秒)
+_MV_TASK_POLL_INTERVALS_S: tuple[float, ...] = (0.25, 0.5, 0.75, 1.0, 1.0, 1.5)
+_MV_VERIFY_INTERVALS_S: tuple[float, ...] = (0.0, 0.3, 0.7, 1.2)
+_MV_TASK_ID_TEXT_RE = re.compile(r"task[_ ]?id\s*[:=]\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
+_TARGET_MISSING_HINTS = (
+    "target folder no longer exists",
+    "folder no longer exists",
+    "parent folder no longer exists",
+    "target folder does not exist",
+    "target folder not found",
+    "invalid_parent_id",
+    "invalid parent",
+    "parent does not exist",
+    "parent not found",
+)
 
 # 模块级单例: ls 分页缓存 (键 (folder_id, page_token), 容量默认 128, 默认 60s TTL) 与
 # audit/thumbnail 内存缓存 (键 file_id, 容量 256; 仅供 封面注入与 audit
-# 拦截消费——禁落盘/禁 DB/禁 WS), 以及目录查找 LRU 缓存 (键 (parent_id, name))
+# 拦截消费——禁落盘/禁 DB/禁 WS), 以及归档目录查找 LRU 缓存 (键 (parent_id, name), 默认 300s TTL)
 _files_lru = _LruCache(128, default_ttl_s=DEFAULT_FILES_CACHE_TTL_S)
 _meta_cache = _LruCache(256)
-_archive_folder_lru = _LruCache(128)
+_archive_folder_lru = _LruCache(128, default_ttl_s=DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S)
 
 
 def reset_files_cache_for_tests() -> None:
@@ -574,10 +600,100 @@ def reset_files_cache_for_tests() -> None:
 def invalidate_folder_cache(folder_id: str) -> int:
     """mv/rm/mkdir 等变更操作后按目录失效分页缓存 (供上层/后续包调用)。
 
-    解耦设计: 绝不清理 _archive_folder_lru。移动或增删文件仅改变目录内文件列表,
-    归档目录本身的 ID 永不变更。
+    解耦设计: 常规文件移动/删除仅改变目录内文件列表, 绝不在此处顺带抹除 _archive_folder_lru;
+    归档目录失效或被外部删除时，由 invalidate_archive_folder_cache 定向清理。
     """
     return _files_lru.remove_prefix(folder_id)
+
+
+def _collect_ancestor_archive_keys(
+    entries: list[tuple[Any, Any]],
+    folder_id: str,
+) -> tuple[set[tuple[Any, Any]], set[str], set[str]]:
+    doomed_keys: set[tuple[Any, Any]] = set()
+    doomed_ids: set[str] = {folder_id}
+    affected_parents: set[str] = {folder_id}
+    changed = True
+    while changed:
+        changed = False
+        for (p, n), v in entries:
+            key = (p, n)
+            if str(v) in doomed_ids and key not in doomed_keys:
+                doomed_keys.add(key)
+                affected_parents.add(str(p or ""))
+                if p and str(p) not in doomed_ids:
+                    doomed_ids.add(str(p))
+                    changed = True
+    return doomed_keys, doomed_ids, affected_parents
+
+
+def _collect_descendant_archive_keys(
+    entries: list[tuple[Any, Any]],
+    doomed_keys: set[tuple[Any, Any]],
+    doomed_ids: set[str],
+    affected_parents: set[str],
+) -> None:
+    changed = True
+    while changed:
+        changed = False
+        for (p, n), v in entries:
+            key = (p, n)
+            if str(p) in doomed_ids and key not in doomed_keys:
+                doomed_keys.add(key)
+                affected_parents.add(str(p))
+                if v and str(v) not in doomed_ids:
+                    doomed_ids.add(str(v))
+                    affected_parents.add(str(v))
+                    changed = True
+
+
+def invalidate_archive_folder_cache(
+    folder_id: str | None = None,
+    *,
+    parent_id: str | None = None,
+    name: str | None = None,
+) -> int:
+    """定向或全量失效归档目录缓存 _archive_folder_lru，并同步失效关联目录的 _files_lru。
+
+    - 全参为空: 清空 _archive_folder_lru 并失效涉及目录与网盘根的 _files_lru。
+    - 指定 folder_id: 沿缓存链向上追溯祖先 (防整棵 [已发布归档] 被删时复用旧根 ID)
+      并向下扩散后代子目录，同步清理所有关联父目录的 _files_lru。
+    - 指定 parent_id (可选 name): 清理匹配条目及后代子树，同步清理 _files_lru。
+    """
+    entries = _archive_folder_lru.items_snapshot()
+    if folder_id is None and parent_id is None and name is None:
+        affected = {"", *(str(p or "") for (p, _n), _v in entries), *(str(v) for _k, v in entries if v)}
+        _archive_folder_lru.clear()
+        for pid in affected:
+            _files_lru.remove_prefix(pid)
+        return len(entries)
+
+    doomed_keys: set[tuple[Any, Any]] = set()
+    doomed_ids: set[str] = set()
+    affected_parents: set[str] = set()
+
+    if folder_id is not None:
+        anc_keys, anc_ids, anc_parents = _collect_ancestor_archive_keys(entries, str(folder_id))
+        doomed_keys.update(anc_keys)
+        doomed_ids.update(anc_ids)
+        affected_parents.update(anc_parents)
+
+    if parent_id is not None:
+        pid_str = str(parent_id)
+        affected_parents.add(pid_str)
+        for (p, n), v in entries:
+            if str(p) == pid_str and (name is None or n == name):
+                doomed_keys.add((p, n))
+                if v:
+                    doomed_ids.add(str(v))
+                    affected_parents.add(str(v))
+
+    _collect_descendant_archive_keys(entries, doomed_keys, doomed_ids, affected_parents)
+    for key in doomed_keys:
+        _archive_folder_lru.remove_key(key)
+    for pid in affected_parents:
+        _files_lru.remove_prefix(pid)
+    return len(doomed_keys)
 
 
 async def list_files_raw(
@@ -667,22 +783,278 @@ async def get_thumbnail_link(
     return None
 
 
+async def get_file_raw(
+    file_id: str,
+    *,
+    timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+) -> dict[str, Any]:
+    """`get <file_id> --raw -F json` 获取单文件/目录原始元数据 (含 parent_id/trashed/kind/phase)。"""
+    fid = str(file_id or "").strip()
+    if not fid:
+        raise PikPakNotFoundError("PikPak 资源 ID 为空")
+    data = await _with_auth_recovery(lambda: _run_cli(["get", fid, "--raw"], timeout_s=timeout_s))
+    if not isinstance(data, dict):
+        raise PikPakCliError("PikPak CLI get 响应格式非法")
+    return data
+
+
+async def get_task_status(
+    task_id: str,
+    *,
+    timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+) -> dict[str, Any]:
+    """`task get <task_id> -F json` 获取服务端异步任务状态。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise PikPakCliError("PikPak task_id 为空")
+    data = await _with_auth_recovery(lambda: _run_cli(["task", "get", tid], timeout_s=timeout_s))
+    if not isinstance(data, dict):
+        raise PikPakCliError("PikPak CLI task get 响应格式非法")
+    return data
+
+
+def _parse_optional_json(text: str) -> dict[str, Any] | None:
+    stripped = (text or "").strip()
+    if not stripped or not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _extract_mv_task_id(raw_output: str, payload: dict[str, Any] | None) -> str | None:
+    if isinstance(payload, dict):
+        for key in ("task_id", "move_task_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        task_obj = payload.get("task")
+        if isinstance(task_obj, dict):
+            val = task_obj.get("id") or task_obj.get("task_id")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    match = _MV_TASK_ID_TEXT_RE.search(raw_output or "")
+    if match:
+        return match.group(1).strip()
+    return None
+
+
+def _classify_async_phase(status: str, phase: str) -> str:
+    """将 PikPak 任务 status/phase 归一为 'complete' | 'error' | 'pending'。"""
+    s = (status or "").strip().upper()
+    p = (phase or "").strip().upper()
+    combined = f"{s} {p}".strip()
+    if not combined:
+        return "pending"
+    if any(tok in combined for tok in ("ERROR", "FAIL", "CANCEL")):
+        return "error"
+    if ("COMPLETE" in combined and "INCOMPLETE" not in combined) or s in ("DONE", "SUCCESS", "SUCCEEDED"):
+        return "complete"
+    return "pending"
+
+
+def _is_target_folder_missing_message(message: str) -> bool:
+    lowered = (message or "").lower()
+    if any(hint in lowered for hint in _TARGET_MISSING_HINTS):
+        return True
+    return ("folder" in lowered or "parent" in lowered or "目录" in lowered) and (
+        "not exist" in lowered or "no longer exist" in lowered or "not found" in lowered or "不存在" in lowered
+    )
+
+
+def _build_mv_async_error(message: str, *, suspect_stale_target: bool = False) -> PikPakError:
+    clean_msg = redact_text((message or "未知异步错误").strip())
+    if _is_target_folder_missing_message(clean_msg):
+        return PikPakArchiveTargetNotFoundError(f"PikPak 归档目标目录不存在或已失效: {clean_msg}")
+    return PikPakArchiveMoveError(
+        f"PikPak 归档移动异步任务失败: {clean_msg}",
+        suspect_stale_target=suspect_stale_target,
+    )
+
+
+async def _poll_mv_task(task_id: str, *, deadline: float) -> bool:
+    """有界轮询异步 mv 任务终态。返回 True=已确认完成, False=超时未终态, 确认失败直接上抛。"""
+    for wait_s in (0.0, *_MV_TASK_POLL_INTERVALS_S):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if wait_s > 0:
+            await asyncio.sleep(min(wait_s, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+        task_info = await get_task_status(task_id, timeout_s=min(remaining, 15.0))
+        state = _classify_async_phase(
+            str(task_info.get("status") or ""),
+            str(task_info.get("phase") or ""),
+        )
+        if state == "complete":
+            return True
+        if state == "error":
+            detail = str(
+                task_info.get("message")
+                or task_info.get("error")
+                or task_info.get("status")
+                or task_info.get("phase")
+                or "PHASE_TYPE_ERROR"
+            )
+            raise _build_mv_async_error(detail, suspect_stale_target=False)
+    return False
+
+
+async def _verify_files_moved(
+    file_ids: Sequence[str],
+    folder_id: str,
+    *,
+    deadline: float,
+) -> int:
+    """无 task_id 或异步轮询未见终态时，经 `get <file_id> --raw` 核验文件是否已落地到目标目录。"""
+    probe_ids = [file_ids[0]] if len(file_ids) == 1 else [file_ids[0], file_ids[-1]]
+    target_id = str(folder_id or "")
+
+    for wait_s in _MV_VERIFY_INTERVALS_S:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if wait_s > 0:
+            await asyncio.sleep(min(wait_s, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+        all_in_target = True
+        for fid in probe_ids:
+            info = await get_file_raw(fid, timeout_s=min(remaining, 10.0))
+            if bool(info.get("trashed")):
+                raise PikPakNotFoundError(f"PikPak 源文件已进入回收站，无法归档 ({redact_text(fid)})")
+            if str(info.get("parent_id") or "") != target_id:
+                all_in_target = False
+                break
+        if all_in_target:
+            return len(file_ids)
+
+    if target_id:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            try:
+                folder_info = await get_file_raw(target_id, timeout_s=min(remaining, 10.0))
+            except PikPakNotFoundError as exc:
+                raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录不存在或已被删除") from exc
+            if bool(folder_info.get("trashed")) or str(folder_info.get("kind") or "") != "drive#folder":
+                raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录已进入回收站或不再是有效目录")
+
+    raise PikPakArchiveMoveError(
+        "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
+        suspect_stale_target=True,
+    )
+
+
+async def _raise_if_target_folder_missing(
+    target_id: str,
+    *,
+    deadline: float,
+    cause: Exception | None = None,
+) -> None:
+    if not target_id:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    try:
+        folder_info = await get_file_raw(target_id, timeout_s=min(remaining, 10.0))
+    except PikPakNotFoundError as nf_err:
+        raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录不存在或已被删除") from (cause or nf_err)
+    except PikPakError as check_err:
+        logger.debug("校验归档目标目录存在性跳过: target=%s err=%s", redact_text(target_id), check_err)
+        return
+    if bool(folder_info.get("trashed")) or str(folder_info.get("kind") or "") != "drive#folder":
+        raise PikPakArchiveTargetNotFoundError("PikPak 归档目标目录已进入回收站或不再是有效目录") from cause
+
+
+def _raise_if_inline_mv_error(payload: dict[str, Any] | None) -> None:
+    if not isinstance(payload, dict):
+        return
+    inline_state = _classify_async_phase(
+        str(payload.get("status") or ""),
+        str(payload.get("phase") or ""),
+    )
+    if inline_state == "error":
+        detail = str(
+            payload.get("message")
+            or payload.get("error")
+            or payload.get("status")
+            or payload.get("phase")
+            or "PHASE_TYPE_ERROR"
+        )
+        raise _build_mv_async_error(detail, suspect_stale_target=False)
+
+
+async def _mv_and_verify(
+    file_ids: Sequence[str],
+    folder_id: str,
+    *,
+    timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+) -> int:
+    """执行 `pikpak mv <ids...> <folder_id> -F json` 并核验服务端异步移动终态，杜绝退出码 0 假阳性。"""
+    if not file_ids:
+        return 0
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    target_id = str(folder_id or "")
+    try:
+        raw_output = await _with_auth_recovery(
+            lambda: _run_cli(
+                ["mv", *file_ids, target_id, "-F", "json"],
+                json_mode=False,
+                timeout_s=max(1.0, deadline - time.monotonic()),
+            )
+        )
+    except PikPakNotFoundError as exc:
+        if "INVALID_PARENT_ID" in str(exc).upper():
+            raise PikPakArchiveTargetNotFoundError(str(exc)) from exc
+        await _raise_if_target_folder_missing(target_id, deadline=deadline, cause=exc)
+        raise
+
+    payload = _parse_optional_json(raw_output)
+    _raise_if_inline_mv_error(payload)
+
+    task_id = _extract_mv_task_id(raw_output, payload)
+    if task_id:
+        try:
+            if await _poll_mv_task(task_id, deadline=deadline):
+                return len(file_ids)
+        except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError):
+            raise
+        except PikPakError as poll_err:
+            logger.debug("PikPak mv 异步任务轮询降级为文件落地核验: task_id=%s err=%s", redact_text(task_id), poll_err)
+
+    return await _verify_files_moved(file_ids, target_id, deadline=deadline)
+
+
 async def resolve_archive_folder(
     parent_id: str = "",
     name: str = ARCHIVE_FOLDER_NAME,
     *,
+    use_cache: bool = True,
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
 ) -> str:
     """mkdir 幂等: 逐页 ls 父目录找同名 drive#folder → 命中返回其 id (不 spawn mkdir);
     未命中 → `mkdir <name> [-p parent] -F json` 取新 folder_id (输出形状待校准, §9-8)。
-    依赖 _archive_folder_lru 避免重复查找; list_files_raw 自身负责单页 LRU 缓存。"""
-    cached_id = _archive_folder_lru.get((parent_id, name))
-    if cached_id is not None:
-        return cached_id
+    依赖 _archive_folder_lru (带 TTL) 避免重复查找; use_cache=False 时强制穿透缓存回源。"""
+    if use_cache:
+        cached_id = _archive_folder_lru.get((parent_id, name))
+        if cached_id is not None:
+            return cached_id
 
     next_page_token: str | None = None
     while True:
-        items, next_page_token = await list_files_raw(parent_id, page_token=next_page_token, timeout_s=timeout_s)
+        items, next_page_token = await list_files_raw(
+            parent_id,
+            page_token=next_page_token,
+            use_cache=use_cache,
+            timeout_s=timeout_s,
+        )
         for item in items:
             if item.is_dir and item.name == name:
                 _archive_folder_lru.put((parent_id, name), item.file_id)
@@ -708,14 +1080,39 @@ async def archive_files(
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
 ) -> dict:
-    """auto_cleanup 默认模式 = archive 归档: 建目录取 folder_id → `mv <ids...> <folder_id>`
-    → 失效源目录与归档目录的 LRU。"""
-    folder_id = await resolve_archive_folder(source_parent_id, timeout_s=timeout_s)
-    await _run_cli(["mv", *file_ids, folder_id], json_mode=False, timeout_s=timeout_s)
+    """auto_cleanup 默认模式 = archive 归档: 建目录取 folder_id → `mv` + 异步终态核验
+    → 命中陈旧目标目录时自动清缓存重建并重试一次 → 失效源目录与归档目录的 LRU。"""
+    if not file_ids:
+        return {"archive_folder_id": "", "moved": 0}
+
+    folder_id = ""
+    moved = 0
+    for attempt in range(2):
+        folder_id = await resolve_archive_folder(
+            source_parent_id,
+            use_cache=(attempt == 0),
+            timeout_s=timeout_s,
+        )
+        try:
+            moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+            break
+        except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
+            is_stale = isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target
+            if attempt == 0 and is_stale:
+                logger.warning(
+                    "PikPak 平铺归档目标目录疑似失效，清除缓存重建并重试: target=%s err=%s",
+                    redact_text(folder_id),
+                    exc,
+                )
+                invalidate_archive_folder_cache(folder_id)
+                invalidate_archive_folder_cache(parent_id=source_parent_id, name=ARCHIVE_FOLDER_NAME)
+                continue
+            raise
+
     invalidate_folder_cache(source_parent_id)
     invalidate_folder_cache(folder_id)
-    logger.info("PikPak 归档完成: moved=%d", len(file_ids))  # 只记数量, 不记路径/直链
-    return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+    logger.info("PikPak 归档完成: moved=%d", moved)  # 只记数量, 不记路径/直链
+    return {"archive_folder_id": folder_id, "moved": moved}
 
 
 async def archive_files_to_folder(
@@ -725,13 +1122,20 @@ async def archive_files_to_folder(
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
 ) -> dict:
-    """结构化归档 (包D): mv file_ids 到调用方已解析的归档子目录 (目录树由 dir_tree 重建);
-    失效源目录与目标子目录的 LRU。"""
-    await _run_cli(["mv", *file_ids, folder_id], json_mode=False, timeout_s=timeout_s)
+    """结构化归档 (包D): mv file_ids 到调用方已解析的归档子目录并核验终态;
+    若确认目标目录陈旧/不存在，立即失效归档目录缓存并上抛供调用方重建目录树后重试。"""
+    if not file_ids:
+        return {"archive_folder_id": folder_id, "moved": 0}
+    try:
+        moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+    except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
+        if isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target:
+            invalidate_archive_folder_cache(folder_id)
+        raise
     invalidate_folder_cache(source_parent_id)
     invalidate_folder_cache(folder_id)
-    logger.info("PikPak 结构化归档完成: moved=%d target=%s", len(file_ids), redact_text(folder_id))
-    return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+    logger.info("PikPak 结构化归档完成: moved=%d target=%s", moved, redact_text(folder_id))
+    return {"archive_folder_id": folder_id, "moved": moved}
 
 
 async def delete_files(
@@ -742,7 +1146,9 @@ async def delete_files(
 ) -> None:
     """auto_cleanup 显式可选模式 = delete: `rm <ids...>` (进回收站; 不立即释放配额,
     §6.2 裁决) → 失效 parent LRU。"""
-    await _run_cli(["rm", *file_ids], json_mode=False, timeout_s=timeout_s)
+    if not file_ids:
+        return
+    await _with_auth_recovery(lambda: _run_cli(["rm", *file_ids], json_mode=False, timeout_s=timeout_s))
     # 无条件失效: root 的 parent_id="" 也是合法缓存键, truthiness 判断会
     # 漏掉根目录删除 → 根列表缓存 TTL 内陈旧; 对照 archive_* 两函数本就无条件调用
     invalidate_folder_cache(parent_id)

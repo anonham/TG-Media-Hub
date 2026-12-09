@@ -251,11 +251,16 @@ def _handle_ls(argv, scenario):
     parent = _arg_value(argv, "-p") or ""
     files = list(page["files"])
     # mkdir 幂等测试: 已创建目录以标记文件持久化 (内容 {id,name,parent_id}), ls 并入匹配 parent 的条目
+    deleted_folders = set(_load_json_state("deleted_folders.json", [])) | set(
+        _load_json_state("trashed_folders.json", [])
+    )
     if _RUN_DIR.is_dir():
         for marker in sorted(_RUN_DIR.glob("folder-*.json")):
             try:
                 created = json.loads(marker.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
+                continue
+            if created.get("id") in deleted_folders:
                 continue
             if created.get("parent_id") == parent:
                 files.append(
@@ -298,6 +303,169 @@ def _handle_mkdir(argv, scenario):
     )
     # mkdir -F json 输出形状属「待校准」缺口: 罐头按 files API 对象构造
     _out({"id": folder_id, "name": name, "kind": "drive#folder", "parent_id": parent})
+
+
+def _load_json_state(name, default):
+    p = _safe_target(name)
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return default
+    return default
+
+
+def _save_json_state(name, value):
+    _safe_target(name).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+
+def _folder_exists_on_server(folder_id):
+    if not folder_id or folder_id in ("", "folder-100", "fldA", "fldB", "fldX"):
+        return True
+    deleted = set(_load_json_state("deleted_folders.json", []))
+    if folder_id in deleted:
+        return False
+    if _RUN_DIR.is_dir():
+        for marker in _RUN_DIR.glob("folder-*.json"):
+            try:
+                created = json.loads(marker.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            if created.get("id") == folder_id:
+                return True
+    return False
+
+
+def _handle_get(argv, scenario):
+    if _auth_gate(scenario):
+        return
+    idx = argv.index("get")
+    file_id = next((a for a in argv[idx + 1 :] if not a.startswith("-")), "")
+    deleted = set(_load_json_state("deleted_folders.json", []))
+    trashed = set(_load_json_state("trashed_folders.json", []))
+    if file_id in deleted:
+        _fail("FILE_NOT_FOUND", "File does not exist", "Check the resource ID with 'pikpak ls' and retry.")
+        return
+    if file_id in trashed:
+        _out({"id": file_id, "name": "deleted-folder", "kind": "drive#folder", "parent_id": "", "trashed": True})
+        return
+    if _RUN_DIR.is_dir():
+        for marker in _RUN_DIR.glob("folder-*.json"):
+            try:
+                created = json.loads(marker.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            if created.get("id") == file_id:
+                _out(
+                    {
+                        "id": file_id,
+                        "name": created.get("name", ""),
+                        "kind": "drive#folder",
+                        "parent_id": created.get("parent_id", ""),
+                        "trashed": False,
+                    }
+                )
+                return
+    moved_map = _load_json_state("moved_files.json", {})
+    parent_id = moved_map.get(file_id, "")
+    _out(
+        {
+            "id": file_id,
+            "name": f"{file_id}.mp4",
+            "kind": "drive#file",
+            "parent_id": parent_id,
+            "trashed": False,
+        }
+    )
+
+
+def _handle_task_get(argv, scenario):
+    if _auth_gate(scenario):
+        return
+    idx = argv.index("get")
+    task_id = next((a for a in argv[idx + 1 :] if not a.startswith("-")), "")
+    tasks = _load_json_state("mv_tasks.json", {})
+    if task_id not in tasks:
+        _fail("FILE_NOT_FOUND", "Task not found", "")
+        return
+    _out(tasks[task_id])
+
+
+def _handle_mv(argv, scenario):
+    if _auth_gate(scenario):
+        return
+    positional = []
+    skip_next = False
+    for a in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("-F", "--format"):
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        positional.append(a)
+    if len(positional) < 2:
+        _fail("INVALID_ARGUMENT", "mv requires source ids and target folder", "")
+        return
+    file_ids = positional[:-1]
+    target_id = positional[-1]
+
+    seq = _read_counter("mv_seq.txt") + 1
+    _write_counter("mv_seq.txt", seq)
+    task_id = f"mv-task-{seq}"
+    tasks = _load_json_state("mv_tasks.json", {})
+
+    if scenario == "mv_async_perm_error":
+        tasks[task_id] = {
+            "id": task_id,
+            "type": "move",
+            "status": "Error (PHASE_TYPE_ERROR)",
+            "phase": "PHASE_TYPE_ERROR",
+            "message": "Operation failed, permission denied.",
+        }
+        _save_json_state("mv_tasks.json", tasks)
+        _out({"task_id": task_id, "status": "accepted"})
+        return
+
+    trashed = set(_load_json_state("trashed_folders.json", []))
+    target_valid = _folder_exists_on_server(target_id) and (target_id not in trashed)
+
+    if scenario == "mv_no_task_id":
+        if target_valid:
+            moved_map = _load_json_state("moved_files.json", {})
+            for fid in file_ids:
+                moved_map[fid] = target_id
+            _save_json_state("moved_files.json", moved_map)
+        _journal_exit(0)
+        return
+
+    if not target_valid or scenario == "mv_async_error":
+        tasks[task_id] = {
+            "id": task_id,
+            "type": "move",
+            "status": "Error (PHASE_TYPE_ERROR)",
+            "phase": "PHASE_TYPE_ERROR",
+            "message": "Operation failed, the target folder no longer exists.",
+        }
+        _save_json_state("mv_tasks.json", tasks)
+        _out({"task_id": task_id, "status": "accepted"})
+        return
+
+    moved_map = _load_json_state("moved_files.json", {})
+    for fid in file_ids:
+        moved_map[fid] = target_id
+    _save_json_state("moved_files.json", moved_map)
+    tasks[task_id] = {
+        "id": task_id,
+        "type": "move",
+        "status": "Complete",
+        "phase": "PHASE_TYPE_COMPLETE",
+        "message": "",
+    }
+    _save_json_state("mv_tasks.json", tasks)
+    _out({"task_id": task_id, "status": "accepted"})
 
 
 def main():
@@ -359,8 +527,18 @@ def main():
     if argv and argv[0] == "mkdir":
         _handle_mkdir(argv, scenario)
         return
-    if argv and argv[0] in ("mv", "rm"):
-        # mv/rm: 退出码 0 即成功; stdout 形状未文档化, 服务层以 json_mode=False 忽略输出
+    if argv and argv[0] == "get":
+        _handle_get(argv, scenario)
+        return
+    if len(argv) >= 2 and argv[0] == "task" and argv[1] == "get":
+        _handle_task_get(argv, scenario)
+        return
+    if argv and argv[0] == "mv":
+        _handle_mv(argv, scenario)
+        return
+    if argv and argv[0] == "rm":
+        if _auth_gate(scenario):
+            return
         _journal_exit(0)
         return
 

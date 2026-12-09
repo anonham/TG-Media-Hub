@@ -255,11 +255,37 @@ class PublishPipeline:
             except Exception as reset_err:
                 logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
 
-        if self.cleanup:
-            try:
-                await self.cleanup.archive_single_item(item, context)
-            except Exception as move_err:
-                logger.warning("单文件即时归档移动异常 (不阻塞主流程): %s", move_err)
+        await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
+
+    async def _track_and_run_post_publish_cleanup(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        *,
+        is_pikpak: bool,
+    ) -> None:
+        if is_pikpak and context.auto_cleanup_mode in ("delete", "archive"):
+            context.pending_cleanup_ids.add(item.item_id)
+            if context.task_id:
+                try:
+                    await TaskQueueRepository.add_pending_cleanup_ids_async(context.task_id, [item.item_id])
+                except Exception as cleanup_track_err:
+                    logger.debug("记录待清理账本异常 (非致命): %s", cleanup_track_err)
+
+        if not self.cleanup:
+            return
+        try:
+            archived = await self.cleanup.archive_single_item(item, context)
+        except Exception as move_err:
+            logger.warning("单文件即时归档移动异常 (不阻塞主流程): %s", move_err)
+            return
+        if archived and item.item_id in context.pending_cleanup_ids:
+            context.pending_cleanup_ids.discard(item.item_id)
+            if context.task_id:
+                try:
+                    await TaskQueueRepository.remove_pending_cleanup_ids_async(context.task_id, [item.item_id])
+                except Exception as cleanup_clear_err:
+                    logger.debug("清理即时归档待善后标记异常 (非致命): %s", cleanup_clear_err)
 
     async def _record_empty_outcome_failure(self, item: PublishItem, context: PublishContext, b: BatchState) -> None:
         """J5 (包1e): 引擎未返回有效消息 ID (message_ids 为空 / 末条为 0 —— padding、短
@@ -921,8 +947,15 @@ class PublishPipeline:
         """执行统一发布流水线"""
         if context.task_id:
             task = await TaskQueueRepository.get_by_id_async(context.task_id)
-            if task and (task.get("params") or {}).get("pending_album_delivery"):
-                raise UnconfirmedAlbumError()
+            if task:
+                task_params = task.get("params") or {}
+                if task_params.get("pending_album_delivery"):
+                    raise UnconfirmedAlbumError()
+                persisted_pending = task_params.get("pending_cleanup_ids")
+                if isinstance(persisted_pending, list):
+                    context.pending_cleanup_ids.update(
+                        str(fid).strip() for fid in persisted_pending if str(fid or "").strip()
+                    )
         context.ignored_files.clear()
         batches = await self.source.get_batches(context)
         # 包3 (K3): medium 标识唯一权威 = context.source_type (两门面装配显式设置, 见
@@ -978,6 +1011,7 @@ class PublishPipeline:
         all_dedup: list[dict[str, Any]] = []  # 包4 (J7): 防重命中明细 (任务级聚合)
         all_archive_summaries: list[str] = []
         batch_reports: list[PublishResult] = []
+        had_cleanup_activity = False
         try:
             for batch_idx, batch in enumerate(batches):
                 check_signals(context)
@@ -991,21 +1025,40 @@ class PublishPipeline:
 
                 media_count = len(batch.items) - (len(context.ignored_files) - ignored_before)
                 # A batch consisting entirely of filtered files has no cleanup or notification work.
-                # A previous successful batch can still need the deferred final directory sweep.
-                if media_count == 0 and not counters.newly:
+                # A previous successful or recovered-cleanup batch can still need the deferred final directory sweep.
+                if media_count == 0 and not counters.newly and not had_cleanup_activity:
                     continue
+
+                cleanup_items: list[PublishItem] = []
+                seen_cleanup_ids: set[str] = set()
+                for ci in (*b.recovered_cleanup, *b.successful):
+                    if ci.item_id not in seen_cleanup_ids:
+                        seen_cleanup_ids.add(ci.item_id)
+                        cleanup_items.append(ci)
+                if cleanup_items:
+                    had_cleanup_activity = True
+                if b.recovered_cleanup:
+                    logger.info(
+                        "批次 [%s] 恢复跨重试待清理条目 %d 个 (auto_cleanup=%s)",
+                        batch.batch_id,
+                        len(b.recovered_cleanup),
+                        context.auto_cleanup_mode,
+                    )
 
                 # Phase 6: 批内清理 (失败不影响终态)
                 archive_summary, archive_failed = "", False
                 context.cleanup_had_failures = False
                 context.cleanup_defer_unrelated_dirs = batch_idx < len(batches) - 1
+                context.recovered_cleanup_ids = {i.item_id for i in b.recovered_cleanup}
                 try:
-                    if b.successful or not context.cleanup_defer_unrelated_dirs:
-                        archive_summary = await self.cleanup.cleanup(b.successful, context) or ""
+                    if cleanup_items or not context.cleanup_defer_unrelated_dirs:
+                        archive_summary = await self.cleanup.cleanup(cleanup_items, context) or ""
                         archive_failed = bool(getattr(context, "cleanup_had_failures", False))
                 except Exception as cleanup_err:
                     logger.warning("批次 [%s] 清理善后失败 (不影响任务终态): %s", batch.batch_id, cleanup_err)
                     archive_failed = True
+                finally:
+                    context.recovered_cleanup_ids = set()
                 if archive_summary:
                     all_archive_summaries.append(archive_summary)
 

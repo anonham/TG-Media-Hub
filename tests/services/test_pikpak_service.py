@@ -29,7 +29,10 @@ from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.stream_chunk_provider import PikPakLinkExpiredError
 from app.services.pikpak_service import (
     ARCHIVE_FOLDER_NAME,
+    DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S,
     ParsedFileItem,
+    PikPakArchiveMoveError,
+    PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
     PikPakNotFoundError,
@@ -40,11 +43,13 @@ from app.services.pikpak_service import (
     _run_cli,
     _with_auth_recovery,
     archive_files,
+    archive_files_to_folder,
     auth_status,
     delete_files,
     device_login_poll,
     device_login_start,
     get_download_links,
+    invalidate_archive_folder_cache,
     invalidate_folder_cache,
     list_files_raw,
     resolve_archive_folder,
@@ -113,7 +118,13 @@ def fake_pikpak(tmp_dir, monkeypatch):
     def spawn_count(cmd0):
         return len([e for e in events() if e.get("args") and e["args"][0] == cmd0])
 
-    yield SimpleNamespace(set_scenario=set_scenario, events=events, reset_state=reset_state, spawn_count=spawn_count)
+    yield SimpleNamespace(
+        set_scenario=set_scenario,
+        events=events,
+        reset_state=reset_state,
+        spawn_count=spawn_count,
+        run_dir=run_dir,
+    )
     shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -689,8 +700,8 @@ async def test_archive_flow_mkdir_idempotent_then_mv(fake_pikpak):
     assert fake_pikpak.spawn_count("mv") == 2
 
     mv_calls = [e for e in fake_pikpak.events() if e["args"] and e["args"][0] == "mv"]
-    assert mv_calls[0]["args"] == ["mv", "file-001", "folder-created-1"]
-    assert mv_calls[1]["args"] == ["mv", "file-002", "folder-created-1"]
+    assert mv_calls[0]["args"] == ["mv", "file-001", "folder-created-1", "-F", "json"]
+    assert mv_calls[1]["args"] == ["mv", "file-002", "folder-created-1", "-F", "json"]
 
 
 @pytest.mark.asyncio
@@ -872,3 +883,131 @@ def test_run_cli_metachar_guard_skipped_for_direct_executable(monkeypatch):
     _reject_batch_launcher_metachars(["mkdir", "a&whoami"])  # 直连可执行无 shell 介入, 不触发校验
     monkeypatch.setattr(settings, "PIKPAK_CLI_BIN", "pikpak")
     _reject_batch_launcher_metachars(["mkdir", "a|b"])  # 无后缀默认二进制同样放行
+
+
+# ==============================================================================
+# Issue #54: 归档目录缓存防陈旧 + pikpak mv 异步终态核验回归测试
+# ==============================================================================
+
+
+def test_archive_folder_lru_has_default_ttl_and_expires():
+    """_archive_folder_lru 必须配置合理 TTL，过期后自动淘汰不再长期命中陈旧目录 ID。"""
+    assert _archive_folder_lru._default_ttl_s == DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S
+    assert DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S > 0
+    _archive_folder_lru.put(("", ARCHIVE_FOLDER_NAME), "arc-old", now=100.0)
+    assert (
+        _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME), now=100.0 + DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S - 1.0)
+        == "arc-old"
+    )
+    assert (
+        _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME), now=100.0 + DEFAULT_ARCHIVE_FOLDER_CACHE_TTL_S + 1.0) is None
+    )
+
+
+def test_invalidate_archive_folder_cache_walks_ancestors_and_descendants():
+    """定向失效子目录缓存时，向上追溯祖先链 (含根归档目录) 且向下清理后代，同步失效 _files_lru；无关缓存保留。"""
+    _archive_folder_lru.put(("", ARCHIVE_FOLDER_NAME), "arc-root")
+    _archive_folder_lru.put(("arc-root", "DramaA"), "arc-drama")
+    _archive_folder_lru.put(("arc-drama", "S1"), "arc-s1")
+    _archive_folder_lru.put(("arc-drama", "S2"), "arc-s2")
+    _archive_folder_lru.put(("other-parent", ARCHIVE_FOLDER_NAME), "other-arc")
+
+    _files_lru.put(("", None), ([], None))
+    _files_lru.put(("arc-root", None), ([], None))
+    _files_lru.put(("arc-drama", None), ([], None))
+    _files_lru.put(("other-parent", None), ([], None))
+
+    # 常规目录失效不抹除 _archive_folder_lru (保持既有解耦契约)
+    invalidate_folder_cache("other-parent")
+    assert _archive_folder_lru.get(("other-parent", ARCHIVE_FOLDER_NAME)) == "other-arc"
+
+    # 定向失效 arc-s1 → 整条祖先/后代链全部失效，同时失效关联 _files_lru
+    removed = invalidate_archive_folder_cache("arc-s1")
+    assert removed == 4
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) is None
+    assert _archive_folder_lru.get(("arc-root", "DramaA")) is None
+    assert _archive_folder_lru.get(("arc-drama", "S1")) is None
+    assert _archive_folder_lru.get(("arc-drama", "S2")) is None
+    assert _files_lru.get(("", None)) is None
+    assert _files_lru.get(("arc-root", None)) is None
+    assert _files_lru.get(("arc-drama", None)) is None
+    # 无关分支完好保留
+    assert _archive_folder_lru.get(("other-parent", ARCHIVE_FOLDER_NAME)) == "other-arc"
+
+
+@pytest.mark.asyncio
+async def test_archive_files_rebuilds_after_external_folder_deletion_async_error(fake_pikpak):
+    """Issue #54 核心回归 (带 task_id): 缓存的归档目录被外部删除后，mv 退出码 0 但异步 task 返回
+    PHASE_TYPE_ERROR (target folder no longer exists) → 自动失效缓存、重建归档目录并重试成功。"""
+    # 1. 首次归档: 创建 folder-created-1 并缓存
+    res1 = await archive_files(["file-001"], source_parent_id="")
+    assert res1 == {"archive_folder_id": "folder-created-1", "moved": 1}
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) == "folder-created-1"
+
+    # 2. 模拟用户在网盘外部手动删除了 [已发布归档] (folder-created-1)
+    safe_write_bytes(
+        os.path.join(fake_pikpak.run_dir, "deleted_folders.json"),
+        json.dumps(["folder-created-1"]).encode("utf-8"),
+    )
+
+    # 3. 同源目录再次归档: 首次 mv 命中旧 ID → task get 返回 PHASE_TYPE_ERROR → 自动清缓存重建为 folder-created-2 并重试成功
+    res2 = await archive_files(["file-002"], source_parent_id="")
+    assert res2 == {"archive_folder_id": "folder-created-2", "moved": 1}
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) == "folder-created-2"
+    assert fake_pikpak.spawn_count("mkdir") == 2
+    assert fake_pikpak.spawn_count("mv") == 3
+    assert fake_pikpak.spawn_count("task") >= 2
+
+
+@pytest.mark.asyncio
+async def test_archive_files_no_task_id_verifies_parent_and_rebuilds_trashed_target(fake_pikpak, monkeypatch):
+    """Issue #54 核心回归 (无 task_id 降级核验): mv 退出码 0 且 stdout 无 task_id，目标目录已被移入回收站
+    导致文件仍滞留原目录 → get --raw 落地核验识别未移动与目标失效 → 自动清缓存重建目录并重试成功。"""
+    monkeypatch.setattr(svc, "_MV_VERIFY_INTERVALS_S", (0.0, 0.01))
+    fake_pikpak.set_scenario("mv_no_task_id")
+
+    res1 = await archive_files(["file-001"], source_parent_id="")
+    assert res1 == {"archive_folder_id": "folder-created-1", "moved": 1}
+
+    # 模拟归档目录被移入回收站 (trashed=true)
+    safe_write_bytes(
+        os.path.join(fake_pikpak.run_dir, "trashed_folders.json"),
+        json.dumps(["folder-created-1"]).encode("utf-8"),
+    )
+
+    res2 = await archive_files(["file-002"], source_parent_id="")
+    assert res2 == {"archive_folder_id": "folder-created-2", "moved": 1}
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) == "folder-created-2"
+    assert fake_pikpak.spawn_count("mkdir") == 2
+    assert fake_pikpak.spawn_count("get") >= 2
+
+
+@pytest.mark.asyncio
+async def test_archive_files_async_non_target_error_not_false_positive(fake_pikpak):
+    """Issue #54 回归: mv 退出码 0 但服务端异步任务进入 PHASE_TYPE_ERROR (非目录缺失错误) → 必须如实抛错，绝不误报成功。"""
+    # 先创建正常目录
+    await resolve_archive_folder("")
+    fake_pikpak.set_scenario("mv_async_perm_error")
+    with pytest.raises(PikPakArchiveMoveError, match="permission denied"):
+        await archive_files(["file-001"], source_parent_id="")
+    # 非目标目录陈旧错误不盲目重建目录
+    assert fake_pikpak.spawn_count("mkdir") == 1
+
+
+@pytest.mark.asyncio
+async def test_archive_files_to_folder_invalidates_cache_on_missing_target(fake_pikpak):
+    """archive_files_to_folder 遇到异步目标目录不存在时，立即失效关联归档目录缓存并抛出 PikPakArchiveTargetNotFoundError。"""
+    root_id = await resolve_archive_folder("")
+    sub_id = await resolve_archive_folder(root_id, "Season 1")
+    assert _archive_folder_lru.get((root_id, "Season 1")) == sub_id
+
+    safe_write_bytes(
+        os.path.join(fake_pikpak.run_dir, "deleted_folders.json"),
+        json.dumps([sub_id]).encode("utf-8"),
+    )
+
+    with pytest.raises(PikPakArchiveTargetNotFoundError):
+        await archive_files_to_folder(["file-001"], folder_id=sub_id, source_parent_id="p1")
+
+    assert _archive_folder_lru.get((root_id, "Season 1")) is None
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) is None

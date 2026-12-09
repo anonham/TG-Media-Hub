@@ -33,6 +33,7 @@ class BatchState:
         self.failed: list[str] = []
         self.skipped: list[Any] = []
         self.successful: list[PublishItem] = []
+        self.recovered_cleanup: list[PublishItem] = []  # 防重跳过但仍在待清理账本中的条目 (跨重试恢复)
         self.album_published = 0  # 相册形态成功张数 (批次总结卡 "📷 相册" 行)
         # 包4 (J7): 诊断明细 —— b.failed 为字符串形态 (终态公式/notifier 消费面不动),
         # 结构化明细与 b.failed 同点填充, 供执行器终态 merge_params (封顶信封)。

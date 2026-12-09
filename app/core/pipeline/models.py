@@ -175,6 +175,7 @@ class PublishContext:
     # 快速发完后再暂停 (card_throttle_wait 置位, 下一个常规检查点收口 raise);
     # 仅暂停触发, 取消不排水照常立即中断。上下文每次执行新建, resume 自然复位。
     sent_placeholder_keys: set[str] = field(default_factory=set)  # 已发送占位卡特征键账本 (任务级发卡幂等)
+    pending_cleanup_ids: set[str] = field(default_factory=set)  # 已发布但尚未完成清理的远端 file_id 账本 (跨重试恢复)
     split_strategy: str | None = None  # 超限大文件流式切片策略 ("fmp4_universal" | "raw")
     auto_remux_mpegts_to_mp4: bool = (
         False  # 由发布门面从 system_settings 注入 (生产默认 True; 裸构造保底 False 不破坏纯 raw 单测)
@@ -185,6 +186,7 @@ class PublishContext:
     ignored_files: list[dict[str, str]] = field(default_factory=list, init=False)
     cleanup_had_failures: bool = field(default=False, init=False, repr=False)
     cleanup_defer_unrelated_dirs: bool = field(default=False, init=False, repr=False)
+    recovered_cleanup_ids: set[str] = field(default_factory=set, init=False, repr=False)
     placeholder_cards_sent: int = field(default=0, init=False, repr=False)
     placeholder_overflow_sent: bool = field(default=False, init=False, repr=False)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import FilePartsInvalidError
+from telethon.errors import FilePartsInvalidError, FloodPremiumWaitError
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
 from telethon.tl.types import InputFile
 
@@ -36,7 +36,7 @@ from app.core.pipeline.engines.pikpak.fmp4 import (
     probe_fmp4_media,
 )
 from app.core.pipeline.models import PublishContext, PublishItem
-from app.core.scheduler import UploadPausedError
+from app.core.scheduler import RetryableTaskError, UploadPausedError
 from app.core.stream_chunk_provider import ChunkFetchTransientError, PikPakLinkExpiredError
 from app.services.pikpak_publisher_service import PikPakPublisherService
 from app.services.publisher_service import PublisherService
@@ -347,6 +347,50 @@ async def test_pikpak_remux_refreshes_rejected_telegram_handle(edit: bool):
     assert outcome.message_ids == [71]
     assert [call.kwargs["file"] if edit else call.args[1] for call in deliver.await_args_list] == handles
     assert len({call.args[0].file_id for call in stream.await_args_list}) == 2
+
+
+@pytest.mark.parametrize("source_type", ["local", "pikpak"])
+@pytest.mark.parametrize("edit", [False, True])
+async def test_remux_premium_throttle_reaches_scheduler(tmp_path: Path, source_type: str, edit: bool):
+    ts_file = tmp_path / "clip.ts"
+    ts_file.touch()
+    item = PublishItem(
+        item_id=str(ts_file) if source_type == "local" else "clip",
+        name=ts_file.name,
+        size_bytes=1000,
+        video_codec="h264",
+        audio_codec="aac",
+        duration_s=8.0,
+        width=320,
+        height=240,
+        source_type=source_type,
+    )
+    client = AsyncMock()
+    registry = MagicMock(userbot=client, bots=[])
+    ctx = _make_context(userbot_client=client, source_type=source_type, task_id=None)
+    if source_type == "local":
+        engine = LocalDiskTransportEngine(registry=registry)
+    else:
+        engine = PikPakStreamTransportEngine(link_provider=AsyncMock(return_value=["https://cdn/clip.ts"]))
+
+    rejection = FloodPremiumWaitError(request=None, capture=17)
+    with (
+        patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch.object(LocalDiskTransportEngine, "_resolve_local_video_thumb", new_callable=AsyncMock),
+        patch.object(ZeroDiskFmp4StreamUploader, "stream_to_telegram", side_effect=rejection) as stream,
+        patch("app.core.fast_telethon.upload_file_parallel", new_callable=AsyncMock) as raw_upload,
+        pytest.raises(RetryableTaskError) as raised,
+    ):
+        await (engine.edit_item(item, ctx, 70) if edit else engine.send_item(item, ctx))
+
+    assert raised.value.__cause__ is rejection
+    assert raised.value.retry_after == 17.0
+    assert raised.value.is_flood_wait is False
+    stream.assert_awaited_once()
+    raw_upload.assert_not_awaited()
+    client.send_file.assert_not_awaited()
+    client.edit_message.assert_not_awaited()
+    registry.mark_flood_wait.assert_not_called()
 
 
 @pytest.mark.asyncio

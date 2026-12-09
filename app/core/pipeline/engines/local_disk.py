@@ -9,7 +9,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from app.config import settings
 from app.core import fast_telethon as ft_mod
@@ -645,6 +645,12 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                 FloodWaitError,
             ):
                 raise
+            except FloodPremiumWaitError as exc:
+                raise RetryableTaskError(
+                    f"MPEG-TS remux upload throttled: {exc}",
+                    retry_after=float(max(exc.seconds or 3, 1)),
+                    is_flood_wait=False,
+                ) from exc
             except Exception as remux_err:
                 await self._log_local_remux_warning(
                     context, f"[{file_name}] 本地 MPEG-TS 零落盘重封装失败 ({remux_err})，降级为原样 .ts 文档发送"
@@ -1031,7 +1037,7 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                 thumb_bytes=thumb_bytes,
                 msg_id=int(msg_id),
             )
-        except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+        except (UploadCancelledError, UploadPausedError, asyncio.CancelledError, RetryableTaskError):
             raise
         except Exception as edit_err:
             raise TransportError(

@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any, cast
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from app.config import settings
 from app.core import fast_telethon as ft_mod
@@ -732,6 +732,12 @@ async def _stream_pikpak_ts_remux(
             PikPakPublishError,
         ) as cdn_exc:
             raise wrap_pikpak_failure(cdn_exc) from cdn_exc
+        except FloodPremiumWaitError as exc:
+            raise RetryableTaskError(
+                f"MPEG-TS remux upload throttled: {exc}",
+                retry_after=float(max(exc.seconds or 3, 1)),
+                is_flood_wait=False,
+            ) from exc
         except Exception as remux_err:
             await _log_remux_fallback(
                 engine, context, f"[{item.name}] MPEG-TS 零落盘重封装失败 ({remux_err})，安全降级为原样 .ts 文档发送"
@@ -1267,7 +1273,7 @@ async def _try_edit_pikpak_remux(
         return None
     try:
         return await _remux_and_upload_pikpak_ts(engine, client, item, context, msg_id=int(msg_id))
-    except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+    except (UploadCancelledError, UploadPausedError, asyncio.CancelledError, RetryableTaskError):
         raise
     except Exception as exc:
         raise TransportError(str(exc), item=item, client_label=context.account_display, cause=exc) from exc

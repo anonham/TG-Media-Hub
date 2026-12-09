@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from app.core.fmp4_pipe_uploader import PartOversizeError
 from app.core.pikpak.taxonomy import (
@@ -567,6 +568,42 @@ async def test_split_loop_resume_uses_saved_total_parts_and_cleans_mismatch():
     assert events.index("delete") < events.index("stream:1")
     assert events.index("clear") < events.index("stream:1")
     assert out2.message_ids == [444, 555]
+
+
+@pytest.mark.parametrize(
+    ("error_type", "is_flood_wait"),
+    [(FloodPremiumWaitError, False), (FloodWaitError, True)],
+)
+async def test_resume_plan_cleanup_preserves_checkpoint_on_telegram_throttle(error_type, is_flood_wait):
+    from app.core.pipeline.engines.pikpak.split_loop import _reconcile_resume_plan_count
+    from app.core.scheduler import RetryableTaskError
+
+    context = _make_context()
+    item = _make_item()
+    store = AsyncMock()
+    rejection = error_type(request=None, capture=23)
+    client = MagicMock(delete_messages=AsyncMock(side_effect=rejection))
+
+    with pytest.raises(RetryableTaskError) as raised:
+        await _reconcile_resume_plan_count(
+            replan_count=0,
+            saved_total_parts=2,
+            saved_delivered_ids=[111],
+            has_manual_receipts=False,
+            plans=[MagicMock()],
+            channel=MagicMock(channel_label="fMP4"),
+            client=client,
+            context=context,
+            item=item,
+            task_store=store,
+        )
+
+    assert raised.value.__cause__ is rejection
+    assert raised.value.retry_after == 23.0
+    assert raised.value.is_flood_wait is is_flood_wait
+    store.begin_part_rollback.assert_awaited_once_with(context.task_id, item.item_id)
+    client.delete_messages.assert_awaited_once_with(context.target_chat_id, [111])
+    store.clear_part_checkpoint.assert_not_awaited()
 
 
 @pytest.mark.asyncio

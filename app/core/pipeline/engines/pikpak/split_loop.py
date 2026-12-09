@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from telethon.errors import FloodError, FloodWaitError
+from telethon.errors import FloodError, FloodPremiumWaitError, FloodWaitError
 from telethon.tl.types import MessageEmpty
 
 from app.core import fmp4_pipe_uploader as fmp4_mod
@@ -362,6 +362,7 @@ async def _reconcile_resume_plan_count(
             raise RetryableTaskError(
                 f"分卷计划变更清理历史消息遇 FloodWait ({int(wait_sec)}s)，保留检查点等待重试",
                 retry_after=wait_sec,
+                is_flood_wait=not isinstance(fw_err, FloodPremiumWaitError),
             ) from fw_err
         if deleted_ok is False:
             raise RetryableTaskError("分卷计划变更清理历史消息失败，保留检查点等待重试")

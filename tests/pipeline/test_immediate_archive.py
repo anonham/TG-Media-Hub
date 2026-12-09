@@ -1620,3 +1620,797 @@ async def test_record_success_offloads_history_write_to_worker_thread(is_pikpak)
     if not is_pikpak:
         assert len(hash_threads) == 1 and hash_threads[0] != loop_tid
         assert record_threads[0] == hash_threads[0]
+
+
+# ==============================================================================
+# Issue #54 & #47: 归档缓存重建重试、异步失败隔离与跨重试待清理恢复回归测试
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_immediate_archive_stale_folder_invalidates_rebuilds_and_succeeds():
+    """Issue #54: 缓存的归档子目录被外部删除 → archive_single_item 清缓存、重建目录并重试成功。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveTargetNotFoundError
+
+    TaskQueueRepository.create("t_54_rebuild", "pikpak_publish", {"target_channel": TARGET})
+    TaskQueueRepository.add_pending_cleanup_ids("t_54_rebuild", ["f1"])
+
+    resolve_round = {"n": 0}
+    invalidated: list[str | None] = []
+
+    async def fake_resolve(parent, name=""):
+        if parent == "":
+            resolve_round["n"] += 1
+            return "root_stale" if resolve_round["n"] == 1 else "root_fresh"
+        return f"{parent}__{name}"
+
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+        if folder_id == "root_stale__Season 1":
+            raise PikPakArchiveTargetNotFoundError("Operation failed, the target folder no longer exists.")
+        return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=fake_to_folder,
+        archive_files=AsyncMock(),
+        invalidate_archive_folder_cache=lambda fid=None: invalidated.append(fid),
+    )
+    ctx = PublishContext(
+        task_id="t_54_rebuild",
+        target_chat_id=-1009000000010,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Season 1"},
+        pending_cleanup_ids={"f1"},
+    )
+    item = PublishItem(item_id="f1", name="ep1.mp4", size_bytes=1000, parent_folder_id="p1")
+
+    ok = await strategy.archive_single_item(item, ctx)
+    assert ok is True
+    assert "f1" in strategy._archived_item_ids
+    assert "f1" not in ctx.pending_cleanup_ids
+    assert (TaskQueueRepository.get_by_id("t_54_rebuild")["params"] or {}).get("pending_cleanup_ids") is None
+    assert invalidated == ["root_stale__Season 1"]
+
+
+@pytest.mark.asyncio
+async def test_archive_async_phase_error_never_marked_archived_and_logs_failure():
+    """Issue #54: mv 异步失败 (PHASE_TYPE_ERROR) 时绝不误标已归档，终态对账如实记录失败并置 cleanup_had_failures。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+
+    TaskQueueRepository.create("t_54_fail", "pikpak_publish", {"target_channel": TARGET})
+    TaskQueueRepository.add_pending_cleanup_ids("t_54_fail", ["f1"])
+
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=AsyncMock(side_effect=lambda parent, name="": f"arc_{name or 'root'}"),
+        archive_files_to_folder=AsyncMock(side_effect=PikPakArchiveMoveError("PHASE_TYPE_ERROR: permission denied")),
+        archive_files=AsyncMock(side_effect=PikPakArchiveMoveError("PHASE_TYPE_ERROR: permission denied")),
+    )
+    ctx = PublishContext(
+        task_id="t_54_fail",
+        target_chat_id=-1009000000010,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Season 1"},
+        pending_cleanup_ids={"f1"},
+    )
+    item = PublishItem(item_id="f1", name="ep1.mp4", size_bytes=1000, parent_folder_id="p1")
+
+    ok = await strategy.archive_single_item(item, ctx)
+    assert ok is False
+    assert "f1" not in strategy._archived_item_ids
+    assert "f1" in ctx.pending_cleanup_ids
+
+    summary = await strategy.cleanup([item], ctx)
+    assert summary == ""
+    assert ctx.cleanup_had_failures is True
+    assert "f1" not in strategy._archived_item_ids
+    assert (TaskQueueRepository.get_by_id("t_54_fail")["params"] or {}).get("pending_cleanup_ids") == ["f1"]
+    logs, _, _ = TaskQueueRepository.get_task_logs("t_54_fail")
+    assert any("PHASE_TYPE_ERROR" in e["message"] and e["message"].startswith("⚠️") for e in logs)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_reconciliation_rebuilds_stale_root_for_subsequent_groups():
+    """Issue #54: 终态对账首组命中陈旧归档目录 → 自动清缓存重建根目录，且后续目录组直接复用新根 ID。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveTargetNotFoundError
+
+    TaskQueueRepository.create("t_54_recon", "pikpak_publish", {"target_channel": TARGET})
+    root_calls = {"n": 0}
+    moved_targets: list[tuple[list[str], str]] = []
+    invalidated: list[str | None] = []
+
+    async def fake_resolve(parent, name=""):
+        if parent == "":
+            root_calls["n"] += 1
+            return "root_stale" if root_calls["n"] == 1 else "root_rebuilt"
+        return f"{parent}/{name}"
+
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+        if folder_id.startswith("root_stale"):
+            raise PikPakArchiveTargetNotFoundError("target folder no longer exists")
+        moved_targets.append((list(file_ids), folder_id))
+        return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=fake_to_folder,
+        archive_files=AsyncMock(),
+        invalidate_archive_folder_cache=lambda fid=None: invalidated.append(fid),
+    )
+    ctx = PublishContext(
+        task_id="t_54_recon",
+        target_chat_id=-1009000000010,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Show/S1", "p2": "Show/S2"},
+    )
+    items = [
+        PublishItem(item_id="f1", name="1.mp4", size_bytes=100, parent_folder_id="p1"),
+        PublishItem(item_id="f2", name="2.mp4", size_bytes=100, parent_folder_id="p2"),
+    ]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert "已归档 2 个文件" in summary
+    assert ctx.cleanup_had_failures is False
+    assert invalidated == ["root_stale/Show/S1"]
+    assert moved_targets == [(["f1"], "root_rebuilt/Show/S1"), (["f2"], "root_rebuilt/Show/S2")]
+    assert root_calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_mode_recovers_pending_cleanup_after_mid_batch_retryable_interruption(pik_env, monkeypatch):
+    """Issue #47 核心回归: auto_cleanup_mode='delete' 批内首文件已发布、次文件触发可重试异常中断后，
+    同任务重试时首文件被防重跳过但仍被恢复进 Phase 6 删除列表，确保两文件一并移入回收站并清空待清理账本。"""
+    from app.core.scheduler import RetryableTaskError
+
+    task_id = "t_47_delete_retry"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {
+            "target_channel": TARGET,
+            "auto_cleanup_mode": "delete",
+            "remote_files": [
+                {"file_id": "F1", "name": "01.mp4", "size_bytes": 1024, "parent_id": "P1"},
+                {"file_id": "F2", "name": "02.mp4", "size_bytes": 1024, "parent_id": "P1"},
+            ],
+        },
+    )
+
+    delete_calls: list[tuple[list[str], str]] = []
+
+    async def spy_delete(file_ids, *, parent_id="", **kw):
+        delete_calls.append((list(file_ids), parent_id))
+
+    monkeypatch.setattr("app.services.pikpak_service.delete_files", spy_delete)
+
+    # Attempt 1: F1 上传成功, F2 触发 RetryableTaskError 中断 (Phase 6 未执行)
+    send_count = {"n": 0}
+    orig_send = pik_env.client.send_file
+
+    async def flaky_send(*args, **kwargs):
+        send_count["n"] += 1
+        if send_count["n"] == 2:
+            raise RetryableTaskError("mid-batch FloodWait")
+        return await orig_send(*args, **kwargs)
+
+    pik_env.client.send_file = AsyncMock(side_effect=flaky_send)
+
+    raw = [
+        _make_item(file_id="F1", name="01.mp4", size_bytes=1024, parent_id="P1"),
+        _make_item(file_id="F2", name="02.mp4", size_bytes=1024, parent_id="P1"),
+    ]
+    with pytest.raises(RetryableTaskError, match="mid-batch FloodWait"):
+        await PikPakPublisherService.publish_pikpak_files(
+            remote_files=raw,
+            target_chat_id=TARGET,
+            task_id=task_id,
+            auto_cleanup_mode="delete",
+            dir_tree={"P1": "Show"},
+            is_folder_publish=True,
+            folder_name="Show",
+            send_delay_seconds=0,
+        )
+
+    assert delete_calls == [], "批内中断时 Phase 6 不应运行"
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["F1"]
+
+    # Attempt 2: 同任务重试 → F1 防重跳过 (零重传), F2 上传成功, Phase 6 同时删除 F1 和 F2
+    pik_env.client.send_file = AsyncMock(side_effect=orig_send)
+    res = await PikPakPublisherService.publish_pikpak_files(
+        remote_files=raw,
+        target_chat_id=TARGET,
+        task_id=task_id,
+        auto_cleanup_mode="delete",
+        dir_tree={"P1": "Show"},
+        is_folder_publish=True,
+        folder_name="Show",
+        send_delay_seconds=0,
+    )
+
+    assert res.published_count == 2
+    assert res.newly_published_count == 1
+    assert pik_env.client.send_file.await_count == 1, "F1 已防重跳过，重试阶段只能发送 F2"
+    assert delete_calls == [(["F1", "F2"], "P1")], "F1 必须跨重试恢复并与 F2 一并移入回收站"
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_mode_multi_batch_retry_skips_already_cleaned_batch(pik_env, monkeypatch):
+    """Issue #47 多批次隔离回归: Batch 1 在首次尝试已删除完成、Batch 2 中途中断 → 重试时绝不重复删除 Batch 1，
+    仅恢复删除 Batch 2 遗留文件及新发布文件。"""
+    from app.core.scheduler import RetryableTaskError
+
+    task_id = "t_47_multibatch"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": TARGET, "auto_cleanup_mode": "delete"})
+
+    delete_calls: list[tuple[list[str], str]] = []
+
+    async def spy_delete(file_ids, *, parent_id="", **kw):
+        delete_calls.append((list(file_ids), parent_id))
+
+    monkeypatch.setattr("app.services.pikpak_service.delete_files", spy_delete)
+
+    send_count = {"n": 0}
+    orig_send = pik_env.client.send_file
+
+    async def flaky_send(*args, **kwargs):
+        send_count["n"] += 1
+        # Batch 1 (A1) 成功, Batch 2 (B1) 成功, Batch 2 (B2) 触发可重试中断
+        if send_count["n"] == 3:
+            raise RetryableTaskError("batch2 interrupted")
+        return await orig_send(*args, **kwargs)
+
+    pik_env.client.send_file = AsyncMock(side_effect=flaky_send)
+    dir_tree = {"R": "Show", "D1": "Show/S1", "D2": "Show/S2"}
+    raw = [
+        _make_item(file_id="A1", name="01.mp4", size_bytes=1024, parent_id="D1"),
+        _make_item(file_id="B1", name="01.mp4", size_bytes=1024, parent_id="D2"),
+        _make_item(file_id="B2", name="02.mp4", size_bytes=1024, parent_id="D2"),
+    ]
+
+    with pytest.raises(RetryableTaskError, match="batch2 interrupted"):
+        await PikPakPublisherService.publish_pikpak_files(
+            remote_files=raw,
+            target_chat_id=TARGET,
+            task_id=task_id,
+            auto_cleanup_mode="delete",
+            dir_tree=dir_tree,
+            is_folder_publish=True,
+            folder_name="Show",
+            send_delay_seconds=0,
+        )
+
+    assert delete_calls == [(["A1"], "D1")]
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["B1"]
+
+    # Retry: A1 已清理完毕不再删除; B1 恢复并与 B2 一同删除
+    delete_calls.clear()
+    pik_env.client.send_file = AsyncMock(side_effect=orig_send)
+    res = await PikPakPublisherService.publish_pikpak_files(
+        remote_files=raw,
+        target_chat_id=TARGET,
+        task_id=task_id,
+        auto_cleanup_mode="delete",
+        dir_tree=dir_tree,
+        is_folder_publish=True,
+        folder_name="Show",
+        send_delay_seconds=0,
+    )
+    assert res.published_count == 3
+    assert res.newly_published_count == 1
+    assert delete_calls == [(["B1", "B2"], "D2")]
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_mode_recovered_missing_item_does_not_block_sibling_delete():
+    """Issue #47 容错: 恢复待删文件 A 若已在网盘外部消失 (FILE_NOT_FOUND)，降级逐个删除不阻塞同目录新文件 B。"""
+    from app.core.pikpak.taxonomy import PikPakNotFoundError
+
+    TaskQueueRepository.create("t_47_notfound", "pikpak_publish", {"target_channel": TARGET})
+    TaskQueueRepository.add_pending_cleanup_ids("t_47_notfound", ["A", "B"])
+
+    deleted_ids: list[str] = []
+
+    async def fake_delete(file_ids, *, parent_id="", **kw):
+        if "A" in file_ids:
+            raise PikPakNotFoundError("PikPak 资源不存在 (FILE_NOT_FOUND)")
+        deleted_ids.extend(file_ids)
+
+    strategy = PikPakDeleteCleanupStrategy(delete_files=fake_delete)
+    ctx = PublishContext(
+        task_id="t_47_notfound",
+        target_chat_id=-1001,
+        auto_cleanup_mode="delete",
+        dir_tree={"P1": "Show/S1"},
+        pending_cleanup_ids={"A", "B"},
+    )
+    ctx.recovered_cleanup_ids = {"A"}
+    items = [
+        PublishItem(item_id="A", name="a.mp4", size_bytes=10, parent_folder_id="P1"),
+        PublishItem(item_id="B", name="b.mp4", size_bytes=10, parent_folder_id="P1"),
+    ]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert summary == "🗑️ 已将 1 个文件移入回收站"
+    assert deleted_ids == ["B"]
+    assert ctx.cleanup_had_failures is False
+    assert (TaskQueueRepository.get_by_id("t_47_notfound")["params"] or {}).get("pending_cleanup_ids") is None
+
+
+@pytest.mark.asyncio
+async def test_archive_mode_failed_immediate_archive_recovers_after_mid_batch_retry(pik_env, monkeypatch):
+    """Issue #54 + #47 统一恢复语义: archive 模式下首文件即时归档失败、次文件触发可重试中断 →
+    重试时首文件虽被防重跳过，仍在 Phase 6 终态对账中被补移归档并清空待清理账本。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+    from app.core.scheduler import RetryableTaskError
+
+    task_id = "t_47_54_archive_retry"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": TARGET, "auto_cleanup_mode": "archive"})
+
+    archive_calls: list[list[str]] = []
+    fail_first = {"active": True}
+
+    async def flaky_to_folder(file_ids, *, folder_id, source_parent_id="", **kw):
+        archive_calls.append(list(file_ids))
+        if fail_first["active"]:
+            fail_first["active"] = False
+            raise PikPakArchiveMoveError("PHASE_TYPE_ERROR: transient move failure")
+        return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+
+    monkeypatch.setattr("app.services.pikpak_service.archive_files_to_folder", flaky_to_folder)
+
+    send_count = {"n": 0}
+    orig_send = pik_env.client.send_file
+
+    async def flaky_send(*args, **kwargs):
+        send_count["n"] += 1
+        if send_count["n"] == 2:
+            raise RetryableTaskError("mid-batch transient error")
+        return await orig_send(*args, **kwargs)
+
+    pik_env.client.send_file = AsyncMock(side_effect=flaky_send)
+    raw = [
+        _make_item(file_id="AF1", name="01.mp4", size_bytes=1024, parent_id="P1"),
+        _make_item(file_id="AF2", name="02.mp4", size_bytes=1024, parent_id="P1"),
+    ]
+
+    with pytest.raises(RetryableTaskError, match="mid-batch transient error"):
+        await PikPakPublisherService.publish_pikpak_files(
+            remote_files=raw,
+            target_chat_id=TARGET,
+            task_id=task_id,
+            auto_cleanup_mode="archive",
+            dir_tree={"P1": "Show"},
+            is_folder_publish=True,
+            folder_name="Show",
+            send_delay_seconds=0,
+        )
+
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["AF1"]
+
+    # Retry: AF1 防重跳过, AF2 发布并即时归档, Phase 6 对账补移 AF1
+    pik_env.client.send_file = AsyncMock(side_effect=orig_send)
+    res = await PikPakPublisherService.publish_pikpak_files(
+        remote_files=raw,
+        target_chat_id=TARGET,
+        task_id=task_id,
+        auto_cleanup_mode="archive",
+        dir_tree={"P1": "Show"},
+        is_folder_publish=True,
+        folder_name="Show",
+        send_delay_seconds=0,
+    )
+    assert res.published_count == 2
+    assert res.archive_failed is False
+    assert ["AF2"] in archive_calls
+    assert archive_calls[-1] == ["AF1"], "Phase 6 必须为跨重试恢复的 AF1 执行兜底补移"
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") is None
+
+
+def test_prepare_task_resume_holds_off_completion_while_pending_cleanup_exists():
+    """Issue #47 恢复预检: 所有文件均已入发布历史，但仍有 pending_cleanup_ids 时不得提前标 completed。"""
+    from app.services.task_strategies.pikpak_publish_strategy import PikPakPublishStrategy
+
+    strategy = PikPakPublishStrategy()
+    task_with_pending = {
+        "id": "t_47_resume",
+        "task_type": "pikpak_publish",
+        "params": {
+            "target_channel": TARGET,
+            "auto_cleanup_mode": "delete",
+            "remote_files": [{"file_id": "F1", "name": "1.mp4"}],
+            "pending_cleanup_ids": ["F1"],
+        },
+    }
+    task_cleaned = {
+        "id": "t_47_resume",
+        "task_type": "pikpak_publish",
+        "params": {
+            "target_channel": TARGET,
+            "auto_cleanup_mode": "delete",
+            "remote_files": [{"file_id": "F1", "name": "1.mp4"}],
+        },
+    }
+    with patch("app.db.publish_repository.PublishHistoryRepository.is_published", return_value=True):
+        completed_pending, _, _ = strategy.validate_and_prepare_resume(task_with_pending)
+        completed_done, _, msg = strategy.validate_and_prepare_resume(task_cleaned)
+    assert completed_pending is False
+    assert completed_done is True
+    assert "发布完成" in msg
+
+
+@pytest.mark.asyncio
+async def test_single_item_publish_history_and_pending_cleanup_commit_atomically():
+    """回归: 单文件发布历史与 pending_cleanup_ids 同事务原子提交; 任务表写入失败时整体回滚、保持 retry_count 并抛 FatalTaskError 防重复发送。"""
+    from app.core.pipeline.pipeline import PublishPipeline, PublishReceiptCommitError
+    from app.core.pipeline.runtime import BatchState, Counters
+    from app.core.scheduler import FatalTaskError
+    from app.db.database import get_db
+    from app.db.publish_repository import PublishHistoryRepository
+
+    task_id = "t_47_atomic_single"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {
+            "target_channel": TARGET,
+            "auto_cleanup_mode": "delete",
+            "throttle_strike_count": 3,
+            "data_risk_strike_count": 2,
+            "pikpak_part_checkpoints": {"F_ATOMIC": {"delivered": {"1": 100}}},
+        },
+    )
+    conn = get_db()
+    conn.execute("UPDATE task_queue SET retry_count = 2 WHERE id = ?", (task_id,))
+    conn.commit()
+
+    pipeline = PublishPipeline(source=MagicMock(), engine=MagicMock(), cleanup=None, notifier=MagicMock())
+    item = PublishItem(item_id="F_ATOMIC", name="atomic.mp4", size_bytes=512, parent_folder_id="P1")
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="delete",
+    )
+
+    # 1. 注入 task_queue 更新失败触发器 (跨线程连接可见)，验证同事务回滚 + 保留 retry_count + 转 FatalTaskError 阻断自动重发
+    conn.execute(
+        """
+        CREATE TRIGGER fail_task_queue_update
+        BEFORE UPDATE ON task_queue
+        WHEN NEW.id = 't_47_atomic_single'
+        BEGIN
+            SELECT RAISE(ABORT, 'simulated task_queue write failure');
+        END;
+        """
+    )
+    conn.commit()
+    try:
+        with pytest.raises(
+            PublishReceiptCommitError, match=r"atomic\.mp4.*msg_id=9001.*simulated task_queue write failure"
+        ) as error:
+            await pipeline._record_success(
+                item,
+                ctx,
+                Counters(total_files=1),
+                BatchState(),
+                msg_id=9001,
+                is_pikpak=True,
+                history_recorded=False,
+            )
+    finally:
+        conn.execute("DROP TRIGGER IF EXISTS fail_task_queue_update")
+        conn.commit()
+
+    assert isinstance(error.value, FatalTaskError)
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is False
+    )
+    failed_row = TaskQueueRepository.get_by_id(task_id)
+    assert (failed_row["params"] or {}).get("pending_cleanup_ids") is None
+    assert failed_row["retry_count"] == 2
+
+    # 2. 正常提交: publish_history、pending_cleanup_ids、检查点清理与限流/重试计数复位一次性生效
+    await pipeline._record_success(
+        item,
+        ctx,
+        Counters(total_files=1),
+        BatchState(),
+        msg_id=9002,
+        is_pikpak=True,
+        history_recorded=False,
+    )
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is True
+    )
+    row = TaskQueueRepository.get_by_id(task_id)
+    params = row["params"]
+    assert row["retry_count"] == 0
+    assert params.get("pending_cleanup_ids") == ["F_ATOMIC"]
+    assert params.get("throttle_strike_count") == 0
+    assert params.get("data_risk_strike_count") == 0
+    assert "F_ATOMIC" not in (params.get("pikpak_part_checkpoints") or {})
+
+
+@pytest.mark.asyncio
+async def test_commit_pikpak_item_published_missing_task_and_transient_lock_retry():
+    """回归: 任务行不存在时不偷写 publish_history; 瞬时 SQLite 锁竞争短重试后成功提交。"""
+    import sqlite3
+
+    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.runtime import BatchState, Counters
+    from app.db.publish_repository import PublishHistoryRepository
+
+    called = {"n": 0}
+
+    def _record_missing(cursor: sqlite3.Cursor) -> None:
+        called["n"] += 1
+        PublishHistoryRepository.record(
+            TARGET,
+            "pikpak://P1/missing.mp4",
+            128,
+            "",
+            source_type="pikpak",
+            remote_file_id="F_MISSING_TASK",
+            tg_message_id=9100,
+            task_id="t_47_nonexistent",
+            transaction=cursor,
+        )
+
+    assert (
+        TaskQueueRepository.commit_pikpak_item_published(
+            "t_47_nonexistent",
+            record_history_fn=_record_missing,
+            add_pending_cleanup_ids=["F_MISSING_TASK"],
+        )
+        is False
+    )
+    assert called["n"] == 0
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 128, source_type="pikpak", remote_file_id="F_MISSING_TASK")
+        is False
+    )
+
+    task_id = "t_47_lock_retry"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": TARGET, "auto_cleanup_mode": "archive"})
+    real_commit = TaskQueueRepository.commit_pikpak_item_published_async
+    attempts = {"n": 0}
+
+    async def flaky_commit(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return await real_commit(*args, **kwargs)
+
+    pipeline = PublishPipeline(source=MagicMock(), engine=MagicMock(), cleanup=None, notifier=MagicMock())
+    item = PublishItem(item_id="F_LOCK_RETRY", name="retry.mp4", size_bytes=256, parent_folder_id="P1")
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+    )
+    with patch.object(TaskQueueRepository, "commit_pikpak_item_published_async", side_effect=flaky_commit):
+        await pipeline._record_success(
+            item,
+            ctx,
+            Counters(total_files=1),
+            BatchState(),
+            msg_id=9101,
+            is_pikpak=True,
+            history_recorded=False,
+        )
+
+    assert attempts["n"] == 2
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 256, source_type="pikpak", remote_file_id="F_LOCK_RETRY")
+        is True
+    )
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["F_LOCK_RETRY"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_failure():
+    """回归: 首组重建归档根目录后即便二次重试仍失败，已重建的 root_id 仍传给后续组，避免重复撞陈旧根。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError, PikPakArchiveTargetNotFoundError
+
+    TaskQueueRepository.create("t_54_rebuilt_fail", "pikpak_publish", {"target_channel": TARGET})
+    root_calls = {"n": 0}
+    attempted_targets: list[tuple[list[str], str]] = []
+
+    async def fake_resolve(parent, name=""):
+        if parent == "":
+            root_calls["n"] += 1
+            return "root_stale" if root_calls["n"] == 1 else "root_rebuilt"
+        return f"{parent}/{name}"
+
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+        attempted_targets.append((list(file_ids), folder_id))
+        if folder_id.startswith("root_stale"):
+            raise PikPakArchiveTargetNotFoundError("target folder no longer exists")
+        if file_ids == ["f1"]:
+            raise PikPakArchiveMoveError("PHASE_TYPE_ERROR: permission denied", suspect_stale_target=False)
+        return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=fake_to_folder,
+        archive_files=AsyncMock(return_value={"archive_folder_id": "flat_root", "moved": 1}),
+        invalidate_archive_folder_cache=lambda _fid=None: None,
+    )
+    ctx = PublishContext(
+        task_id="t_54_rebuilt_fail",
+        target_chat_id=-1009000000010,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Show/S1", "p2": "Show/S2"},
+    )
+    items = [
+        PublishItem(item_id="f1", name="1.mp4", size_bytes=100, parent_folder_id="p1"),
+        PublishItem(item_id="f2", name="2.mp4", size_bytes=100, parent_folder_id="p2"),
+    ]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert "已归档 2 个文件" in summary
+    assert root_calls["n"] == 2
+    assert attempted_targets == [
+        (["f1"], "root_stale/Show/S1"),
+        (["f1"], "root_rebuilt/Show/S1"),
+        (["f2"], "root_rebuilt/Show/S2"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_flat_fallback_when_structured_move_is_unconfirmed():
+    """回归: 结构化归档返回未确认移动 (unconfirmed=True) 时不得回退平铺发第二次 mv，须保留待清理账本。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+
+    task_id = "t_54_unconfirmed_no_flat"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {"target_channel": TARGET, "auto_cleanup_mode": "archive", "pending_cleanup_ids": ["f_slow"]},
+    )
+
+    async def fake_resolve(parent, name=""):
+        return "root_live" if parent == "" else f"{parent}/{name}"
+
+    async def unconfirmed_move(file_ids, *, folder_id, source_parent_id=""):
+        raise PikPakArchiveMoveError(
+            "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
+            suspect_stale_target=False,
+            unconfirmed=True,
+        )
+
+    flat_mock = AsyncMock(return_value={"archive_folder_id": "flat_root", "moved": 1})
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=unconfirmed_move,
+        archive_files=flat_mock,
+        invalidate_archive_folder_cache=lambda _fid=None: None,
+    )
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Show/S1"},
+        pending_cleanup_ids={"f_slow"},
+    )
+    items = [PublishItem(item_id="f_slow", name="slow.mp4", size_bytes=100, parent_folder_id="p1")]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert summary == ""
+    assert flat_mock.await_count == 0
+    assert ctx.cleanup_had_failures is True
+    assert "f_slow" in ctx.pending_cleanup_ids
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["f_slow"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "mv_task_id"), [("complete", None), ("failed", "mv-42"), ("pending", "mv-42")])
+async def test_cleanup_reconciles_immediate_move_before_resubmitting(state, mv_task_id):
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+
+    move_error = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="original", task_id=mv_task_id)
+    move = AsyncMock(side_effect=[move_error, {"moved": 1}])
+    verification = AsyncMock(
+        side_effect={"complete": None, "failed": PikPakArchiveMoveError("task failed"), "pending": move_error}[state]
+    )
+    flat = AsyncMock()
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=AsyncMock(side_effect=["root", "original", "new-root", "new-target"]),
+        archive_files_to_folder=move,
+        archive_files=flat,
+        reconcile_archive_move=verification,
+    )
+    item = PublishItem(item_id="file", name="file.mp4", size_bytes=100, parent_folder_id="source")
+    task_id = f"t_reconcile_immediate_{state}"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"pending_cleanup_ids": ["file"]})
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"source": "Season"},
+        pending_cleanup_ids={"file"},
+    )
+
+    assert await strategy.archive_single_item(item, ctx) is False
+    assert ctx.pending_cleanup_ids == {"file"}
+    await strategy.cleanup([item], ctx)
+
+    verification.assert_awaited_once_with("file", folder_id="original", task_id=mv_task_id, source_parent_id="source")
+    flat.assert_not_awaited()
+    assert move.await_count == (2 if state == "failed" else 1)
+    assert ctx.cleanup_had_failures is (state == "pending")
+    pending_ids = {"file"} if state == "pending" else set()
+    assert ctx.pending_cleanup_ids == pending_ids
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert set(params.get("pending_cleanup_ids") or []) == pending_ids
+    assert bool(params.get("pending_archive_moves")) is (state == "pending")
+
+
+@pytest.mark.asyncio
+async def test_archive_resume_reconciles_original_move_with_fresh_strategy(pik_env, monkeypatch):
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+    from app.core.scheduler import UploadPausedError
+    from app.services import pikpak_service
+
+    task_id = "t_resume_unconfirmed_archive"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"auto_cleanup_mode": "archive"})
+    original_move = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="archive/Show", task_id="mv-42")
+    move = AsyncMock(side_effect=[original_move, {"moved": 1}])
+    verify = AsyncMock()
+    flat = AsyncMock()
+    monkeypatch.setattr(
+        pikpak_service,
+        "resolve_archive_folder",
+        AsyncMock(side_effect=lambda p, name="": f"{p}/{name}" if p else "archive"),
+    )
+    monkeypatch.setattr(pikpak_service, "archive_files_to_folder", move)
+    monkeypatch.setattr(pikpak_service, "archive_files", flat)
+    monkeypatch.setattr(pikpak_service, "reconcile_archive_move", verify)
+
+    orig_send = pik_env.client.send_file
+
+    async def pause_on_second_send(*args, **kwargs):
+        if pik_env.client.send_file.await_count == 2:
+            raise UploadPausedError()
+        return await orig_send(*args, **kwargs)
+
+    pik_env.client.send_file = AsyncMock(side_effect=pause_on_second_send)
+    kwargs = {
+        "remote_files": [
+            _make_item(file_id="F1", name="01.mp4", size_bytes=1024, parent_id="P1"),
+            _make_item(file_id="F2", name="02.mp4", size_bytes=1024, parent_id="P1"),
+        ],
+        "target_chat_id": TARGET,
+        "task_id": task_id,
+        "auto_cleanup_mode": "archive",
+        "dir_tree": {"P1": "Show"},
+        "send_delay_seconds": 0,
+    }
+
+    with pytest.raises(UploadPausedError):
+        await PikPakPublisherService.publish_pikpak_files(**kwargs)
+
+    verify.assert_not_awaited()
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert params["pending_cleanup_ids"] == ["F1"]
+    assert params["pending_archive_moves"] == [{"file_id": "F1", "folder_id": "archive/Show", "task_id": "mv-42"}]
+
+    # The facade constructs a fresh pipeline and cleanup strategy for the resumed invocation.
+    pik_env.client.send_file = AsyncMock(side_effect=orig_send)
+    result = await PikPakPublisherService.publish_pikpak_files(**kwargs)
+
+    assert result.newly_published_count == 1
+    verify.assert_awaited_once_with("F1", folder_id="archive/Show", source_parent_id="P1", task_id="mv-42")
+    assert [call.args[0] for call in move.await_args_list] == [["F1"], ["F2"]]
+    flat.assert_not_awaited()
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert not params.get("pending_cleanup_ids")
+    assert not params.get("pending_archive_moves")

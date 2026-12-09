@@ -9,11 +9,17 @@
   (dir_id 空)。CLI 对空目录 rm 的回收站/配额语义待实机校准 (§5-1)。
 """
 
+import asyncio
 import logging
 import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from app.core.pikpak.taxonomy import (
+    PikPakArchiveMoveError,
+    PikPakArchiveTargetNotFoundError,
+    PikPakNotFoundError,
+)
 from app.core.pipeline.interfaces import CleanupStrategy
 from app.core.pipeline.models import PublishContext, PublishItem
 
@@ -40,6 +46,31 @@ async def _append_task_log(context: PublishContext, lines: list[str]) -> None:
             await TaskQueueRepository.append_log_async(context.task_id, line)
         except Exception as log_err:
             logger.debug("清理日志追加异常: %s", log_err)
+
+
+async def _mark_cleanup_done(context: PublishContext, item_ids: Sequence[str]) -> None:
+    """确认条目已完成归档或移入回收站后，从内存与任务持久态移除待清理标记。"""
+    cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
+    if not cleaned:
+        return
+    context.pending_cleanup_ids.difference_update(cleaned)
+    if not context.task_id:
+        return
+    from app.db.task_repository import TaskQueueRepository
+
+    try:
+        await TaskQueueRepository.remove_pending_cleanup_ids_async(context.task_id, cleaned)
+    except Exception as err:
+        logger.debug("移除待清理账本标记异常 (非致命): %s", err)
+
+
+def _is_stale_archive_error(exc: Exception, *, during_resolve: bool = False) -> bool:
+    """判断归档异常是否源于归档目录缓存陈旧/被外部删除，应触发清缓存重建重试。"""
+    if isinstance(exc, PikPakArchiveTargetNotFoundError):
+        return True
+    if isinstance(exc, PikPakArchiveMoveError) and exc.suspect_stale_target:
+        return True
+    return during_resolve and isinstance(exc, PikPakNotFoundError)
 
 
 def _collect_affected_dir_scope(
@@ -146,13 +177,38 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         archive_files: Callable[..., Any] | None = None,
         list_files_raw: Callable[..., Any] | None = None,
         delete_files: Callable[..., Any] | None = None,
+        invalidate_archive_folder_cache: Callable[..., Any] | None = None,
+        reconcile_archive_move: Callable[..., Any] | None = None,
     ):
         self._resolve_archive_folder = resolve_archive_folder
         self._archive_files_to_folder = archive_files_to_folder
         self._archive_files = archive_files
         self._list_files_raw = list_files_raw
         self._delete_files = delete_files
+        self._invalidate_archive_folder_cache = invalidate_archive_folder_cache
         self._archived_item_ids: set[str] = set()
+        self._reconcile_archive_move = reconcile_archive_move
+        self._unconfirmed_moves: dict[str, tuple[str, str | None]] = {}
+
+    def _invalidate_archive_cache(self, folder_id: str | None = None) -> None:
+        if self._invalidate_archive_folder_cache is None:
+            return
+        try:
+            if folder_id:
+                self._invalidate_archive_folder_cache(folder_id)
+            else:
+                self._invalidate_archive_folder_cache()
+        except Exception as cache_err:
+            logger.debug("清理归档目录缓存异常 (非致命): %s", cache_err)
+
+    async def _resolve_rel_subfolders(self, root_id: str, rel: str) -> str:
+        assert self._resolve_archive_folder is not None
+        target_folder = root_id
+        for seg in rel.split("/"):
+            seg_clean = seg.strip()
+            if seg_clean:
+                target_folder = await self._resolve_archive_folder(target_folder, seg_clean)
+        return target_folder
 
     def _require_deps(self) -> None:
         missing = [
@@ -176,6 +232,47 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             raise RuntimeError("归档响应缺少有效 moved 字段 (严格口径, 视为该组失败)")
         return raw
 
+    async def _archive_single_flat(self, item: PublishItem, parent_id: str) -> None:
+        assert self._archive_files is not None
+        res = await self._archive_files([item.item_id], source_parent_id=parent_id)
+        moved = self._strict_moved(res)
+        if moved != 1:
+            raise RuntimeError(f"单文件平铺归档确认数异常 (expected=1, moved={moved})")
+
+    async def _archive_single_structured(self, item: PublishItem, rel: str, parent_id: str) -> None:
+        assert self._resolve_archive_folder is not None
+        assert self._archive_files_to_folder is not None
+        for attempt in range(2):
+            during_resolve = True
+            failed_folder_id: str | None = None
+            try:
+                root_id = await self._resolve_archive_folder("")
+                if not root_id:
+                    await self._archive_single_flat(item, parent_id)
+                    return
+                failed_folder_id = root_id
+                target_folder = await self._resolve_rel_subfolders(root_id, rel)
+                failed_folder_id = target_folder
+                during_resolve = False
+                res = await self._archive_files_to_folder(
+                    [item.item_id], folder_id=target_folder, source_parent_id=parent_id
+                )
+                moved = self._strict_moved(res)
+                if moved != 1:
+                    raise RuntimeError(f"单文件归档确认数异常 (expected=1, moved={moved})")
+                return
+            except Exception as attempt_err:
+                if attempt == 0 and _is_stale_archive_error(attempt_err, during_resolve=during_resolve):
+                    logger.warning(
+                        "单文件即时归档命中陈旧归档目录缓存，清理缓存重建后重试: file=%s rel=%s err=%s",
+                        item.name,
+                        rel,
+                        attempt_err,
+                    )
+                    self._invalidate_archive_cache(failed_folder_id)
+                    continue
+                raise
+
     async def archive_single_item(self, item: PublishItem, context: PublishContext) -> bool:
         """单文件即时移动：成功上传后立即将远端文件移动到对应归档目录。
         任何移动失败仅警告，严禁阻断后续文件发布。"""
@@ -188,36 +285,211 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         parent_id = item.parent_folder_id or ""
         dir_tree = context.dir_tree or {}
         rel = dir_tree.get(parent_id)
-        if not rel:
-            first_rel = item.rel_path or ""
-            if "/" in first_rel:
-                rel = os.path.dirname(first_rel).replace("\\", "/").strip("/")
+        if not rel and item.rel_path and "/" in item.rel_path:
+            rel = os.path.dirname(item.rel_path).replace("\\", "/").strip("/")
 
         try:
-            root_id = await self._resolve_archive_folder("")
-            target_folder = root_id
-            if rel and root_id and self._archive_files_to_folder:
-                for seg in rel.split("/"):
-                    seg_clean = seg.strip()
-                    if seg_clean:
-                        target_folder = await self._resolve_archive_folder(target_folder, seg_clean)
-                res = await self._archive_files_to_folder(
-                    [item.item_id], folder_id=target_folder, source_parent_id=parent_id
-                )
-                moved = self._strict_moved(res)
-                if moved != 1:
-                    raise RuntimeError(f"单文件归档确认数异常 (expected=1, moved={moved})")
+            if rel and self._archive_files_to_folder:
+                await self._archive_single_structured(item, rel, parent_id)
             else:
-                res = await self._archive_files([item.item_id], source_parent_id=parent_id)
-                moved = self._strict_moved(res)
-                if moved != 1:
-                    raise RuntimeError(f"单文件平铺归档确认数异常 (expected=1, moved={moved})")
+                await self._archive_single_flat(item, parent_id)
             self._archived_item_ids.add(item.item_id)
+            await _mark_cleanup_done(context, [item.item_id])
             logger.info("📦 单文件即时归档成功: %s -> %s", item.name, rel or "根目录")
             return True
         except Exception as e:
-            logger.warning("单文件即时归档移动跳过 (将在收尾对账重试): file=%s err=%s", item.name, e)
+            if isinstance(e, PikPakArchiveMoveError) and e.unconfirmed:
+                self._unconfirmed_moves[item.item_id] = (e.folder_id, e.task_id)
+                await self._write_unconfirmed_move(context, item.item_id, move=e)
+            logger.warning("单文件即时归档失败 (保留待收尾对账重试): file=%s err=%s", item.name, e)
             return False
+
+    async def _write_unconfirmed_move(
+        self, context: PublishContext, file_id: str, *, move: PikPakArchiveMoveError | None = None
+    ) -> bool:
+        """Update one move without overwriting other pending moves in the task."""
+        if not context.task_id:
+            return True
+        from app.db.task_repository import TaskQueueRepository
+
+        rows = [{"file_id": file_id, "folder_id": move.folder_id, "task_id": move.task_id}] if move else []
+        try:
+            return await asyncio.to_thread(
+                TaskQueueRepository.overwrite_params_list,
+                context.task_id,
+                "pending_archive_moves",
+                rows,
+                keep_pred=lambda row: isinstance(row, dict) and row.get("file_id") != file_id,
+            )
+        except Exception as err:
+            logger.warning("更新待核验归档记录失败: file_id=%s err=%s", file_id, err)
+            return False
+
+    async def _restore_unconfirmed_moves(self, context: PublishContext) -> None:
+        if not context.task_id or not context.recovered_cleanup_ids:
+            return
+        from app.db.task_repository import TaskQueueRepository
+
+        task = await TaskQueueRepository.get_by_id_async(context.task_id)
+        rows = ((task or {}).get("params") or {}).get("pending_archive_moves")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                fid, folder_id, task_id = row.get("file_id"), row.get("folder_id"), row.get("task_id")
+                if isinstance(fid, str) and fid in context.recovered_cleanup_ids and isinstance(folder_id, str):
+                    self._unconfirmed_moves.setdefault(fid, (folder_id, task_id if isinstance(task_id, str) else None))
+
+    async def _forget_failed_move(self, context: PublishContext, file_id: str) -> bool:
+        if not await self._write_unconfirmed_move(context, file_id):
+            return False
+        del self._unconfirmed_moves[file_id]
+        return True
+
+    async def _reconcile_immediate_move(self, item: PublishItem, context: PublishContext, failures: list[str]) -> None:
+        folder_id, task_id = self._unconfirmed_moves[item.item_id]
+        if self._reconcile_archive_move is not None and folder_id:
+            try:
+                await self._reconcile_archive_move(
+                    item.item_id, folder_id=folder_id, source_parent_id=item.parent_folder_id or "", task_id=task_id
+                )
+            except PikPakArchiveTargetNotFoundError:
+                self._invalidate_archive_cache(folder_id)
+                if await self._forget_failed_move(context, item.item_id):
+                    return
+            except PikPakArchiveMoveError as exc:
+                if not exc.unconfirmed and await self._forget_failed_move(context, item.item_id):
+                    return
+            except Exception as exc:
+                logger.warning("即时归档结果核验失败: file=%s err=%s", item.name, exc)
+            else:
+                del self._unconfirmed_moves[item.item_id]
+                self._archived_item_ids.add(item.item_id)
+                await _mark_cleanup_done(context, [item.item_id])
+                return
+
+        failures.append(f"文件 {item.name}: 即时归档结果未确认 —— 已保留待后续核对")
+
+    async def _archive_group_structured(
+        self,
+        group_items: list[PublishItem],
+        parent_id: str,
+        rel: str,
+        root_id: str,
+        *,
+        on_root_rebuilt: Callable[[str], None] | None = None,
+    ) -> tuple[int, str]:
+        assert self._resolve_archive_folder is not None
+        assert self._archive_files_to_folder is not None
+        cur_root = root_id
+        for attempt in range(2):
+            during_resolve = True
+            failed_folder_id: str | None = cur_root
+            try:
+                if attempt > 0:
+                    cur_root = await self._resolve_archive_folder("")
+                    if not cur_root:
+                        raise RuntimeError("重建归档根目录返回空 ID")
+                    if on_root_rebuilt is not None:
+                        on_root_rebuilt(cur_root)
+                    failed_folder_id = cur_root
+                parent = await self._resolve_rel_subfolders(cur_root, rel)
+                failed_folder_id = parent
+                during_resolve = False
+                res = await self._archive_files_to_folder(
+                    [i.item_id for i in group_items],
+                    folder_id=parent,
+                    source_parent_id=parent_id,
+                )
+                moved = self._strict_moved(res)
+                if moved == 0:
+                    raise RuntimeError("结构化归档返回 moved=0")
+                return moved, cur_root
+            except Exception as attempt_err:
+                if attempt == 0 and _is_stale_archive_error(attempt_err, during_resolve=during_resolve):
+                    logger.warning(
+                        "结构化归档对账命中陈旧目录缓存，清理缓存重建后重试: rel=%s err=%s",
+                        rel,
+                        attempt_err,
+                    )
+                    self._invalidate_archive_cache(failed_folder_id)
+                    continue
+                raise
+        raise RuntimeError("结构化归档重试耗尽")
+
+    async def _reconcile_unarchived_group(
+        self,
+        parent_id: str,
+        group_items: list[PublishItem],
+        rel: str | None,
+        root_id: str,
+        already_moved_count: int,
+        context: PublishContext,
+        failures: list[str],
+    ) -> tuple[int, str, str]:
+        assert self._archive_files is not None
+        cur_root = root_id
+
+        def _remember_root(rebuilt_root: str) -> None:
+            nonlocal cur_root
+            cur_root = rebuilt_root
+
+        try:
+            if not (rel and cur_root):
+                raise RuntimeError("无 dir_tree 映射, 走平铺路径")
+            moved, cur_root = await self._archive_group_structured(
+                group_items,
+                parent_id,
+                rel,
+                cur_root,
+                on_root_rebuilt=_remember_root,
+            )
+            if moved < len(group_items):
+                failures.append(f"目录 {rel or parent_id}: 请求归档 {len(group_items)} 个文件，仅确认 {moved} 个")
+            else:
+                self._archived_item_ids.update(i.item_id for i in group_items)
+                await _mark_cleanup_done(context, [i.item_id for i in group_items])
+            tag = f"{rel}/ 补移 {moved}" if already_moved_count > 0 else f"{rel}/ {moved}"
+            return moved, tag, cur_root
+        except Exception as struct_err:
+            if isinstance(struct_err, PikPakArchiveMoveError) and struct_err.unconfirmed:
+                logger.warning(
+                    "结构化归档移动结果未在核验窗口内确认，跳过平铺回退以防并发移往不同目录 (保留待清理账本): "
+                    "parent=%s err=%s",
+                    parent_id,
+                    struct_err,
+                )
+                failures.append(
+                    f"目录 {rel or parent_id}: {len(group_items)} 个文件归档结果未确认 "
+                    f"({struct_err}) —— 已保留待后续核对"
+                )
+                return 0, "", cur_root
+            logger.warning(
+                "结构化归档对账失败, 回退平铺 (文件保留原位, 不影响任务终态): parent=%s err=%s",
+                parent_id,
+                struct_err,
+            )
+            try:
+                res = await self._archive_files([i.item_id for i in group_items], source_parent_id=parent_id)
+                moved = self._strict_moved(res)
+                if moved == 0:
+                    raise RuntimeError("平铺归档返回 moved=0")
+                if moved < len(group_items):
+                    failures.append(
+                        f"目录 {rel or parent_id}: 平铺补归档请求 {len(group_items)} 个文件，仅确认 {moved} 个"
+                    )
+                else:
+                    self._archived_item_ids.update(i.item_id for i in group_items)
+                    await _mark_cleanup_done(context, [i.item_id for i in group_items])
+                tag = f"平铺补移 {moved}" if already_moved_count > 0 else f"平铺回退 {moved}"
+                return moved, tag, cur_root
+            except Exception as flat_err:
+                logger.warning("平铺归档对账回退亦失败 (文件保留原位): parent=%s err=%s", parent_id, flat_err)
+                failures.append(
+                    f"目录 {rel or parent_id}: {len(group_items)} 个文件归档失败 "
+                    f"(结构化: {struct_err}; 平铺回退: {flat_err}) —— 文件已保留原位"
+                )
+                return 0, "", cur_root
 
     async def cleanup(self, items: list[PublishItem], context: PublishContext) -> str | None:
         if not items and (
@@ -233,14 +505,21 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
 
         self._require_deps()
 
+        await self._restore_unconfirmed_moves(context)
+
         # 终态兜底对账：过滤尚未即时归档移动的文件
-        unarchived_items = [i for i in items if i.item_id not in self._archived_item_ids]
+        failures: list[str] = []
+        for item in items:
+            if item.item_id in self._unconfirmed_moves:
+                await self._reconcile_immediate_move(item, context, failures)
+        unarchived_items = [
+            i for i in items if i.item_id not in self._archived_item_ids and i.item_id not in self._unconfirmed_moves
+        ]
         already_moved_count = len(self._archived_item_ids.intersection({i.item_id for i in items}))
         archived_total = already_moved_count
         summary_parts: list[str] = []
         if already_moved_count > 0:
             summary_parts.append(f"即时归档 {already_moved_count}")
-        failures: list[str] = []
 
         if unarchived_items:
             by_parent: dict[str, list[PublishItem]] = {}
@@ -267,52 +546,15 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                     first_rel = group_items[0].rel_path or ""
                     if "/" in first_rel:
                         rel = os.path.dirname(first_rel).replace("\\", "/").strip("/")
-                moved = 0
-                tag = ""
-                try:
-                    if rel and root_id:
-                        parent = root_id
-                        for seg in rel.split("/"):
-                            seg_clean = seg.strip()
-                            if seg_clean:
-                                parent = await resolve_archive_folder(parent, seg_clean)
-                        res = await archive_files_to_folder(
-                            [i.item_id for i in group_items],
-                            folder_id=parent,
-                            source_parent_id=parent_id,
-                        )
-                        moved = self._strict_moved(res)
-                        if moved == 0:
-                            raise RuntimeError("结构化归档返回 moved=0")
-                        if moved < len(group_items):
-                            failures.append(
-                                f"目录 {rel or parent_id}: 请求归档 {len(group_items)} 个文件，仅确认 {moved} 个"
-                            )
-                        tag = f"{rel}/ 补移 {moved}" if already_moved_count > 0 else f"{rel}/ {moved}"
-                    else:
-                        raise RuntimeError("无 dir_tree 映射, 走平铺路径")
-                except Exception as struct_err:
-                    logger.warning(
-                        "结构化归档对账失败, 回退平铺 (文件保留原位, 不影响任务终态): parent=%s err=%s",
-                        parent_id,
-                        struct_err,
-                    )
-                    try:
-                        res = await archive_files([i.item_id for i in group_items], source_parent_id=parent_id)
-                        moved = self._strict_moved(res)
-                        if moved == 0:
-                            raise RuntimeError("平铺归档返回 moved=0")
-                        if moved < len(group_items):
-                            failures.append(
-                                f"目录 {rel or parent_id}: 平铺补归档请求 {len(group_items)} 个文件，仅确认 {moved} 个"
-                            )
-                        tag = f"平铺补移 {moved}" if already_moved_count > 0 else f"平铺回退 {moved}"
-                    except Exception as flat_err:
-                        logger.warning("平铺归档对账回退亦失败 (文件保留原位): parent=%s err=%s", parent_id, flat_err)
-                        failures.append(
-                            f"目录 {rel or parent_id}: {len(group_items)} 个文件归档失败 "
-                            f"(结构化: {struct_err}; 平铺回退: {flat_err}) —— 文件已保留原位"
-                        )
+                moved, tag, root_id = await self._reconcile_unarchived_group(
+                    parent_id,
+                    group_items,
+                    rel,
+                    root_id,
+                    already_moved_count,
+                    context,
+                    failures,
+                )
                 archived_total += moved
                 if tag:
                     summary_parts.append(tag)
@@ -362,6 +604,82 @@ class PikPakDeleteCleanupStrategy(CleanupStrategy):
         self._delete_files = delete_files
         self._list_files_raw = list_files_raw
 
+    async def _delete_single_item_fallback(
+        self,
+        itm: PublishItem,
+        parent_id: str,
+        dir_label: str,
+        recovered_ids: set[str],
+        context: PublishContext,
+        failures: list[str],
+    ) -> int:
+        assert self._delete_files is not None
+        try:
+            await self._delete_files([itm.item_id], parent_id=parent_id)
+            await _mark_cleanup_done(context, [itm.item_id])
+            return 1
+        except PikPakNotFoundError as item_nf:
+            if itm.item_id in recovered_ids:
+                logger.info(
+                    "PikPak 跨重试待删除文件已不在源目录，视为已完成回收站清理: file=%s err=%s",
+                    itm.name,
+                    item_nf,
+                )
+                await _mark_cleanup_done(context, [itm.item_id])
+                return 0
+            logger.warning("PikPak 删除文件失败 (文件保留原位): parent=%s file=%s err=%s", parent_id, itm.name, item_nf)
+            failures.append(f"目录 {dir_label}: 文件 {itm.name} 删除失败 ({item_nf}) —— 文件已保留原位")
+            return 0
+        except Exception as item_err:
+            logger.warning(
+                "PikPak 删除文件失败 (文件保留原位): parent=%s file=%s err=%s", parent_id, itm.name, item_err
+            )
+            failures.append(f"目录 {dir_label}: 文件 {itm.name} 删除失败 ({item_err}) —— 文件已保留原位")
+            return 0
+
+    async def _delete_group(
+        self,
+        parent_id: str,
+        group: list[PublishItem],
+        dir_label: str,
+        recovered_ids: set[str],
+        context: PublishContext,
+        failures: list[str],
+    ) -> int:
+        assert self._delete_files is not None
+        try:
+            await self._delete_files([i.item_id for i in group], parent_id=parent_id)
+            await _mark_cleanup_done(context, [i.item_id for i in group])
+            return len(group)
+        except PikPakNotFoundError as nf_err:
+            if len(group) == 1 and group[0].item_id in recovered_ids:
+                logger.info(
+                    "PikPak 跨重试待删除文件已不在源目录，视为已完成回收站清理: file=%s err=%s",
+                    group[0].name,
+                    nf_err,
+                )
+                await _mark_cleanup_done(context, [group[0].item_id])
+                return 0
+            if len(group) > 1:
+                logger.warning(
+                    "PikPak 批量删除遇到缺失条目，降级逐个删除以确保其余文件完成清理: parent=%s err=%s",
+                    parent_id,
+                    nf_err,
+                )
+                deleted = 0
+                for itm in group:
+                    deleted += await self._delete_single_item_fallback(
+                        itm, parent_id, dir_label, recovered_ids, context, failures
+                    )
+                return deleted
+            logger.warning("PikPak 删除文件失败 (文件保留原位): parent=%s err=%s", parent_id, nf_err)
+            failures.append(f"目录 {dir_label}: {len(group)} 个文件删除失败 ({nf_err}) —— 文件已保留原位")
+            return 0
+        except Exception as e:
+            logger.warning("PikPak 删除文件失败 (文件保留原位): parent=%s err=%s", parent_id, e)
+            failures.append(f"目录 {dir_label}: {len(group)} 个文件删除失败 ({e}) —— 文件已保留原位")
+            return 0
+
     async def cleanup(self, items: list[PublishItem], context: PublishContext) -> str | None:
         if not items and (
             getattr(context, "cleanup_defer_unrelated_dirs", False)
@@ -381,15 +699,13 @@ class PikPakDeleteCleanupStrategy(CleanupStrategy):
         for item in items:
             by_parent.setdefault(item.parent_folder_id or "", []).append(item)
 
+        dir_tree = context.dir_tree or {}
+        recovered_ids = set(getattr(context, "recovered_cleanup_ids", set()) or set())
         deleted_total = 0
         failures: list[str] = []
         for parent_id, group in by_parent.items():
-            try:
-                await self._delete_files([i.item_id for i in group], parent_id=parent_id)
-                deleted_total += len(group)
-            except Exception as e:
-                logger.warning("PikPak 删除文件失败 (文件保留原位): parent=%s err=%s", parent_id, e)
-                failures.append(f"目录 {parent_id}: {len(group)} 个文件删除失败 ({e}) —— 文件已保留原位")
+            dir_label = dir_tree.get(parent_id) or parent_id or "根目录"
+            deleted_total += await self._delete_group(parent_id, group, dir_label, recovered_ids, context, failures)
 
         if failures:
             context.cleanup_had_failures = True

@@ -71,6 +71,13 @@ class PikPakPublishStrategy(TaskTypeStrategy):
         target_channel = params.get("target_channel") or params.get("target_chat")
         task_id = str(task.get("id") or "")
         force_republish = bool(params.get("force_republish"))
+        auto_cleanup_mode = str(params.get("auto_cleanup_mode") or "archive")
+        raw_pending_cleanup = params.get("pending_cleanup_ids")
+        pending_cleanup_set = (
+            {str(fid).strip() for fid in raw_pending_cleanup if str(fid or "").strip()}
+            if isinstance(raw_pending_cleanup, list) and auto_cleanup_mode in ("delete", "archive")
+            else set()
+        )
         if remote_files and target_channel:
             try:
                 from app.core.entity_resolver import parse_chat_identifier
@@ -78,14 +85,17 @@ class PikPakPublishStrategy(TaskTypeStrategy):
 
                 parsed_target = parse_chat_identifier(target_channel)
                 all_published = True
+                remote_fids: set[str] = set()
                 for rf in remote_files:
                     fid = rf.get("file_id") if isinstance(rf, dict) else getattr(rf, "file_id", None)
                     if not fid or (isinstance(fid, str) and not fid.strip()):
                         all_published = False
                         break
+                    fid_str = str(fid).strip()
+                    remote_fids.add(fid_str)
                     if force_republish:
                         pub_info = PublishHistoryRepository.get_published_info(
-                            parsed_target, "", 0, source_type="pikpak", remote_file_id=str(fid)
+                            parsed_target, "", 0, source_type="pikpak", remote_file_id=fid_str
                         )
                         # 若开启了 force_republish，仅当已发布记录确系由当前任务自身发布时才算本任务已完成，
                         # 避免历史旧任务的发布记录误导致未跑完的强制重传任务被过早标记为 completed
@@ -93,11 +103,13 @@ class PikPakPublishStrategy(TaskTypeStrategy):
                             all_published = False
                             break
                     elif not PublishHistoryRepository.is_published(
-                        parsed_target, "", 0, source_type="pikpak", remote_file_id=str(fid)
+                        parsed_target, "", 0, source_type="pikpak", remote_file_id=fid_str
                     ):
                         all_published = False
                         break
                 if all_published:
+                    if pending_cleanup_set & remote_fids:
+                        return False, {}, ""
                     return True, {}, "PikPak 发布任务中所有远端文件均已发布完成"
             except Exception as exc:
                 logger.debug("检查 PikPak 远端文件发布历史异常 (非致命): %s", exc)

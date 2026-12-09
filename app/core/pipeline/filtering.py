@@ -294,6 +294,12 @@ class BatchFilter:
             if was_published and (already_published_by_current_task or not context.force_republish):
                 # 包4 (J7): 防重命中明细聚合 (诊断视图防重表数据源); 计数语义不变
                 b.dedup_hits.append({"file_name": item.name, "size_bytes": item.size_bytes})
+                if (
+                    is_pikpak
+                    and context.auto_cleanup_mode in ("delete", "archive")
+                    and item.item_id in context.pending_cleanup_ids
+                ):
+                    b.recovered_cleanup.append(item)
                 counters.published += 1
                 b.published += 1
                 counters.done_bytes += item.size_bytes

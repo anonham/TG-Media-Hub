@@ -33,6 +33,10 @@ class PikPakNotFoundError(PikPakError):
     """资源不存在 (FILE_NOT_FOUND/INVALID_FILE_ID/INVALID_PARENT_ID)"""
 
 
+class PikPakArchiveTargetNotFoundError(PikPakNotFoundError):
+    """归档目标目录不存在、已被删除或移入回收站 (触发缓存失效与重建重试)"""
+
+
 class PikPakRiskControlError(PikPakError):
     """风控/验证页特征 (CLI 无稳定错误码, 预留映射; 真实样本到位后校准, 见 )"""
 
@@ -43,6 +47,25 @@ class PikPakTransientError(PikPakError):
 
 class PikPakCliError(PikPakError):
     """其余 CLI 域失败 (非零退出/超时/JSON 解析失败, 携带原始 code)"""
+
+
+class PikPakArchiveMoveError(PikPakCliError):
+    """归档移动异步任务失败或移动结果未生效 (PHASE_TYPE_ERROR / 目标目录未落地)"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        suspect_stale_target: bool = False,
+        unconfirmed: bool = False,
+        folder_id: str = "",
+        task_id: str | None = None,
+    ):
+        super().__init__(message)
+        self.suspect_stale_target = suspect_stale_target
+        self.unconfirmed = unconfirmed
+        self.folder_id = folder_id
+        self.task_id = task_id
 
 
 class PikPakCliTimeoutError(PikPakCliError):

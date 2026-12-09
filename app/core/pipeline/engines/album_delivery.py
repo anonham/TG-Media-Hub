@@ -18,6 +18,18 @@ class UnconfirmedAlbumError(FatalTaskError):
         super().__init__("相册发送结果未确认，请核对目标消息和任务中的 pending_album_delivery 后恢复")
 
 
+def _pending_cleanup_ids_for_confirmed(
+    context: PublishContext,
+    items: list[PublishItem],
+    confirmed: list[tuple[int, int]],
+    *,
+    is_pikpak: bool,
+) -> list[str] | None:
+    if not (is_pikpak and confirmed and context.auto_cleanup_mode in ("delete", "archive")):
+        return None
+    return [items[index].item_id for index, _ in confirmed]
+
+
 async def send_album_segment(
     client: Any,
     context: PublishContext,
@@ -78,6 +90,9 @@ async def send_album_segment(
                     transaction=cursor,
                 )
 
+        pending_cleanup_for_confirmed = _pending_cleanup_ids_for_confirmed(
+            context, items, confirmed, is_pikpak=is_pikpak
+        )
         try:
             await asyncio.to_thread(
                 TaskQueueRepository.update_album_delivery,
@@ -85,7 +100,10 @@ async def send_album_segment(
                 members,
                 finish=record_confirmed,
                 keep_pending=unconfirmed_members or None,
+                add_pending_cleanup_ids=pending_cleanup_for_confirmed,
             )
         except Exception as exc:
             raise UnconfirmedAlbumError() from exc
+        if pending_cleanup_for_confirmed:
+            context.pending_cleanup_ids.update(pending_cleanup_for_confirmed)
     return sent, tracked

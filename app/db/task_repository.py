@@ -15,7 +15,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable, Collection, Coroutine
+from collections.abc import Callable, Collection, Coroutine, Sequence
 from contextlib import AbstractContextManager, ExitStack
 from typing import Any, ClassVar, Literal
 
@@ -213,6 +213,8 @@ class TaskQueueRepository:
         "forget_missing_part",
         "reconcile_unconfirmed_part",
         "clear_part_checkpoint",
+        "add_pending_cleanup_ids",
+        "remove_pending_cleanup_ids",
     )
 
     @staticmethod
@@ -879,12 +881,30 @@ class TaskQueueRepository:
             )
 
     @staticmethod
+    def _merge_pending_cleanup_ids(params: dict[str, Any], item_ids: Sequence[str]) -> bool:
+        cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
+        if not cleaned:
+            return False
+        raw_existing = params.get("pending_cleanup_ids")
+        existing = (
+            [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
+            if isinstance(raw_existing, list)
+            else []
+        )
+        merged = list(dict.fromkeys([*existing, *cleaned]))
+        if merged == existing and "pending_cleanup_ids" in params:
+            return False
+        params["pending_cleanup_ids"] = merged
+        return True
+
+    @staticmethod
     def update_album_delivery(
         task_id: str,
         members: list[str],
         *,
         finish: Callable[[sqlite3.Cursor], None] | None = None,
         keep_pending: list[str] | None = None,
+        add_pending_cleanup_ids: Sequence[str] | None = None,
     ) -> bool:
         """Reserve a send, or commit its returned receipts and release confirmed members in one transaction."""
         with db_immediate_tx() as cursor:
@@ -905,6 +925,131 @@ class TaskQueueRepository:
                     params["pending_album_delivery"] = keep_pending
                 else:
                     del params["pending_album_delivery"]
+                if add_pending_cleanup_ids:
+                    TaskQueueRepository._merge_pending_cleanup_ids(params, add_pending_cleanup_ids)
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
+
+    @staticmethod
+    def commit_pikpak_item_published(
+        task_id: str,
+        *,
+        record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None,
+        add_pending_cleanup_ids: Sequence[str] | None = None,
+        clear_checkpoint_fid: str = "",
+        params_patch: dict[str, Any] | None = None,
+        reset_retry_count: bool = False,
+    ) -> bool:
+        """单事务 (BEGIN IMMEDIATE) 原子提交 PikPak 单文件发布历史、待清理账本、检查点清理与参数复位。"""
+        if not task_id:
+            return False
+        with db_immediate_tx() as cursor:
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            if record_history_fn is not None:
+                record_history_fn(cursor)
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            mutated = False
+            if add_pending_cleanup_ids and TaskQueueRepository._merge_pending_cleanup_ids(
+                params, add_pending_cleanup_ids
+            ):
+                mutated = True
+            if clear_checkpoint_fid:
+                checkpoints = params.get("pikpak_part_checkpoints")
+                if isinstance(checkpoints, dict) and str(clear_checkpoint_fid) in checkpoints:
+                    checkpoints.pop(str(clear_checkpoint_fid), None)
+                    mutated = True
+            if params_patch:
+                params.update(params_patch)
+                mutated = True
+            if mutated or reset_retry_count:
+                if reset_retry_count:
+                    cursor.execute(
+                        "UPDATE task_queue SET params_json = ?, retry_count = 0, updated_at = ? WHERE id = ?",
+                        (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+                    )
+            return True
+
+    @staticmethod
+    def add_pending_cleanup_ids(task_id: str, item_ids: Sequence[str]) -> bool:
+        """原子追加待清理 (delete/archive) 的远端 file_id 到 params_json.pending_cleanup_ids。"""
+        cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
+        if not task_id or not cleaned:
+            return False
+        with db_immediate_tx() as cursor:
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            if not TaskQueueRepository._merge_pending_cleanup_ids(params, cleaned):
+                return True
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
+
+    @staticmethod
+    def remove_pending_cleanup_ids(task_id: str, item_ids: Sequence[str]) -> bool:
+        """原子移除已完成清理的远端 file_id; 列表清空时移除键保持 params_json 整洁。"""
+        doomed = {str(fid).strip() for fid in item_ids if str(fid or "").strip()}
+        if not task_id or not doomed:
+            return False
+        with db_immediate_tx() as cursor:
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                return False
+            raw_existing = params.get("pending_cleanup_ids")
+            if not isinstance(raw_existing, list):
+                return False
+            remaining = [
+                str(fid).strip() for fid in raw_existing if str(fid or "").strip() and str(fid).strip() not in doomed
+            ]
+            if len(remaining) == len(raw_existing):
+                return False
+            moves = params.get("pending_archive_moves")
+            if isinstance(moves, list):
+                pending_moves = [
+                    move
+                    for move in moves
+                    if isinstance(move, dict) and isinstance(move.get("file_id"), str) and move["file_id"] not in doomed
+                ]
+                if pending_moves:
+                    params["pending_archive_moves"] = pending_moves
+                else:
+                    params.pop("pending_archive_moves", None)
+            if remaining:
+                params["pending_cleanup_ids"] = remaining
+            else:
+                params.pop("pending_cleanup_ids", None)
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1485,5 +1630,8 @@ class TaskQueueRepository:
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)
     clear_part_checkpoint_async = _AsyncFace(clear_part_checkpoint)
+    commit_pikpak_item_published_async = _AsyncFace(commit_pikpak_item_published)
+    add_pending_cleanup_ids_async = _AsyncFace(add_pending_cleanup_ids)
+    remove_pending_cleanup_ids_async = _AsyncFace(remove_pending_cleanup_ids)
     get_ids_by_statuses_async = _AsyncFace(get_ids_by_statuses)
     set_error_detail_async = _AsyncFace(set_error_detail)

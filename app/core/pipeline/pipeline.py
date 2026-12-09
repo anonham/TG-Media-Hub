@@ -12,6 +12,7 @@ Phase 6: 批次清理; Phase 5: 批次告示。
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -46,12 +47,16 @@ from app.core.pipeline.utils import (
     is_file_parts_invalid,
     is_image_item,
 )
-from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
+from app.core.scheduler import FatalTaskError, RetryableTaskError, UploadCancelledError, UploadPausedError
 from app.db.download_repository import DownloadHistoryRepository
 from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryRepository
 from app.db.task_repository import TaskQueueRepository
 
 logger = logging.getLogger(__name__)
+
+
+class PublishReceiptCommitError(FatalTaskError):
+    """Telegram accepted the send, but the local publish receipt could not be saved."""
 
 
 class PublishPipeline:
@@ -179,6 +184,103 @@ class PublishPipeline:
         except Exception as card_err:
             logger.warning("失败占位卡发送异常 (不阻塞主流程): %s", card_err)
 
+    async def _commit_pikpak_publish_receipt(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        *,
+        msg_id: int,
+        history_recorded: bool,
+        needs_pending_cleanup: bool,
+    ) -> None:
+        history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
+        record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None
+        if not history_recorded:
+
+            def _record_pikpak_history(cursor: sqlite3.Cursor) -> None:
+                PublishHistoryRepository.record(
+                    context.target_chat_id,
+                    history_path,
+                    item.size_bytes,
+                    "",
+                    source_type="pikpak",
+                    remote_file_id=item.item_id,
+                    tg_message_id=msg_id,
+                    task_id=context.task_id or "",
+                    transaction=cursor,
+                )
+
+            record_history_fn = _record_pikpak_history
+
+        pending_ids = [item.item_id] if needs_pending_cleanup else None
+        reset_patch = {
+            "throttle_strike_count": 0,
+            "data_risk_strike_count": 0,
+        }
+        if record_history_fn is None:
+            try:
+                await TaskQueueRepository.commit_pikpak_item_published_async(
+                    context.task_id,
+                    add_pending_cleanup_ids=pending_ids,
+                    clear_checkpoint_fid=item.item_id,
+                    params_patch=reset_patch,
+                    reset_retry_count=True,
+                )
+            except Exception as reset_err:
+                logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
+            return
+
+        # 原子提交发布历史 + 待清理账本 + 检查点清理与限流复位，杜绝崩溃窗口丢失清理义务；
+        # 遇瞬时 SQLite 锁竞争做短重试，最终失败转 FatalTaskError 阻断自动重试以防重复发往 Telegram。
+        committed = False
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                committed = await TaskQueueRepository.commit_pikpak_item_published_async(
+                    context.task_id,
+                    record_history_fn=record_history_fn,
+                    add_pending_cleanup_ids=pending_ids,
+                    clear_checkpoint_fid=item.item_id,
+                    params_patch=reset_patch,
+                    reset_retry_count=True,
+                )
+                last_err = None
+                break
+            except sqlite3.OperationalError as exc:
+                last_err = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.1 * (attempt + 1))
+                    continue
+                break
+            except Exception as exc:
+                last_err = exc
+                break
+
+        if last_err is not None:
+            raise PublishReceiptCommitError(
+                f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，但本地发布历史与待清理账本提交失败 "
+                f"({last_err})；已中止自动重试以防重复发送，请核对目标频道消息后处理"
+            ) from last_err
+
+        if not committed:
+            try:
+                await asyncio.to_thread(
+                    PublishHistoryRepository.record,
+                    context.target_chat_id,
+                    history_path,
+                    item.size_bytes,
+                    "",
+                    source_type="pikpak",
+                    remote_file_id=item.item_id,
+                    tg_message_id=msg_id,
+                    task_id=context.task_id or "",
+                )
+            except Exception as hist_err:
+                raise PublishReceiptCommitError(
+                    f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，任务记录缺失且防重历史写入失败 "
+                    f"({hist_err})；已中止自动重试以防重复发送"
+                ) from hist_err
+
     async def _record_success(
         self,
         item: PublishItem,
@@ -191,7 +293,16 @@ class PublishPipeline:
         dl_speed: float = 0.0,
         history_recorded: bool = False,
     ) -> None:
-        if not history_recorded:
+        needs_pending_cleanup = is_pikpak and context.auto_cleanup_mode in ("delete", "archive")
+        if is_pikpak and context.task_id:
+            await self._commit_pikpak_publish_receipt(
+                item,
+                context,
+                msg_id=msg_id,
+                history_recorded=history_recorded,
+                needs_pending_cleanup=needs_pending_cleanup,
+            )
+        elif not history_recorded:
             if is_pikpak:
                 history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
                 await asyncio.to_thread(
@@ -219,6 +330,8 @@ class PublishPipeline:
                     )
 
                 await asyncio.to_thread(_record_local_history)
+        if needs_pending_cleanup:
+            context.pending_cleanup_ids.add(item.item_id)
         counters.published += 1
         b.published += 1
         counters.newly += 1
@@ -241,25 +354,33 @@ class PublishPipeline:
             concurrency=conc,
             concurrency_total=conc,
         )
-        if is_pikpak and context.task_id:
-            try:
-                await TaskQueueRepository.clear_part_checkpoint_async(context.task_id, item.item_id)
-                await TaskQueueRepository.merge_params_async(
-                    context.task_id,
-                    {
-                        "throttle_strike_count": 0,
-                        "data_risk_strike_count": 0,
-                    },
-                    reset_retry_count=True,
-                )
-            except Exception as reset_err:
-                logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
 
-        if self.cleanup:
-            try:
-                await self.cleanup.archive_single_item(item, context)
-            except Exception as move_err:
-                logger.warning("单文件即时归档移动异常 (不阻塞主流程): %s", move_err)
+        await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
+
+    async def _track_and_run_post_publish_cleanup(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        *,
+        is_pikpak: bool,
+    ) -> None:
+        if is_pikpak and context.auto_cleanup_mode in ("delete", "archive"):
+            context.pending_cleanup_ids.add(item.item_id)
+
+        if not self.cleanup:
+            return
+        try:
+            archived = await self.cleanup.archive_single_item(item, context)
+        except Exception as move_err:
+            logger.warning("单文件即时归档移动异常 (不阻塞主流程): %s", move_err)
+            return
+        if archived and item.item_id in context.pending_cleanup_ids:
+            context.pending_cleanup_ids.discard(item.item_id)
+            if context.task_id:
+                try:
+                    await TaskQueueRepository.remove_pending_cleanup_ids_async(context.task_id, [item.item_id])
+                except Exception as cleanup_clear_err:
+                    logger.debug("清理即时归档待善后标记异常 (非致命): %s", cleanup_clear_err)
 
     async def _record_empty_outcome_failure(self, item: PublishItem, context: PublishContext, b: BatchState) -> None:
         """J5 (包1e): 引擎未返回有效消息 ID (message_ids 为空 / 末条为 0 —— padding、短
@@ -921,8 +1042,15 @@ class PublishPipeline:
         """执行统一发布流水线"""
         if context.task_id:
             task = await TaskQueueRepository.get_by_id_async(context.task_id)
-            if task and (task.get("params") or {}).get("pending_album_delivery"):
-                raise UnconfirmedAlbumError()
+            if task:
+                task_params = task.get("params") or {}
+                if task_params.get("pending_album_delivery"):
+                    raise UnconfirmedAlbumError()
+                persisted_pending = task_params.get("pending_cleanup_ids")
+                if isinstance(persisted_pending, list):
+                    context.pending_cleanup_ids.update(
+                        str(fid).strip() for fid in persisted_pending if str(fid or "").strip()
+                    )
         context.ignored_files.clear()
         batches = await self.source.get_batches(context)
         # 包3 (K3): medium 标识唯一权威 = context.source_type (两门面装配显式设置, 见
@@ -978,6 +1106,7 @@ class PublishPipeline:
         all_dedup: list[dict[str, Any]] = []  # 包4 (J7): 防重命中明细 (任务级聚合)
         all_archive_summaries: list[str] = []
         batch_reports: list[PublishResult] = []
+        had_cleanup_activity = False
         try:
             for batch_idx, batch in enumerate(batches):
                 check_signals(context)
@@ -991,21 +1120,40 @@ class PublishPipeline:
 
                 media_count = len(batch.items) - (len(context.ignored_files) - ignored_before)
                 # A batch consisting entirely of filtered files has no cleanup or notification work.
-                # A previous successful batch can still need the deferred final directory sweep.
-                if media_count == 0 and not counters.newly:
+                # A previous successful or recovered-cleanup batch can still need the deferred final directory sweep.
+                if media_count == 0 and not counters.newly and not had_cleanup_activity:
                     continue
+
+                cleanup_items: list[PublishItem] = []
+                seen_cleanup_ids: set[str] = set()
+                for ci in (*b.recovered_cleanup, *b.successful):
+                    if ci.item_id not in seen_cleanup_ids:
+                        seen_cleanup_ids.add(ci.item_id)
+                        cleanup_items.append(ci)
+                if cleanup_items:
+                    had_cleanup_activity = True
+                if b.recovered_cleanup:
+                    logger.info(
+                        "批次 [%s] 恢复跨重试待清理条目 %d 个 (auto_cleanup=%s)",
+                        batch.batch_id,
+                        len(b.recovered_cleanup),
+                        context.auto_cleanup_mode,
+                    )
 
                 # Phase 6: 批内清理 (失败不影响终态)
                 archive_summary, archive_failed = "", False
                 context.cleanup_had_failures = False
                 context.cleanup_defer_unrelated_dirs = batch_idx < len(batches) - 1
+                context.recovered_cleanup_ids = {i.item_id for i in b.recovered_cleanup}
                 try:
-                    if b.successful or not context.cleanup_defer_unrelated_dirs:
-                        archive_summary = await self.cleanup.cleanup(b.successful, context) or ""
+                    if cleanup_items or not context.cleanup_defer_unrelated_dirs:
+                        archive_summary = await self.cleanup.cleanup(cleanup_items, context) or ""
                         archive_failed = bool(getattr(context, "cleanup_had_failures", False))
                 except Exception as cleanup_err:
                     logger.warning("批次 [%s] 清理善后失败 (不影响任务终态): %s", batch.batch_id, cleanup_err)
                     archive_failed = True
+                finally:
+                    context.recovered_cleanup_ids = set()
                 if archive_summary:
                     all_archive_summaries.append(archive_summary)
 

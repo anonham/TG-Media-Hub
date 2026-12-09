@@ -10,6 +10,8 @@ from app.core.pikpak.meta import META_SUFFIX, meta_path, meta_stem, sanitize_met
 from app.core.pikpak.taxonomy import (
     AUDIT_PASS_STATUSES,
     FAILURE_DETAIL_TEXT,
+    PikPakArchiveMoveError,
+    PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
     PikPakError,
@@ -37,6 +39,8 @@ __all__ = [
     "META_SUFFIX",
     "THUMBNAIL_TIMEOUT_S",
     "ParsedFileItem",
+    "PikPakArchiveMoveError",
+    "PikPakArchiveTargetNotFoundError",
     "PikPakAuthError",
     "PikPakCliError",
     "PikPakError",

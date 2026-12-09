@@ -14,6 +14,7 @@ from app.core.connection_manager import connection_manager
 from app.core.executor_progress import make_executor_progress_cb
 from app.core.pikpak import PikPakError
 from app.core.pikpak.expander import notify_expansion_truncation
+from app.core.pipeline.pipeline import PublishReceiptCommitError
 from app.core.redact import redact_payload
 from app.core.runtime import (
     active_task_controls,
@@ -660,7 +661,10 @@ async def run_publish_pikpak_task(
         # 会命中 is_session_invalid_error 的 "unauthorized" 文本兜底特征, 若不放行守卫会把
         # PikPak 凭据失败误报为 Telegram 会话失效 → 误伤无关 userbot 账号 (,
         # 文本误伤同类教训); 两域异常一律走既有 PikPak 失败处理
-        if not isinstance(e, (PikPakError, ChunkProviderError)) and is_session_invalid_error(e):
+        # Post-send receipt failures can include remote filenames; their text is not a session signal.
+        if not isinstance(e, (PikPakError, ChunkProviderError, PublishReceiptCommitError)) and is_session_invalid_error(
+            e
+        ):
             await report_session_invalid(task_id, e, account_id=cfg.get("account_id"))
             release_runner_controls(task_id)
             return

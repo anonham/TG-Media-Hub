@@ -52,6 +52,7 @@ __all__ = [
     "PartDurationInflatedError",
     "PartOversizeError",
     "PartTruncatedError",
+    "PartTtlExpiredError",
     "ZeroDiskFmp4StreamUploader",
     "fmp4_runtime_state",
     "get_fmp4_global_semaphore",
@@ -168,6 +169,60 @@ class PartOversizeError(Exception):
             message
             or f"Part {part_index} oversize: emitted {total_emitted_bytes} bytes exceeds hard cap {max_part_bytes} bytes"
         )
+
+
+class PartTtlExpiredError(Exception):
+    """长耗时 fMP4 分卷在 SendMediaRequest 阶段遭遇临时分块过期 (如 FILE_PART_1_MISSING)，须触发缩容重规划"""
+
+    def __init__(
+        self,
+        part_index: int,
+        elapsed_s: float,
+        threshold_s: float = 0.0,
+        message: str = "",
+    ) -> None:
+        self.part_index = part_index
+        self.elapsed_s = float(elapsed_s)
+        self.threshold_s = float(threshold_s)
+        super().__init__(
+            message
+            or (
+                f"Part {part_index} streaming TTL expired after {self.elapsed_s:.1f}s "
+                f"(threshold={self.threshold_s:.1f}s)"
+            )
+        )
+
+
+def _resolve_telethon_flood_types() -> tuple[tuple[type[BaseException], ...], type[BaseException] | None]:
+    """解析 Telethon Flood 异常族 (含独立于 FloodWaitError 的 FloodPremiumWaitError 与基类 FloodError)。"""
+    try:
+        from telethon import errors as telethon_errors
+        from telethon.errors import FloodError, FloodWaitError
+
+        premium_cls = getattr(telethon_errors, "FloodPremiumWaitError", None)
+        if isinstance(premium_cls, type) and issubclass(premium_cls, BaseException):
+            return (FloodWaitError, premium_cls, FloodError), premium_cls
+        return (FloodWaitError, FloodError), None
+    except ImportError:
+        return (), None
+
+
+def _is_flood_wait_exception(exc: BaseException, flood_error_cls: Any) -> bool:
+    """对齐 upload_engine: 同时识别 Telethon Flood 异常族及携带有效 seconds 属性的限流异常。"""
+    if flood_error_cls and isinstance(exc, flood_error_cls):
+        return True
+    return getattr(exc, "seconds", None) is not None
+
+
+def _is_premium_flood_exception(
+    exc: BaseException,
+    premium_flood_cls: type[BaseException] | None = None,
+) -> bool:
+    return type(exc).__name__ == "FloodPremiumWaitError" or (
+        premium_flood_cls is not None
+        and premium_flood_cls.__name__ == "FloodPremiumWaitError"
+        and isinstance(exc, premium_flood_cls)
+    )
 
 
 _FFMPEG_THROTTLE_RE = re.compile(
@@ -983,6 +1038,7 @@ class ZeroDiskFmp4StreamUploader:
         self._capture_sink = capture_sink
         self.last_speed = 0.0
         self.total_emitted_bytes = 0
+        self.stream_started_at: float | None = None
         self.video_width = 0
         self.video_height = 0
         self._proc: asyncio.subprocess.Process | None = None
@@ -994,8 +1050,10 @@ class ZeroDiskFmp4StreamUploader:
         self._error_event = asyncio.Event()
         self._worker_exception: Exception | None = None
         self._flood_wait_until: float = 0.0
+        self._ordinary_flood_wait_until: float = 0.0
         self._total_flood_wait: float = 0.0
         self._max_cumulative_flood_wait: float = 180.0
+        self._max_consecutive_premium_waits_per_part: int = 10
         self._use_small_file_parts: bool = False
 
     def _is_real_telethon_client(self) -> bool:
@@ -1124,16 +1182,67 @@ class ZeroDiskFmp4StreamUploader:
                 return
             await asyncio.sleep(wait_rem)
 
-    async def _handle_worker_flood_wait(self, exc: Exception, part_index: int, total_parts: int) -> None:
-        wait_sec = max(int(getattr(exc, "seconds", 5) or 5), 1)
+    async def _handle_worker_flood_wait(
+        self,
+        exc: Exception,
+        part_index: int,
+        total_parts: int,
+        *,
+        premium_flood_cls: type[BaseException] | None = None,
+        premium_attempts: int = 0,
+    ) -> int:
+        is_premium_throttle = _is_premium_flood_exception(exc, premium_flood_cls)
+        default_sec = 3 if is_premium_throttle else 5
+        raw_sec = getattr(exc, "seconds", None)
+        try:
+            wait_sec = max(int(raw_sec if raw_sec is not None else default_sec) or default_sec, 1)
+        except (ValueError, TypeError):
+            wait_sec = default_sec
+
         now_ts = time.time()
-        effective_base = max(self._flood_wait_until, now_ts)
-        new_deadline = max(self._flood_wait_until, now_ts + wait_sec)
-        non_overlapping_wait = max(0.0, new_deadline - effective_base)
-        self._flood_wait_until = new_deadline
+
+        if is_premium_throttle:
+            # 对齐 upload_engine: 非会员上传速率整形 (每 ~20MB 触发一次 FloodPremiumWaitError)
+            # 仅执行跨 Worker 协同冷却退避，不重建连接、不计入 180s 风控熔断上限、不污染全局消息会话状态；
+            # 同时对同一分块加 per-part 连续无进展护栏，防止极端异常下死循环。
+            next_premium_attempts = premium_attempts + 1
+            if next_premium_attempts >= self._max_consecutive_premium_waits_per_part:
+                self._worker_exception = exc
+                self._error_event.set()
+                logger.error(
+                    "Upload worker aborted after %d consecutive %s on part %d (total %s): %s",
+                    next_premium_attempts,
+                    type(exc).__name__,
+                    part_index,
+                    str(total_parts),
+                    exc,
+                )
+                raise exc
+            self._flood_wait_until = max(self._flood_wait_until, now_ts + wait_sec)
+            logger.warning(
+                "Telegram %s in upload worker (part %d, total %s): cooling down %ds (%d/%d)",
+                type(exc).__name__,
+                part_index,
+                str(total_parts),
+                wait_sec,
+                next_premium_attempts,
+                self._max_consecutive_premium_waits_per_part,
+            )
+            await asyncio.sleep(wait_sec)
+            return next_premium_attempts
+
+        # 普通 FloodWait/FloodError 与 FloodPremiumWaitError 分离累计时间窗，
+        # 避免先前的非会员速率整形窗口稀释后续普通风控的 180s 熔断记账。
+        ordinary_base = max(self._ordinary_flood_wait_until, now_ts)
+        ordinary_deadline = max(self._ordinary_flood_wait_until, now_ts + wait_sec)
+        non_overlapping_wait = max(0.0, ordinary_deadline - ordinary_base)
+        self._ordinary_flood_wait_until = ordinary_deadline
+        self._flood_wait_until = max(self._flood_wait_until, ordinary_deadline)
+
         self._total_flood_wait += non_overlapping_wait
         logger.warning(
-            "Telegram FloodWaitError in upload worker (part %d, total %s): waiting %d+1s (cumulative: %.1fs/%.1fs)",
+            "Telegram %s in upload worker (part %d, total %s): waiting %d+1s (cumulative: %.1fs/%.1fs)",
+            type(exc).__name__,
             part_index,
             str(total_parts),
             wait_sec,
@@ -1159,6 +1268,7 @@ class ZeroDiskFmp4StreamUploader:
             raise exc
 
         await asyncio.sleep(wait_sec + 1)
+        return 0
 
     async def _upload_single_item(
         self,
@@ -1168,10 +1278,13 @@ class ZeroDiskFmp4StreamUploader:
         save_big_file_part_req: Any,
         flood_wait_error_cls: Any,
         save_file_part_req: Any = None,
+        *,
+        premium_flood_cls: type[BaseException] | None = None,
     ) -> None:
         part_index, total_parts, payload = item
         part_uploaded = False
         net_attempt = 0
+        premium_attempts = 0
 
         while not part_uploaded and not self._error_event.is_set():
             await self._wait_flood_cooldown()
@@ -1199,8 +1312,14 @@ class ZeroDiskFmp4StreamUploader:
                 part_uploaded = True
                 return
             except Exception as exc:
-                if flood_wait_error_cls and isinstance(exc, flood_wait_error_cls):
-                    await self._handle_worker_flood_wait(exc, part_index, total_parts)
+                if _is_flood_wait_exception(exc, flood_wait_error_cls):
+                    premium_attempts = await self._handle_worker_flood_wait(
+                        exc,
+                        part_index,
+                        total_parts,
+                        premium_flood_cls=premium_flood_cls,
+                        premium_attempts=premium_attempts,
+                    )
                     continue
 
                 net_attempt += 1
@@ -1233,10 +1352,7 @@ class ZeroDiskFmp4StreamUploader:
             SaveBigFilePartRequest = None
             SaveFilePartRequest = None
 
-        try:
-            from telethon.errors import FloodWaitError
-        except ImportError:
-            FloodWaitError = None
+        flood_error_types, premium_flood_cls = _resolve_telethon_flood_types()
 
         sender_idx = worker_id % self.max_workers
         while True:
@@ -1251,8 +1367,9 @@ class ZeroDiskFmp4StreamUploader:
                         sender_idx,
                         item,
                         SaveBigFilePartRequest,
-                        FloodWaitError,
+                        flood_error_types,
                         save_file_part_req=SaveFilePartRequest,
+                        premium_flood_cls=premium_flood_cls,
                     )
             finally:
                 self.chunk_queue.task_done()
@@ -1319,6 +1436,7 @@ class ZeroDiskFmp4StreamUploader:
             self._capture_sink = capture_sink
         sem = get_fmp4_global_semaphore()
         async with sem:
+            self.stream_started_at = time.monotonic()
             return await self._stream_to_telegram_core(
                 pikpak_url=pikpak_url,
                 start_sec=start_sec,

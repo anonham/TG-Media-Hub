@@ -83,8 +83,8 @@
 | `PIKPAK_NO_LOG` | `int` | 否 | `1` | `app/services/pikpak_service.py` | 禁用 PikPak CLI 冗余调试日志文件输出 |
 | `PIKPAK_CLI_BIN` | `str` | 否 | `pikpak` | `app/services/pikpak_service.py` | PikPak CLI 可执行二进制文件路径或命令名 |
 | `PIKPAK_STREAM_PREFETCH_MB` | `int` | 否 | `32` | `app/config.py` | 保留配置。当前传输引擎尚未读取此值，调整它不会改变预读窗口。 |
-| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py` | L1 环形内存容灾缓存开关（用于 PikPak 单发/`raw`/VSSE 的 Provider 上传，按次分配，与 fMP4 有界上传队列独立；低内存环境可置 `false`） |
-| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/stream_chunk_provider.py` | L1 环形内存容灾缓存字节预算（按 MiB 计费即 `* 1024 * 1024`，默认 `50` MiB；运行时可经设置中心 `pikpak_ring_buffer_mb` 在 `10~1024` 间覆盖；仅作用于 Provider 上传路径，不计入 `fmp4_universal` 队列） |
+| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | L1 内存缓存总开关：同时控制 Provider 上传的 `SlidingWindowRingBuffer`（PikPak 单发/`raw`/VSSE）与 fMP4 分页代理 `LocalPagedRangeProxy` 的统一共享分页池预算扩展（低内存环境置 `false` 时关闭环形缓存，分页代理退回 `4 × 2 MiB = 8 MiB` 最小共享页池） |
+| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 单活跃任务 L1 内存缓存字节预算（按 MiB 计费即 `* 1024 * 1024`，默认 `50` MiB；运行时可经设置中心 `pikpak_ring_buffer_mb` 在 `10~1024` 间覆盖）。同时供 Provider 上传路径（`SlidingWindowRingBuffer`）与 fMP4 分页代理路径（`LocalPagedRangeProxy` 统一共享 `2 MiB` 页池）复用，内存占用按 `PIKPAK_RING_BUFFER_MB × 活跃并发任务数` 叠加在约 `200~250 MiB` 基础 RSS 之上；不启用代理的直连 `fmp4_universal` 仍仅使用其有界上传队列 |
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |
@@ -115,3 +115,5 @@
    - 系统首次初始化建库时，环境变量的值会作为 `settings` 动态配置表的初始种子值（Seed）   - 在控制台「系统设置」中修改的动态配置项具有最高优先级，修改后直接持久化至数据库，不再受 `.env` 环境变量覆盖。
 3. **`SECRET_KEY` 与 2FA 会话失效**：
    若未配置 `SECRET_KEY`，系统使用 `DATA_DIR/.web_2fa_secret` 中的持久化密钥。轮换 `API_KEY` 后，已签发的 Web 2FA JWT 仍在原 24 小时有效期内有效。轮换显式签名密钥，或更换或删除持久化密钥文件使服务改用新密钥后，旧 JWT 将无法通过验签，需重新完成 2FA。
+4. **`PIKPAK_RING_BUFFER_MB` 与容器内存限额（`mem_limit`）联合规划**：
+   应用在容器内不对宿主机或 cgroup 内存配额做隐式硬编码假设。VSSE / Provider 上传（`SlidingWindowRingBuffer`）与 fMP4 分页代理回退（`LocalPagedRangeProxy` 统一共享 `2 MiB` 页池）都会按活跃任务分配最高 `PIKPAK_RING_BUFFER_MB` 的 L1 缓存（叠加在 Python / FFmpeg 约 `200~250 MiB` 基础 RSS 之上）。在 `1024 MiB`（`1 GiB`）等紧凑容器限额且并发任务数 $\ge 2$ 的场景下，请优先在控制台「系统设置」将 `pikpak_ring_buffer_mb` 下调至 `16~32`（按第 2 条优先级规则，`.env` 中的 `PIKPAK_RING_BUFFER_MB` 仅在首次建库时作为种子生效，已有部署改 `.env` 不会覆盖库内值；而在 `.env` 中设 `PIKPAK_ENABLE_RING_BUFFER=false` 可在重建容器后直接生效）并控制并发，避免触发 OOM Kill（详见 [生产部署指南](DEPLOYMENT.md) §1.3）。

@@ -7,9 +7,11 @@
 核心机制:
 1. L0 钉死热缓存 (Pinned Metadata Regions):
     Stage 0 已下载的 head_bytes 与 moov_bytes 注入为 L0 内存区域, 100% 内存直接命中 (0 ms, 0 远端请求)。
-2. L1 通道独立分页缓存 (Per-Channel Paged Ring Cache):
-   - video / main 通道: 默认 2 MiB 块大小, 单通道最多 4 页 (8 MiB), 顺序读时自动触发后台单飞预读下 1 页。
-   - audio 通道: 支持传入 precomputed audio_spans 进行精确有界拉取, 或使用 128 KiB 紧凑分页。
+2. L1 统一共享分页缓存 (Unified Shared Paged Ring Cache):
+   - 无 `audio_spans` 场景 (如 VSSE 熔断回退 fMP4 / 盲切 MP4 / MKV 分页代理): `video` / `audio` / `main`
+     共享同一 2 MiB 分页池与单飞在途表 (仅各自维护独立顺序读游标), 彻底消除双流 2× 上游重复拉取与
+     128 KiB 高 RTT 碎片 Range 请求; 支持接入 `PIKPAK_RING_BUFFER_MB` 字节预算与多页顺序预读窗口。
+   - 配置 `audio_spans` 场景 (Tier 2 旁路音频提取): `audio` 通道按预计算区间精确有界拉取, 区间外保留 128 KiB 紧凑块上限。
 3. 单飞去重 (Single-Flight Page/Span Dedup):
     同一 (channel, page/span) 在途拉取由独立的 asyncio.Task 托管并共享, 任意等待者取消不会破坏其他协程或导致死锁。
 4. 零断连 Keep-Alive:
@@ -104,24 +106,52 @@ def build_pinned_regions(head_bytes: bytes, moov_offset: int, moov_bytes: bytes 
     return pinned
 
 
-class _ChannelState:
-    """单个逻辑通道 (video, audio, main 等) 的独立 LRU 缓存与预读状态。"""
+class _PageCachePool:
+    """统一分页 LRU 缓存与单飞请求池 (无 audio_spans 时跨 video/audio/main 通道共享)。"""
 
-    def __init__(self, name: str, page_size: int, max_pages: int) -> None:
-        self.name = name
+    def __init__(self, page_size: int, max_pages: int) -> None:
         self.page_size = page_size
         self.max_pages = max_pages
         self.pages: OrderedDict[int, bytes] = OrderedDict()
         self.in_flight: dict[int, asyncio.Task[bytes]] = {}
+
+
+class _ChannelState:
+    """单个逻辑通道 (video, audio, main 等) 的顺序游标与关联分页池视图。"""
+
+    def __init__(self, name: str, pool: _PageCachePool) -> None:
+        self.name = name
+        self.pool = pool
+        self.page_size = pool.page_size
+        self.max_pages = pool.max_pages
+        self.pages = pool.pages
+        self.in_flight = pool.in_flight
         self.last_accessed_page: int | None = None
+
+
+def _resolve_shared_max_pages(
+    page_size: int,
+    max_pages_per_channel: int,
+    cache_budget_bytes: int | None,
+) -> int:
+    """将缓存字节预算换算为共享分页池驻留页上限。
+
+    当显式传入正数 ``cache_budget_bytes`` 时，按 ``cache_budget_bytes // page_size`` 向下取整，
+    且保底**最小驻留 1 页**（即至少 ``1 × page_size``），以保证单飞分页拉取不因 0 页容量退化抖动；
+    生产配置 ``pikpak_ring_buffer_mb`` 下限为 ``10 MiB``（远大于默认 ``2 MiB`` 单页）。
+    """
+    if cache_budget_bytes is not None and cache_budget_bytes > 0:
+        return max(1, int(cache_budget_bytes) // page_size)
+    return max_pages_per_channel
 
 
 class LocalPagedRangeProxy:
     """本地分页/区间回环 HTTP Range 代理服务。"""
 
-    DEFAULT_PAGE_SIZE = 2 * 1024 * 1024  # 2 MiB (video / main 大吞吐模式)
-    DEFAULT_AUDIO_PAGE_SIZE = 128 * 1024  # 128 KiB (audio 通道紧凑分页)
-    DEFAULT_MAX_PAGES_PER_CHANNEL = 4  # 4 页 (每通道最多 8 MiB, 双通道 16 MiB)
+    DEFAULT_PAGE_SIZE = 2 * 1024 * 1024  # 2 MiB (video / main / 无 spans 时的统一共享页大小)
+    DEFAULT_AUDIO_PAGE_SIZE = 128 * 1024  # 128 KiB (仅配置 audio_spans 时非映射间隙的紧凑块上限)
+    DEFAULT_MAX_PAGES_PER_CHANNEL = 4  # 未指定 cache_budget_bytes 时的默认页数 (4 × 2 MiB = 8 MiB)
+    DEFAULT_PAGE_PREFETCH_WINDOW = 1  # 默认顺序预读页数 (fMP4 代理按预取并发放大至 2~4 页)
     DEFAULT_SPAN_PREFETCH_WINDOW = 8  # Tier 2 音频 Span 滑动窗口并发预读数 (掩盖跨洋 RTT)
     DEFAULT_MAX_CACHED_SPANS = 32  # Tier 2 音频 Span 缓存容量上限 (48 KiB × 32 ≈ 1.5 MiB)
 
@@ -134,6 +164,8 @@ class LocalPagedRangeProxy:
         page_size: int = DEFAULT_PAGE_SIZE,
         audio_page_size: int = DEFAULT_AUDIO_PAGE_SIZE,
         max_pages_per_channel: int = DEFAULT_MAX_PAGES_PER_CHANNEL,
+        cache_budget_bytes: int | None = None,
+        page_prefetch_window: int = DEFAULT_PAGE_PREFETCH_WINDOW,
         span_prefetch_window: int = DEFAULT_SPAN_PREFETCH_WINDOW,
         max_cached_spans: int = DEFAULT_MAX_CACHED_SPANS,
         session_token: str | None = None,
@@ -145,6 +177,15 @@ class LocalPagedRangeProxy:
         self.page_size = max(4096, page_size)
         self.audio_page_size = max(4096, audio_page_size)
         self.max_pages_per_channel = max(1, max_pages_per_channel)
+        self.cache_budget_bytes = (
+            int(cache_budget_bytes) if (cache_budget_bytes is not None and cache_budget_bytes > 0) else None
+        )
+        self.max_shared_pages = _resolve_shared_max_pages(
+            self.page_size,
+            self.max_pages_per_channel,
+            self.cache_budget_bytes,
+        )
+        self.page_prefetch_window = max(0, int(page_prefetch_window))
         self.span_prefetch_window = max(0, span_prefetch_window)
         self.max_cached_spans = max(self.max_pages_per_channel, max_cached_spans, self.span_prefetch_window + 4)
         self.session_token = session_token or secrets.token_urlsafe(16)
@@ -175,7 +216,8 @@ class LocalPagedRangeProxy:
         self._span_cache: OrderedDict[int, bytes] = OrderedDict()
         self._span_in_flight: dict[int, asyncio.Task[bytes]] = {}
 
-        # 通道独立状态表
+        # 共享分页池 (无 audio_spans 时跨 video/audio/main 统一共享) 与逻辑通道游标表
+        self._shared_page_pool = _PageCachePool(page_size=self.page_size, max_pages=self.max_shared_pages)
         self._channels: dict[str, _ChannelState] = {}
 
         # 后台预读任务集合
@@ -278,18 +320,29 @@ class LocalPagedRangeProxy:
 
     def _cancel_all_tasks(self) -> list[asyncio.Task[Any]]:
         tasks: list[asyncio.Task[Any]] = []
+        seen_tasks: set[int] = set()
         for task in list(self._background_tasks):
             task.cancel()
             tasks.append(task)
-        for ch_state in self._channels.values():
-            for task in list(ch_state.in_flight.values()):
+            seen_tasks.add(id(task))
+        pools: list[_PageCachePool] = [self._shared_page_pool, *(ch.pool for ch in self._channels.values())]
+        seen_pools: set[int] = set()
+        for pool in pools:
+            if id(pool) in seen_pools:
+                continue
+            seen_pools.add(id(pool))
+            for task in list(pool.in_flight.values()):
                 task.cancel()
-                tasks.append(task)
-            ch_state.in_flight.clear()
-            ch_state.pages.clear()
+                if id(task) not in seen_tasks:
+                    tasks.append(task)
+                    seen_tasks.add(id(task))
+            pool.in_flight.clear()
+            pool.pages.clear()
         for task in list(self._span_in_flight.values()):
             task.cancel()
-            tasks.append(task)
+            if id(task) not in seen_tasks:
+                tasks.append(task)
+                seen_tasks.add(id(task))
         self._span_in_flight.clear()
         self._span_cache.clear()
         return tasks
@@ -377,15 +430,14 @@ class LocalPagedRangeProxy:
     def _get_channel_state(self, channel: str) -> _ChannelState:
         norm_ch = channel.strip("/").lower() or "main"
         if norm_ch not in self._channels:
-            if norm_ch == "audio":
-                p_size = self.audio_page_size
+            if norm_ch == "audio" and self._audio_spans:
+                pool = _PageCachePool(
+                    page_size=self.audio_page_size,
+                    max_pages=self.max_pages_per_channel,
+                )
             else:
-                p_size = self.page_size
-            self._channels[norm_ch] = _ChannelState(
-                name=norm_ch,
-                page_size=p_size,
-                max_pages=self.max_pages_per_channel,
-            )
+                pool = self._shared_page_pool
+            self._channels[norm_ch] = _ChannelState(name=norm_ch, pool=pool)
         return self._channels[norm_ch]
 
     def _find_pinned_region(self, offset: int) -> tuple[int, int, bytes] | None:
@@ -464,10 +516,9 @@ class LocalPagedRangeProxy:
             task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             state.in_flight[page_idx] = task
 
-        data = await asyncio.shield(task)
         if not is_prefetch:
             self._maybe_trigger_prefetch(state, page_idx)
-        return data
+        return await asyncio.shield(task)
 
     async def _fetch_span_data(self, span_start: int, span_end: int) -> bytes:
         """实际执行 Tier 2 音频 Span 数据拉取 (被单一 asyncio.Task 托管)。"""
@@ -545,15 +596,18 @@ class LocalPagedRangeProxy:
             )
 
     def _maybe_trigger_prefetch(self, state: _ChannelState, page_idx: int) -> None:
-        """检测到顺序读页 (page_idx == prev_page_idx + 1) 时自动触发后台预读 page_idx + 1。"""
+        """检测到顺序读页 (page_idx == prev_page_idx + 1) 时自动触发后台滑动窗口预读。"""
         prev_page = state.last_accessed_page
         state.last_accessed_page = page_idx
-        if self._closed or not self.enable_prefetch:
+        if self._closed or not self.enable_prefetch or self.page_prefetch_window <= 0:
             return
         if prev_page is not None and page_idx == prev_page + 1:
-            next_page = page_idx + 1
-            next_offset = next_page * state.page_size
-            if next_offset < self.total_bytes:
+            effective_window = min(self.page_prefetch_window, max(0, state.max_pages - 1))
+            for step in range(1, effective_window + 1):
+                next_page = page_idx + step
+                next_offset = next_page * state.page_size
+                if next_offset >= self.total_bytes:
+                    break
                 if next_page not in state.pages and next_page not in state.in_flight:
                     task = asyncio.create_task(self._prefetch_page(state, next_page))
                     self._background_tasks.add(task)

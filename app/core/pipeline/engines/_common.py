@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from telethon.errors import BadMessageError, FloodWaitError, ServerError
+from telethon.errors import BadMessageError, FloodError, FloodWaitError, ServerError
 
 from app.config import settings
 from app.core import cdn_transport as cdn_mod
@@ -576,6 +576,19 @@ def _make_pikpak_url_provider(
     return _url_provider
 
 
+async def _sleep_send_file_flood_wait(context: PublishContext | None, wait_sec: int) -> None:
+    """send_file Flood 退避睡眠，在有控制信号回调时保持 0.5s 轮询响应。"""
+    if context is not None and (context.is_cancelled is not None or context.is_paused is not None):
+        remaining = float(wait_sec + 1)
+        while remaining > 0:
+            _raise_if_control_signal(context)
+            step = min(0.5, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+        return
+    await asyncio.sleep(wait_sec + 1)
+
+
 async def _send_file_with_floodwait_retry(
     client: Any,
     chat_id: Any,
@@ -587,7 +600,8 @@ async def _send_file_with_floodwait_retry(
     registry: ClientRegistryPort | None = None,
     context: PublishContext | None = None,
 ) -> tuple[Any, Exception | None]:
-    """send_file 五次尝试骨架 (VSSE/fMP4 共享): FloodWait 睡眠 wait+1 重试并标记账号冷却;
+    """send_file 五次尝试骨架 (VSSE/fMP4 共享): FloodWait 睡眠 wait+1 重试并标记账号冷却
+    (FloodPremiumWaitError 仅退避不污染全局账号冷却);
     其余异常按 retry_other_errors 决定立即上抛 (VSSE) 或耗尽尝试后上抛 (fMP4)。
     thumb 流每轮 seek(0) (BytesIO 消费后可重发)。返回 (sent, last_sf_err)。
     账号池经 ClientRegistryPort 注入 (None → 默认单例适配器)。"""
@@ -607,24 +621,18 @@ async def _send_file_with_floodwait_retry(
         except Exception as sf_err:
             last_sf_err = sf_err
 
-            if isinstance(sf_err, FloodWaitError):
+            if isinstance(sf_err, (FloodWaitError, FloodError)):
                 if sf_attempt == 4:
                     raise
-                wait_sec = getattr(sf_err, "seconds", 5) or 5
-                logger.warning("Telegram FloodWaitError in send_file: waiting %d+1 seconds", wait_sec)
-                try:
-                    effective_registry.mark_flood_wait(client, wait_sec)
-                except Exception as fw_err:
-                    logger.debug("%s 标记 FloodWait 状态异常: %s", log_label, fw_err)
-                if context is not None and (context.is_cancelled is not None or context.is_paused is not None):
-                    remaining = float(wait_sec + 1)
-                    while remaining > 0:
-                        _raise_if_control_signal(context)
-                        step = min(0.5, remaining)
-                        await asyncio.sleep(step)
-                        remaining -= step
-                else:
-                    await asyncio.sleep(wait_sec + 1)
+                is_premium_flood = type(sf_err).__name__ == "FloodPremiumWaitError"
+                wait_sec = int(getattr(sf_err, "seconds", 5) or 5)
+                logger.warning("Telegram %s in send_file: waiting %d+1 seconds", type(sf_err).__name__, wait_sec)
+                if not is_premium_flood:
+                    try:
+                        effective_registry.mark_flood_wait(client, wait_sec)
+                    except Exception as fw_err:
+                        logger.debug("%s 标记 FloodWait 状态异常: %s", log_label, fw_err)
+                await _sleep_send_file_flood_wait(context, wait_sec)
                 continue
             if retry_other_errors and isinstance(sf_err, (ServerError, BadMessageError)):
                 if sf_attempt == 4:

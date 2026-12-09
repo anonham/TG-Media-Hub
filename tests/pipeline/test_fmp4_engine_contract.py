@@ -1668,3 +1668,396 @@ def test_compute_fmp4_plan_signature_distinguishes_blind_and_boundaries():
     ]
     assert compute_fmp4_plan_signature(p_kf) != compute_fmp4_plan_signature(p_shift)
     assert compute_fmp4_plan_signature(p_kf) != compute_fmp4_plan_signature(p_blind)
+
+
+@pytest.mark.asyncio
+async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_without_blind_retries(monkeypatch):
+    """Issue #59: fMP4 长耗时上传 (>= 45 min) 在 SendMediaRequest 遭遇 FilePartMissingError 时，
+    禁止按原分卷大小盲目重跑 3 次，必须立即回滚已发分卷并自适应缩容重规划 (2 -> 3)。"""
+    from telethon.errors import FilePartMissingError
+
+    from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+
+    mock_link_fn = AsyncMock(return_value=["https://cdn.example.com/long_ttl.mp4"])
+    engine = PikPakStreamTransportEngine(link_provider=mock_link_fn)
+
+    item = PublishItem(
+        item_id="fid_ttl_missing",
+        name="long_ttl.mp4",
+        size_bytes=2800 * 1024 * 1024,
+        duration_s=3600.0,
+        audio_codec="ac3",
+        source_type="pikpak",
+    )
+    mock_client = AsyncMock()
+    mock_client.delete_messages = AsyncMock()
+    mock_client.get_messages = AsyncMock(return_value=[None])
+
+    part_missing_err = FilePartMissingError(request=None, capture=1)
+    mock_client.send_file.side_effect = [
+        MagicMock(id=101),  # 初始 2 卷计划 Part 1 成功
+        part_missing_err,  # 初始 2 卷计划 Part 2 耗时 74 min 后触发 FILE_PART_1_MISSING
+        MagicMock(id=201),  # 缩容至 3 卷后 Part 1
+        MagicMock(id=202),  # 缩容至 3 卷后 Part 2
+        MagicMock(id=203),  # 缩容至 3 卷后 Part 3
+    ]
+    ctx = _make_context(userbot_client=mock_client, split_strategy="fmp4_universal")
+
+    initial_plans = [
+        Fmp4PartPlan(1, 2, 0.0, 1800.0, 1800.0, "long_ttl.part001.mp4", is_blind=True),
+        Fmp4PartPlan(2, 2, 1800.0, 3600.0, 1800.0, "long_ttl.part002.mp4", is_blind=True),
+    ]
+    replanned_plans = [
+        Fmp4PartPlan(1, 3, 0.0, 1200.0, 1200.0, "long_ttl.part001.mp4", is_blind=True),
+        Fmp4PartPlan(2, 3, 1200.0, 2400.0, 1200.0, "long_ttl.part002.mp4", is_blind=True),
+        Fmp4PartPlan(3, 3, 2400.0, 3600.0, 1200.0, "long_ttl.part003.mp4", is_blind=True),
+    ]
+
+    forced_calls: list[int | None] = []
+
+    def fake_plan(*_args, **kwargs):
+        forced = kwargs.get("force_num_parts")
+        forced_calls.append(forced)
+        return replanned_plans if forced == 3 else initial_plans
+
+    sim_mono = [1000.0]
+    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+
+    stream_calls: list[tuple[int, int]] = []
+
+    async def fake_stream_to_telegram(**kwargs):
+        p_idx = kwargs["part_index"]
+        # 通过当前计划判断第几次流式调用
+        stream_calls.append((p_idx, len(forced_calls)))
+        if len(stream_calls) == 2:
+            # 模拟第 2 卷上传耗时 74 分钟 (4440s >= 2700s 阈值)
+            sim_mono[0] += 74 * 60.0
+        else:
+            sim_mono[0] += 25 * 60.0
+        return MagicMock(), 1200.0
+
+    with (
+        patch.object(engine, "_precheck_cdn_range", new_callable=AsyncMock),
+        patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", side_effect=fake_plan),
+        patch(
+            "app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram",
+            side_effect=fake_stream_to_telegram,
+        ),
+    ):
+        outcome = await engine.send_item(item, ctx)
+
+    # 核心断言 1: 绝未对 74 分钟失败分卷做 3 次盲目重试 (总流式调用 = 初始 2 次 + 重规划 3 次 = 5 次)
+    assert len(stream_calls) == 5
+    # 核心断言 2: 已发孤儿分卷 [101] 被物理回滚，且重规划分卷数自适应由 2 -> 3
+    mock_client.delete_messages.assert_awaited_once_with(ctx.target_chat_id, [101])
+    assert forced_calls == [None, 3]
+    assert outcome.message_ids == [201, 202, 203]
+
+
+@pytest.mark.asyncio
+async def test_fmp4_short_vs_repeated_file_part_missing_adaptive_escalation(monkeypatch):
+    """Issue #59: 短耗时 (< 45 min) 偶发单次 FilePartMissingError 允许原地重试保住已发卷；
+    若连续第 2 次仍报 FilePartMissingError 或超长耗时 (> 75 min) 则自适应晋升并按耗时跨步扩容。"""
+    from telethon.errors import FilePartMissingError
+
+    from app.core.fmp4_pipe_uploader import PartTtlExpiredError
+    from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+
+    sim_mono = [500.0]
+    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+
+    item = PublishItem(item_id="fid_short_missing", name="short.mp4", size_bytes=2500 * 1024 * 1024)
+    plan = Fmp4PartPlan(2, 2, 900.0, 1800.0, 900.0, "short.part002.mp4")
+    ctx = _make_context(userbot_client=AsyncMock())
+
+    # 1. 短耗时 (20s) 单次偶发 FilePartMissingError -> 原地第 2 次重试即成功，不抛 PartTtlExpiredError
+    client_transient = AsyncMock()
+    client_transient.send_file.side_effect = [
+        FilePartMissingError(request=None, capture=1),
+        MagicMock(id=808),
+    ]
+
+    async def fast_stream(**_kwargs):
+        sim_mono[0] += 20.0
+        return MagicMock(), 900.0
+
+    with patch("app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram", side_effect=fast_stream):
+        msg_id, _, _, _ = await pik_fmp4.stream_fmp4_volume(
+            client_transient,
+            item,
+            plan,
+            "https://cdn.example.com/short.mp4",
+            ctx,
+            MagicMock(),
+            threshold=1950 * 1024 * 1024,
+            ext=".mp4",
+            copy_audio=True,
+            thumb_bytes=None,
+            prior_bytes=0,
+            total_planned=2,
+            workers_count=2,
+            in_flight_count=1,
+            refresh_url=AsyncMock(return_value="https://cdn.example.com/short2.mp4"),
+        )
+    assert msg_id == 808
+
+    # 2. 连续 2 次 FilePartMissingError (即使单次 35 min < 45 min) -> 第 2 次立即晋升 PartTtlExpiredError
+    client_repeat = AsyncMock()
+    client_repeat.send_file.side_effect = [
+        FilePartMissingError(request=None, capture=1),
+        FilePartMissingError(request=None, capture=1),
+    ]
+    repeat_calls = 0
+
+    async def medium_stream(**_kwargs):
+        nonlocal repeat_calls
+        repeat_calls += 1
+        sim_mono[0] += 35 * 60.0
+        return MagicMock(), 900.0
+
+    with (
+        patch("app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram", side_effect=medium_stream),
+        pytest.raises(PartTtlExpiredError),
+    ):
+        await pik_fmp4.stream_fmp4_volume(
+            client_repeat,
+            item,
+            plan,
+            "https://cdn.example.com/med.mp4",
+            ctx,
+            MagicMock(),
+            threshold=1950 * 1024 * 1024,
+            ext=".mp4",
+            copy_audio=True,
+            thumb_bytes=None,
+            prior_bytes=0,
+            total_planned=2,
+            workers_count=2,
+            in_flight_count=1,
+            refresh_url=AsyncMock(return_value="https://cdn.example.com/med2.mp4"),
+        )
+    assert repeat_calls == 2  # 第 2 次即晋升重规划，不再浪费第 3 次尝试
+
+    # 3. 验证超长耗时 (如 100 min) 重规划时自适应跨步缩容 2 -> 4
+    two_plans = [
+        Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "a.part001.mp4"),
+        Fmp4PartPlan(2, 2, 900.0, 1800.0, 900.0, "a.part002.mp4"),
+    ]
+    forced_parts, _ = await pik_fmp4.replan_fmp4_after_oversize(
+        AsyncMock(),
+        ctx,
+        MagicMock(),
+        two_plans,
+        [],
+        replan_count=1,
+        max_replan_attempts=3,
+        last_part_exc=PartTtlExpiredError(part_index=1, elapsed_s=100 * 60.0, threshold_s=45 * 60.0),
+        get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fresh.mp4"),
+        item_id="fid_short_missing",
+        task_store=AsyncMock(),
+    )
+    assert forced_parts == 4
+
+
+@pytest.mark.asyncio
+async def test_fmp4_replan_rollback_preserves_flood_premium_wait_as_retryable():
+    """Issue #59: 重规划物理回滚遭遇 FloodPremiumWaitError (FloodError 子类) 时，
+    必须按 RetryableTaskError(retry_after=seconds) 透传冷却而非误降级为通用删除失败。"""
+    from telethon.errors import FloodPremiumWaitError
+
+    from app.core.fmp4_pipe_uploader import PartTtlExpiredError
+    from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+    from app.core.scheduler import RetryableTaskError
+
+    client = AsyncMock()
+    client.delete_messages = AsyncMock(side_effect=FloodPremiumWaitError(request=None, capture=42))
+    ctx = _make_context(userbot_client=client)
+    two_plans = [
+        Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "a.part001.mp4"),
+        Fmp4PartPlan(2, 2, 900.0, 1800.0, 900.0, "a.part002.mp4"),
+    ]
+
+    with pytest.raises(RetryableTaskError) as exc_info:
+        await pik_fmp4.replan_fmp4_after_oversize(
+            client,
+            ctx,
+            MagicMock(),
+            two_plans,
+            [101],
+            replan_count=1,
+            max_replan_attempts=3,
+            last_part_exc=PartTtlExpiredError(part_index=2, elapsed_s=74 * 60.0, threshold_s=45 * 60.0),
+            get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fresh.mp4"),
+            item_id="fid_rollback_flood",
+            task_store=AsyncMock(),
+        )
+    assert exc_info.value.retry_after == 42.0
+    assert exc_info.value.is_flood_wait is False
+
+
+@pytest.mark.asyncio
+async def test_fmp4_file_part_missing_503_not_misclassified_as_cdn_throttle(monkeypatch):
+    """PR #60 回归: FilePartMissingError(capture=503) 文案含 '503'，不得被节点频控正则误判为 CDN 503。"""
+    from telethon.errors import FilePartMissingError
+
+    from app.core.fmp4_pipe_uploader import PartTtlExpiredError
+    from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+
+    sim_mono = [100.0]
+    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+
+    item = PublishItem(item_id="fid_part_503", name="part503.mp4", size_bytes=2500 * 1024 * 1024)
+    plan = Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "part503.part001.mp4")
+    ctx = _make_context(userbot_client=AsyncMock())
+
+    err_503 = FilePartMissingError(request=None, capture=503)
+    assert "503" in str(err_503)
+
+    client = AsyncMock()
+    client.send_file.side_effect = [err_503, FilePartMissingError(request=None, capture=503)]
+
+    async def fast_stream(**_kwargs):
+        sim_mono[0] += 15.0
+        return MagicMock(), 900.0
+
+    with (
+        patch("app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram", side_effect=fast_stream),
+        pytest.raises(PartTtlExpiredError),
+    ):
+        await pik_fmp4.stream_fmp4_volume(
+            client,
+            item,
+            plan,
+            "https://cdn.example.com/part503.mp4",
+            ctx,
+            MagicMock(),
+            threshold=1950 * 1024 * 1024,
+            ext=".mp4",
+            copy_audio=True,
+            thumb_bytes=None,
+            prior_bytes=0,
+            total_planned=2,
+            workers_count=2,
+            in_flight_count=1,
+            refresh_url=AsyncMock(return_value="https://cdn.example.com/part503_2.mp4"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_fmp4_ttl_timer_excludes_global_semaphore_wait(monkeypatch):
+    """PR #60 回归: 走真实 stream_to_telegram + 全局信号量获取，排队耗时不得计入 TTL 阈值，
+    仅统计获取信号量后的实际流式上传耗时。"""
+    from telethon.errors import FilePartMissingError
+
+    from app.core import fmp4_pipe_uploader as fmp4_mod
+    from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
+
+    sim_mono = [1000.0]
+    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(fmp4_mod.time, "monotonic", lambda: sim_mono[0])
+
+    sem_entries = 0
+
+    class _SlowSemaphore:
+        async def __aenter__(self):
+            nonlocal sem_entries
+            sem_entries += 1
+            # 模拟等待全局信号量排队 50 分钟 (>= 45 min 阈值)
+            sim_mono[0] += 50 * 60.0
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fmp4_mod, "get_fmp4_global_semaphore", lambda *_a, **_kw: _SlowSemaphore())
+
+    item = PublishItem(item_id="fid_sem_wait", name="sem_wait.mp4", size_bytes=2500 * 1024 * 1024)
+    plan = Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "sem_wait.part001.mp4")
+    ctx = _make_context(userbot_client=AsyncMock())
+
+    client = AsyncMock()
+    client.send_file.side_effect = [
+        FilePartMissingError(request=None, capture=1),
+        MagicMock(id=909),
+    ]
+
+    observed_started_at: list[float | None] = []
+
+    async def fast_core_stream(self, **_kwargs):
+        # 生产代码 stream_to_telegram 必须在拿到信号量后才记录 stream_started_at
+        assert self.stream_started_at == sim_mono[0]
+        observed_started_at.append(self.stream_started_at)
+        sim_mono[0] += 20.0
+        return MagicMock(), 900.0
+
+    with patch.object(
+        fmp4_mod.ZeroDiskFmp4StreamUploader,
+        "_stream_to_telegram_core",
+        autospec=True,
+        side_effect=fast_core_stream,
+    ):
+        msg_id, _, _, _ = await pik_fmp4.stream_fmp4_volume(
+            client,
+            item,
+            plan,
+            "https://cdn.example.com/sem_wait.mp4",
+            ctx,
+            MagicMock(),
+            threshold=1950 * 1024 * 1024,
+            ext=".mp4",
+            copy_audio=True,
+            thumb_bytes=None,
+            prior_bytes=0,
+            total_planned=2,
+            workers_count=2,
+            in_flight_count=1,
+            refresh_url=AsyncMock(return_value="https://cdn.example.com/sem_wait_2.mp4"),
+        )
+    assert msg_id == 909
+    assert sem_entries == 2
+    assert observed_started_at == [4000.0, 7020.0]
+
+
+@pytest.mark.asyncio
+async def test_send_file_with_floodwait_retry_skips_mark_flood_wait_on_premium_throttle(monkeypatch):
+    """PR #60 回归: _send_file_with_floodwait_retry 遇 FloodPremiumWaitError 仅退避不污染全局账号冷却，
+    普通 FloodWaitError 则正常调用 registry.mark_flood_wait。"""
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+    from app.core.pipeline.engines import _common as common_mod
+
+    monkeypatch.setattr(common_mod.asyncio, "sleep", AsyncMock())
+
+    registry = MagicMock()
+    client = AsyncMock()
+    client.send_file.side_effect = [
+        FloodPremiumWaitError(request=None, capture=4),
+        MagicMock(id=501),
+    ]
+    sent, _ = await common_mod._send_file_with_floodwait_retry(
+        client,
+        -100123,
+        MagicMock(),
+        {"caption": "c"},
+        retry_other_errors=False,
+        log_label="test",
+        registry=registry,
+    )
+    assert sent.id == 501
+    registry.mark_flood_wait.assert_not_called()
+
+    fw = FloodWaitError(request=None)
+    fw.seconds = 7
+    client2 = AsyncMock()
+    client2.send_file.side_effect = [fw, MagicMock(id=502)]
+    sent2, _ = await common_mod._send_file_with_floodwait_retry(
+        client2,
+        -100123,
+        MagicMock(),
+        {"caption": "c"},
+        retry_other_errors=False,
+        log_label="test",
+        registry=registry,
+    )
+    assert sent2.id == 502
+    registry.mark_flood_wait.assert_called_once_with(client2, 7)

@@ -673,6 +673,12 @@ class LocalDiskTransportEngine(MediaTransportEngine):
                     thumb_bytes=thumb_bytes,
                     msg_id=msg_id,
                 )
+            except FloodPremiumWaitError as exc:
+                raise RetryableTaskError(
+                    f"MPEG-TS remux delivery throttled: {exc}",
+                    retry_after=float(max(exc.seconds or 3, 1)),
+                    is_flood_wait=False,
+                ) from exc
             except Exception as delivery_err:
                 if retried_delivery or not is_file_parts_invalid(delivery_err):
                     raise

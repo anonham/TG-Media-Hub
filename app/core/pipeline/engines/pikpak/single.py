@@ -914,6 +914,12 @@ async def _remux_and_upload_pikpak_ts(
                 decision=decision,
                 msg_id=msg_id,
             )
+        except FloodPremiumWaitError as exc:
+            raise RetryableTaskError(
+                f"MPEG-TS remux delivery throttled: {exc}",
+                retry_after=float(max(exc.seconds or 3, 1)),
+                is_flood_wait=False,
+            ) from exc
         except Exception as delivery_err:
             if retried_delivery or not is_file_parts_invalid(delivery_err):
                 raise

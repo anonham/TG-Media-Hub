@@ -71,27 +71,49 @@ class RetryableTaskError(Exception):
             self.is_flood_wait = False
 
 
-def _extract_retryable_flood_wait_seconds(exc: BaseException) -> int:
-    """从 RetryableTaskError 的 retry_after 或包装因果链中提取 Telegram FloodWait/FloodError 秒数（0 表示非 FloodWait）."""
+def _extract_retryable_flood_wait_info(exc: BaseException) -> tuple[int, bool]:
+    """从 RetryableTaskError 的 retry_after 或包装因果链中提取 (秒数, 是否为 FloodPremiumWaitError)。"""
     direct_wait = getattr(exc, "retry_after", None)
-    if isinstance(direct_wait, (int, float)) and direct_wait > 0:
-        return int(direct_wait)
+    direct_sec = int(direct_wait) if isinstance(direct_wait, (int, float)) and direct_wait > 0 else 0
+
     visited: set[int] = set()
     cur: BaseException | None = exc.__cause__
+    cause_sec = 0
+    is_premium = False
     while cur is not None and id(cur) not in visited:
         visited.add(id(cur))
         if isinstance(cur, FloodWaitError):
-            return int(getattr(cur, "seconds", 60) or 60)
+            cause_sec = int(getattr(cur, "seconds", 60) or 60)
+            break
         if isinstance(cur, FloodError):
+            is_premium = type(cur).__name__ == "FloodPremiumWaitError"
             raw_sec = getattr(cur, "seconds", None)
             if isinstance(raw_sec, (int, float)) and raw_sec > 0:
-                return int(raw_sec)
+                cause_sec = int(raw_sec)
+            break
         inner_cause = getattr(cur, "cause", None)
         if isinstance(inner_cause, BaseException) and id(inner_cause) not in visited:
             cur = inner_cause
             continue
         cur = cur.__cause__
-    return 0
+
+    return (direct_sec if direct_sec > 0 else cause_sec), is_premium
+
+
+def _extract_retryable_flood_wait_seconds(exc: BaseException) -> int:
+    """从 RetryableTaskError 的 retry_after 或包装因果链中提取 Telegram FloodWait/FloodError 秒数（0 表示非 FloodWait）."""
+    return _extract_retryable_flood_wait_info(exc)[0]
+
+
+def _resolve_retryable_flood_policy(exc: RetryableTaskError) -> tuple[int, bool, float]:
+    """判定 RetryableTaskError 的冷却秒数、是否应标记全局账号冷却与最小重试退避时长。"""
+    flood_wait_sec, is_premium_cause = _extract_retryable_flood_wait_info(exc)
+    is_account_flood = getattr(exc, "is_flood_wait", True) and not is_premium_cause
+    should_mark = is_account_flood and flood_wait_sec > 0 and not getattr(exc, "flood_client_marked", False)
+    raw_retry_after = getattr(exc, "retry_after", 0)
+    retry_after_s = float(raw_retry_after) if isinstance(raw_retry_after, (int, float)) and raw_retry_after > 0 else 0.0
+    delay_floor = max(float(flood_wait_sec), retry_after_s)
+    return flood_wait_sec, should_mark, delay_floor
 
 
 def _resolve_scheduler_flood_wait(fwe: FloodError) -> tuple[int, bool, str]:
@@ -799,16 +821,9 @@ class TaskScheduler:
                 await self._handle_pikpak_tiered_cooldown(task_id, retry_count, max_retries, err_type, retry_after, exc)
             elif isinstance(exc, RetryableTaskError):
                 logger.warning("任务 [%s] 发生可重试瞬态异常: %s", task_id, exc)
-                flood_wait_sec = _extract_retryable_flood_wait_seconds(exc)
-                is_flood = getattr(exc, "is_flood_wait", True)
-                if (
-                    is_flood
-                    and flood_wait_sec > 0
-                    and not getattr(exc, "flood_client_marked", False)
-                    and account_id is not None
-                ):
+                flood_wait_sec, should_mark_flood, delay_floor = _resolve_retryable_flood_policy(exc)
+                if should_mark_flood and account_id is not None:
                     client_manager.mark_flood_wait(account_id, flood_wait_sec)
-                delay_floor = float(getattr(exc, "retry_after", 0) or 0) if not is_flood else float(flood_wait_sec)
                 eff_retry = retry_count
                 if task_type == "pikpak_publish":
                     cur_row = await TaskQueueRepository.get_by_id_async(task_id)

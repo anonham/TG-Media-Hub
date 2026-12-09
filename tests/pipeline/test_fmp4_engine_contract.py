@@ -1945,13 +1945,31 @@ async def test_fmp4_file_part_missing_503_not_misclassified_as_cdn_throttle(monk
 
 @pytest.mark.asyncio
 async def test_fmp4_ttl_timer_excludes_global_semaphore_wait(monkeypatch):
-    """PR #60 回归: 全局 FFmpeg 信号量排队耗时不得计入 TTL 阈值，仅统计获取信号量后的实际流式上传耗时。"""
+    """PR #60 回归: 走真实 stream_to_telegram + 全局信号量获取，排队耗时不得计入 TTL 阈值，
+    仅统计获取信号量后的实际流式上传耗时。"""
     from telethon.errors import FilePartMissingError
 
+    from app.core import fmp4_pipe_uploader as fmp4_mod
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     sim_mono = [1000.0]
     monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(fmp4_mod.time, "monotonic", lambda: sim_mono[0])
+
+    sem_entries = 0
+
+    class _SlowSemaphore:
+        async def __aenter__(self):
+            nonlocal sem_entries
+            sem_entries += 1
+            # 模拟等待全局信号量排队 50 分钟 (>= 45 min 阈值)
+            sim_mono[0] += 50 * 60.0
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fmp4_mod, "get_fmp4_global_semaphore", lambda *_a, **_kw: _SlowSemaphore())
 
     item = PublishItem(item_id="fid_sem_wait", name="sem_wait.mp4", size_bytes=2500 * 1024 * 1024)
     plan = Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "sem_wait.part001.mp4")
@@ -1963,17 +1981,20 @@ async def test_fmp4_ttl_timer_excludes_global_semaphore_wait(monkeypatch):
         MagicMock(id=909),
     ]
 
-    async def queued_then_fast_stream(self, **_kwargs):
-        # 模拟等待全局信号量排队 50 分钟 (>= 45 min 阈值)，拿到信号量后记录 stream_started_at，再上传仅耗时 20s
-        sim_mono[0] += 50 * 60.0
-        self.stream_started_at = sim_mono[0]
+    observed_started_at: list[float | None] = []
+
+    async def fast_core_stream(self, **_kwargs):
+        # 生产代码 stream_to_telegram 必须在拿到信号量后才记录 stream_started_at
+        assert self.stream_started_at == sim_mono[0]
+        observed_started_at.append(self.stream_started_at)
         sim_mono[0] += 20.0
         return MagicMock(), 900.0
 
-    with patch(
-        "app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram",
+    with patch.object(
+        fmp4_mod.ZeroDiskFmp4StreamUploader,
+        "_stream_to_telegram_core",
         autospec=True,
-        side_effect=queued_then_fast_stream,
+        side_effect=fast_core_stream,
     ):
         msg_id, _, _, _ = await pik_fmp4.stream_fmp4_volume(
             client,
@@ -1993,6 +2014,8 @@ async def test_fmp4_ttl_timer_excludes_global_semaphore_wait(monkeypatch):
             refresh_url=AsyncMock(return_value="https://cdn.example.com/sem_wait_2.mp4"),
         )
     assert msg_id == 909
+    assert sem_entries == 2
+    assert observed_started_at == [4000.0, 7020.0]
 
 
 @pytest.mark.asyncio

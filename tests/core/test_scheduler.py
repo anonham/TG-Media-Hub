@@ -2315,7 +2315,22 @@ async def test_scheduler_handles_direct_and_wrapped_flood_error_and_premium_wait
     assert m_retry_gen.await_args is not None
     assert m_retry_gen.await_args.kwargs["min_delay"] == 33
 
-    # 3. RetryableTaskError 包装 FloodPremiumWaitError 因果链 -> _extract_retryable_flood_wait_seconds 提取 seconds
+    # 3. 通用 RetryableTaskError 包装 FloodPremiumWaitError 因果链 (未显式设 is_flood_wait=False)
+    # -> 调度器须保留 min_delay=18.0，且不得触发账号级 mark_flood_wait
     wrapped = RetryableTaskError("wrapped premium flood")
     wrapped.__cause__ = FloodPremiumWaitError(request=None, capture=18)
     assert _extract_retryable_flood_wait_seconds(wrapped) == 18
+
+    async def wrapped_premium_executor(task_id: str, params: dict, account_id: int) -> None:
+        raise wrapped
+
+    sched._executors["pikpak_publish"] = wrapped_premium_executor
+    with (
+        patch("app.core.scheduler.client_manager.mark_flood_wait") as m_fw_wrapped,
+        patch.object(sched, "_handle_task_retry", new_callable=AsyncMock) as m_retry_wrapped,
+    ):
+        await sched._run_task_wrapper("t_prem_wrap", "pikpak_publish", {}, account_id=9, retry_count=0, max_retries=3)
+
+    m_fw_wrapped.assert_not_called()
+    assert m_retry_wrapped.await_args is not None
+    assert m_retry_wrapped.await_args.kwargs["min_delay"] == 18.0

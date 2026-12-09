@@ -393,6 +393,56 @@ async def test_remux_premium_throttle_reaches_scheduler(tmp_path: Path, source_t
     registry.mark_flood_wait.assert_not_called()
 
 
+@pytest.mark.parametrize("source_type", ["local", "pikpak"])
+@pytest.mark.parametrize("edit", [False, True])
+async def test_remux_delivery_premium_throttle_reaches_scheduler(tmp_path: Path, source_type: str, edit: bool):
+    """PR #60 回归: 重封装媒体交付阶段 (send_file/edit_message) 遇 FloodPremiumWaitError
+    须同样转为 RetryableTaskError(is_flood_wait=False)，不得落入 TransportError 直接失败。"""
+    ts_file = tmp_path / "clip_deliver.ts"
+    ts_file.touch()
+    item = PublishItem(
+        item_id=str(ts_file) if source_type == "local" else "clip_deliver",
+        name=ts_file.name,
+        size_bytes=1000,
+        video_codec="h264",
+        audio_codec="aac",
+        duration_s=8.0,
+        width=320,
+        height=240,
+        source_type=source_type,
+    )
+    rejection = FloodPremiumWaitError(request=None, capture=19)
+    client = AsyncMock()
+    client.send_file = AsyncMock(side_effect=rejection)
+    client.edit_message = AsyncMock(side_effect=rejection)
+    registry = MagicMock(userbot=client, bots=[])
+    ctx = _make_context(userbot_client=client, source_type=source_type, task_id=None)
+    if source_type == "local":
+        engine = LocalDiskTransportEngine(registry=registry)
+    else:
+        engine = PikPakStreamTransportEngine(
+            link_provider=AsyncMock(return_value=["https://cdn/clip_deliver.ts"]),
+            registry=registry,
+        )
+
+    handle = InputFile(id=999, parts=1, name="clip_deliver.mp4", md5_checksum="")
+    with (
+        patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch.object(LocalDiskTransportEngine, "_resolve_local_video_thumb", new_callable=AsyncMock, return_value=None),
+        patch.object(PikPakStreamTransportEngine, "_fetch_engine_thumb", new_callable=AsyncMock, return_value=None),
+        patch("app.core.pipeline.engines._common.asyncio.sleep", new_callable=AsyncMock),
+        patch.object(ZeroDiskFmp4StreamUploader, "stream_to_telegram", return_value=(handle, 8.0)) as stream,
+        pytest.raises(RetryableTaskError) as raised,
+    ):
+        await (engine.edit_item(item, ctx, 70) if edit else engine.send_item(item, ctx))
+
+    assert raised.value.__cause__ is rejection
+    assert raised.value.retry_after == 19.0
+    assert raised.value.is_flood_wait is False
+    stream.assert_awaited_once()
+    registry.mark_flood_wait.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_local_disk_send_and_edit_ts_auto_remux_and_fallback(tmp_path: Path):
     ts_file = tmp_path / "local_clip.ts"

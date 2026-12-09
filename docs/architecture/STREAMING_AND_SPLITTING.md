@@ -200,7 +200,7 @@ flowchart TD
 - **`-noaccurate_seek` 与 MKV/WebM 正向超调量 $\epsilon = +0.18\text{s}$**：
   - 凡 `start_sec > 0.0`（无论对齐还是盲切），FFmpeg 均附加 `-noaccurate_seek`，消除默认精准 Seek 引入的约 150ms 解码端音频前置修剪延迟，并作为时间盲切时的基础护栏；
   - 正向超调量 `seek_sec = start_sec + 0.18` **仅在 `start_sec > 0.0` 且输入为 MKV/WebM（`is_mkv=True`）时启用**，用于规避 MKV 解复用器在关键帧边界因浮点精度回退至上一关键帧（Demuxer N-1 fallback）导致的数秒画面重复或空洞；MP4/MOV/TS 等非 MKV 输入保持 `seek_sec = start_sec`。
-- **分卷时长容差差异与长耗时 TTL 自愈重规划 (`_validate_part_duration` / `PartTtlExpiredError`)**：非盲切分卷（`is_blind=False`，包括通过邻近测试的时间切分卷）的时长上界容差为 `+max(2.0s, 5%)`；盲切分卷（`is_blind=True`）放宽至 `+max(30.0s, 15%)` 以容忍 GOP 吸附漂移。盲切标记不影响时长下界。若触发 `PartDurationInflatedError`、`PartOversizeError`，或长耗时上传（$\ge 45\text{ min}$）在 `SendMediaRequest` 阶段因 Telegram 流式临时分块 TTL 过期触发 `FilePartMissingError`（如 `FILE_PART_1_MISSING`，晋升为 `PartTtlExpiredError`），编排层会跳过原分卷大小盲目重试，物理回滚已发分卷并自适应调大分卷数重规划（最多 3 次）。
+- **分卷时长容差差异与长耗时 TTL 自愈重规划 (`_validate_part_duration` / `PartTtlExpiredError`)**：非盲切分卷（`is_blind=False`，包括通过邻近测试的时间切分卷）的时长上界容差为 `+max(2.0s, 5%)`；盲切分卷（`is_blind=True`）放宽至 `+max(30.0s, 15%)` 以容忍 GOP 吸附漂移。盲切标记不影响时长下界。若触发 `PartDurationInflatedError`、`PartOversizeError`，或在 `SendMediaRequest` 阶段遭遇 Telegram 流式临时分块缺失 `FilePartMissingError`（如 `FILE_PART_1_MISSING`）且满足以下任一条件时——(1) 获取全局 FFmpeg 并发信号量后的实际上传耗时 $\ge 45\text{ min}$，或 (2) 同一分卷连续 2 次遭遇 `FilePartMissingError`（不限耗时）——异常均会晋升为 `PartTtlExpiredError`，编排层会跳过原分卷大小盲目重试，物理回滚已发分卷并自适应调大分卷数重规划（最多 3 次）。
 - **断点规划签名防混拼 (`compute_fmp4_plan_signature`)**：将每个分卷的 `(part_index, start_sec, end_sec, is_blind)` 纳入 SHA-256 规划签名，避免断点恢复时因探测降级为时间盲切而与先前关键帧对齐的分卷检查点错位拼接。
 
 ---

@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodError, FloodWaitError
 
 from app.config import settings
 from app.core.client_manager import client_manager
@@ -72,7 +72,7 @@ class RetryableTaskError(Exception):
 
 
 def _extract_retryable_flood_wait_seconds(exc: BaseException) -> int:
-    """从 RetryableTaskError 的 retry_after 或包装因果链中提取 Telegram FloodWait 秒数（0 表示非 FloodWait）."""
+    """从 RetryableTaskError 的 retry_after 或包装因果链中提取 Telegram FloodWait/FloodError 秒数（0 表示非 FloodWait）."""
     direct_wait = getattr(exc, "retry_after", None)
     if isinstance(direct_wait, (int, float)) and direct_wait > 0:
         return int(direct_wait)
@@ -82,12 +82,35 @@ def _extract_retryable_flood_wait_seconds(exc: BaseException) -> int:
         visited.add(id(cur))
         if isinstance(cur, FloodWaitError):
             return int(getattr(cur, "seconds", 60) or 60)
+        if isinstance(cur, FloodError):
+            raw_sec = getattr(cur, "seconds", None)
+            if isinstance(raw_sec, (int, float)) and raw_sec > 0:
+                return int(raw_sec)
         inner_cause = getattr(cur, "cause", None)
         if isinstance(inner_cause, BaseException) and id(inner_cause) not in visited:
             cur = inner_cause
             continue
         cur = cur.__cause__
     return 0
+
+
+def _resolve_scheduler_flood_wait(fwe: FloodError) -> tuple[int, bool, str]:
+    """解析直达调度器的 Telethon FloodWaitError / FloodError 冷却时长、是否应标记全局账号冷却与重试原因。"""
+    raw_sec = getattr(fwe, "seconds", None)
+    if isinstance(fwe, FloodWaitError):
+        wait_sec = int(raw_sec or 60)
+    elif isinstance(raw_sec, (int, float)) and raw_sec > 0:
+        wait_sec = int(raw_sec)
+    else:
+        wait_sec = 0
+    is_premium_flood = type(fwe).__name__ == "FloodPremiumWaitError"
+    should_mark_account = wait_sec > 0 and not is_premium_flood
+    reason = (
+        f"Telegram 限速冷却 ({type(fwe).__name__} {wait_sec}s)"
+        if wait_sec > 0
+        else f"Telegram 限速异常 ({type(fwe).__name__}: {fwe})"
+    )
+    return wait_sec, should_mark_account, reason
 
 
 class FatalTaskError(Exception):
@@ -732,14 +755,12 @@ class TaskScheduler:
         except asyncio.CancelledError:
             mark_task_executor_exit(task_id)
             logger.info("任务 [%s] 协程被取消退出", task_id)
-        except FloodWaitError as fwe:
+        except (FloodWaitError, FloodError) as fwe:
             mark_task_executor_exit(task_id)
-            wait_sec = getattr(fwe, "seconds", 60) or 60
-            if account_id is not None:
+            wait_sec, should_mark_account, flood_reason = _resolve_scheduler_flood_wait(fwe)
+            if account_id is not None and should_mark_account:
                 client_manager.mark_flood_wait(account_id, wait_sec)
-            await self._handle_task_retry(
-                task_id, retry_count, max_retries, f"Telegram 限速冷却 (FloodWait {wait_sec}s)", min_delay=wait_sec
-            )
+            await self._handle_task_retry(task_id, retry_count, max_retries, flood_reason, min_delay=wait_sec)
         except Exception as exc:
             mark_task_executor_exit(task_id)
             from app.core.pikpak.taxonomy import (

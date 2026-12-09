@@ -3310,3 +3310,86 @@ async def test_fmp4_worker_handles_generic_flood_error_without_sender_reconnect(
     assert not uploader._error_event.is_set()
     reconnect_mock.assert_not_awaited()
     assert any(d >= 5.0 for d in slept_delays)
+
+
+@pytest.mark.asyncio
+async def test_fmp4_ordinary_flood_180s_fuse_not_diluted_by_preceding_premium_wait(monkeypatch):
+    """PR #60 回归: 先发生的 FloodPremiumWaitError 不得稀释紧随其后的普通 FloodWaitError 180s 熔断记账。"""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+    sim_now = [3000.0]
+
+    async def noop_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.core.fmp4_pipe_uploader.asyncio.sleep", noop_sleep)
+    monkeypatch.setattr("app.core.fmp4_pipe_uploader.time.time", lambda: sim_now[0])
+    monkeypatch.setattr("app.core.client_manager.client_manager.mark_flood_wait", MagicMock())
+
+    uploader = ZeroDiskFmp4StreamUploader(client=AsyncMock(), max_workers=2, queue_size=8)
+    await uploader._handle_worker_flood_wait(
+        FloodPremiumWaitError(request=None, capture=15),
+        part_index=0,
+        total_parts=-1,
+        premium_flood_cls=FloodPremiumWaitError,
+    )
+    assert uploader._total_flood_wait == 0.0
+    assert uploader._flood_wait_until == 3015.0
+
+    # 同一时刻另一 Worker 收到 190s 普通 FloodWaitError (> 180s 上限)，必须全额计为 190s 并触发熔断
+    fw = FloodWaitError(request=None)
+    fw.seconds = 190
+    with pytest.raises(FloodWaitError):
+        await uploader._handle_worker_flood_wait(
+            fw,
+            part_index=1,
+            total_parts=-1,
+            premium_flood_cls=FloodPremiumWaitError,
+        )
+    assert uploader._total_flood_wait == 190.0
+    assert uploader._error_event.is_set()
+    assert uploader._worker_exception is fw
+
+
+@pytest.mark.asyncio
+async def test_fmp4_worker_aborts_on_per_part_consecutive_premium_wait_no_progress(monkeypatch):
+    """PR #60 回归: 同一分块连续触发 FloodPremiumWaitError 达到 per-part 上限后须熔断退出，防无限卡死。"""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from telethon.errors import FloodPremiumWaitError
+
+    sim_now = [4000.0]
+
+    async def fast_sleep(delay: float) -> None:
+        sim_now[0] += max(0.0, float(delay))
+
+    monkeypatch.setattr("app.core.fmp4_pipe_uploader.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("app.core.fmp4_pipe_uploader.time.time", lambda: sim_now[0])
+
+    reconnect_mock = AsyncMock()
+    uploader = ZeroDiskFmp4StreamUploader(client=AsyncMock(), max_workers=1, queue_size=8)
+    uploader.file_id = 77777
+    uploader._worker_senders = {0: MagicMock()}
+    monkeypatch.setattr(uploader, "_reconnect_worker_sender", reconnect_mock)
+
+    attempts = 0
+
+    async def always_premium_wait(_sender, _req):
+        nonlocal attempts
+        attempts += 1
+        raise FloodPremiumWaitError(request=None, capture=3)
+
+    monkeypatch.setattr(uploader, "_send_part_request", always_premium_wait)
+
+    await uploader.chunk_queue.put((0, 1, b"stuck"))
+    await uploader.chunk_queue.put(None)
+
+    with pytest.raises(FloodPremiumWaitError):
+        await asyncio.wait_for(uploader._upload_worker(0), timeout=5.0)
+
+    assert attempts == uploader._max_consecutive_premium_waits_per_part
+    assert uploader._error_event.is_set()
+    assert isinstance(uploader._worker_exception, FloodPremiumWaitError)
+    reconnect_mock.assert_not_awaited()

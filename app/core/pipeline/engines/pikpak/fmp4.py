@@ -296,6 +296,7 @@ async def _attempt_fmp4_part_upload(
     workers_count: int,
     in_flight_count: int,
     registry: ClientRegistryPort | None,
+    stream_started_ref: list[float] | None = None,
 ) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """fMP4 单次分卷尝试体:
     流式上传 → 发送 → 捕获记账; 成功返回 (msg_id, emitted_bytes, speed, url)。"""
@@ -331,6 +332,9 @@ async def _attempt_fmp4_part_upload(
     )
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes
+    effective_started_at = uploader.stream_started_at if uploader.stream_started_at is not None else attempt_started_at
+    if stream_started_ref is not None:
+        stream_started_ref[0] = effective_started_at
 
     send_kwargs = build_fmp4_send_kwargs(
         item,
@@ -353,7 +357,7 @@ async def _attempt_fmp4_part_upload(
         )
     except Exception as sf_exc:
         if is_file_part_missing_error(sf_exc):
-            elapsed_s = max(0.0, time.monotonic() - attempt_started_at)
+            elapsed_s = max(0.0, time.monotonic() - effective_started_at)
             if elapsed_s >= FMP4_PART_TTL_REPLAN_THRESHOLD_S:
                 raise fmp4_mod.PartTtlExpiredError(
                     part_index=plan.part_index,
@@ -449,12 +453,8 @@ def _handle_fmp4_attempt_exception(
     consecutive_part_missing: int,
     attempt_elapsed_s: float,
 ) -> int:
-    if _is_throttle_signature_error(pe):
-        capture_session.discard_part_sink(plan.part_name)
-        raise wrap_pikpak_failure(
-            scp_mod.PikPakThrottledError(f"fMP4 传输检测到节点频控/过载: {pe}", status=503)
-        ) from pe
-
+    # 先判 Telegram FilePartMissingError，避免分块编号恰好为 429/502/503/504 时
+    # ("Part 503 of the file is missing from storage") 被节点频控正则误判为 CDN 503。
     if is_file_part_missing_error(pe):
         consecutive_part_missing += 1
         if consecutive_part_missing >= 2:
@@ -469,6 +469,12 @@ def _handle_fmp4_attempt_exception(
                 ),
             ) from pe
         return consecutive_part_missing
+
+    if _is_throttle_signature_error(pe):
+        capture_session.discard_part_sink(plan.part_name)
+        raise wrap_pikpak_failure(
+            scp_mod.PikPakThrottledError(f"fMP4 传输检测到节点频控/过载: {pe}", status=503)
+        ) from pe
     return 0
 
 
@@ -512,7 +518,7 @@ async def stream_fmp4_volume(
             except Exception as link_err:
                 logger.warning("重新获取直链异常: %s", link_err)
 
-        attempt_t0 = time.monotonic()
+        stream_started_ref = [time.monotonic()]
         try:
             return await _attempt_fmp4_part_upload(
                 client,
@@ -530,12 +536,18 @@ async def stream_fmp4_volume(
                 workers_count=workers_count,
                 in_flight_count=in_flight_count,
                 registry=registry,
+                stream_started_ref=stream_started_ref,
             )
         except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
             raise
         except (FloodWaitError, FloodError) as exc:
             wait_sec = float(getattr(exc, "seconds", 60) or 60)
-            raise RetryableTaskError(f"分卷发送遇 FloodWait ({int(wait_sec)}s)", retry_after=wait_sec) from exc
+            is_premium_flood = type(exc).__name__ == "FloodPremiumWaitError"
+            raise RetryableTaskError(
+                f"分卷发送遇 {type(exc).__name__} ({int(wait_sec)}s)",
+                retry_after=wait_sec,
+                is_flood_wait=not is_premium_flood,
+            ) from exc
         except (fmp4_mod.PartOversizeError, fmp4_mod.PartDurationInflatedError, fmp4_mod.PartTtlExpiredError):
             capture_session.discard_part_sink(plan.part_name)
             raise
@@ -558,7 +570,7 @@ async def stream_fmp4_volume(
                 plan=plan,
                 capture_session=capture_session,
                 consecutive_part_missing=consecutive_part_missing,
-                attempt_elapsed_s=max(0.0, time.monotonic() - attempt_t0),
+                attempt_elapsed_s=max(0.0, time.monotonic() - stream_started_ref[0]),
             )
             logger.warning(
                 "⚠️ fMP4 Part %d/%d 传输异常 (尝试 %d/3): %s",
@@ -617,9 +629,11 @@ async def replan_fmp4_after_oversize(
                 raise RetryableTaskError("无法确认旧分卷已删除")
         except (FloodWaitError, FloodError) as fw_err:
             wait_sec = float(getattr(fw_err, "seconds", 60) or 60)
+            is_premium_flood = type(fw_err).__name__ == "FloodPremiumWaitError"
             raise RetryableTaskError(
-                f"重规划回滚遇 FloodWait ({int(wait_sec)}s)",
+                f"重规划回滚遇 {type(fw_err).__name__} ({int(wait_sec)}s)",
                 retry_after=wait_sec,
+                is_flood_wait=not is_premium_flood,
             ) from fw_err
         except Exception as del_err:
             logger.error("回滚孤儿消息异常: %s", del_err)

@@ -134,6 +134,12 @@ def _resolve_shared_max_pages(
     max_pages_per_channel: int,
     cache_budget_bytes: int | None,
 ) -> int:
+    """将缓存字节预算换算为共享分页池驻留页上限。
+
+    当显式传入正数 ``cache_budget_bytes`` 时，按 ``cache_budget_bytes // page_size`` 向下取整，
+    且保底**最小驻留 1 页**（即至少 ``1 × page_size``），以保证单飞分页拉取不因 0 页容量退化抖动；
+    生产配置 ``pikpak_ring_buffer_mb`` 下限为 ``10 MiB``（远大于默认 ``2 MiB`` 单页）。
+    """
     if cache_budget_bytes is not None and cache_budget_bytes > 0:
         return max(1, int(cache_budget_bytes) // page_size)
     return max_pages_per_channel

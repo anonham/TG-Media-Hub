@@ -82,9 +82,9 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 
 | 部署规格与容器内存配额 | 推荐参数组合 | 运维说明 |
 | :--- | :--- | :--- |
-| **紧凑配额（如 `1024 MiB` / `1 GiB` 限制）** | `PIKPAK_RING_BUFFER_MB=16~32`（或 `PIKPAK_ENABLE_RING_BUFFER=false`），全局并发任务数 `1`（调低缓冲后 $\le 2$） | 若在 `1 GiB` 内存限制下维持默认 `50 MiB` 缓冲且开启 $\ge 2$ 路并发（叠加 FFmpeg / Tier 2 峰值），极易触发 cgroup OOM Kill |
+| **紧凑配额（如 `1024 MiB` / `1 GiB` 限制）** | 设置中心将 `pikpak_ring_buffer_mb` 调低至 `16~32`（新建库可在 `.env` 中设 `PIKPAK_RING_BUFFER_MB`，已有库以设置中心为准；或直接在 `.env` 设 `PIKPAK_ENABLE_RING_BUFFER=false`），全局并发任务数 `1`（调低缓冲后 $\le 2$） | 若在 `1 GiB` 内存限制下维持默认 `50 MiB` 缓冲且开启 $\ge 2$ 路并发（叠加 FFmpeg / Tier 2 峰值），极易触发 cgroup OOM Kill |
 | **标准 `2C2G` 实例（Compose 默认 `mem_limit: 1536m`）** | `PIKPAK_RING_BUFFER_MB=50`（默认），全局并发任务数 `1 ~ 2` | 兼顾跨洋高 RTT 抗抖动、双流零重复拉取与内存安全余量 |
-| **大缓冲高吞吐档（`pikpak_ring_buffer_mb >= 128`）** | 容器 `mem_limit` 按 `250 MiB + (PIKPAK_RING_BUFFER_MB + 64 MiB) × 并发任务数` 留足余量同步上调 | 调大设置中心 `pikpak_ring_buffer_mb` 或并发度前，务必先确认容器 `mem_limit` 与宿主机空闲物理内存充足 |
+| **大缓冲高吞吐档（`pikpak_ring_buffer_mb >= 128`）** | 容器 `mem_limit` 按 `250 MiB + (PIKPAK_RING_BUFFER_MB + 64 MiB) × 并发任务数` 留足余量同步上调（该估算不含 VSSE Tier 2 非 AAC 旁路音轨提取约 `220~330 MiB/路` 的短时峰值，涉及非 AAC 并发转码时需额外预留） | 调大设置中心 `pikpak_ring_buffer_mb` 或并发度前，务必先确认容器 `mem_limit` 与宿主机空闲物理内存充足 |
 
 ---
 

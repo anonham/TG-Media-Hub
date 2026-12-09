@@ -1028,15 +1028,25 @@ async def test_shared_page_cache_respects_cache_budget_bytes_and_multipage_prefe
         assert len(proxy._shared_page_pool.pages) <= 4
         assert sum(len(p) for p in proxy._shared_page_pool.pages.values()) <= 4 * page_size
 
-        # audio 通道读取已预读的 page 2..4 必须 100% 共享 L1 命中，零重复拉取 (仅可能向前预读 page 5..7)
+        # 先冻结进一步前向预读，确定性验证 audio 读取已预读的 page 2..4 必须 100% 共享 L1 命中，
+        # 避免 4 页 LRU 池在读取 page 2/3 时预读 page 5/6 把尚未读取的 page 4 挤出引发竞态抖动
+        proxy.enable_prefetch = False
         before_l1_hits = proxy.l1_hits
         for idx in (2, 3, 4):
             s = idx * page_size
             async with session.get(proxy.audio_url, headers={"Range": f"bytes={s}-{s + 1023}"}) as ra:
                 assert await ra.read() == data[s : s + 1024]
-        assert proxy.l1_hits >= before_l1_hits + 3
+        assert proxy.l1_hits == before_l1_hits + 3
+        assert provider.call_count == 5
         fetched_offsets = [off for off, _ in provider.fetch_history]
         for idx in (2, 3, 4):
             assert fetched_offsets.count(idx * page_size) == 1
+
+        # 恢复预读后继续向后顺序读取，验证后续多页预读仍严格遵守 4 页驻留上限
+        proxy.enable_prefetch = True
+        s5 = 5 * page_size
+        async with session.get(proxy.audio_url, headers={"Range": f"bytes={s5}-{s5 + 1023}"}) as r5:
+            assert await r5.read() == data[s5 : s5 + 1024]
         await wait_until(lambda: not proxy._background_tasks, timeout_s=2.0)
         assert len(proxy._shared_page_pool.pages) <= 4
+        assert sum(len(p) for p in proxy._shared_page_pool.pages.values()) <= 4 * page_size

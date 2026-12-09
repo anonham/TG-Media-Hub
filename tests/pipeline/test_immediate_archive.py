@@ -2040,3 +2040,137 @@ def test_prepare_task_resume_holds_off_completion_while_pending_cleanup_exists()
     assert completed_pending is False
     assert completed_done is True
     assert "发布完成" in msg
+
+
+@pytest.mark.asyncio
+async def test_single_item_publish_history_and_pending_cleanup_commit_atomically():
+    """回归: 单文件发布历史与 pending_cleanup_ids 同事务原子提交; 任务表写入失败时发布历史整体回滚。"""
+    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.runtime import BatchState, Counters
+    from app.db.database import get_db
+    from app.db.publish_repository import PublishHistoryRepository
+
+    task_id = "t_47_atomic_single"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {
+            "target_channel": TARGET,
+            "auto_cleanup_mode": "delete",
+            "throttle_strike_count": 3,
+            "data_risk_strike_count": 2,
+            "pikpak_part_checkpoints": {"F_ATOMIC": {"delivered": {"1": 100}}},
+        },
+    )
+
+    pipeline = PublishPipeline(source=MagicMock(), engine=MagicMock(), cleanup=None, notifier=MagicMock())
+    item = PublishItem(item_id="F_ATOMIC", name="atomic.mp4", size_bytes=512, parent_folder_id="P1")
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="delete",
+    )
+
+    # 1. 注入 task_queue 更新失败触发器 (跨线程连接可见)，验证 publish_history 与 task_queue 同事务回滚
+    conn = get_db()
+    conn.execute(
+        """
+        CREATE TRIGGER fail_task_queue_update
+        BEFORE UPDATE ON task_queue
+        WHEN NEW.id = 't_47_atomic_single'
+        BEGIN
+            SELECT RAISE(ABORT, 'simulated task_queue write failure');
+        END;
+        """
+    )
+    conn.commit()
+    try:
+        with pytest.raises(Exception, match="simulated task_queue write failure"):
+            await pipeline._record_success(
+                item,
+                ctx,
+                Counters(total_files=1),
+                BatchState(),
+                msg_id=9001,
+                is_pikpak=True,
+                history_recorded=False,
+            )
+    finally:
+        conn.execute("DROP TRIGGER IF EXISTS fail_task_queue_update")
+        conn.commit()
+
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is False
+    )
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") is None
+
+    # 2. 正常提交: publish_history、pending_cleanup_ids、检查点清理与限流计数复位一次性生效
+    await pipeline._record_success(
+        item,
+        ctx,
+        Counters(total_files=1),
+        BatchState(),
+        msg_id=9002,
+        is_pikpak=True,
+        history_recorded=False,
+    )
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is True
+    )
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert params.get("pending_cleanup_ids") == ["F_ATOMIC"]
+    assert params.get("throttle_strike_count") == 0
+    assert params.get("data_risk_strike_count") == 0
+    assert "F_ATOMIC" not in (params.get("pikpak_part_checkpoints") or {})
+
+
+@pytest.mark.asyncio
+async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_failure():
+    """回归: 首组重建归档根目录后即便二次重试仍失败，已重建的 root_id 仍传给后续组，避免重复撞陈旧根。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError, PikPakArchiveTargetNotFoundError
+
+    TaskQueueRepository.create("t_54_rebuilt_fail", "pikpak_publish", {"target_channel": TARGET})
+    root_calls = {"n": 0}
+    attempted_targets: list[tuple[list[str], str]] = []
+
+    async def fake_resolve(parent, name=""):
+        if parent == "":
+            root_calls["n"] += 1
+            return "root_stale" if root_calls["n"] == 1 else "root_rebuilt"
+        return f"{parent}/{name}"
+
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+        attempted_targets.append((list(file_ids), folder_id))
+        if folder_id.startswith("root_stale"):
+            raise PikPakArchiveTargetNotFoundError("target folder no longer exists")
+        if file_ids == ["f1"]:
+            raise PikPakArchiveMoveError("PHASE_TYPE_ERROR: permission denied", suspect_stale_target=False)
+        return {"archive_folder_id": folder_id, "moved": len(file_ids)}
+
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=fake_to_folder,
+        archive_files=AsyncMock(return_value={"archive_folder_id": "flat_root", "moved": 1}),
+        invalidate_archive_folder_cache=lambda _fid=None: None,
+    )
+    ctx = PublishContext(
+        task_id="t_54_rebuilt_fail",
+        target_chat_id=-1009000000010,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Show/S1", "p2": "Show/S2"},
+    )
+    items = [
+        PublishItem(item_id="f1", name="1.mp4", size_bytes=100, parent_folder_id="p1"),
+        PublishItem(item_id="f2", name="2.mp4", size_bytes=100, parent_folder_id="p2"),
+    ]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert "已归档 2 个文件" in summary
+    assert root_calls["n"] == 2
+    assert attempted_targets == [
+        (["f1"], "root_stale/Show/S1"),
+        (["f1"], "root_rebuilt/Show/S1"),
+        (["f2"], "root_rebuilt/Show/S2"),
+    ]

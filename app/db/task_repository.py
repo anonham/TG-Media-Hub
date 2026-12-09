@@ -881,6 +881,23 @@ class TaskQueueRepository:
             )
 
     @staticmethod
+    def _merge_pending_cleanup_ids(params: dict[str, Any], item_ids: Sequence[str]) -> bool:
+        cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
+        if not cleaned:
+            return False
+        raw_existing = params.get("pending_cleanup_ids")
+        existing = (
+            [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
+            if isinstance(raw_existing, list)
+            else []
+        )
+        merged = list(dict.fromkeys([*existing, *cleaned]))
+        if merged == existing and "pending_cleanup_ids" in params:
+            return False
+        params["pending_cleanup_ids"] = merged
+        return True
+
+    @staticmethod
     def update_album_delivery(
         task_id: str,
         members: list[str],
@@ -909,19 +926,63 @@ class TaskQueueRepository:
                 else:
                     del params["pending_album_delivery"]
                 if add_pending_cleanup_ids:
-                    cleaned_ids = [str(fid).strip() for fid in add_pending_cleanup_ids if str(fid or "").strip()]
-                    if cleaned_ids:
-                        raw_existing = params.get("pending_cleanup_ids")
-                        existing = (
-                            [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
-                            if isinstance(raw_existing, list)
-                            else []
-                        )
-                        params["pending_cleanup_ids"] = list(dict.fromkeys([*existing, *cleaned_ids]))
+                    TaskQueueRepository._merge_pending_cleanup_ids(params, add_pending_cleanup_ids)
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
             )
+            return True
+
+    @staticmethod
+    def commit_pikpak_item_published(
+        task_id: str,
+        *,
+        record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None,
+        add_pending_cleanup_ids: Sequence[str] | None = None,
+        clear_checkpoint_fid: str = "",
+        params_patch: dict[str, Any] | None = None,
+        reset_retry_count: bool = False,
+    ) -> bool:
+        """单事务 (BEGIN IMMEDIATE) 原子提交 PikPak 单文件发布历史、待清理账本、检查点清理与参数复位。"""
+        with db_immediate_tx() as cursor:
+            if record_history_fn is not None:
+                record_history_fn(cursor)
+            if not task_id:
+                return False
+            cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0] or "{}")
+            except Exception:
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            mutated = False
+            if add_pending_cleanup_ids and TaskQueueRepository._merge_pending_cleanup_ids(
+                params, add_pending_cleanup_ids
+            ):
+                mutated = True
+            if clear_checkpoint_fid:
+                checkpoints = params.get("pikpak_part_checkpoints")
+                if isinstance(checkpoints, dict) and str(clear_checkpoint_fid) in checkpoints:
+                    checkpoints.pop(str(clear_checkpoint_fid), None)
+                    mutated = True
+            if params_patch:
+                params.update(params_patch)
+                mutated = True
+            if mutated or reset_retry_count:
+                if reset_retry_count:
+                    cursor.execute(
+                        "UPDATE task_queue SET params_json = ?, retry_count = 0, updated_at = ? WHERE id = ?",
+                        (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+                    )
             return True
 
     @staticmethod
@@ -941,16 +1002,8 @@ class TaskQueueRepository:
                 params = {}
             if not isinstance(params, dict):
                 params = {}
-            raw_existing = params.get("pending_cleanup_ids")
-            existing = (
-                [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
-                if isinstance(raw_existing, list)
-                else []
-            )
-            merged = list(dict.fromkeys([*existing, *cleaned]))
-            if merged == existing and "pending_cleanup_ids" in params:
+            if not TaskQueueRepository._merge_pending_cleanup_ids(params, cleaned):
                 return True
-            params["pending_cleanup_ids"] = merged
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1566,6 +1619,7 @@ class TaskQueueRepository:
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)
     clear_part_checkpoint_async = _AsyncFace(clear_part_checkpoint)
+    commit_pikpak_item_published_async = _AsyncFace(commit_pikpak_item_published)
     add_pending_cleanup_ids_async = _AsyncFace(add_pending_cleanup_ids)
     remove_pending_cleanup_ids_async = _AsyncFace(remove_pending_cleanup_ids)
     get_ids_by_statuses_async = _AsyncFace(get_ids_by_statuses)

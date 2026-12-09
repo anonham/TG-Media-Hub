@@ -303,6 +303,8 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         parent_id: str,
         rel: str,
         root_id: str,
+        *,
+        on_root_rebuilt: Callable[[str], None] | None = None,
     ) -> tuple[int, str]:
         assert self._resolve_archive_folder is not None
         assert self._archive_files_to_folder is not None
@@ -315,6 +317,8 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                     cur_root = await self._resolve_archive_folder("")
                     if not cur_root:
                         raise RuntimeError("重建归档根目录返回空 ID")
+                    if on_root_rebuilt is not None:
+                        on_root_rebuilt(cur_root)
                     failed_folder_id = cur_root
                 parent = await self._resolve_rel_subfolders(cur_root, rel)
                 failed_folder_id = parent
@@ -352,10 +356,21 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
     ) -> tuple[int, str, str]:
         assert self._archive_files is not None
         cur_root = root_id
+
+        def _remember_root(rebuilt_root: str) -> None:
+            nonlocal cur_root
+            cur_root = rebuilt_root
+
         try:
             if not (rel and cur_root):
                 raise RuntimeError("无 dir_tree 映射, 走平铺路径")
-            moved, cur_root = await self._archive_group_structured(group_items, parent_id, rel, cur_root)
+            moved, cur_root = await self._archive_group_structured(
+                group_items,
+                parent_id,
+                rel,
+                cur_root,
+                on_root_rebuilt=_remember_root,
+            )
             if moved < len(group_items):
                 failures.append(f"目录 {rel or parent_id}: 请求归档 {len(group_items)} 个文件，仅确认 {moved} 个")
             else:

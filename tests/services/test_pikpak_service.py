@@ -1011,3 +1011,97 @@ async def test_archive_files_to_folder_invalidates_cache_on_missing_target(fake_
 
     assert _archive_folder_lru.get((root_id, "Season 1")) is None
     assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) is None
+
+
+@pytest.mark.asyncio
+async def test_verify_files_moved_checks_all_ids_not_just_first_and_last(monkeypatch):
+    """回归: 3+ 文件批量降级核验必须校验每一个 ID，中间文件仍滞留原目录时绝不误报整批成功。"""
+    monkeypatch.setattr(svc, "_MV_VERIFY_INTERVALS_S", (0.0, 0.01))
+    probed: list[str] = []
+
+    async def fake_get_file_raw(fid: str, *, timeout_s: float = 10.0) -> dict:
+        probed.append(fid)
+        if fid == "target-dir":
+            return {"id": "target-dir", "kind": "drive#folder", "trashed": False}
+        if fid in ("f1", "f3"):
+            return {"id": fid, "kind": "drive#file", "parent_id": "target-dir", "trashed": False}
+        # 中间文件 f2 仍滞留原目录
+        return {"id": fid, "kind": "drive#file", "parent_id": "src-dir", "trashed": False}
+
+    monkeypatch.setattr(svc, "get_file_raw", fake_get_file_raw)
+
+    with pytest.raises(PikPakArchiveMoveError) as exc_info:
+        await svc._verify_files_moved(["f1", "f2", "f3"], "target-dir", deadline=time.monotonic() + 5.0)
+
+    assert exc_info.value.suspect_stale_target is False
+    assert "f2" in probed
+    # f1/f3 首轮已确认落地，第二轮只复查未确认的 f2
+    assert probed.count("f1") == 1
+    assert probed.count("f3") == 1
+    assert probed.count("f2") == 2
+
+
+@pytest.mark.asyncio
+async def test_verify_files_moved_recalculates_deadline_before_each_read(monkeypatch):
+    """回归: 每次 get_file_raw 前按 deadline 重算剩余预算，预算耗尽时立即停止，不透支超时窗口。"""
+    monkeypatch.setattr(svc, "_MV_VERIFY_INTERVALS_S", (0.0,))
+    now = {"t": 100.0}
+    seen_timeouts: list[tuple[str, float]] = []
+
+    monkeypatch.setattr(svc.time, "monotonic", lambda: now["t"])
+
+    async def fake_get_file_raw(fid: str, *, timeout_s: float = 10.0) -> dict:
+        seen_timeouts.append((fid, round(timeout_s, 3)))
+        if fid == "f1":
+            now["t"] += 0.6  # 消耗 0.6s，剩余 0.4s
+            return {"id": fid, "kind": "drive#file", "parent_id": "target-dir", "trashed": False}
+        if fid == "f2":
+            now["t"] += 0.5  # 预算耗尽，f3 不得再读
+            return {"id": fid, "kind": "drive#file", "parent_id": "target-dir", "trashed": False}
+        return {"id": fid, "kind": "drive#file", "parent_id": "target-dir", "trashed": False}
+
+    monkeypatch.setattr(svc, "get_file_raw", fake_get_file_raw)
+
+    with pytest.raises(PikPakArchiveMoveError) as exc_info:
+        await svc._verify_files_moved(["f1", "f2", "f3"], "target-dir", deadline=101.0)
+
+    assert exc_info.value.suspect_stale_target is False
+    assert seen_timeouts == [("f1", 1.0), ("f2", 0.4)]
+
+
+@pytest.mark.asyncio
+async def test_archive_files_live_target_unconfirmed_move_does_not_resubmit(fake_pikpak, monkeypatch):
+    """回归: 目标目录确认存活但移动在核验窗口内未落地时，不标记 stale target，不重复提交 mv 或重建目录。"""
+    monkeypatch.setattr(svc, "_MV_VERIFY_INTERVALS_S", (0.0,))
+    fake_pikpak.set_scenario("mv_no_task_id")
+
+    folder_id = await resolve_archive_folder("")
+    assert fake_pikpak.spawn_count("mkdir") == 1
+
+    async def stuck_get_file_raw(fid: str, *, timeout_s: float = 10.0) -> dict:
+        if fid == folder_id:
+            return {"id": folder_id, "kind": "drive#folder", "trashed": False}
+        return {"id": fid, "kind": "drive#file", "parent_id": "", "trashed": False}
+
+    monkeypatch.setattr(svc, "get_file_raw", stuck_get_file_raw)
+
+    with pytest.raises(PikPakArchiveMoveError) as exc_info:
+        await archive_files(["file-001"], source_parent_id="")
+
+    assert exc_info.value.suspect_stale_target is False
+    assert fake_pikpak.spawn_count("mv") == 1
+    assert fake_pikpak.spawn_count("mkdir") == 1
+    assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) == folder_id
+
+
+@pytest.mark.asyncio
+async def test_fake_pikpak_deleted_folder_overrides_allowlist(fake_pikpak):
+    """测试替身一致性回归: deleted_folders.json 优先于内置允许列表 (fldA 等)，mv 与 get 口径一致。"""
+    safe_write_bytes(
+        os.path.join(fake_pikpak.run_dir, "deleted_folders.json"),
+        json.dumps(["fldA"]).encode("utf-8"),
+    )
+    with pytest.raises(PikPakNotFoundError):
+        await svc.get_file_raw("fldA")
+    with pytest.raises(PikPakArchiveTargetNotFoundError):
+        await archive_files_to_folder(["file-001"], folder_id="fldA", source_parent_id="p1")

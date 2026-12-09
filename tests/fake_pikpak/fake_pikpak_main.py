@@ -320,11 +320,13 @@ def _save_json_state(name, value):
 
 
 def _folder_exists_on_server(folder_id):
-    if not folder_id or folder_id in ("", "folder-100", "fldA", "fldB", "fldX"):
+    if not folder_id:
         return True
     deleted = set(_load_json_state("deleted_folders.json", []))
     if folder_id in deleted:
         return False
+    if folder_id in ("folder-100", "fldA", "fldB", "fldX"):
+        return True
     if _RUN_DIR.is_dir():
         for marker in _RUN_DIR.glob("folder-*.json"):
             try:

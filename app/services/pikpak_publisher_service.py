@@ -161,16 +161,12 @@ class PikPakPublisherService:
             )
 
         existing_sent_keys: set[str] = set()
-        existing_pending_cleanup: set[str] = set()
         if task_id:
             from app.db.task_repository import TaskQueueRepository
 
             t_row = await TaskQueueRepository.get_by_id_async(task_id)
             if t_row and t_row.get("params"):
                 existing_sent_keys = set(t_row["params"].get("sent_placeholder_keys") or [])
-                raw_pending = t_row["params"].get("pending_cleanup_ids")
-                if isinstance(raw_pending, list):
-                    existing_pending_cleanup = {str(fid).strip() for fid in raw_pending if str(fid or "").strip()}
 
         context = PublishContext(
             task_id=task_id or "",
@@ -195,7 +191,6 @@ class PikPakPublisherService:
             is_paused=is_paused,
             progress_callback=progress_callback,
             sent_placeholder_keys=existing_sent_keys,
-            pending_cleanup_ids=existing_pending_cleanup,
             split_strategy=split_strategy,
             auto_remux_mpegts_to_mp4=auto_remux_mpegts,
             expansion_truncated=expansion_truncated,

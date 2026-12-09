@@ -12,6 +12,7 @@ Phase 6: 批次清理; Phase 5: 批次告示。
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -191,7 +192,56 @@ class PublishPipeline:
         dl_speed: float = 0.0,
         history_recorded: bool = False,
     ) -> None:
-        if not history_recorded:
+        needs_pending_cleanup = is_pikpak and context.auto_cleanup_mode in ("delete", "archive")
+        if is_pikpak and context.task_id:
+            history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
+            record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None
+            if not history_recorded:
+
+                def _record_pikpak_history(cursor: sqlite3.Cursor) -> None:
+                    PublishHistoryRepository.record(
+                        context.target_chat_id,
+                        history_path,
+                        item.size_bytes,
+                        "",
+                        source_type="pikpak",
+                        remote_file_id=item.item_id,
+                        tg_message_id=msg_id,
+                        task_id=context.task_id or "",
+                        transaction=cursor,
+                    )
+
+                record_history_fn = _record_pikpak_history
+
+            pending_ids = [item.item_id] if needs_pending_cleanup else None
+            reset_patch = {
+                "throttle_strike_count": 0,
+                "data_risk_strike_count": 0,
+            }
+            if record_history_fn is not None:
+                # 原子提交发布历史 + 待清理账本 + 检查点清理与限流复位，杜绝崩溃窗口丢失清理义务
+                await TaskQueueRepository.commit_pikpak_item_published_async(
+                    context.task_id,
+                    record_history_fn=record_history_fn,
+                    add_pending_cleanup_ids=pending_ids,
+                    clear_checkpoint_fid=item.item_id,
+                    params_patch=reset_patch,
+                    reset_retry_count=True,
+                )
+            else:
+                try:
+                    await TaskQueueRepository.commit_pikpak_item_published_async(
+                        context.task_id,
+                        add_pending_cleanup_ids=pending_ids,
+                        clear_checkpoint_fid=item.item_id,
+                        params_patch=reset_patch,
+                        reset_retry_count=True,
+                    )
+                except Exception as reset_err:
+                    logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
+            if needs_pending_cleanup:
+                context.pending_cleanup_ids.add(item.item_id)
+        elif not history_recorded:
             if is_pikpak:
                 history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
                 await asyncio.to_thread(
@@ -219,6 +269,8 @@ class PublishPipeline:
                     )
 
                 await asyncio.to_thread(_record_local_history)
+        if needs_pending_cleanup:
+            context.pending_cleanup_ids.add(item.item_id)
         counters.published += 1
         b.published += 1
         counters.newly += 1
@@ -241,19 +293,6 @@ class PublishPipeline:
             concurrency=conc,
             concurrency_total=conc,
         )
-        if is_pikpak and context.task_id:
-            try:
-                await TaskQueueRepository.clear_part_checkpoint_async(context.task_id, item.item_id)
-                await TaskQueueRepository.merge_params_async(
-                    context.task_id,
-                    {
-                        "throttle_strike_count": 0,
-                        "data_risk_strike_count": 0,
-                    },
-                    reset_retry_count=True,
-                )
-            except Exception as reset_err:
-                logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
 
         await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
 
@@ -266,11 +305,6 @@ class PublishPipeline:
     ) -> None:
         if is_pikpak and context.auto_cleanup_mode in ("delete", "archive"):
             context.pending_cleanup_ids.add(item.item_id)
-            if context.task_id:
-                try:
-                    await TaskQueueRepository.add_pending_cleanup_ids_async(context.task_id, [item.item_id])
-                except Exception as cleanup_track_err:
-                    logger.debug("记录待清理账本异常 (非致命): %s", cleanup_track_err)
 
         if not self.cleanup:
             return

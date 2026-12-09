@@ -904,14 +904,35 @@ async def _poll_mv_task(task_id: str, *, deadline: float) -> bool:
     return False
 
 
+async def _probe_unconfirmed_moved_files(
+    unconfirmed: Sequence[str],
+    target_id: str,
+    *,
+    deadline: float,
+) -> tuple[list[str], bool]:
+    """按剩余截止时间逐个探测未确认文件是否已落入 target_id，返回 (仍未确认 ID 列表, 预算是否耗尽)。"""
+    still_pending: list[str] = []
+    for idx, fid in enumerate(unconfirmed):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            still_pending.extend(unconfirmed[idx:])
+            return still_pending, True
+        info = await get_file_raw(fid, timeout_s=min(remaining, 10.0))
+        if bool(info.get("trashed")):
+            raise PikPakNotFoundError(f"PikPak 源文件已进入回收站，无法归档 ({redact_text(fid)})")
+        if str(info.get("parent_id") or "") != target_id:
+            still_pending.append(fid)
+    return still_pending, False
+
+
 async def _verify_files_moved(
     file_ids: Sequence[str],
     folder_id: str,
     *,
     deadline: float,
 ) -> int:
-    """无 task_id 或异步轮询未见终态时，经 `get <file_id> --raw` 核验文件是否已落地到目标目录。"""
-    probe_ids = [file_ids[0]] if len(file_ids) == 1 else [file_ids[0], file_ids[-1]]
+    """无 task_id 或异步轮询未见终态时，经 `get <file_id> --raw` 逐项核验全部文件是否已落地到目标目录。"""
+    unconfirmed = list(dict.fromkeys(file_ids))
     target_id = str(folder_id or "")
 
     for wait_s in _MV_VERIFY_INTERVALS_S:
@@ -920,20 +941,18 @@ async def _verify_files_moved(
             break
         if wait_s > 0:
             await asyncio.sleep(min(wait_s, remaining))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if deadline - time.monotonic() <= 0:
                 break
 
-        all_in_target = True
-        for fid in probe_ids:
-            info = await get_file_raw(fid, timeout_s=min(remaining, 10.0))
-            if bool(info.get("trashed")):
-                raise PikPakNotFoundError(f"PikPak 源文件已进入回收站，无法归档 ({redact_text(fid)})")
-            if str(info.get("parent_id") or "") != target_id:
-                all_in_target = False
-                break
-        if all_in_target:
+        unconfirmed, budget_exhausted = await _probe_unconfirmed_moved_files(
+            unconfirmed,
+            target_id,
+            deadline=deadline,
+        )
+        if not unconfirmed:
             return len(file_ids)
+        if budget_exhausted:
+            break
 
     if target_id:
         remaining = deadline - time.monotonic()
@@ -947,7 +966,7 @@ async def _verify_files_moved(
 
     raise PikPakArchiveMoveError(
         "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
-        suspect_stale_target=True,
+        suspect_stale_target=False,
     )
 
 

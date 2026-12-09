@@ -6,6 +6,7 @@
 
 import codecs
 import os
+import struct
 
 from app.config import settings
 
@@ -116,6 +117,17 @@ MPEG_TS_MIN_PROBE_BYTES = min(_MPEG_TS_PACKET_SIZES) * _MPEG_TS_MIN_SYNC_PACKETS
 MPEG_TS_MIN_REJECTION_BYTES = max(_MPEG_TS_PACKET_SIZES) * _MPEG_TS_MIN_SYNC_PACKETS
 _UTF8_INCREMENTAL_DECODER = codecs.getincrementaldecoder("utf-8")
 
+# ASF GUIDs in little-endian wire order (Microsoft mixed-endian GUID / UUID.bytes_le)
+# 75B22630-668E-11CF-A6D9-00AA0062CE6C (ASF_Header_Object)
+_ASF_HEADER_OBJECT_GUID = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+# B7DC0791-A9B7-11CF-8EE6-00C00C205365 (ASF_Stream_Properties_Object)
+_ASF_STREAM_PROPERTIES_GUID = b"\x91\x07\xdc\xb7\xb7\xa9\xcf\x11\x8e\xe6\x00\xc0\x0c\x20\x53\x65"
+# BC19EFC0-5B4D-11CF-A8FD-00805F5C442B (ASF_Video_Media)
+_ASF_VIDEO_MEDIA_GUID = b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+_ASF_HEADER_MIN_SIZE = 30
+_ASF_OBJECT_HEADER_SIZE = 24
+_ASF_STREAM_PROPERTIES_MIN_SIZE = 78
+
 
 def is_plain_utf8_text(head: bytes) -> bool:
     """判断缓冲区是否为纯 UTF-8 文本源码 (含注释内多字节字符，不含控制符与 NUL)。"""
@@ -158,6 +170,68 @@ def is_valid_mpeg_ts_buffer(head: bytes, min_sync_packets: int = _MPEG_TS_MIN_SY
     return False
 
 
+def _inspect_asf_stream_properties(head: bytes, offset: int, obj_size: int, buf_end: int) -> str:
+    """Classify an ASF Stream Properties Object at `offset` within `head[:buf_end]`."""
+    if obj_size < _ASF_STREAM_PROPERTIES_MIN_SIZE:
+        return "invalid"
+    if offset + _ASF_STREAM_PROPERTIES_MIN_SIZE > buf_end:
+        return "truncated"
+    type_data_len, ec_data_len = struct.unpack_from("<II", head, offset + 64)
+    if _ASF_STREAM_PROPERTIES_MIN_SIZE + type_data_len + ec_data_len > obj_size:
+        return "invalid"
+    return "video" if head[offset + 24 : offset + 40] == _ASF_VIDEO_MEDIA_GUID else "other"
+
+
+def _is_asf_video_header(head: bytes) -> bool:
+    """Inspect an ASF Header Object within the bounded head buffer for a video stream."""
+    if len(head) < _ASF_HEADER_MIN_SIZE or not head.startswith(_ASF_HEADER_OBJECT_GUID):
+        return False
+    header_size, num_objects, _reserved1, reserved2 = struct.unpack_from("<QIBB", head, 16)
+    # Buffers shorter than MEDIA_HEAD_BYTES were not capped by the read budget, so
+    # an ASF Header Object declaring a larger size than the available bytes is truncated.
+    if (
+        header_size < _ASF_HEADER_MIN_SIZE
+        or reserved2 != 0x02
+        or (len(head) < MEDIA_HEAD_BYTES and header_size > len(head))
+    ):
+        return False
+
+    buf_end = min(len(head), header_size)
+    offset = _ASF_HEADER_MIN_SIZE
+    has_video = False
+    for _ in range(num_objects):
+        if offset + _ASF_OBJECT_HEADER_SIZE > header_size:
+            return False
+        if offset + _ASF_OBJECT_HEADER_SIZE > buf_end:
+            break
+        obj_guid = head[offset : offset + 16]
+        obj_size = struct.unpack_from("<Q", head, offset + 16)[0]
+        if obj_size < _ASF_OBJECT_HEADER_SIZE or offset + obj_size > header_size:
+            return False
+        if obj_guid == _ASF_STREAM_PROPERTIES_GUID:
+            status = _inspect_asf_stream_properties(head, offset, obj_size, buf_end)
+            if status == "invalid":
+                return False
+            if status == "truncated":
+                break
+            if status == "video":
+                has_video = True
+        offset += obj_size
+    return has_video
+
+
+def _is_mpeg_audio_frame(head: bytes) -> bool:
+    # MPEG audio sync, non-reserved version, Layer III, non-free/non-bad bitrate and valid sample rate.
+    return (
+        len(head) >= 4
+        and head[0] == 0xFF
+        and head[1] & 0xE6 == 0xE2
+        and head[1] & 0x18 != 0x08
+        and head[2] >> 4 not in (0, 15)
+        and head[2] & 0x0C != 0x0C
+    )
+
+
 def sniff_media_extension(head: bytes) -> str | None:
     """Return the logical media suffix for a bounded file prefix."""
     head = head[:MEDIA_HEAD_BYTES]
@@ -167,6 +241,8 @@ def sniff_media_extension(head: bytes) -> str | None:
         if brand.startswith(b"iso") or brand in (b"mp41", b"mp42", b"avc1", b"dash", b"MSNV"):
             brand = b"mp4 "
         return {b"qt  ": ".mov", b"M4A ": ".m4a", b"M4V ": ".m4v", b"mp4 ": ".mp4"}.get(brand)
+    if head.startswith(_ASF_HEADER_OBJECT_GUID):
+        return ".wmv" if _is_asf_video_header(head) else None
     if head.startswith(b"\x1a\x45\xdf\xa3"):
         return ".webm" if b"\x42\x82\x84webm" in head else ".mkv"
     if head.startswith(b"RIFF"):
@@ -183,17 +259,7 @@ def sniff_media_extension(head: bytes) -> str | None:
     ):
         if head.startswith(signature):
             return ext
-    # MPEG audio sync, non-reserved version, Layer III, non-free/non-bad bitrate and valid sample rate.
-    if (
-        len(head) >= 4
-        and head[0] == 0xFF
-        and head[1] & 0xE6 == 0xE2
-        and head[1] & 0x18 != 0x08
-        and head[2] >> 4 not in (0, 15)
-        and head[2] & 0x0C != 0x0C
-    ):
-        return ".mp3"
-    return ".ts" if is_valid_mpeg_ts_buffer(head) else None
+    return ".mp3" if _is_mpeg_audio_frame(head) else (".ts" if is_valid_mpeg_ts_buffer(head) else None)
 
 
 def normalized_file_extension(name: str) -> str:

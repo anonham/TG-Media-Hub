@@ -141,6 +141,15 @@ def _make_synthetic_ts(packet_size: int = 188, num_packets: int = 16) -> bytes:
     return bytes(buf)
 
 
+def _make_synthetic_wmv() -> bytes:
+    asf_header_guid = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+    stream_props_guid = b"\x91\x07\xdc\xb7\xb7\xa9\xcf\x11\x8e\xe6\x00\xc0\x0c\x20\x53\x65"
+    video_media_guid = b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+    stream_payload = video_media_guid + (b"\x00" * 16) + struct.pack("<QIIHI", 0, 16, 0, 1, 0) + (b"\x00" * 16)
+    stream_obj = stream_props_guid + struct.pack("<Q", 24 + len(stream_payload)) + stream_payload
+    return asf_header_guid + struct.pack("<QIBB", 30 + len(stream_obj), 1, 0x01, 0x02) + stream_obj
+
+
 class _RangeHttpServer:
     """Controllable local loopback HTTP server for Range / TS / budget / concurrency tests."""
 
@@ -1456,6 +1465,7 @@ async def test_pikpak_remote_ts_fail_open_records_task_log():
         (b"\0\0\0\x18ftypisom", ".mp4", "videos"),
         (b"\x1a\x45\xdf\xa3", ".mkv", "videos"),
         (_make_synthetic_ts(), ".ts", "videos"),
+        (_make_synthetic_wmv(), ".wmv", "videos"),
         (b"\x89PNG\r\n\x1a\n", ".png", "images"),
         (b"fLaC", ".flac", "audios"),
     ],
@@ -2121,3 +2131,244 @@ def test_local_detected_upload_name_falls_back_to_basename_when_name_empty(tmp_p
     item = PublishItem(str(src), "", 128, detected_ext=".png")
     assert _detected_upload_name(item, str(tmp_path / "normalized.jpg")) == "untitled_photo.jpg"
     assert _detected_upload_name(item, str(src)) == "untitled_photo.png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown_name", ["big_clip", "Show.S01.E02"])
+@pytest.mark.parametrize("failure", ["empty_link", "200", "short", "link_timeout", "link_expired"])
+async def test_skip_and_report_oversized_unknown_suffix_probe_failure_does_not_block_later_media(unknown_name, failure):
+    async def handler(request):
+        assert request.headers["Range"] == "bytes=0-2047"
+        if failure == "short":
+            return web.Response(status=206, body=b"ID3", headers={"Content-Range": "bytes 0-2/8192"})
+        if failure == "link_expired":
+            return web.Response(status=410, text="expired", content_type="text/plain")
+        return web.Response(status=int(failure))
+
+    async with _RangeHttpServer(handler) as srv:
+        link_calls: list[list[str]] = []
+
+        async def _links(fids: list[str]) -> list[str]:
+            link_calls.append(list(fids))
+            if failure == "empty_link":
+                return []
+            if failure == "link_timeout":
+                raise TimeoutError()
+            return [f"{srv.base_url}/{fids[0]}"]
+
+        engine = PikPakStreamTransportEngine(link_provider=_links)
+        items = [
+            PublishItem("fid-oversize", unknown_name, 8192, source_type="pikpak"),
+            PublishItem("fid-ok", "z_valid.mp4", 2048, source_type="pikpak"),
+        ]
+        sent_ids: list[str] = []
+
+        async def _fake_send(item, context):
+            sent_ids.append(item.item_id)
+            return TransportOutcome(message_ids=[77], speed_mb_s=1.0, client_label="mock")
+
+        cleanup = MagicMock()
+        cleanup.archive_single_item = AsyncMock(return_value=True)
+        cleanup.cleanup = AsyncMock(return_value="")
+        pipe = PublishPipeline(PikPakSnapshotSource(items), engine, cleanup=cleanup, notifier=AsyncMock())
+        ctx = PublishContext(
+            task_id="T-SKIP-OVERSIZE-UNKNOWN",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            delay_seconds=0,
+            video_split_threshold_bytes=4096,
+            task_limit_bytes=4096,
+            oversize_policy=OVERSIZE_POLICY_SKIP_AND_REPORT,
+            send_placeholder_card=True,
+            auto_cleanup_mode="archive",
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch("app.db.task_repository.TaskQueueRepository.append_log_async", new_callable=AsyncMock) as log,
+            patch.object(engine, "send_item", side_effect=_fake_send),
+        ):
+            result = await pipe.execute(ctx)
+
+    expected_link_calls = [["fid-oversize"], ["fid-oversize"]] if failure == "link_expired" else [["fid-oversize"]]
+    assert link_calls == expected_link_calls
+    assert sent_ids == ["fid-ok"]
+    assert result.published_count == 1
+    assert result.total_files_count == 1
+    assert result.failed_files == []
+    assert result.skipped_files == []
+    assert len(result.ignored_files) == 1
+    row = result.ignored_files[0]
+    assert row["file_name"] == unknown_name
+    assert "超过单文件体积限制" in row["reason"]
+    assert "媒体类型未知" in row["reason"]
+    assert any(unknown_name in c.args[1] and row["reason"] in c.args[1] for c in log.await_args_list)
+    ctx.userbot_client.send_message.assert_not_awaited()
+    assert [c.args[0].item_id for c in cleanup.archive_single_item.await_args_list] == ["fid-ok"]
+    assert [it.item_id for it in cleanup.cleanup.await_args.args[0]] == ["fid-ok"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size_bytes", [2048, 4096])
+@pytest.mark.parametrize("failure", ["empty_link", "short", "link_expired"])
+async def test_skip_and_report_uploadable_unknown_suffix_still_retries_on_inconclusive_probe(size_bytes, failure):
+    from app.core.pikpak.taxonomy import PikPakPublishRetryableError
+
+    async def handler(request):
+        if failure == "short":
+            return web.Response(status=206, body=b"ID3", headers={"Content-Range": f"bytes 0-2/{size_bytes}"})
+        return web.Response(status=410, text="expired", content_type="text/plain")
+
+    async with _RangeHttpServer(handler) as srv:
+        links = AsyncMock(return_value=[] if failure == "empty_link" else [srv.base_url + "/item"])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        cleanup = AsyncMock()
+        pipe = PublishPipeline(
+            PikPakSnapshotSource(
+                [
+                    PublishItem("fid-uploadable", "clip_no_ext", size_bytes, source_type="pikpak"),
+                    PublishItem("fid-next", "z_next.mp4", 1024, source_type="pikpak"),
+                ]
+            ),
+            engine,
+            cleanup=cleanup,
+        )
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            video_split_threshold_bytes=4096,
+            task_limit_bytes=4096,
+            oversize_policy=OVERSIZE_POLICY_SKIP_AND_REPORT,
+            send_placeholder_card=True,
+        )
+        expected_exc = PikPakPublishRetryableError if failure == "link_expired" else RetryableTaskError
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", new_callable=AsyncMock) as send,
+            pytest.raises(expected_exc),
+        ):
+            await pipe.execute(ctx)
+        send.assert_not_awaited()
+        cleanup.cleanup.assert_not_awaited()
+        assert ctx.ignored_files == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_cls_name", "expected_category", "expected_retry_after", "expected_data_plane"),
+    [
+        ("auth", "PikPakPublishFatalError", "auth", None, None),
+        ("cli_risk", "PikPakPublishRiskControlError", "risk_control", None, False),
+        ("http_429", "PikPakPublishThrottledError", "throttled", 37.0, None),
+        ("http_503", "PikPakPublishThrottledError", "throttled", None, None),
+        ("http_html_risk", "PikPakPublishRiskControlError", "risk_control", None, True),
+    ],
+)
+async def test_skip_and_report_oversized_unknown_suffix_preserves_task_level_errors(
+    mode, expected_cls_name, expected_category, expected_retry_after, expected_data_plane
+):
+    from app.core.pikpak import taxonomy
+
+    async def handler(request):
+        if mode == "http_429":
+            return web.Response(status=429, headers={"Retry-After": "37"}, text="slow down")
+        if mode == "http_503":
+            return web.Response(status=503, text="busy")
+        return web.Response(status=200, body=b"<html>challenge</html>", content_type="text/html")
+
+    expected_type = getattr(taxonomy, expected_cls_name)
+    async with _RangeHttpServer(handler) as srv:
+        if mode == "auth":
+            links = AsyncMock(side_effect=taxonomy.PikPakAuthError("token expired"))
+        elif mode == "cli_risk":
+            links = AsyncMock(side_effect=taxonomy.PikPakRiskControlError("captcha required"))
+        else:
+            links = AsyncMock(return_value=[srv.base_url + "/oversize"])
+
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        cleanup = AsyncMock()
+        pipe = PublishPipeline(
+            PikPakSnapshotSource(
+                [
+                    PublishItem("fid-oversize", "Show.S01.E02", 8192, source_type="pikpak"),
+                    PublishItem("fid-ok", "z_valid.mp4", 1024, source_type="pikpak"),
+                ]
+            ),
+            engine,
+            cleanup=cleanup,
+        )
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            video_split_threshold_bytes=4096,
+            task_limit_bytes=4096,
+            oversize_policy=OVERSIZE_POLICY_SKIP_AND_REPORT,
+            send_placeholder_card=True,
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", new_callable=AsyncMock) as send,
+            pytest.raises(expected_type) as exc_info,
+        ):
+            await pipe.execute(ctx)
+
+        assert exc_info.value.category == expected_category
+        assert exc_info.value.retry_after == expected_retry_after
+        if expected_data_plane is not None:
+            assert exc_info.value.is_data_plane is expected_data_plane
+        send.assert_not_awaited()
+        cleanup.cleanup.assert_not_awaited()
+        assert ctx.ignored_files == []
+
+
+@pytest.mark.asyncio
+async def test_skip_and_report_oversized_unknown_suffix_valid_media_sends_placeholder_and_continues():
+    mp4_payload = b"\0\0\0\x18ftypisom".ljust(8192, b"\0")
+    async with _RangeHttpServer(_make_byte_range_handler(mp4_payload)) as srv:
+        links = AsyncMock(return_value=[srv.base_url + "/oversize_mp4"])
+        engine = PikPakStreamTransportEngine(link_provider=links)
+        items = [
+            PublishItem("fid-big-mp4", "Show.S01.E02", len(mp4_payload), source_type="pikpak"),
+            PublishItem("fid-ok", "z_valid.mp4", 2048, source_type="pikpak"),
+        ]
+        sent_ids: list[str] = []
+
+        async def _fake_send(item, context):
+            sent_ids.append(item.item_id)
+            return TransportOutcome(message_ids=[88], speed_mb_s=1.0, client_label="mock")
+
+        cleanup = MagicMock()
+        cleanup.archive_single_item = AsyncMock(return_value=True)
+        cleanup.cleanup = AsyncMock(return_value="")
+        pipe = PublishPipeline(PikPakSnapshotSource(items), engine, cleanup=cleanup, notifier=AsyncMock())
+        ctx = PublishContext(
+            task_id="",
+            target_chat_id=-1001,
+            source_type="pikpak",
+            userbot_client=AsyncMock(),
+            delay_seconds=0,
+            video_split_threshold_bytes=4096,
+            task_limit_bytes=4096,
+            oversize_policy=OVERSIZE_POLICY_SKIP_AND_REPORT,
+            send_placeholder_card=True,
+            auto_cleanup_mode="archive",
+        )
+        with (
+            patch("app.core.pipeline.pipeline.phase1_preflight", new=AsyncMock(return_value=None)),
+            patch.object(engine, "send_item", side_effect=_fake_send),
+        ):
+            result = await pipe.execute(ctx)
+
+    links.assert_awaited_once_with(["fid-big-mp4"])
+    assert sent_ids == ["fid-ok"]
+    assert result.published_count == 1
+    assert result.total_files_count == 2
+    assert result.ignored_files == []
+    assert [s.file_name for s in result.skipped_files] == ["Show.S01.E02"]
+    ctx.userbot_client.send_message.assert_awaited_once()
+    assert [c.args[0].item_id for c in cleanup.archive_single_item.await_args_list] == ["fid-ok"]
+    assert [it.item_id for it in cleanup.cleanup.await_args.args[0]] == ["fid-ok"]

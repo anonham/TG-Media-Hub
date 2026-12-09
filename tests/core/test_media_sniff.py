@@ -1,5 +1,8 @@
 """MPEG-TS 与 TypeScript 代码媒体特征嗅探单元测试。"""
 
+import struct
+import subprocess
+
 import pytest
 
 from app.core.media_sniff import (
@@ -393,3 +396,200 @@ def test_incomplete_download_with_mp4_header_is_rejected_before_sniff(tmp_path, 
     assert ext is None
     assert reason is not None
     assert "非有效媒体格式" in reason
+
+
+_ASF_HEADER_GUID = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+_ASF_FILE_PROPS_GUID = b"\xa1\xdc\xab\x8c\x47\xa9\xcf\x11\x8e\xe4\x00\xc0\x0c\x20\x53\x65"
+_ASF_STREAM_PROPS_GUID = b"\x91\x07\xdc\xb7\xb7\xa9\xcf\x11\x8e\xe6\x00\xc0\x0c\x20\x53\x65"
+_ASF_VIDEO_MEDIA_GUID = b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+_ASF_AUDIO_MEDIA_GUID = b"\x40\x9e\x69\xf8\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+_ASF_CONTENT_DESC_GUID = b"\x33\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+
+
+def _asf_obj(guid: bytes, payload: bytes, *, declared_size: int | None = None) -> bytes:
+    size = (24 + len(payload)) if declared_size is None else declared_size
+    return guid + struct.pack("<Q", size) + payload
+
+
+def _asf_stream_props(
+    stream_type_guid: bytes,
+    *,
+    type_data: bytes = b"",
+    ec_data: bytes = b"",
+    declared_type_len: int | None = None,
+    declared_ec_len: int | None = None,
+    declared_size: int | None = None,
+) -> bytes:
+    td_len = len(type_data) if declared_type_len is None else declared_type_len
+    ec_len = len(ec_data) if declared_ec_len is None else declared_ec_len
+    payload = (
+        stream_type_guid
+        + (b"\x00" * 16)  # error correction type GUID
+        + struct.pack("<QIIHI", 0, td_len, ec_len, 1, 0)
+        + type_data
+        + ec_data
+    )
+    return _asf_obj(_ASF_STREAM_PROPS_GUID, payload, declared_size=declared_size)
+
+
+def _asf_header(
+    *children: bytes,
+    header_size: int | None = None,
+    num_objects: int | None = None,
+    reserved1: int = 0x01,
+    reserved2: int = 0x02,
+) -> bytes:
+    body = b"".join(children)
+    total = (30 + len(body)) if header_size is None else header_size
+    count = len(children) if num_objects is None else num_objects
+    return _ASF_HEADER_GUID + struct.pack("<QIBB", total, count, reserved1, reserved2) + body
+
+
+def test_sniff_asf_wmv_video_headers():
+    # Single video stream
+    wmv_single = _asf_header(_asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 16))
+    assert sniff_media_extension(wmv_single) == ".wmv"
+
+    # File Properties + Audio stream + Video stream
+    wmv_multi = _asf_header(
+        _asf_obj(_ASF_FILE_PROPS_GUID, b"\x00" * 80),
+        _asf_stream_props(_ASF_AUDIO_MEDIA_GUID, type_data=b"\x00" * 28),
+        _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 55),
+    )
+    assert sniff_media_extension(wmv_multi) == ".wmv"
+
+    # Large ASF Header (> 2048 B) where Video Stream Properties fits inside the first 2048 bytes
+    video_obj = _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 32)
+    big_meta = _asf_obj(_ASF_CONTENT_DESC_GUID, b"\x00" * 3000)
+    large_wmv = _asf_header(video_obj, big_meta)
+    assert len(large_wmv) > 2048
+    assert sniff_media_extension(large_wmv) == ".wmv"
+
+
+def test_sniff_asf_rejects_audio_only_wma_and_non_stream_guid_spoof():
+    wma_only = _asf_header(
+        _asf_obj(_ASF_FILE_PROPS_GUID, b"\x00" * 80),
+        _asf_stream_props(_ASF_AUDIO_MEDIA_GUID, type_data=b"\x00" * 28),
+    )
+    assert sniff_media_extension(wma_only) is None
+
+    # Video GUID placed inside a non-Stream-Properties object must not trigger .wmv
+    spoofed_wma = _asf_header(
+        _asf_obj(_ASF_CONTENT_DESC_GUID, _ASF_VIDEO_MEDIA_GUID * 2),
+        _asf_stream_props(_ASF_AUDIO_MEDIA_GUID, type_data=b"\x00" * 28),
+    )
+    assert sniff_media_extension(spoofed_wma) is None
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param(_ASF_HEADER_GUID, id="guid-only"),
+        pytest.param(_ASF_HEADER_GUID + b"\x00" * 13, id="incomplete-header-prefix"),
+        pytest.param(_asf_header(header_size=29, num_objects=0), id="header-size-too-small"),
+        pytest.param(
+            _asf_header(_asf_stream_props(_ASF_VIDEO_MEDIA_GUID), reserved2=0x00),
+            id="bad-reserved2",
+        ),
+        pytest.param(_asf_header(num_objects=0), id="zero-objects"),
+        pytest.param(
+            _asf_header(_asf_stream_props(_ASF_VIDEO_MEDIA_GUID))[:-1],
+            id="truncated-header-short-buffer",
+        ),
+        pytest.param(
+            _asf_header(_asf_stream_props(_ASF_VIDEO_MEDIA_GUID))[: 30 + 40],
+            id="truncated-after-video-guid",
+        ),
+        pytest.param(
+            _asf_header(
+                _asf_obj(_ASF_CONTENT_DESC_GUID, b"\x00" * (2048 - 30 - 24 - 50)),
+                _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 32),
+            )[:2048],
+            id="video-stream-fixed-header-cut-at-2048",
+        ),
+        pytest.param(
+            _asf_header(_asf_obj(_ASF_FILE_PROPS_GUID, b"", declared_size=0), _asf_stream_props(_ASF_VIDEO_MEDIA_GUID)),
+            id="child-size-zero",
+        ),
+        pytest.param(
+            _asf_header(
+                _asf_stream_props(_ASF_VIDEO_MEDIA_GUID),
+                header_size=30 + 78 - 1,
+            ),
+            id="child-exceeds-header-size",
+        ),
+        pytest.param(
+            _asf_header(_asf_stream_props(_ASF_VIDEO_MEDIA_GUID), num_objects=2),
+            id="num-objects-overflows-header-size",
+        ),
+        pytest.param(
+            _asf_header(
+                _asf_obj(_ASF_STREAM_PROPS_GUID, _ASF_VIDEO_MEDIA_GUID + b"\x00" * 20),
+            ),
+            id="stream-props-shorter-than-78",
+        ),
+        pytest.param(
+            _asf_header(
+                _asf_stream_props(_ASF_VIDEO_MEDIA_GUID, type_data=b"\x00" * 16, declared_type_len=32),
+            ),
+            id="stream-props-data-lengths-overflow-object",
+        ),
+    ],
+)
+def test_sniff_asf_rejects_truncated_and_malformed_headers(head):
+    assert sniff_media_extension(head) is None
+
+
+def test_sniff_real_ffmpeg_wmv_and_wma_extensionless_files(tmp_path):
+    from app.core.media_sniff import UNKNOWN_MEDIA_REASON, local_media_extension
+
+    wmv_src = tmp_path / "sample.wmv"
+    wma_src = tmp_path / "sample.wma"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "wmv2",
+            "-c:a",
+            "wmav2",
+            str(wmv_src),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "wmav2",
+            str(wma_src),
+        ],
+        check=True,
+    )
+
+    wmv_no_ext = tmp_path / "extensionless_wmv"
+    wma_no_ext = tmp_path / "extensionless_wma"
+    wmv_no_ext.write_bytes(wmv_src.read_bytes())
+    wma_no_ext.write_bytes(wma_src.read_bytes())
+
+    assert local_media_extension(str(wmv_no_ext)) == (".wmv", None)
+    assert local_media_extension(str(wma_no_ext)) == (None, UNKNOWN_MEDIA_REASON)

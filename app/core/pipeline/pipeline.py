@@ -31,6 +31,7 @@ from app.core.pipeline.interfaces import (
     NotificationStrategy,
 )
 from app.core.pipeline.models import (
+    OVERSIZE_POLICY_SKIP_AND_REPORT,
     PublishContext,
     PublishItem,
     PublishResult,
@@ -808,6 +809,15 @@ class PublishPipeline:
         if context.task_id:
             await TaskQueueRepository.append_log_async(context.task_id, msg)
 
+    def _oversize_unknown_media_skip_reason(self, item: PublishItem, context: PublishContext) -> str | None:
+        if context.oversize_policy != OVERSIZE_POLICY_SKIP_AND_REPORT or _media_ext(item):
+            return None
+        limit_bytes = self._batch_filter.source.oversize_limit_bytes(item, context)
+        if not limit_bytes or item.size_bytes <= limit_bytes:
+            return None
+        size_mib = item.size_bytes / (1024 * 1024)
+        return f"超过单文件体积限制 ({size_mib:.2f} MiB)，且媒体类型未知 (文件头探测未决)，已跳过并保留原位"
+
     async def _admit_remote_item(
         self,
         item: PublishItem,
@@ -821,7 +831,17 @@ class PublishPipeline:
             if exc.category == "not_found":
                 await self._handle_transport_failure(exc, item, context, b, is_pikpak=True)
                 return False
-            raise
+            if exc.category in ("link_expired", "transient") and (
+                skip_reason := self._oversize_unknown_media_skip_reason(item, context)
+            ):
+                valid, reason = False, skip_reason
+            else:
+                raise
+        except RetryableTaskError:
+            if skip_reason := self._oversize_unknown_media_skip_reason(item, context):
+                valid, reason = False, skip_reason
+            else:
+                raise
         if valid:
             return True
         entry = {"file_name": item.name or item.item_id, "reason": reason or "非有效媒体格式，已自动过滤"}

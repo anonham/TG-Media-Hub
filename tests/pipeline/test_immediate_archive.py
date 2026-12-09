@@ -2044,9 +2044,10 @@ def test_prepare_task_resume_holds_off_completion_while_pending_cleanup_exists()
 
 @pytest.mark.asyncio
 async def test_single_item_publish_history_and_pending_cleanup_commit_atomically():
-    """回归: 单文件发布历史与 pending_cleanup_ids 同事务原子提交; 任务表写入失败时发布历史整体回滚。"""
+    """回归: 单文件发布历史与 pending_cleanup_ids 同事务原子提交; 任务表写入失败时整体回滚、保持 retry_count 并抛 FatalTaskError 防重复发送。"""
     from app.core.pipeline.pipeline import PublishPipeline
     from app.core.pipeline.runtime import BatchState, Counters
+    from app.core.scheduler import FatalTaskError
     from app.db.database import get_db
     from app.db.publish_repository import PublishHistoryRepository
 
@@ -2062,6 +2063,9 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
             "pikpak_part_checkpoints": {"F_ATOMIC": {"delivered": {"1": 100}}},
         },
     )
+    conn = get_db()
+    conn.execute("UPDATE task_queue SET retry_count = 2 WHERE id = ?", (task_id,))
+    conn.commit()
 
     pipeline = PublishPipeline(source=MagicMock(), engine=MagicMock(), cleanup=None, notifier=MagicMock())
     item = PublishItem(item_id="F_ATOMIC", name="atomic.mp4", size_bytes=512, parent_folder_id="P1")
@@ -2072,8 +2076,7 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
         auto_cleanup_mode="delete",
     )
 
-    # 1. 注入 task_queue 更新失败触发器 (跨线程连接可见)，验证 publish_history 与 task_queue 同事务回滚
-    conn = get_db()
+    # 1. 注入 task_queue 更新失败触发器 (跨线程连接可见)，验证同事务回滚 + 保留 retry_count + 转 FatalTaskError 阻断自动重发
     conn.execute(
         """
         CREATE TRIGGER fail_task_queue_update
@@ -2086,7 +2089,7 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
     )
     conn.commit()
     try:
-        with pytest.raises(Exception, match="simulated task_queue write failure"):
+        with pytest.raises(FatalTaskError, match=r"msg_id=9001.*simulated task_queue write failure"):
             await pipeline._record_success(
                 item,
                 ctx,
@@ -2103,9 +2106,11 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
     assert (
         PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is False
     )
-    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") is None
+    failed_row = TaskQueueRepository.get_by_id(task_id)
+    assert (failed_row["params"] or {}).get("pending_cleanup_ids") is None
+    assert failed_row["retry_count"] == 2
 
-    # 2. 正常提交: publish_history、pending_cleanup_ids、检查点清理与限流计数复位一次性生效
+    # 2. 正常提交: publish_history、pending_cleanup_ids、检查点清理与限流/重试计数复位一次性生效
     await pipeline._record_success(
         item,
         ctx,
@@ -2118,11 +2123,90 @@ async def test_single_item_publish_history_and_pending_cleanup_commit_atomically
     assert (
         PublishHistoryRepository.is_published(TARGET, "", 512, source_type="pikpak", remote_file_id="F_ATOMIC") is True
     )
-    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    row = TaskQueueRepository.get_by_id(task_id)
+    params = row["params"]
+    assert row["retry_count"] == 0
     assert params.get("pending_cleanup_ids") == ["F_ATOMIC"]
     assert params.get("throttle_strike_count") == 0
     assert params.get("data_risk_strike_count") == 0
     assert "F_ATOMIC" not in (params.get("pikpak_part_checkpoints") or {})
+
+
+@pytest.mark.asyncio
+async def test_commit_pikpak_item_published_missing_task_and_transient_lock_retry():
+    """回归: 任务行不存在时不偷写 publish_history; 瞬时 SQLite 锁竞争短重试后成功提交。"""
+    import sqlite3
+
+    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.runtime import BatchState, Counters
+    from app.db.publish_repository import PublishHistoryRepository
+
+    called = {"n": 0}
+
+    def _record_missing(cursor: sqlite3.Cursor) -> None:
+        called["n"] += 1
+        PublishHistoryRepository.record(
+            TARGET,
+            "pikpak://P1/missing.mp4",
+            128,
+            "",
+            source_type="pikpak",
+            remote_file_id="F_MISSING_TASK",
+            tg_message_id=9100,
+            task_id="t_47_nonexistent",
+            transaction=cursor,
+        )
+
+    assert (
+        TaskQueueRepository.commit_pikpak_item_published(
+            "t_47_nonexistent",
+            record_history_fn=_record_missing,
+            add_pending_cleanup_ids=["F_MISSING_TASK"],
+        )
+        is False
+    )
+    assert called["n"] == 0
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 128, source_type="pikpak", remote_file_id="F_MISSING_TASK")
+        is False
+    )
+
+    task_id = "t_47_lock_retry"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": TARGET, "auto_cleanup_mode": "archive"})
+    real_commit = TaskQueueRepository.commit_pikpak_item_published_async
+    attempts = {"n": 0}
+
+    async def flaky_commit(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return await real_commit(*args, **kwargs)
+
+    pipeline = PublishPipeline(source=MagicMock(), engine=MagicMock(), cleanup=None, notifier=MagicMock())
+    item = PublishItem(item_id="F_LOCK_RETRY", name="retry.mp4", size_bytes=256, parent_folder_id="P1")
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+    )
+    with patch.object(TaskQueueRepository, "commit_pikpak_item_published_async", side_effect=flaky_commit):
+        await pipeline._record_success(
+            item,
+            ctx,
+            Counters(total_files=1),
+            BatchState(),
+            msg_id=9101,
+            is_pikpak=True,
+            history_recorded=False,
+        )
+
+    assert attempts["n"] == 2
+    assert (
+        PublishHistoryRepository.is_published(TARGET, "", 256, source_type="pikpak", remote_file_id="F_LOCK_RETRY")
+        is True
+    )
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["F_LOCK_RETRY"]
 
 
 @pytest.mark.asyncio
@@ -2174,3 +2258,50 @@ async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_f
         (["f1"], "root_rebuilt/Show/S1"),
         (["f2"], "root_rebuilt/Show/S2"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_flat_fallback_when_structured_move_is_unconfirmed():
+    """回归: 结构化归档返回未确认移动 (unconfirmed=True) 时不得回退平铺发第二次 mv，须保留待清理账本。"""
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+
+    task_id = "t_54_unconfirmed_no_flat"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {"target_channel": TARGET, "auto_cleanup_mode": "archive", "pending_cleanup_ids": ["f_slow"]},
+    )
+
+    async def fake_resolve(parent, name=""):
+        return "root_live" if parent == "" else f"{parent}/{name}"
+
+    async def unconfirmed_move(file_ids, *, folder_id, source_parent_id=""):
+        raise PikPakArchiveMoveError(
+            "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
+            suspect_stale_target=False,
+            unconfirmed=True,
+        )
+
+    flat_mock = AsyncMock(return_value={"archive_folder_id": "flat_root", "moved": 1})
+    strategy = PikPakStructuredArchiveStrategy(
+        resolve_archive_folder=fake_resolve,
+        archive_files_to_folder=unconfirmed_move,
+        archive_files=flat_mock,
+        invalidate_archive_folder_cache=lambda _fid=None: None,
+    )
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=TARGET,
+        source_type="pikpak",
+        auto_cleanup_mode="archive",
+        dir_tree={"p1": "Show/S1"},
+        pending_cleanup_ids={"f_slow"},
+    )
+    items = [PublishItem(item_id="f_slow", name="slow.mp4", size_bytes=100, parent_folder_id="p1")]
+
+    summary = await strategy.cleanup(items, ctx)
+    assert summary == ""
+    assert flat_mock.await_count == 0
+    assert ctx.cleanup_had_failures is True
+    assert "f_slow" in ctx.pending_cleanup_ids
+    assert (TaskQueueRepository.get_by_id(task_id)["params"] or {}).get("pending_cleanup_ids") == ["f_slow"]

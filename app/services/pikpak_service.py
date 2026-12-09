@@ -967,6 +967,7 @@ async def _verify_files_moved(
     raise PikPakArchiveMoveError(
         "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
         suspect_stale_target=False,
+        unconfirmed=True,
     )
 
 

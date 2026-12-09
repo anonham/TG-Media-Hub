@@ -944,15 +944,15 @@ class TaskQueueRepository:
         reset_retry_count: bool = False,
     ) -> bool:
         """单事务 (BEGIN IMMEDIATE) 原子提交 PikPak 单文件发布历史、待清理账本、检查点清理与参数复位。"""
+        if not task_id:
+            return False
         with db_immediate_tx() as cursor:
-            if record_history_fn is not None:
-                record_history_fn(cursor)
-            if not task_id:
-                return False
             cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,))
             row = cursor.fetchone()
             if not row:
                 return False
+            if record_history_fn is not None:
+                record_history_fn(cursor)
             try:
                 params = json.loads(row[0] or "{}")
             except Exception:

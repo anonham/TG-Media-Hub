@@ -52,9 +52,16 @@ class PikPakCliError(PikPakError):
 class PikPakArchiveMoveError(PikPakCliError):
     """归档移动异步任务失败或移动结果未生效 (PHASE_TYPE_ERROR / 目标目录未落地)"""
 
-    def __init__(self, message: str, *, suspect_stale_target: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        suspect_stale_target: bool = False,
+        unconfirmed: bool = False,
+    ):
         super().__init__(message)
         self.suspect_stale_target = suspect_stale_target
+        self.unconfirmed = unconfirmed
 
 
 class PikPakCliTimeoutError(PikPakCliError):

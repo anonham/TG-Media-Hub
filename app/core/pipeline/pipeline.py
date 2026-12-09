@@ -47,7 +47,7 @@ from app.core.pipeline.utils import (
     is_file_parts_invalid,
     is_image_item,
 )
-from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
+from app.core.scheduler import FatalTaskError, RetryableTaskError, UploadCancelledError, UploadPausedError
 from app.db.download_repository import DownloadHistoryRepository
 from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryRepository
 from app.db.task_repository import TaskQueueRepository
@@ -180,6 +180,103 @@ class PublishPipeline:
         except Exception as card_err:
             logger.warning("失败占位卡发送异常 (不阻塞主流程): %s", card_err)
 
+    async def _commit_pikpak_publish_receipt(
+        self,
+        item: PublishItem,
+        context: PublishContext,
+        *,
+        msg_id: int,
+        history_recorded: bool,
+        needs_pending_cleanup: bool,
+    ) -> None:
+        history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
+        record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None
+        if not history_recorded:
+
+            def _record_pikpak_history(cursor: sqlite3.Cursor) -> None:
+                PublishHistoryRepository.record(
+                    context.target_chat_id,
+                    history_path,
+                    item.size_bytes,
+                    "",
+                    source_type="pikpak",
+                    remote_file_id=item.item_id,
+                    tg_message_id=msg_id,
+                    task_id=context.task_id or "",
+                    transaction=cursor,
+                )
+
+            record_history_fn = _record_pikpak_history
+
+        pending_ids = [item.item_id] if needs_pending_cleanup else None
+        reset_patch = {
+            "throttle_strike_count": 0,
+            "data_risk_strike_count": 0,
+        }
+        if record_history_fn is None:
+            try:
+                await TaskQueueRepository.commit_pikpak_item_published_async(
+                    context.task_id,
+                    add_pending_cleanup_ids=pending_ids,
+                    clear_checkpoint_fid=item.item_id,
+                    params_patch=reset_patch,
+                    reset_retry_count=True,
+                )
+            except Exception as reset_err:
+                logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
+            return
+
+        # 原子提交发布历史 + 待清理账本 + 检查点清理与限流复位，杜绝崩溃窗口丢失清理义务；
+        # 遇瞬时 SQLite 锁竞争做短重试，最终失败转 FatalTaskError 阻断自动重试以防重复发往 Telegram。
+        committed = False
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                committed = await TaskQueueRepository.commit_pikpak_item_published_async(
+                    context.task_id,
+                    record_history_fn=record_history_fn,
+                    add_pending_cleanup_ids=pending_ids,
+                    clear_checkpoint_fid=item.item_id,
+                    params_patch=reset_patch,
+                    reset_retry_count=True,
+                )
+                last_err = None
+                break
+            except sqlite3.OperationalError as exc:
+                last_err = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.1 * (attempt + 1))
+                    continue
+                break
+            except Exception as exc:
+                last_err = exc
+                break
+
+        if last_err is not None:
+            raise FatalTaskError(
+                f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，但本地发布历史与待清理账本提交失败 "
+                f"({last_err})；已中止自动重试以防重复发送，请核对目标频道消息后处理"
+            ) from last_err
+
+        if not committed:
+            try:
+                await asyncio.to_thread(
+                    PublishHistoryRepository.record,
+                    context.target_chat_id,
+                    history_path,
+                    item.size_bytes,
+                    "",
+                    source_type="pikpak",
+                    remote_file_id=item.item_id,
+                    tg_message_id=msg_id,
+                    task_id=context.task_id or "",
+                )
+            except Exception as hist_err:
+                raise FatalTaskError(
+                    f"文件 [{item.name}] 已发送至 Telegram (msg_id={msg_id})，任务记录缺失且防重历史写入失败 "
+                    f"({hist_err})；已中止自动重试以防重复发送"
+                ) from hist_err
+
     async def _record_success(
         self,
         item: PublishItem,
@@ -194,53 +291,13 @@ class PublishPipeline:
     ) -> None:
         needs_pending_cleanup = is_pikpak and context.auto_cleanup_mode in ("delete", "archive")
         if is_pikpak and context.task_id:
-            history_path = f"pikpak://{item.parent_folder_id}/{item.name}"
-            record_history_fn: Callable[[sqlite3.Cursor], Any] | None = None
-            if not history_recorded:
-
-                def _record_pikpak_history(cursor: sqlite3.Cursor) -> None:
-                    PublishHistoryRepository.record(
-                        context.target_chat_id,
-                        history_path,
-                        item.size_bytes,
-                        "",
-                        source_type="pikpak",
-                        remote_file_id=item.item_id,
-                        tg_message_id=msg_id,
-                        task_id=context.task_id or "",
-                        transaction=cursor,
-                    )
-
-                record_history_fn = _record_pikpak_history
-
-            pending_ids = [item.item_id] if needs_pending_cleanup else None
-            reset_patch = {
-                "throttle_strike_count": 0,
-                "data_risk_strike_count": 0,
-            }
-            if record_history_fn is not None:
-                # 原子提交发布历史 + 待清理账本 + 检查点清理与限流复位，杜绝崩溃窗口丢失清理义务
-                await TaskQueueRepository.commit_pikpak_item_published_async(
-                    context.task_id,
-                    record_history_fn=record_history_fn,
-                    add_pending_cleanup_ids=pending_ids,
-                    clear_checkpoint_fid=item.item_id,
-                    params_patch=reset_patch,
-                    reset_retry_count=True,
-                )
-            else:
-                try:
-                    await TaskQueueRepository.commit_pikpak_item_published_async(
-                        context.task_id,
-                        add_pending_cleanup_ids=pending_ids,
-                        clear_checkpoint_fid=item.item_id,
-                        params_patch=reset_patch,
-                        reset_retry_count=True,
-                    )
-                except Exception as reset_err:
-                    logger.debug("复位限流计数与检查点异常 (非致命): %s", reset_err)
-            if needs_pending_cleanup:
-                context.pending_cleanup_ids.add(item.item_id)
+            await self._commit_pikpak_publish_receipt(
+                item,
+                context,
+                msg_id=msg_id,
+                history_recorded=history_recorded,
+                needs_pending_cleanup=needs_pending_cleanup,
+            )
         elif not history_recorded:
             if is_pikpak:
                 history_path = f"pikpak://{item.parent_folder_id}/{item.name}"

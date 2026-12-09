@@ -1089,6 +1089,7 @@ async def test_archive_files_live_target_unconfirmed_move_does_not_resubmit(fake
         await archive_files(["file-001"], source_parent_id="")
 
     assert exc_info.value.suspect_stale_target is False
+    assert exc_info.value.unconfirmed is True
     assert fake_pikpak.spawn_count("mv") == 1
     assert fake_pikpak.spawn_count("mkdir") == 1
     assert _archive_folder_lru.get(("", ARCHIVE_FOLDER_NAME)) == folder_id

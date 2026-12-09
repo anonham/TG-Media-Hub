@@ -379,6 +379,18 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             tag = f"{rel}/ 补移 {moved}" if already_moved_count > 0 else f"{rel}/ {moved}"
             return moved, tag, cur_root
         except Exception as struct_err:
+            if isinstance(struct_err, PikPakArchiveMoveError) and struct_err.unconfirmed:
+                logger.warning(
+                    "结构化归档移动结果未在核验窗口内确认，跳过平铺回退以防并发移往不同目录 (保留待清理账本): "
+                    "parent=%s err=%s",
+                    parent_id,
+                    struct_err,
+                )
+                failures.append(
+                    f"目录 {rel or parent_id}: {len(group_items)} 个文件归档结果未确认 "
+                    f"({struct_err}) —— 已保留待后续核对"
+                )
+                return 0, "", cur_root
             logger.warning(
                 "结构化归档对账失败, 回退平铺 (文件保留原位, 不影响任务终态): parent=%s err=%s",
                 parent_id,

@@ -9,6 +9,7 @@
   (dir_id 空)。CLI 对空目录 rm 的回收站/配额语义待实机校准 (§5-1)。
 """
 
+import asyncio
 import logging
 import os
 from collections.abc import Callable, Sequence
@@ -299,8 +300,51 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         except Exception as e:
             if isinstance(e, PikPakArchiveMoveError) and e.unconfirmed:
                 self._unconfirmed_moves[item.item_id] = (e.folder_id, e.task_id)
+                await self._write_unconfirmed_move(context, item.item_id, move=e)
             logger.warning("单文件即时归档失败 (保留待收尾对账重试): file=%s err=%s", item.name, e)
             return False
+
+    async def _write_unconfirmed_move(
+        self, context: PublishContext, file_id: str, *, move: PikPakArchiveMoveError | None = None
+    ) -> bool:
+        """Update one move without overwriting other pending moves in the task."""
+        if not context.task_id:
+            return True
+        from app.db.task_repository import TaskQueueRepository
+
+        rows = [{"file_id": file_id, "folder_id": move.folder_id, "task_id": move.task_id}] if move else []
+        try:
+            return await asyncio.to_thread(
+                TaskQueueRepository.overwrite_params_list,
+                context.task_id,
+                "pending_archive_moves",
+                rows,
+                keep_pred=lambda row: isinstance(row, dict) and row.get("file_id") != file_id,
+            )
+        except Exception as err:
+            logger.warning("更新待核验归档记录失败: file_id=%s err=%s", file_id, err)
+            return False
+
+    async def _restore_unconfirmed_moves(self, context: PublishContext) -> None:
+        if not context.task_id or not context.recovered_cleanup_ids:
+            return
+        from app.db.task_repository import TaskQueueRepository
+
+        task = await TaskQueueRepository.get_by_id_async(context.task_id)
+        rows = ((task or {}).get("params") or {}).get("pending_archive_moves")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                fid, folder_id, task_id = row.get("file_id"), row.get("folder_id"), row.get("task_id")
+                if isinstance(fid, str) and fid in context.recovered_cleanup_ids and isinstance(folder_id, str):
+                    self._unconfirmed_moves.setdefault(fid, (folder_id, task_id if isinstance(task_id, str) else None))
+
+    async def _forget_failed_move(self, context: PublishContext, file_id: str) -> bool:
+        if not await self._write_unconfirmed_move(context, file_id):
+            return False
+        del self._unconfirmed_moves[file_id]
+        return True
 
     async def _reconcile_immediate_move(self, item: PublishItem, context: PublishContext, failures: list[str]) -> None:
         folder_id, task_id = self._unconfirmed_moves[item.item_id]
@@ -311,11 +355,10 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 )
             except PikPakArchiveTargetNotFoundError:
                 self._invalidate_archive_cache(folder_id)
-                del self._unconfirmed_moves[item.item_id]
-                return
+                if await self._forget_failed_move(context, item.item_id):
+                    return
             except PikPakArchiveMoveError as exc:
-                if not exc.unconfirmed:
-                    del self._unconfirmed_moves[item.item_id]
+                if not exc.unconfirmed and await self._forget_failed_move(context, item.item_id):
                     return
             except Exception as exc:
                 logger.warning("即时归档结果核验失败: file=%s err=%s", item.name, exc)
@@ -461,6 +504,8 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             return None
 
         self._require_deps()
+
+        await self._restore_unconfirmed_moves(context)
 
         # 终态兜底对账：过滤尚未即时归档移动的文件
         failures: list[str] = []

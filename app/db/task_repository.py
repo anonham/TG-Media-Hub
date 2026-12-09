@@ -1035,6 +1035,17 @@ class TaskQueueRepository:
             ]
             if len(remaining) == len(raw_existing):
                 return False
+            moves = params.get("pending_archive_moves")
+            if isinstance(moves, list):
+                pending_moves = [
+                    move
+                    for move in moves
+                    if isinstance(move, dict) and isinstance(move.get("file_id"), str) and move["file_id"] not in doomed
+                ]
+                if pending_moves:
+                    params["pending_archive_moves"] = pending_moves
+                else:
+                    params.pop("pending_archive_moves", None)
             if remaining:
                 params["pending_cleanup_ids"] = remaining
             else:

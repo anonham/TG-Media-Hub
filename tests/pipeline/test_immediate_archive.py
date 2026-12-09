@@ -2349,4 +2349,68 @@ async def test_cleanup_reconciles_immediate_move_before_resubmitting(state, mv_t
     assert ctx.cleanup_had_failures is (state == "pending")
     pending_ids = {"file"} if state == "pending" else set()
     assert ctx.pending_cleanup_ids == pending_ids
-    assert set(TaskQueueRepository.get_by_id(task_id)["params"].get("pending_cleanup_ids") or []) == pending_ids
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert set(params.get("pending_cleanup_ids") or []) == pending_ids
+    assert bool(params.get("pending_archive_moves")) is (state == "pending")
+
+
+@pytest.mark.asyncio
+async def test_archive_resume_reconciles_original_move_with_fresh_strategy(pik_env, monkeypatch):
+    from app.core.pikpak.taxonomy import PikPakArchiveMoveError
+    from app.core.scheduler import UploadPausedError
+    from app.services import pikpak_service
+
+    task_id = "t_resume_unconfirmed_archive"
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"auto_cleanup_mode": "archive"})
+    original_move = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="archive/Show", task_id="mv-42")
+    move = AsyncMock(side_effect=[original_move, {"moved": 1}])
+    verify = AsyncMock()
+    flat = AsyncMock()
+    monkeypatch.setattr(
+        pikpak_service,
+        "resolve_archive_folder",
+        AsyncMock(side_effect=lambda p, name="": f"{p}/{name}" if p else "archive"),
+    )
+    monkeypatch.setattr(pikpak_service, "archive_files_to_folder", move)
+    monkeypatch.setattr(pikpak_service, "archive_files", flat)
+    monkeypatch.setattr(pikpak_service, "reconcile_archive_move", verify)
+
+    orig_send = pik_env.client.send_file
+
+    async def pause_on_second_send(*args, **kwargs):
+        if pik_env.client.send_file.await_count == 2:
+            raise UploadPausedError()
+        return await orig_send(*args, **kwargs)
+
+    pik_env.client.send_file = AsyncMock(side_effect=pause_on_second_send)
+    kwargs = {
+        "remote_files": [
+            _make_item(file_id="F1", name="01.mp4", size_bytes=1024, parent_id="P1"),
+            _make_item(file_id="F2", name="02.mp4", size_bytes=1024, parent_id="P1"),
+        ],
+        "target_chat_id": TARGET,
+        "task_id": task_id,
+        "auto_cleanup_mode": "archive",
+        "dir_tree": {"P1": "Show"},
+        "send_delay_seconds": 0,
+    }
+
+    with pytest.raises(UploadPausedError):
+        await PikPakPublisherService.publish_pikpak_files(**kwargs)
+
+    verify.assert_not_awaited()
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert params["pending_cleanup_ids"] == ["F1"]
+    assert params["pending_archive_moves"] == [{"file_id": "F1", "folder_id": "archive/Show", "task_id": "mv-42"}]
+
+    # The facade constructs a fresh pipeline and cleanup strategy for the resumed invocation.
+    pik_env.client.send_file = AsyncMock(side_effect=orig_send)
+    result = await PikPakPublisherService.publish_pikpak_files(**kwargs)
+
+    assert result.newly_published_count == 1
+    verify.assert_awaited_once_with("F1", folder_id="archive/Show", source_parent_id="P1", task_id="mv-42")
+    assert [call.args[0] for call in move.await_args_list] == [["F1"], ["F2"]]
+    flat.assert_not_awaited()
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert not params.get("pending_cleanup_ids")
+    assert not params.get("pending_archive_moves")

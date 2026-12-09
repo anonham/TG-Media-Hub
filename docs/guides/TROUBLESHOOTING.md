@@ -189,8 +189,8 @@ docker compose restart
 ## 6. 低配 VPS（如 2C2G 机械盘）内存与磁盘防爆调优
 
 - **零落盘架构保护**：PikPak 云端流式发布与超限视频双轨切片（`vsse_with_fallback` / `fmp4_universal`）全程通过内存有界队列与 `pipe:1` 传输，媒体字节 0 落盘，避免廉价机械盘 I/O Wait 飙升导致 SQLite 锁死；
-- **低内存环境调优**：
-  1. 若空闲物理内存不足 512MB，可在 `.env` 中将 `PIKPAK_RING_BUFFER_MB` 从默认的 `50`（MiB）调低至 `16`（或在设置中心调整动态项 `pikpak_ring_buffer_mb`，范围 `10~1024`；也可设 `PIKPAK_ENABLE_RING_BUFFER=false` 关闭）。该环形缓存按次分配于 PikPak 单发、`raw` 分卷及 VSSE 虚拟分卷上传；`fmp4_universal` 通道独立使用有界上传队列（`max(12, workers * in_flight * 2)` × 512 KiB，默认 12 块 = `6 MiB`，上限 64 块 = `32 MiB`）与 FFmpeg 子进程内存，两者需分别核算；
+- **低内存与紧凑 cgroup 配额调优**：
+  1. 代码不对外部容器内存限额做隐式假设；无论走 Provider 上传（PikPak 单发、`raw` 分卷、VSSE 的 `SlidingWindowRingBuffer`）还是 fMP4 分页代理回退（VSSE 熔断回退或 `E2E_FORCE_PAGED_PROXY=true` 时的 `LocalPagedRangeProxy` 统一共享 `2 MiB` 页池），L1 缓存都会在 Python / FFmpeg 基础 RSS（约 `200~250 MiB`）之上按 **`PIKPAK_RING_BUFFER_MB × 活跃并发任务数`** 叠加（另计 fMP4 有界上传队列 `6~32 MiB` 或 Provider 预读队列 `12~24 MiB`）。若空闲物理内存不足 `512 MiB`，或容器运行在 `1024 MiB`（`1 GiB`）等紧凑 cgroup 限额且并发任务数 $\ge 2$，请在 `.env` 中将 `PIKPAK_RING_BUFFER_MB` 从默认 `50`（MiB）调低至 `16~32`（或在设置中心调整动态项 `pikpak_ring_buffer_mb`，范围 `10~1024`；也可设 `PIKPAK_ENABLE_RING_BUFFER=false` 关闭环形缓存并使分页代理退回 `4 × 2 MiB = 8 MiB` 最小共享页池）；
   2. 全局并发 FFmpeg 切片进程已由代码级 `asyncio.Semaphore(2)` 硬性封顶，建议将全局并发任务数 `max_global_concurrency` 维持在 `2` 以内，避免多路并发榨干双核 CPU。
 
 ---

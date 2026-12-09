@@ -72,6 +72,20 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 | **查看容器资源占用 (CPU/内存)** | `docker stats tg-media-hub` |
 | **清理废弃旧镜像层释放磁盘** | 升级验证通过并确认保留回滚标签后，运行 `docker image prune -f` |
 
+### 1.3 容器内存容量规划（`PIKPAK_RING_BUFFER_MB` 与并发预算）
+
+容器内运行的应用进程不掌握宿主机或编排层注入的外部 cgroup 内存限额，代码层**不对外部容器内存配额做隐式硬编码假设**。运维人员在调整缓存参数、任务并发数或容器 `mem_limit` 时，必须按以下构成联合核算：
+
+- **基础常驻内存（Baseline RSS）**：Python 运行时、SQLite 连接、Telethon 会话池与 FFmpeg 管道子进程（全局并发信号量封顶 $\le 2$）的基础 RSS 合计约 **`200 ~ 250 MiB`**；
+- **逐任务 L1 内存缓存（按活跃任务数线性叠加）**：当 `PIKPAK_ENABLE_RING_BUFFER=true`（默认）时，Provider 流式上传（PikPak 单发 / `raw` 分卷 / VSSE 的 `SlidingWindowRingBuffer`）与 fMP4 分页代理回退路径（VSSE 熔断降级或 `E2E_FORCE_PAGED_PROXY=true` 时的 `LocalPagedRangeProxy` 统一共享 `2 MiB` 分页池）均按单活跃任务最高 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB`，设置中心动态项 `pikpak_ring_buffer_mb` 范围 `10 ~ 1024`）分配内存，缓存增量按 **`PIKPAK_RING_BUFFER_MB × 活跃并发任务数`** 线性放大；
+- **通道固定开销**：另需计入 Provider 预读/保序缓冲（约 `16 ~ 32 MiB`）或 fMP4 有界上传队列（默认 `6 MiB`，最高并发档 `32 MiB`）及 L0 钉死 `moov` 元数据（$\le 32\text{ MiB}$）；若触发 VSSE Tier 2 旁路非 AAC 音轨提取，还存在短时音频缓冲峰值（详见 [STREAMING_AND_SPLITTING.md](../architecture/STREAMING_AND_SPLITTING.md) §1.1）。
+
+| 部署规格与容器内存配额 | 推荐参数组合 | 运维说明 |
+| :--- | :--- | :--- |
+| **紧凑配额（如 `1024 MiB` / `1 GiB` 限制）** | `PIKPAK_RING_BUFFER_MB=16~32`（或 `PIKPAK_ENABLE_RING_BUFFER=false`），全局并发任务数 `1`（调低缓冲后 $\le 2$） | 若在 `1 GiB` 内存限制下维持默认 `50 MiB` 缓冲且开启 $\ge 2$ 路并发（叠加 FFmpeg / Tier 2 峰值），极易触发 cgroup OOM Kill |
+| **标准 `2C2G` 实例（Compose 默认 `mem_limit: 1536m`）** | `PIKPAK_RING_BUFFER_MB=50`（默认），全局并发任务数 `1 ~ 2` | 兼顾跨洋高 RTT 抗抖动、双流零重复拉取与内存安全余量 |
+| **大缓冲高吞吐档（`pikpak_ring_buffer_mb >= 128`）** | 容器 `mem_limit` 按 `250 MiB + (PIKPAK_RING_BUFFER_MB + 64 MiB) × 并发任务数` 留足余量同步上调 | 调大设置中心 `pikpak_ring_buffer_mb` 或并发度前，务必先确认容器 `mem_limit` 与宿主机空闲物理内存充足 |
+
 ---
 
 ## 2. 裸机直接部署 (Bare-Metal / Virtual Environment)

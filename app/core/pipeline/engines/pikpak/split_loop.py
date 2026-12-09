@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodError, FloodWaitError
 from telethon.tl.types import MessageEmpty
 
 from app.core import fmp4_pipe_uploader as fmp4_mod
@@ -64,7 +64,7 @@ async def delete_published_messages(
             return False
         logger.info("✅ 已成功清理孤儿消息: %s", message_ids)
         return True
-    except FloodWaitError as del_fw:
+    except (FloodWaitError, FloodError) as del_fw:
         logger.warning("清理孤儿消息遇 FloodWait: %s", del_fw)
         if propagate_flood_wait:
             raise
@@ -199,6 +199,7 @@ async def get_saved_checkpoints(
 _PRESERVE_DELIVERY_EXC_TYPES = (
     UnconfirmedPartError,
     FloodWaitError,
+    FloodError,
     UploadPausedError,
     scp_mod.PikPakThrottledError,
     PikPakPublishThrottledError,
@@ -356,7 +357,7 @@ async def _reconcile_resume_plan_count(
                 saved_delivered_ids,
                 propagate_flood_wait=True,
             )
-        except FloodWaitError as fw_err:
+        except (FloodWaitError, FloodError) as fw_err:
             wait_sec = float(getattr(fw_err, "seconds", 60) or 60)
             raise RetryableTaskError(
                 f"分卷计划变更清理历史消息遇 FloodWait ({int(wait_sec)}s)，保留检查点等待重试",
@@ -657,7 +658,11 @@ async def execute_split_loop(
                             capture_session=capture_session,
                             reporter=reporter,
                         )
-                except (fmp4_mod.PartOversizeError, fmp4_mod.PartDurationInflatedError) as pe:
+                except (
+                    fmp4_mod.PartOversizeError,
+                    fmp4_mod.PartDurationInflatedError,
+                    fmp4_mod.PartTtlExpiredError,
+                ) as pe:
                     last_part_exc = pe
                     logger.warning(
                         "⚡ Part %d/%d 触发 %s 熔断/重规划: %s",

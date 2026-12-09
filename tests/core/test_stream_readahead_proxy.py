@@ -944,3 +944,99 @@ async def test_proxy_close_preserves_caller_cancellation_after_cleanup(monkeypat
         if not close_task.done():
             close_task.cancel()
         await asyncio.gather(close_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_dual_channel_without_audio_spans_shares_l1_pages_zero_amplification():
+    """Issue #59: 无 audio_spans 的 fMP4 回退双流场景，video 与 audio 共享统一 2 MiB 分页池，
+    彻底消除 2.0× 上游重复拉流与 128 KiB 碎片 Range 请求。"""
+    page_size = 2 * 1024 * 1024
+    total_len = 4 * page_size  # 8 MiB (4 页)
+    data = os.urandom(total_len)
+    provider = MockMemoryChunkProvider(data, read_delay=0.01)
+
+    async with (
+        LocalPagedRangeProxy(
+            provider,
+            page_size=page_size,
+            audio_page_size=128 * 1024,
+            cache_budget_bytes=50 * 1024 * 1024,
+            enable_prefetch=False,
+        ) as proxy,
+        aiohttp.ClientSession() as session,
+    ):
+        assert proxy.max_shared_pages == 25
+
+        async def _stream_full(url: str, step: int) -> bytes:
+            out = bytearray()
+            for start in range(0, total_len, step):
+                end = min(total_len - 1, start + step - 1)
+                async with session.get(url, headers={"Range": f"bytes={start}-{end}"}) as resp:
+                    assert resp.status == 206
+                    out.extend(await resp.read())
+            return bytes(out)
+
+        # 模拟 FFmpeg 双 -i 同时交错遍历 video (512 KiB 步进) 与 audio (128 KiB 步进)
+        video_bytes, audio_bytes = await asyncio.gather(
+            _stream_full(proxy.video_url, 512 * 1024),
+            _stream_full(proxy.audio_url, 128 * 1024),
+        )
+
+        assert video_bytes == data
+        assert audio_bytes == data
+        assert proxy.bytes_served == 2 * total_len
+        # 1.0× 上游拉取: 总共仅产生 4 次 2 MiB 读取，零 128 KiB 碎片请求
+        assert proxy.bytes_fetched == total_len
+        assert provider.call_count == 4
+        assert sorted(provider.fetch_history) == [(i * page_size, page_size) for i in range(4)]
+        assert proxy.l1_hits >= 4
+
+
+@pytest.mark.asyncio
+async def test_shared_page_cache_respects_cache_budget_bytes_and_multipage_prefetch():
+    """Issue #59: cache_budget_bytes 严格限制共享页池上限，且多页顺序预读窗口跨通道直接命中。"""
+    page_size = 64 * 1024
+    total_len = 10 * page_size
+    data = os.urandom(total_len)
+    provider = MockMemoryChunkProvider(data, read_delay=0.005)
+
+    async with (
+        LocalPagedRangeProxy(
+            provider,
+            page_size=page_size,
+            cache_budget_bytes=4 * page_size,
+            page_prefetch_window=3,
+            enable_prefetch=True,
+        ) as proxy,
+        aiohttp.ClientSession() as session,
+    ):
+        assert proxy.max_shared_pages == 4
+
+        # video 顺序访问 page 0 -> page 1，应触发 page 2, 3, 4 的滑动窗口并发预读 (上限 max_pages - 1 = 3)
+        async with session.get(proxy.video_url, headers={"Range": f"bytes=0-{page_size - 1}"}) as r0:
+            assert await r0.read() == data[:page_size]
+        async with session.get(proxy.video_url, headers={"Range": f"bytes={page_size}-{2 * page_size - 1}"}) as r1:
+            assert await r1.read() == data[page_size : 2 * page_size]
+
+        await wait_until(
+            lambda: provider.call_count >= 5 and not proxy._background_tasks,
+            timeout_s=2.0,
+            message=f"multipage prefetch did not complete; call_count={provider.call_count}",
+        )
+        assert provider.call_count == 5
+        # 驻留页严格有界 (<= 4 页 = cache_budget_bytes)
+        assert len(proxy._shared_page_pool.pages) <= 4
+        assert sum(len(p) for p in proxy._shared_page_pool.pages.values()) <= 4 * page_size
+
+        # audio 通道读取已预读的 page 2..4 必须 100% 共享 L1 命中，零重复拉取 (仅可能向前预读 page 5..7)
+        before_l1_hits = proxy.l1_hits
+        for idx in (2, 3, 4):
+            s = idx * page_size
+            async with session.get(proxy.audio_url, headers={"Range": f"bytes={s}-{s + 1023}"}) as ra:
+                assert await ra.read() == data[s : s + 1024]
+        assert proxy.l1_hits >= before_l1_hits + 3
+        fetched_offsets = [off for off, _ in provider.fetch_history]
+        for idx in (2, 3, 4):
+            assert fetched_offsets.count(idx * page_size) == 1
+        await wait_until(lambda: not proxy._background_tasks, timeout_s=2.0)
+        assert len(proxy._shared_page_pool.pages) <= 4

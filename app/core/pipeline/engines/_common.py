@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from telethon.errors import BadMessageError, FloodWaitError, ServerError
+from telethon.errors import BadMessageError, FloodError, FloodWaitError, ServerError
 
 from app.config import settings
 from app.core import cdn_transport as cdn_mod
@@ -607,11 +607,11 @@ async def _send_file_with_floodwait_retry(
         except Exception as sf_err:
             last_sf_err = sf_err
 
-            if isinstance(sf_err, FloodWaitError):
+            if isinstance(sf_err, (FloodWaitError, FloodError)):
                 if sf_attempt == 4:
                     raise
-                wait_sec = getattr(sf_err, "seconds", 5) or 5
-                logger.warning("Telegram FloodWaitError in send_file: waiting %d+1 seconds", wait_sec)
+                wait_sec = int(getattr(sf_err, "seconds", 5) or 5)
+                logger.warning("Telegram %s in send_file: waiting %d+1 seconds", type(sf_err).__name__, wait_sec)
                 try:
                     effective_registry.mark_flood_wait(client, wait_sec)
                 except Exception as fw_err:

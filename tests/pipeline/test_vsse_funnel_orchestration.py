@@ -1122,3 +1122,77 @@ async def test_vsse_tier2_throttled_error_propagates_without_fmp4_fallback():
             await engine.send_item(item, ctx)
         assert exc_info.value.retry_after == 450.0
         mock_fmp4.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fmp4_split_channel_proxy_wires_ring_buffer_budget_and_prefetch_window(monkeypatch):
+    """Issue #59: Fmp4SplitChannel.init_proxy 复用 PIKPAK_ENABLE_RING_BUFFER / pikpak_ring_buffer_mb 与预读窗口。"""
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak.fmp4 import Fmp4SplitChannel
+    from app.db.account_repository import SystemSettingsRepository
+
+    item = PublishItem(
+        item_id="fid_ring_proxy",
+        name="fallback.mp4",
+        size_bytes=3000 * 1024 * 1024,
+        duration_s=120.0,
+        audio_codec="ac3",
+        source_type="pikpak",
+    )
+    ctx = _make_context(prefetch_concurrency=3)
+
+    # 1. 开启环形缓冲预算且动态项设为 64 MiB -> 32 × 2 MiB 共享页, 超大文件预读窗口 2 页
+    monkeypatch.setattr(settings, "PIKPAK_ENABLE_RING_BUFFER", True)
+    monkeypatch.setattr(
+        SystemSettingsRepository,
+        "get_int",
+        staticmethod(lambda key, default=0: 64 if key == "pikpak_ring_buffer_mb" else default),
+    )
+    ch_enabled = Fmp4SplitChannel(
+        item=item,
+        context=ctx,
+        threshold=1950 * 1024 * 1024,
+        get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fallback.mp4"),
+        initial_url="https://cdn.example.com/fallback.mp4",
+        ext=".mp4",
+        copy_audio=False,
+        total_duration=120.0,
+        keyframe_pts=None,
+        thumb_bytes=None,
+        pinned_regions=[(0, b"HEAD")],
+    )
+    try:
+        await ch_enabled.init_proxy()
+        assert ch_enabled.proxy is not None
+        assert ch_enabled.proxy.cache_budget_bytes == 64 * 1024 * 1024
+        assert ch_enabled.proxy.max_shared_pages == 32
+        assert ch_enabled.proxy.page_prefetch_window == 2
+        v_state = ch_enabled.proxy._get_channel_state("video")
+        a_state = ch_enabled.proxy._get_channel_state("audio")
+        assert v_state.pages is a_state.pages
+        assert v_state.page_size == a_state.page_size == 2 * 1024 * 1024
+    finally:
+        await ch_enabled.aclose()
+
+    # 2. 关闭 PIKPAK_ENABLE_RING_BUFFER -> 回落默认 4 页 (8 MiB) 紧凑共享池
+    monkeypatch.setattr(settings, "PIKPAK_ENABLE_RING_BUFFER", False)
+    ch_disabled = Fmp4SplitChannel(
+        item=item,
+        context=ctx,
+        threshold=1950 * 1024 * 1024,
+        get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fallback.mp4"),
+        initial_url="https://cdn.example.com/fallback.mp4",
+        ext=".mp4",
+        copy_audio=False,
+        total_duration=120.0,
+        keyframe_pts=None,
+        thumb_bytes=None,
+        pinned_regions=[(0, b"HEAD")],
+    )
+    try:
+        await ch_disabled.init_proxy()
+        assert ch_disabled.proxy is not None
+        assert ch_disabled.proxy.cache_budget_bytes is None
+        assert ch_disabled.proxy.max_shared_pages == 4
+    finally:
+        await ch_disabled.aclose()

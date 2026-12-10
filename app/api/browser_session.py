@@ -29,6 +29,7 @@ class BrowserSession:
 
 _sessions: dict[str, BrowserSession] = {}
 _reservations: set[object] = set()
+_native_sessions: dict[object, BrowserSession] = {}
 _lock = threading.RLock()
 _config_state: list[tuple[str, str] | None] = [None]
 
@@ -64,8 +65,18 @@ def _check_capacity() -> None:
     for family, entry in list(_sessions.items()):
         if entry.expires <= now:
             del _sessions[family]
-    if len(_sessions) + len(_reservations) >= _MAX_SESSIONS:
-        raise HTTPException(429, "浏览器会话已满，请稍后重试")
+    occupied = len(_sessions) + len(_reservations)
+    if occupied < _MAX_SESSIONS:
+        return
+    if occupied == _MAX_SESSIONS:
+        # Insertion order gives priority to the oldest unconfirmed session.
+        # A native login already using that session must be allowed to finish.
+        native_sessions = set(_native_sessions.values())
+        for family, entry in _sessions.items():
+            if not entry.key_verified and not entry.two_fa_verified and entry not in native_sessions:
+                del _sessions[family]
+                return
+    raise HTTPException(429, "浏览器会话已满，请稍后重试")
 
 
 @contextmanager
@@ -82,11 +93,14 @@ def reserve_native_grant(request: Request) -> Iterator[None]:
             _check_capacity()
             _reservations.add(slot)
             request.state.native_slot = slot
+        else:
+            _native_sessions[slot] = previous
     try:
         yield
     finally:
         with _lock:
             _reservations.discard(slot)
+            _native_sessions.pop(slot, None)
 
 
 def grant(

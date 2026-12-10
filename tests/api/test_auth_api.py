@@ -1074,6 +1074,63 @@ def test_prepared_login_only_confirms_its_live_cookie(monkeypatch):
     assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
 
 
+def test_prepared_sessions_yield_capacity_to_new_browser_login(monkeypatch):
+    from app.api import browser_session
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 2)
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
+    verified = TestClient(app, base_url="http://127.0.0.1")
+    abandoned = TestClient(app, base_url="http://127.0.0.1")
+    newcomer = TestClient(app, base_url="http://127.0.0.1")
+    first = verified.post(url, params={"prepare": True}, headers=headers)
+    assert verified.post(url, params={"expected_revision": first.json()["revision"]}, headers=headers).is_success
+    old = abandoned.post(url, params={"prepare": True}, headers=headers)
+    assert old.is_success
+
+    prepared = newcomer.post(url, params={"prepare": True}, headers=headers)
+    assert prepared.is_success
+    assert abandoned.post(url, params={"expected_revision": old.json()["revision"]}, headers=headers).status_code == 409
+    assert newcomer.post(url, params={"expected_revision": prepared.json()["revision"]}, headers=headers).is_success
+    assert abandoned.post(url, params={"prepare": True}, headers=headers).status_code == 429
+    for browser in (verified, newcomer):
+        assert browser.get("/api/auth/status", headers=headers).json()["browser_key_verified"] is True
+
+
+@pytest.mark.parametrize("reuse_prepared_cookie", [False, True])
+def test_prepared_sessions_yield_capacity_to_native_login(monkeypatch, reuse_prepared_cookie):
+    from app.api import browser_session
+    from app.services.telegram_login_service import telegram_login_service
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    prepare_url = "/api/auth/browser-session?prepare=true"
+    browser = TestClient(app, base_url="http://127.0.0.1")
+    other = TestClient(app, base_url="http://127.0.0.1")
+    prepared_browser = browser if reuse_prepared_cookie else other
+    assert prepared_browser.post(prepare_url, headers=headers).is_success
+    if not reuse_prepared_cookie:
+        other.cookies.clear()
+
+    async def poll(**kwargs):
+        # Preparing another session must respect the in-flight native grant.
+        assert other.post(prepare_url, headers=headers).status_code == 429
+        return {
+            "challenge_id": kwargs["challenge_id"],
+            "state": "authenticated",
+            "authenticated": True,
+            "message": "bound",
+        }
+
+    monkeypatch.setattr(telegram_login_service, "get_qr_status", poll)
+    result = browser.get("/api/telegram/qr/status", params={"challenge_id": "native"}, headers=headers)
+    assert result.is_success
+    assert other.post(prepare_url, headers=headers).status_code == 429
+    assert browser.get("/api/auth/status", headers=headers).json()["browser_2fa_verified"] is True
+
+
 def test_native_qr_poll_reserves_capacity_before_claim_and_releases_pending_slot(monkeypatch):
     from app.api import browser_session
     from app.services.telegram_login_service import telegram_login_service

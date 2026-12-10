@@ -56,6 +56,7 @@ from app.core.stream_chunk_provider import (
     PikPakLinkExpiredError,
 )
 from app.db.publish_repository import PublishHistoryRepository
+from app.db.task_repository import TaskQueueRepository
 from app.services.pikpak_publisher_service import PikPakPublisherService
 from app.services.pikpak_service import (
     PikPakAuthError,
@@ -2073,6 +2074,8 @@ def test_publish_folder_result_type_hierarchy():
 @pytest.mark.asyncio
 async def test_publisher_service_facade_assembly(tmp_path):
     """PublisherService.publish_folder 必须正确组装 LocalFolderSource、LocalDiskTransportEngine、NoopCleanupStrategy 与 TelegramChannelNotifier。"""
+    TaskQueueRepository.create("local_task_123", "publish_folder", {"sent_placeholder_keys": ["sent-local"]})
+
     fake_folder = str(tmp_path / "album_test")
     os.makedirs(fake_folder, exist_ok=True)
 
@@ -2116,6 +2119,7 @@ async def test_publisher_service_facade_assembly(tmp_path):
         # 检查透传给 context 的关键字段
         assert executed_context is not None
         assert executed_context.task_id == "local_task_123"
+        assert executed_context.sent_placeholder_keys == {"sent-local"}
         assert executed_context.target_chat_id == -100900050
         assert executed_context.target_channel_raw == "-100900050"
         assert executed_context.delay_seconds == 1.5
@@ -2137,6 +2141,8 @@ async def test_publisher_service_placeholder_card_derivation(tmp_path):
     显式 False 一律尊重 (不再被策略翻转); None + 非 skip 策略 → False。"""
     fake_folder = str(tmp_path / "ph_derive")
     os.makedirs(fake_folder, exist_ok=True)
+    task_id = "ph_derive"
+    TaskQueueRepository.create(task_id, "publish_folder", {})
 
     contexts = []
 
@@ -2153,12 +2159,12 @@ async def test_publisher_service_placeholder_card_derivation(tmp_path):
         )
 
     with patch("app.core.pipeline.pipeline.PublishPipeline.execute", side_effect=fake_execute):
-        await PublisherService.publish_folder(folder_path=fake_folder, target_chat_id="-1001001")
+        await PublisherService.publish_folder(folder_path=fake_folder, target_chat_id="-1001001", task_id=task_id)
         await PublisherService.publish_folder(
-            folder_path=fake_folder, target_chat_id="-1001001", send_placeholder_card=False
+            folder_path=fake_folder, target_chat_id="-1001001", task_id=task_id, send_placeholder_card=False
         )
         await PublisherService.publish_folder(
-            folder_path=fake_folder, target_chat_id="-1001001", oversize_policy="strict_fail"
+            folder_path=fake_folder, target_chat_id="-1001001", task_id=task_id, oversize_policy="strict_fail"
         )
 
     assert contexts[0].send_placeholder_card is True
@@ -2174,6 +2180,8 @@ async def test_publisher_service_placeholder_card_derivation(tmp_path):
 @pytest.mark.asyncio
 async def test_pikpak_publisher_facade_assembly_and_cleanup_modes():
     """PikPakPublisherService.publish_pikpak_files 根据 auto_cleanup_mode 装配不同清理策略并正确透传所有契约字段。"""
+    TaskQueueRepository.create("pk_facade_task", "pikpak_publish", {"sent_placeholder_keys": ["sent-pikpak"]})
+
     test_cases = [
         ("archive", PikPakStructuredArchiveStrategy),
         ("delete", PikPakDeleteCleanupStrategy),
@@ -2244,6 +2252,7 @@ async def test_pikpak_publisher_facade_assembly_and_cleanup_modes():
             # 校验 context 参数透传
             assert executed_context is not None
             assert executed_context.task_id == "pk_facade_task"
+            assert executed_context.sent_placeholder_keys == {"sent-pikpak"}
             assert executed_context.account_id == 5
             assert executed_context.oversize_policy == "skip_and_report"
             assert executed_context.send_placeholder_card is True
@@ -2255,6 +2264,8 @@ async def test_pikpak_publisher_facade_assembly_and_cleanup_modes():
 @pytest.mark.asyncio
 async def test_pikpak_publisher_facade_empty_remote_files():
     """PikPak 门面对空文件列表直接返回契约保留的 PublishFolderResult (0/0/[])。"""
+    TaskQueueRepository.create("empty_task", "pikpak_publish", {})
+
     res = await PikPakPublisherService.publish_pikpak_files(
         remote_files=[],
         target_chat_id="-100999",
@@ -3071,6 +3082,8 @@ def test_publish_context_source_type_default_local():
 async def test_pikpak_facade_assembles_source_type_pikpak(caplog):
     """包3 (K3): pikpak 门面装配显式 source_type="pikpak" —— 空批次路径观测 medium 分支
     (is_pikpak=True → "PikPak 发布: 未选择任何远端文件")。"""
+    TaskQueueRepository.create("st_pikpak", "pikpak_publish", {})
+
     import logging
 
     with caplog.at_level(logging.INFO, logger="app.core.pipeline.pipeline"):
@@ -3088,6 +3101,8 @@ async def test_pikpak_facade_assembles_source_type_pikpak(caplog):
 async def test_local_facade_assembles_source_type_local(caplog, tmp_path):
     """包3 (K3): 本地门面装配 source_type="local" —— 空批次路径观测 medium 分支
     (is_pikpak=False → 本地空目录文案, 不出现 pikpak 文案)。"""
+    TaskQueueRepository.create("st_local", "publish_folder", {})
+
     import logging
 
     with caplog.at_level(logging.INFO, logger="app.core.pipeline.pipeline"):

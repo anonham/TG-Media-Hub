@@ -343,27 +343,42 @@ async def test_publish_folder_concurrency_priority(setup_test_db, tmp_dir, monke
     # 1. 显式指定 upload_concurrency = 3 (高优先级)
     SystemSettingsRepository.set("upload_parallel_connections", "6")
     passed_concurrencies.clear()
-    await PublisherService.publish_folder(test_folder, "-1009000000012", upload_concurrency=3, delay_seconds=0.0)
+    TaskQueueRepository.create("concurrency_3", "publish_folder", {})
+    await PublisherService.publish_folder(
+        test_folder, "-1009000000012", task_id="concurrency_3", upload_concurrency=3, delay_seconds=0.0
+    )
     assert passed_concurrencies == [3]
 
     # 2. 未显式指定 (None) -> 采用系统设置 (6)
     passed_concurrencies.clear()
-    await PublisherService.publish_folder(test_folder, "-1009000000013", upload_concurrency=None, delay_seconds=0.0)
+    TaskQueueRepository.create("concurrency_default", "publish_folder", {})
+    await PublisherService.publish_folder(
+        test_folder, "-1009000000013", task_id="concurrency_default", upload_concurrency=None, delay_seconds=0.0
+    )
     assert passed_concurrencies == [6]
 
     # 3. 显式指定合法值 12 -> 保持 12
     passed_concurrencies.clear()
-    await PublisherService.publish_folder(test_folder, "-1009000000014", upload_concurrency=12, delay_seconds=0.0)
+    TaskQueueRepository.create("concurrency_12", "publish_folder", {})
+    await PublisherService.publish_folder(
+        test_folder, "-1009000000014", task_id="concurrency_12", upload_concurrency=12, delay_seconds=0.0
+    )
     assert passed_concurrencies == [12]
 
     # 4. 显式指定超限值 20 -> 强制截断至 16
     passed_concurrencies.clear()
-    await PublisherService.publish_folder(test_folder, "-1009000000016", upload_concurrency=20, delay_seconds=0.0)
+    TaskQueueRepository.create("concurrency_20", "publish_folder", {})
+    await PublisherService.publish_folder(
+        test_folder, "-1009000000016", task_id="concurrency_20", upload_concurrency=20, delay_seconds=0.0
+    )
     assert passed_concurrencies == [16]
 
     # 5. 显式指定下限值 0 -> 强制提升至 1
     passed_concurrencies.clear()
-    await PublisherService.publish_folder(test_folder, "-1009000000015", upload_concurrency=0, delay_seconds=0.0)
+    TaskQueueRepository.create("concurrency_0", "publish_folder", {})
+    await PublisherService.publish_folder(
+        test_folder, "-1009000000015", task_id="concurrency_0", upload_concurrency=0, delay_seconds=0.0
+    )
     assert passed_concurrencies == [1]
 
 
@@ -1110,8 +1125,14 @@ async def test_publish_folder_auto_heal_on_missing_parts(tmp_path):
 
     try:
         with patch.object(client_manager, "refresh_premium", new=AsyncMock()):
+            task_id = "auto_heal_upload"
+            TaskQueueRepository.create(task_id, "publish_folder", {})
             res = await PublisherService.publish_folder(
-                folder_path=str(tmp_path), target_chat_id="-10012345", album_mode=False, delay_seconds=0.01
+                folder_path=str(tmp_path),
+                target_chat_id="-10012345",
+                album_mode=False,
+                delay_seconds=0.01,
+                task_id=task_id,
             )
         assert res.published_count == 1
         assert len(res.failed_files) == 0

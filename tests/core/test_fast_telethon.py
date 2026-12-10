@@ -1827,12 +1827,17 @@ async def test_publisher_service_legacy_callback_compatibility(tmp_dir, monkeypa
 
         mock_ft_upload.side_effect = fake_upload_parallel
 
+        from app.db.task_repository import TaskQueueRepository
+
+        task_id = "legacy_publish_callback"
+        TaskQueueRepository.create(task_id, "publish_folder", {})
         result = await PublisherService.publish_folder(
             folder_path=tmp_dir,
             target_chat_id=target_chat,
             album_mode=True,
             delay_seconds=0.01,
             progress_callback=legacy_progress_cb,
+            task_id=task_id,
         )
 
         assert result.total_files_count == 5

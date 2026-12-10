@@ -511,12 +511,15 @@ async def test_publish_folder_progress_reporting(tmp_dir):
                 return_value={"is_accessible": True, "has_write_permission": True, "permission_summary": "拥有发帖权限"}
             ),
         ):
+            task_id = "publish_progress"
+            TaskQueueRepository.create(task_id, "publish_folder", {})
             count = await PublisherService.publish_folder(
                 folder_path=media_dir,
                 target_chat_id="-100900037",
                 album_mode=False,
                 delay_seconds=0.01,
                 progress_callback=record_progress,
+                task_id=task_id,
             )
 
         assert count == 3

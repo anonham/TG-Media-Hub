@@ -38,6 +38,7 @@ from app.core.pipeline.engines.pikpak.fmp4 import (
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.scheduler import RetryableTaskError, UploadPausedError
 from app.core.stream_chunk_provider import ChunkFetchTransientError, PikPakLinkExpiredError
+from app.db.task_repository import TaskQueueRepository
 from app.services.pikpak_publisher_service import PikPakPublisherService
 from app.services.publisher_service import PublisherService
 
@@ -618,6 +619,10 @@ async def test_local_disk_bot_pool_remux_uses_single_worker(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_facades_propagate_auto_remux_setting_to_publish_context(tmp_path: Path):
+    local_task = "remux_local"
+    pikpak_task = "remux_pikpak"
+    TaskQueueRepository.create(local_task, "publish_folder", {})
+    TaskQueueRepository.create(pikpak_task, "pikpak_publish", {})
     captured: list[PublishContext] = []
 
     class _FakePipeline:
@@ -640,8 +645,10 @@ async def test_facades_propagate_auto_remux_setting_to_publish_context(tmp_path:
         patch("app.core.pipeline.PublishPipeline", _FakePipeline),
         patch("app.services.system_settings_service.SystemSettingsService.get_bool", return_value=False),
     ):
-        await PublisherService.publish_folder(str(tmp_path), -100900008)
-        await PikPakPublisherService.publish_pikpak_files(remote_files=[], target_chat_id=-100900008)
+        await PublisherService.publish_folder(str(tmp_path), -100900008, task_id=local_task)
+        await PikPakPublisherService.publish_pikpak_files(
+            remote_files=[], target_chat_id=-100900008, task_id=pikpak_task
+        )
 
     assert len(captured) == 2
     assert captured[0].auto_remux_mpegts_to_mp4 is False
@@ -652,8 +659,10 @@ async def test_facades_propagate_auto_remux_setting_to_publish_context(tmp_path:
         patch("app.core.pipeline.PublishPipeline", _FakePipeline),
         patch("app.services.system_settings_service.SystemSettingsService.get_bool", return_value=True),
     ):
-        await PublisherService.publish_folder(str(tmp_path), -100900008)
-        await PikPakPublisherService.publish_pikpak_files(remote_files=[], target_chat_id=-100900008)
+        await PublisherService.publish_folder(str(tmp_path), -100900008, task_id=local_task)
+        await PikPakPublisherService.publish_pikpak_files(
+            remote_files=[], target_chat_id=-100900008, task_id=pikpak_task
+        )
 
     assert len(captured) == 2
     assert captured[0].auto_remux_mpegts_to_mp4 is True

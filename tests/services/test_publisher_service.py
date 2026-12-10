@@ -86,6 +86,8 @@ async def test_threshold_db_setting_routes_files(tmp_dir):
 
     四个子目录各放一个文件, 单次任务内同时覆盖相册路径与单文件路径的双向分流。
     """
+    TaskQueueRepository.create("thr_routes_001", "publish_folder", {})
+
     SystemSettingsRepository.set("userbot_upload_threshold_mb", "1", "telegram", "超过该容量切换为 Userbot 发送 (MB)")
 
     safe_write_bytes(os.path.join(tmp_dir, "sub_album_large", "large_image.jpg"), b"0" * (2 * _MB))
@@ -143,6 +145,8 @@ def test_threshold_db_missing_falls_back_to_env_default(tmp_dir):
 @pytest.mark.asyncio
 async def test_threshold_db_missing_routes_by_env_default(tmp_dir):
     """动态项缺失时按环境默认阈值 (30MB) 分流: 阈值 +1MB 的文件走 Userbot"""
+    TaskQueueRepository.create("thr_fallback_001", "publish_folder", {})
+
     safe_write_bytes(
         os.path.join(tmp_dir, "sub_over_default", "over_threshold.mp4"),
         b"0" * (settings.USERBOT_UPLOAD_THRESHOLD_MB * _MB + _MB),
@@ -224,6 +228,9 @@ def test_threshold_env_seeds_fresh_bootstrap(tmp_dir):
 @pytest.mark.asyncio
 async def test_settings_change_applies_to_next_task(tmp_dir):
     """设置中心修改阈值后无需重启, 对下一个发布任务生效: 1MB 时走 Userbot, 调成 999MB 后同文件走 Bot 池"""
+    TaskQueueRepository.create("thr_hot_001", "publish_folder", {})
+    TaskQueueRepository.create("thr_hot_002", "publish_folder", {})
+
     safe_write_bytes(os.path.join(tmp_dir, "sub_hot_change", "video_hot.mp4"), b"0" * (2 * _MB))
 
     account_client = AsyncMock()
@@ -279,6 +286,8 @@ async def test_settings_change_applies_to_next_task(tmp_dir):
 @pytest.mark.asyncio
 async def test_threshold_read_once_per_task(tmp_dir):
     """阈值在任务开始时读取一次 (任务级快照), 单次 publish_folder 仅触发一次阈值读库"""
+    TaskQueueRepository.create("thr_once_001", "publish_folder", {})
+
     safe_write_bytes(os.path.join(tmp_dir, "sub_snapshot", "video_snapshot.mp4"), b"0" * (512 * 1024))
 
     account_client = AsyncMock()
@@ -447,6 +456,8 @@ async def test_scheduler_exec_forward_channel_passes_account_id():
 @pytest.mark.asyncio
 async def test_publisher_service_preflight_guard_aborts_when_no_permission(tmp_dir):
     """验证后台 Pre-flight Guard: 当目标频道无发帖权限时，0 字节网络传输直接中止任务并熔断"""
+    TaskQueueRepository.create("test_preflight_001", "publish_folder", {})
+
     pub_dir = os.path.join(tmp_dir, "preflight_pub")
     os.makedirs(pub_dir, exist_ok=True)
     # 创建一个测试媒体文件
@@ -480,6 +491,8 @@ async def test_publisher_service_preflight_guard_aborts_when_no_permission(tmp_d
 @pytest.mark.asyncio
 async def test_publisher_service_uses_bound_account_client(tmp_dir):
     """验证 PublisherService 精确绑定指定的 account_id 客户端与动态 Premium 上限"""
+    TaskQueueRepository.create("test_bound_acc_001", "publish_folder", {})
+
     pub_dir = os.path.join(tmp_dir, "bound_pub")
     os.makedirs(pub_dir, exist_ok=True)
     safe_write_bytes(os.path.join(pub_dir, "test_large.mp4"), b"0" * (35 * 1024 * 1024))  # 35MB，触发 Userbot 上传阈值
@@ -657,6 +670,8 @@ async def test_publish_folder_skips_summary_when_all_files_already_published(tmp
     2. 跳过向频道发送总结消息 (send_message.call_count == 0)
     3. published_count 依然正确累加 (防重跳过计数正确)
     """
+    TaskQueueRepository.create("skip_test_001", "publish_folder", {})
+
     sub_dir = os.path.join(tmp_dir, "batch_folder_all_done")
     os.makedirs(sub_dir, exist_ok=True)
     f1 = safe_write_bytes(os.path.join(sub_dir, "v1.mp4"), b"dummy content 1")
@@ -750,6 +765,8 @@ async def test_publish_folder_multi_batch_suppresses_only_completed_batches(tmp_
     - sub_done: 全部已发布 -> 抑制总结
     - sub_new: 未发布 -> 正常发送媒体并发送总结
     """
+    TaskQueueRepository.create("multi_batch_test_002", "publish_folder", {})
+
     sub_done = os.path.join(tmp_dir, "sub_done")
     sub_new = os.path.join(tmp_dir, "sub_new")
     os.makedirs(sub_done, exist_ok=True)
@@ -802,6 +819,8 @@ async def test_publish_folder_sends_summary_on_partial_resume(tmp_dir):
     """验证断点续传场景（同一文件夹内部分已发布，部分未发布）：
     - 未发布的文件被成功发送后，正常向频道发送该文件夹的完整总结消息
     """
+    TaskQueueRepository.create("partial_resume_test_003", "publish_folder", {})
+
     sub_partial = os.path.join(tmp_dir, "sub_partial")
     os.makedirs(sub_partial, exist_ok=True)
 
@@ -845,6 +864,8 @@ async def test_publish_folder_sends_summary_on_partial_resume(tmp_dir):
 async def test_publish_folder_sends_summary_when_folder_has_failures(tmp_dir):
     """D3 适配: 超限文件从 failed 切换为 skipped_files + 占位卡 —— 本次零成功发送时
     若存在超限跳过 (或失败)，依然向频道发送含超限清单的总结消息 (不被静默抑制)。"""
+    TaskQueueRepository.create("fail_test_004", "publish_folder", {})
+
     sub_fail = os.path.join(tmp_dir, "sub_fail")
     os.makedirs(sub_fail, exist_ok=True)
     # 创建一个超大文件 (2MB)，而 mock 限制设为 1MB
@@ -946,6 +967,7 @@ def _make_item(
 @pytest.fixture
 def publisher_env(tmp_dir, monkeypatch):
     """统一 mock 环境: meta 沙箱 / Userbot 替身 / 引擎与 JIT 索链 mock / 预检放行 / 替身 Provider。"""
+    TaskQueueRepository.create("t1", "pikpak_publish", {"target_channel": TARGET})
     sandbox = os.path.join(tmp_dir, "upload_meta")
     monkeypatch.setattr(settings, "PIKPAK_META_DIR", sandbox)
 
@@ -1008,6 +1030,66 @@ async def _publish(env, items, **kwargs):
     defaults = dict(target_chat_id=TARGET, task_id="t1")
     defaults.update(kwargs)
     return await PikPakPublisherService.publish_pikpak_files(remote_files=items, **defaults)
+
+
+@pytest.mark.parametrize("source", ["local", "pikpak"])
+@pytest.mark.parametrize(
+    ("task_args", "error_type", "message"),
+    [
+        pytest.param({}, TypeError, "task_id", id="omitted"),
+        pytest.param({"task_id": None}, ValueError, "非空 task_id", id="none"),
+        pytest.param({"task_id": ""}, ValueError, "非空 task_id", id="empty"),
+        pytest.param({"task_id": " \t"}, ValueError, "非空 task_id", id="whitespace"),
+        pytest.param({"task_id": "unregistered"}, ValueError, "发布任务不存在.*unregistered", id="unknown"),
+    ],
+)
+async def test_publish_rejects_unregistered_task_before_upload_or_send(
+    source, task_args, error_type, message, publisher_env, tmp_path
+):
+    if source == "local":
+        (tmp_path / "video.mp4").write_bytes(b"video")
+        publish = PublisherService.publish_folder
+        source_args = {"folder_path": str(tmp_path), "delay_seconds": 0.0}
+    else:
+        publish = PikPakPublisherService.publish_pikpak_files
+        source_args = {"remote_files": [_make_item()], "send_delay_seconds": 0.0}
+
+    with pytest.raises(error_type, match=message):
+        await publish(target_chat_id=TARGET, **source_args, **task_args)
+
+    assert publisher_env.engine_calls == []
+    assert publisher_env.link_calls == []
+    publisher_env.client.send_file.assert_not_called()
+    publisher_env.client.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("task_type", ["publish_folder", "pikpak_publish"])
+async def test_requeued_publish_uses_registered_task_id(task_type, publisher_env, tmp_path, cover_jpeg):
+    from app.core.task_strategy import StrategyRegistry
+    from app.services.task_lifecycle_service import TaskLifecycleService
+
+    task_id = "publish_retry"
+    params = {"target_channel": TARGET}
+    if task_type == "publish_folder":
+        (tmp_path / "photo.jpg").write_bytes(cover_jpeg)
+        params.update(folder_path=str(tmp_path), album_mode=False, delay_seconds=0.0)
+    else:
+        params.update(
+            remote_files=[{"file_id": "F1", "name": "photo.jpg", "size_bytes": len(cover_jpeg)}],
+            auto_cleanup_mode="none",
+            send_delay_seconds=0.0,
+        )
+    TaskQueueRepository.create(task_id, task_type, params, status="failed")
+
+    retry = await TaskLifecycleService.retry_task(task_id)
+    assert retry["task_id"] == task_id
+    task = TaskQueueRepository.get_by_id(task_id)
+    assert task is not None and task["status"] == "queued"
+
+    await StrategyRegistry.get(task_type).execute(task["id"], task["params"], account_id=task["account_id"])
+
+    assert TaskQueueRepository.get_status(task_id) == "completed"
+    publisher_env.client.send_file.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -1116,7 +1198,6 @@ async def test_force_republish_bypasses_dedup(publisher_env):
     PublishHistoryRepository.record(
         TARGET, "pikpak://P0/video.mp4", 5 * _MB, "", source_type="pikpak", remote_file_id="F1"
     )
-    TaskQueueRepository.create("t1", "pikpak_publish", {"target_channel": TARGET})
     res = await _publish(publisher_env, [_make_item()], force_republish=True)
     assert res.published_count == 1
     assert len(publisher_env.engine_calls) == 1, "force_republish 必须重发已发布文件"
@@ -1962,7 +2043,8 @@ async def test_publish_pikpak_files_attaches_folder_contract(publisher_env):
     # 空列表退出分支同样保留契约属性
     empty_res = await PikPakPublisherService.publish_pikpak_files(
         remote_files=[],
-        target_chat_id="-100888",
+        target_chat_id=TARGET,
+        task_id="t1",
         is_folder_publish=True,
         folder_name="空合集",
     )

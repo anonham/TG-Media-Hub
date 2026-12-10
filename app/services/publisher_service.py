@@ -29,6 +29,19 @@ VALID_MEDIA_EXTENSIONS = settings.VALID_MEDIA_EXTENSIONS
 logger = logging.getLogger(__name__)
 
 
+async def load_publish_sent_placeholder_keys(task_id: str) -> set[str]:
+    """校验正式发布任务已登记，并读取重试沿用的占位卡发送记录。"""
+    from app.db.task_repository import TaskQueueRepository
+
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("发布必须提供非空 task_id")
+    task = await TaskQueueRepository.get_by_id_async(task_id)
+    if task is None:
+        raise ValueError(f"发布任务不存在: task_id={task_id!r}")
+    params = task.get("params") or {}
+    return set(params.get("sent_placeholder_keys") or [])
+
+
 class PublishFolderResult(PublishResult):
     """发布文件夹结果容器类，继承自 PublishResult (及 int)，保持 100% 向后兼容"""
 
@@ -255,7 +268,8 @@ class PublisherService:
         progress_callback: Callable | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         is_paused: Callable[[], bool] | None = None,
-        task_id: str | None = None,
+        *,
+        task_id: str,
         account_id: int | None = None,
         upload_concurrency: int | None = None,
         upload_in_flight_per_connection: int | None = None,
@@ -263,7 +277,7 @@ class PublisherService:
         oversize_policy: str = OVERSIZE_POLICY_SKIP_AND_REPORT,
         send_placeholder_card: bool | None = None,
     ) -> PublishFolderResult:
-        """批量发布本地文件夹内容到目标频道/群组 (门面薄层，组装 PublishPipeline 执行)。"""
+        """为已登记的队列任务批量发布本地文件夹内容到目标频道或群组。"""
         from app.core.pipeline import (
             DEFAULT_CLIENT_REGISTRY,
             DEFAULT_TASK_STORE,
@@ -275,6 +289,8 @@ class PublisherService:
             TelegramChannelNotifier,
         )
         from app.services.system_settings_service import SystemSettingsService
+
+        existing_sent_keys = await load_publish_sent_placeholder_keys(task_id)
 
         # D3: split 为 PikPak 流式虚拟分卷专属概念 (VirtualStreamSplitter + JIT 索链) ——
         # 本地磁盘传输无虚拟分卷能力, split 请求值一律映射为 skip_and_report
@@ -294,16 +310,8 @@ class PublisherService:
 
         folder_name = format_folder_tag(folder_path)
 
-        existing_sent_keys = set()
-        if task_id:
-            from app.db.task_repository import TaskQueueRepository
-
-            t_row = await TaskQueueRepository.get_by_id_async(task_id)
-            if t_row and t_row.get("params"):
-                existing_sent_keys = set(t_row["params"].get("sent_placeholder_keys") or [])
-
         context = PublishContext(
-            task_id=task_id or "",
+            task_id=task_id,
             target_chat_id=target_chat_id,
             target_channel_raw=str(target_chat_id),
             is_folder_publish=True,

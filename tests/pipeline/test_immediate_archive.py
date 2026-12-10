@@ -275,6 +275,8 @@ async def test_multi_batch_grouping_by_parent_dir():
 @pytest.mark.asyncio
 async def test_dual_cards_batch_plus_task_summary(pik_env):
     """两个文件夹批次 → 2 张批次卡 + 1 张任务汇总卡 (全局 #folder_name 标头)。"""
+    TaskQueueRepository.create("v2_d4", "pikpak_publish", {"target_channel": TARGET})
+
     dir_tree = {"R": "Test", "C1": "Test/Test1"}
     raw = [
         _make_item(file_id="F_R", parent_id="R"),
@@ -530,6 +532,8 @@ async def test_duplicate_leaf_payload_published_once(pik_env):
 @pytest.mark.asyncio
 async def test_all_duplicate_payload_fails_not_silent_success(pik_env):
     """全重复载荷 (同一 file_id 提交两次) → 去重保留首个, 只发布一次 (1/1, 绝不重复发送)。"""
+    TaskQueueRepository.create("v2_dup_all", "pikpak_publish", {"target_channel": TARGET})
+
     res = await PikPakPublisherService.publish_pikpak_files(
         remote_files=[_make_item(file_id="FALL"), _make_item(file_id="FALL")],
         target_chat_id=TARGET,
@@ -678,6 +682,8 @@ async def test_album_unconfirmed_send_preserves_pending_and_blocks_resume(pik_en
 @pytest.mark.asyncio
 async def test_album_mode_off_default_single_sends(pik_env):
     """album_mode 缺省 (False) → 行为与包3 终态一致: 图片逐张单发。"""
+    TaskQueueRepository.create("v2_album3", "pikpak_publish", {"target_channel": TARGET})
+
     raw = [_make_image("IMGS1.jpg"), _make_image("IMGS2.jpg")]
     res = await PikPakPublisherService.publish_pikpak_files(
         remote_files=raw,
@@ -695,6 +701,8 @@ async def test_album_mode_off_default_single_sends(pik_env):
 @pytest.mark.asyncio
 async def test_album_single_image_goes_single_path(pik_env):
     """单图不组相册 (caption/形态歧义), 走单文件路径 (caption = 图名)。"""
+    TaskQueueRepository.create("v2_album4", "pikpak_publish", {"target_channel": TARGET})
+
     raw = [_make_image("IMGS3.jpg")]
     res = await PikPakPublisherService.publish_pikpak_files(
         remote_files=raw,
@@ -712,6 +720,8 @@ async def test_album_single_image_goes_single_path(pik_env):
 @pytest.mark.asyncio
 async def test_album_group_with_dedup_hit(pik_env):
     """组内防重命中: 已发布图片跳过, 剩余单图走单文件路径 (caption = 图名)。"""
+    TaskQueueRepository.create("v2_album5", "pikpak_publish", {"target_channel": TARGET})
+
     from app.db.publish_repository import PublishHistoryRepository
 
     PublishHistoryRepository.record(
@@ -922,6 +932,8 @@ async def test_batch_summary_card_includes_album_count(pik_env):
 @pytest.mark.asyncio
 async def test_dedup_hits_aggregated_to_result(pik_env):
     """包4 (J7): 防重命中聚合到 PublishResult.dedup_skipped (真门面); 计数语义不变。"""
+    TaskQueueRepository.create("p4_dedup", "pikpak_publish", {"target_channel": TARGET})
+
     from app.db.publish_repository import PublishHistoryRepository
 
     PublishHistoryRepository.record(
@@ -957,6 +969,8 @@ async def test_dedup_hits_aggregated_to_result(pik_env):
 async def test_filter_reject_and_audit_enter_failed_details(pik_env):
     """包1 (K1/K2): reject (零字节) 与 audit 拦截同口径产出结构化明细 (file_name/reason/
     client_label), 诊断失败表行数与终态失败计数闭环; b.failed 合并文案形态不变 (K2 冻结面)。"""
+    TaskQueueRepository.create("polish_f1", "pikpak_publish", {"target_channel": TARGET})
+
     raw = [
         {"file_id": "F_ZERO", "name": "zero.jpg", "size_bytes": 0, "parent_id": "R", "audit": {"status": "STATUS_OK"}},
         {
@@ -989,6 +1003,8 @@ async def test_filter_reject_and_audit_enter_failed_details(pik_env):
 @pytest.mark.asyncio
 async def test_reject_reason_with_colon_in_name_not_mis_split(pik_env):
     """包1 (K1): 文件名含 ": " 时全前缀匹配剥离不误切 (朴素 split(": ") 会切错)。"""
+    TaskQueueRepository.create("polish_f2", "pikpak_publish", {"target_channel": TARGET})
+
     raw = [
         {"file_id": "F_COLON", "name": "a: b.jpg", "size_bytes": 0, "parent_id": "R", "audit": {"status": "STATUS_OK"}},
     ]

@@ -33,7 +33,7 @@ from app.core.pikpak.expander import (
 from app.services import pikpak_service
 from app.services.channel_inspector import ChannelInspector
 from app.services.pikpak_service import get_download_links
-from app.services.publisher_service import PublishFolderResult
+from app.services.publisher_service import PublishFolderResult, load_publish_sent_placeholder_keys
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ class PikPakPublisherService:
         *,
         remote_files: list[ParsedFileItem],
         target_chat_id,
-        task_id: str | None = None,
+        task_id: str,
         account_id: int | None = None,
         progress_callback: Callable | None = None,
         is_cancelled: Callable[[], bool] | None = None,
@@ -114,7 +114,7 @@ class PikPakPublisherService:
         expansion_limit: int = 0,
         **kwargs: Any,
     ) -> PublishFolderResult:
-        """批量流式发布 PikPak 远端文件到目标频道 (门面薄层，组装 PublishPipeline 执行)。"""
+        """为已登记的队列任务批量流式发布 PikPak 远端文件到目标频道。"""
         from app.config import settings
         from app.core.pipeline import (
             DEFAULT_CLIENT_REGISTRY,
@@ -130,6 +130,8 @@ class PikPakPublisherService:
             TelegramChannelNotifier,
         )
         from app.services.system_settings_service import SystemSettingsService
+
+        existing_sent_keys = await load_publish_sent_placeholder_keys(task_id)
 
         if send_placeholder_card is None:
             send_placeholder_card = oversize_policy == "skip_and_report"
@@ -161,16 +163,8 @@ class PikPakPublisherService:
                 invalidate_archive_folder_cache=pikpak_service.invalidate_archive_folder_cache,
             )
 
-        existing_sent_keys: set[str] = set()
-        if task_id:
-            from app.db.task_repository import TaskQueueRepository
-
-            t_row = await TaskQueueRepository.get_by_id_async(task_id)
-            if t_row and t_row.get("params"):
-                existing_sent_keys = set(t_row["params"].get("sent_placeholder_keys") or [])
-
         context = PublishContext(
-            task_id=task_id or "",
+            task_id=task_id,
             target_chat_id=target_chat_id,
             target_channel_raw=str(target_chat_id),
             is_folder_publish=is_folder_publish,

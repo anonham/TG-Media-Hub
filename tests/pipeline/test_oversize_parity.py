@@ -65,6 +65,8 @@ def _local_folder(tmp_dir, files):
 @pytest.mark.asyncio
 async def test_local_oversize_skips_with_placeholder_and_completes(tmp_dir):
     """超限文件 → skipped_files (非 failed) + 占位卡; 任务可完成 (终态由执行器公式豁免)。"""
+    TaskQueueRepository.create("v2_d3_skip", "publish_folder", {})
+
     tmp = _local_folder(tmp_dir, [("small.mp4", 100 * 1024), ("huge.mp4", 2 * _MB)])
     try:
         client = AsyncMock()
@@ -108,6 +110,8 @@ async def test_local_oversize_skips_with_placeholder_and_completes(tmp_dir):
 @pytest.mark.asyncio
 async def test_local_oversize_strict_fail_aborts(tmp_dir):
     """oversize_policy='strict_fail': 本地域熔断 (FatalTaskError), 不进入传输。"""
+    TaskQueueRepository.create("v2_d3_strict", "publish_folder", {})
+
     tmp = _local_folder(tmp_dir, [("huge.mp4", 2 * _MB)])
     try:
         client = AsyncMock()
@@ -136,6 +140,8 @@ async def test_local_oversize_strict_fail_aborts(tmp_dir):
 @pytest.mark.asyncio
 async def test_local_oversize_split_maps_to_skip(tmp_dir):
     """D3: split 请求值在本地门面映射为 skip_and_report (映射原因见门面注释) —— 行为等同跳过。"""
+    TaskQueueRepository.create("v2_d3_splitmap", "publish_folder", {})
+
     tmp = _local_folder(tmp_dir, [("huge.mp4", 2 * _MB)])
     try:
         client = AsyncMock()

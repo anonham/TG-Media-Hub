@@ -9,6 +9,7 @@
 import asyncio
 import os
 import shutil
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -904,18 +905,23 @@ async def test_pikpak_stream_transport_engine_send_file_parts_invalid_retry():
     mock_client.send_file.side_effect = fake_send
     ctx = _make_context(userbot_client=mock_client)
 
+    async def fake_upload(*_args, meta_path, **_kwargs):
+        checkpoint = Path(meta_path)
+        assert not await asyncio.to_thread(checkpoint.exists)
+        await asyncio.to_thread(checkpoint.write_text, "{}", encoding="utf-8")
+        return MagicMock()
+
     with (
-        patch(
-            "app.core.fast_telethon.upload_file_parallel", new_callable=AsyncMock, return_value=MagicMock()
-        ) as mock_ft,
-        patch("os.path.exists", return_value=True),
-        patch("os.remove") as mock_remove,
+        patch("app.core.fast_telethon.upload_file_parallel", side_effect=fake_upload) as mock_ft,
+        patch.object(engine, "_make_thumb_provider", return_value=None),
     ):
         outcome = await engine.send_item(item, ctx)
         assert outcome.message_ids == [999]
         assert send_calls == 2
         assert mock_ft.call_count == 2
-        mock_remove.assert_called_once()
+        assert [call.kwargs["force_fresh"] for call in mock_ft.await_args_list] == [False, True]
+        checkpoint = Path(mock_ft.call_args.kwargs["meta_path"])
+        assert not await asyncio.to_thread(checkpoint.exists)
 
 
 @pytest.mark.asyncio

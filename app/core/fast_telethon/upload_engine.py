@@ -168,6 +168,7 @@ class _UploadSessionState:
         is_cancelled: Callable[[], bool] | None,
         is_paused: Callable[[], bool] | None,
         source_fingerprint: str | None = None,
+        retain_completed_meta: bool = False,
     ) -> None:
         self.clients = clients
         self.dc_id = dc_id
@@ -199,6 +200,7 @@ class _UploadSessionState:
             completed_parts,
             num_chunks,
             source_fingerprint=source_fingerprint,
+            retain_completed_meta=retain_completed_meta,
         )
         self.part_failed_counts: dict[int, int] = {}
         self.active_workers_count = 0
@@ -756,7 +758,9 @@ class _UploadSessionState:
         )
 
 
-def _finalize_upload_or_raise(session: _UploadSessionState) -> types.InputFile | types.InputFileBig:
+def _finalize_upload_or_raise(
+    session: _UploadSessionState, *, retain_completed_meta: bool = False
+) -> types.InputFile | types.InputFileBig:
     if session.fatal_error is not None:
         logger.warning("⚠️ 上传因服务端确定性拒绝中止，保留 .upload.meta 断点元数据。")
         raise session.fatal_error
@@ -774,7 +778,8 @@ def _finalize_upload_or_raise(session: _UploadSessionState) -> types.InputFile |
         raise UploadPausedError("上传已被用户暂停让位")
 
     if len(session.completed_parts) == session.num_chunks:
-        breakpoints._remove_upload_meta_sync(session.meta_file_path)
+        if not retain_completed_meta:
+            breakpoints._remove_upload_meta_sync(session.meta_file_path)
         session.log_completion_diagnostics()
         return _build_input_file_result(session.is_big, session.file_id, session.num_chunks, session.file_name)
 
@@ -809,6 +814,9 @@ async def upload_file_parallel(
     meta_path: str | None = None,
     prefetch_concurrency: int | Callable[[], int] | None = None,
     get_prefetch_concurrency: Callable[[], int] | None = None,
+    *,
+    retain_completed_meta: bool = False,
+    source_fingerprint: str | None = None,
 ) -> types.InputFile | types.InputFileBig:
     """
     FastTelethon 多通道并发极速上传引擎：
@@ -817,6 +825,8 @@ async def upload_file_parallel(
     支持传输过程中动态调整并发数与在途数 (实时扩缩通道与流水线深度，无需重启)，
     支持断点续传 (.upload.meta 持久化)，内置分块 TTL 时效过期自愈与 force_fresh 全量重传机制。
     metrics_out["confirmed_bytes"] 随不重复的分块确认实时更新，包含已恢复的断点字节。
+    retain_completed_meta 保留并行上传的完整断点，由调用方在发送确认后清理。
+    Provider 可用 source_fingerprint 绑定断点对应的源字节范围。
     """
     if metrics_out is not None:
         metrics_out["confirmed_bytes"] = 0
@@ -884,11 +894,10 @@ async def upload_file_parallel(
     chunk_size = 512 * 1024
     num_chunks = math.ceil(total_bytes / chunk_size)
     meta_file_path = breakpoints._resolve_upload_meta_file_path(file_path, total_bytes, chunk_provider, meta_path)
-    source_fingerprint = (
-        None
-        if chunk_provider is not None
-        else await asyncio.to_thread(breakpoints._compute_local_upload_fingerprint_sync, file_path, total_bytes)
-    )
+    if chunk_provider is None:
+        source_fingerprint = await asyncio.to_thread(
+            breakpoints._compute_local_upload_fingerprint_sync, file_path, total_bytes
+        )
 
     default_file_id = random.getrandbits(63)  # nosec B311
     file_id, completed_parts = breakpoints._load_upload_breakpoint_sync(
@@ -898,6 +907,7 @@ async def upload_file_parallel(
         default_file_id,
         force_fresh,
         source_fingerprint=source_fingerprint,
+        allow_legacy_provider_meta=chunk_provider is not None,
     )
 
     already_uploaded_bytes = sum(min(chunk_size, total_bytes - pid * chunk_size) for pid in completed_parts)
@@ -906,7 +916,8 @@ async def upload_file_parallel(
     pending_part_ids = [pid for pid in range(num_chunks) if pid not in completed_parts]
 
     if not pending_part_ids and len(completed_parts) == num_chunks:
-        breakpoints._remove_upload_meta_sync(meta_file_path)
+        if not retain_completed_meta:
+            breakpoints._remove_upload_meta_sync(meta_file_path)
         return _build_input_file_result(is_big, file_id, num_chunks, file_name)
 
     file_descriptor = None if chunk_provider is not None else breakpoints._open_binary_file_sync(file_path, "rb")
@@ -937,6 +948,7 @@ async def upload_file_parallel(
         is_cancelled=is_cancelled,
         is_paused=is_paused,
         source_fingerprint=source_fingerprint,
+        retain_completed_meta=retain_completed_meta,
     )
     session.prefetch_queue.tune(initial_concurrency, target_in_flight_resolver())
 
@@ -947,4 +959,4 @@ async def upload_file_parallel(
         raise
 
     await session.supervise_workers(initial_concurrency)
-    return _finalize_upload_or_raise(session)
+    return _finalize_upload_or_raise(session, retain_completed_meta=retain_completed_meta)

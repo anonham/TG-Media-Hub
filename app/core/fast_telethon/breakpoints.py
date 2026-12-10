@@ -219,6 +219,8 @@ def _load_upload_breakpoint_sync(
     default_file_id: int,
     force_fresh: bool,
     source_fingerprint: str | None = None,
+    *,
+    allow_legacy_provider_meta: bool = False,
 ) -> tuple[int, set[int]]:
     file_id = default_file_id
     completed_parts: set[int] = set()
@@ -238,15 +240,12 @@ def _load_upload_breakpoint_sync(
                 if updated_at > 0
                 else (time.time() - os.path.getmtime(meta_file_path) > UPLOAD_PART_TTL_SECONDS)
             )
-            fingerprint_mismatch = (
-                source_fingerprint is not None and meta_data.get("source_fingerprint") != source_fingerprint
+            saved_fingerprint = meta_data.get("source_fingerprint")
+            fingerprint_mismatch = saved_fingerprint != source_fingerprint and not (
+                allow_legacy_provider_meta and saved_fingerprint is None
             )
             if is_expired or fingerprint_mismatch:
-                reason = (
-                    f"已过期 (> {UPLOAD_PART_TTL_SECONDS // 3600}小时)"
-                    if is_expired
-                    else "本地文件指纹(mtime/内容)已变更"
-                )
+                reason = f"已过期 (> {UPLOAD_PART_TTL_SECONDS // 3600}小时)" if is_expired else "上传源指纹已变更"
                 logger.warning(f"⚠️ 检测到上传断点元数据{reason}，丢弃旧断点重新全量上传: {file_name}")
                 try:
                     os.remove(meta_file_path)
@@ -374,6 +373,8 @@ class _UploadMetaSaver(_SingleFlightMetaSaver):
         completed_parts: set[int],
         num_chunks: int,
         source_fingerprint: str | None = None,
+        *,
+        retain_completed_meta: bool = False,
     ) -> None:
         super().__init__(meta_file_path)
         self.total_bytes = total_bytes
@@ -381,6 +382,7 @@ class _UploadMetaSaver(_SingleFlightMetaSaver):
         self.completed_parts = completed_parts
         self.num_chunks = num_chunks
         self.source_fingerprint = source_fingerprint
+        self.retain_completed_meta = retain_completed_meta
 
     def _build_meta_dict(self) -> dict[str, Any]:
         meta_dict: dict[str, Any] = {
@@ -397,8 +399,8 @@ class _UploadMetaSaver(_SingleFlightMetaSaver):
         return self._build_meta_dict()
 
     async def _persist_snapshot(self, meta_dict: dict[str, Any], *, final_flush: bool) -> None:
-        # 终态 flush: 完成度已达 100% 时不再补写 (盾牌等待在途写盘已由基类 flush 完成)
-        if final_flush and len(self.completed_parts) == self.num_chunks:
+        # 默认由上传收尾删除完整断点。需要跨发送阶段恢复的调用方仍须强刷 100% 快照。
+        if final_flush and not self.retain_completed_meta and len(self.completed_parts) == self.num_chunks:
             return
         write = asyncio.to_thread(
             _write_meta_disk_sync,

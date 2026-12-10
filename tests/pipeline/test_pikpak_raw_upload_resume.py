@@ -5,6 +5,7 @@ import json
 import time
 from collections import Counter
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -252,7 +253,8 @@ async def test_raw_completed_chunks_cannot_bypass_unconfirmed_receipt(raw_publis
     assert not second.exists()
 
 
-async def test_raw_resume_cleans_checkpoint_left_after_confirmed_send(raw_publish, monkeypatch):
+@pytest.mark.parametrize("interruption", ["process-exit", "cancel"])
+async def test_raw_resume_cleans_checkpoint_left_after_confirmed_send(raw_publish, monkeypatch, interruption):
     class ProcessInterrupted(BaseException):
         pass
 
@@ -263,9 +265,35 @@ async def test_raw_resume_cleans_checkpoint_left_after_confirmed_send(raw_publis
         raise ProcessInterrupted()
 
     with monkeypatch.context() as patch:
-        patch.setattr(single, "_discard_stale_upload_meta_sync", interrupt_cleanup)
-        with pytest.raises(ProcessInterrupted):
-            await raw_publish.publish()
+        if interruption == "process-exit":
+            patch.setattr(single, "_discard_stale_upload_meta_sync", interrupt_cleanup)
+            with pytest.raises(ProcessInterrupted):
+                await raw_publish.publish()
+        else:
+            loop = asyncio.get_running_loop()
+            cleanup_started = asyncio.Event()
+            cleanup_finished = asyncio.Event()
+            release_cleanup = Event()
+
+            def stall_cleanup(_path):
+                loop.call_soon_threadsafe(cleanup_started.set)
+                release_cleanup.wait(timeout=5)
+                loop.call_soon_threadsafe(cleanup_finished.set)
+
+            patch.setattr(single, "_discard_stale_upload_meta_sync", stall_cleanup)
+            task = asyncio.create_task(raw_publish.publish())
+            try:
+                await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+                assert raw_publish.delivered() == {"1": 101}
+                assert not cleanup_finished.is_set()
+            finally:
+                task.cancel()
+                try:
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                finally:
+                    release_cleanup.set()
+                    await asyncio.wait_for(cleanup_finished.wait(), timeout=5)
 
     first_file_id = _read_checkpoint(first)["file_id"]
     assert not second.exists()

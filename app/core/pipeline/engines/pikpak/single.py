@@ -324,6 +324,7 @@ async def upload_parts(
     last_message_id = 0
     last_speed = 0.0
     prior_bytes = 0
+    has_part_receipts = len(parts) > 1 and bool(context.task_id)
 
     raw_threshold = context.video_split_threshold_bytes or ss_mod.derive_split_threshold(context.is_premium)
     if context.task_id or len(parts) > 1:
@@ -367,8 +368,11 @@ async def upload_parts(
         )
         msg_id = await _absorb_part_delivery(engine, context, item, parts, raw_threshold, part, sent, delivered_parts)
         if msg_id:
-            # 先确认送达，再清理该卷的上传断点。
-            _discard_stale_upload_meta_sync(meta_path)
+            if has_part_receipts:
+                await asyncio.to_thread(_discard_stale_upload_meta_sync, meta_path)
+            else:
+                # 单卷的交付记录由上层落库，保持此处同步收尾。
+                _discard_stale_upload_meta_sync(meta_path)
         last_message_id = max(last_message_id, msg_id)
         last_speed = provider.download_speed_mb_s
         prior_bytes += part.length

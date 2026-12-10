@@ -216,6 +216,8 @@ async def _upload_single_part(
                 force_fresh=(attempt > 0),
                 chunk_provider=sliced_provider,
                 meta_path=meta_path,
+                retain_completed_meta=True,
+                source_fingerprint=f"pikpak-raw:{item.size_bytes}:{part.offset}",
                 **concurrency_kwargs,
             )
             if not thumb_resolved and part.part_index == 1 and thumb_provider is not None:
@@ -245,17 +247,18 @@ async def _upload_single_part(
         except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
             raise
         except Exception as upload_err:
-            if is_file_parts_invalid(upload_err) and attempt == 0:
-                logger.warning(
-                    "⚠️ PikPak 发布检测到 Telegram 服务端分块缓存已失效 (file_id=%s part=%s/%s)，"
-                    "正在清除失效断点并全量重新上传该 Part...",
-                    item.item_id,
-                    part.part_index,
-                    len(parts),
-                )
-                await asyncio.to_thread(_discard_stale_upload_meta_sync, meta_path)
-                continue
-            raise
+            if not is_file_parts_invalid(upload_err):
+                raise
+            await asyncio.to_thread(_discard_stale_upload_meta_sync, meta_path)
+            if attempt > 0:
+                raise
+            logger.warning(
+                "⚠️ PikPak 发布检测到 Telegram 服务端分块缓存已失效 (file_id=%s part=%s/%s)，"
+                "已清除失效断点，将全量重新上传该 Part...",
+                item.item_id,
+                part.part_index,
+                len(parts),
+            )
 
     if sent is None:
         raise PikPakPublishFatalError("unknown")
@@ -321,6 +324,7 @@ async def upload_parts(
     last_message_id = 0
     last_speed = 0.0
     prior_bytes = 0
+    has_part_receipts = len(parts) > 1 and bool(context.task_id)
 
     raw_threshold = context.video_split_threshold_bytes or ss_mod.derive_split_threshold(context.is_premium)
     if context.task_id or len(parts) > 1:
@@ -339,14 +343,16 @@ async def upload_parts(
     for part in parts:
         _raise_if_control_signal(context)
 
+        # 空 task_id 兜底命名还原旧基线 "pikpak-direct" (孤儿 GC 前缀兼容)
+        meta_path = get_meta_path(context.task_id or "pikpak-direct", item.item_id, part.part_index)
         cached_msg_id = _consume_checkpoint_hit(part, delivered_parts, len(parts))
         if cached_msg_id is not None:
+            # 上次运行可能在写入回执后、删除上传断点前中断。
+            await asyncio.to_thread(_discard_stale_upload_meta_sync, meta_path)
             last_message_id = max(last_message_id, cached_msg_id)
             prior_bytes += part.length
             continue
 
-        # 空 task_id 兜底命名还原旧基线 "pikpak-direct" (孤儿 GC 前缀兼容)
-        meta_path = get_meta_path(context.task_id or "pikpak-direct", item.item_id, part.part_index)
         # 首卷上传完成后再获取封面，可复用上传期间最后一次取得的直链。
         sent = await _upload_single_part(
             engine,
@@ -360,10 +366,14 @@ async def upload_parts(
             meta_path=meta_path,
             thumb_provider=thumb_provider if part.part_index == 1 else None,
         )
-        last_message_id = max(
-            last_message_id,
-            await _absorb_part_delivery(engine, context, item, parts, raw_threshold, part, sent, delivered_parts),
-        )
+        msg_id = await _absorb_part_delivery(engine, context, item, parts, raw_threshold, part, sent, delivered_parts)
+        if msg_id:
+            if has_part_receipts:
+                await asyncio.to_thread(_discard_stale_upload_meta_sync, meta_path)
+            else:
+                # 单卷的交付记录由上层落库，保持此处同步收尾。
+                _discard_stale_upload_meta_sync(meta_path)
+        last_message_id = max(last_message_id, msg_id)
         last_speed = provider.download_speed_mb_s
         prior_bytes += part.length
 

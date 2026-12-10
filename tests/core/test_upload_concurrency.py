@@ -1052,6 +1052,30 @@ async def test_upload_force_fresh_discards_meta(tmp_path):
     assert res.id != old_file_id
 
 
+async def test_complete_provider_checkpoint_is_consumed_by_default():
+    total_bytes = 2 * CHUNK
+    provider = MagicMock(spec=BaseChunkProvider)
+    provider.total_bytes = total_bytes
+    provider.file_name = "completed.mp4"
+    meta_path = os.path.join(settings.PIKPAK_META_DIR, "completed.upload.meta")
+    safe_write_bytes(
+        meta_path,
+        json.dumps({"total_bytes": total_bytes, "file_id": 42, "completed_parts": [0, 1]}).encode("utf-8"),
+    )
+    client = AsyncMock()
+    metrics = {}
+
+    result = await upload_file_parallel(
+        client, "pikpak://completed", chunk_provider=provider, meta_path=meta_path, metrics_out=metrics
+    )
+
+    assert (result.id, result.parts) == (42, 2)
+    assert metrics["confirmed_bytes"] == total_bytes
+    provider.read_chunk.assert_not_called()
+    client.assert_not_called()
+    assert not await asyncio.to_thread(os.path.exists, meta_path)
+
+
 def test_publish_folder_result_int_compatibility():
     """验证 PublishFolderResult 继承自 int 并保持全量属性"""
     res = PublishFolderResult(4, 5, ["failed_file.mp4"])

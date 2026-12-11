@@ -83,8 +83,8 @@ def downloads_added_bytes(root: Path, baseline: dict[Path, int]) -> int:
 
 
 def logs_text(live_api: api_client.LiveApiClient, task_id: str, limit: int = 2000) -> str:
-    """任务日志全量文本 (limit 经服务端钳制 [1, 2000]); JSON 串接保证中文/emoji
-    关键词可检索 (orjson 输出原生 UTF-8, 但串接形态对响应模型形状不敏感)。"""
+    """任务日志全量文本 (limit 经服务端钳制 [1, 2000]); 使用 ensure_ascii=False 的 JSON
+    串接保证中文/emoji 关键词可检索，且对响应模型形状不敏感。"""
     resp = live_api.get(f"/api/tasks/{task_id}/logs", params={"after_seq": 0, "limit": limit})
     if resp.status_code != 200:
         return ""

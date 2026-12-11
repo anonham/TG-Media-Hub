@@ -91,9 +91,9 @@ def native_grant_reservation(request: Request) -> Iterator[Callable[[], None]]:
 
     def reserve() -> None:
         with _lock:
-            # An intervening logout or rotation must prevent a late browser grant.
+            # Stop login completion if logout or rotation invalidated the session.
             if lookup(request) != previous:
-                return
+                raise HTTPException(409, "浏览器会话已更改，请重新登录")
             if previous is None:
                 _check_capacity()
                 _reservations.add(slot)

@@ -1273,31 +1273,40 @@ def test_native_qr_ready_with_no_capacity_can_retry_same_challenge(monkeypatch):
     assert status["browser_2fa_verified"] is True
 
 
-def test_native_qr_does_not_restore_browser_session_revoked_before_reservation(monkeypatch):
+@pytest.mark.parametrize("rotate", [False, True])
+def test_native_qr_keeps_challenge_when_browser_session_changes_before_reservation(monkeypatch, rotate):
     from app.api import browser_session
     from app.services.telegram_login_service import telegram_login_service
 
     monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
     headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
     browser = TestClient(app, base_url="http://127.0.0.1")
-    revoker = TestClient(app, base_url="http://127.0.0.1")
+    other_tab = TestClient(app, base_url="http://127.0.0.1")
     session_url = "/api/auth/browser-session"
-    assert browser.post(session_url, params={"prepare": True}, headers=headers).is_success
-    revoker.cookies.set(browser_session.COOKIE_NAME, browser.cookies[browser_session.COOKIE_NAME])
+    prepared = browser.post(session_url, params={"prepare": True}, headers=headers)
+    assert prepared.is_success
+    other_tab.cookies.set(browser_session.COOKIE_NAME, browser.cookies[browser_session.COOKIE_NAME])
 
     challenge = _seed_capacity_challenge(monkeypatch, method="qr", state="qr_ready")
     account = client_manager.get_default_account_strict()
 
     async def resolve_account(*args):
-        assert revoker.delete(session_url, headers=headers).is_success
+        if rotate:
+            assert other_tab.post(
+                session_url, params={"expected_revision": prepared.json()["revision"]}, headers=headers
+            ).is_success
+        else:
+            assert other_tab.delete(session_url, headers=headers).is_success
         return account
 
     monkeypatch.setattr(telegram_login_service, "_resolve_target_account", resolve_account)
-    monkeypatch.setattr(
-        telegram_login_service, "_complete_verified_login", AsyncMock(return_value={"message": "bound"})
-    )
+    complete = AsyncMock(return_value={"message": "bound"})
+    monkeypatch.setattr(telegram_login_service, "_complete_verified_login", complete)
     result = browser.get("/api/telegram/qr/status", params={"challenge_id": challenge.challenge_id}, headers=headers)
-    assert result.json()["authenticated"] is True
+    assert result.status_code == 409
+    complete.assert_not_awaited()
+    assert challenge.state == "qr_ready"
+    assert not challenge.consumed
     assert browser_session.COOKIE_NAME not in result.cookies
     assert browser.get("/api/auth/status", headers=headers).json()["browser_2fa_verified"] is False
 

@@ -88,6 +88,28 @@
       </div>
 
       <div v-else class="drawer-body" data-testid="task-detail-drawer">
+        <section
+          v-if="task.task_type === 'pikpak_publish' && task.status === 'completed' && task.pending_cleanup_ids?.length"
+        >
+          <details>
+            <summary>发布已完成 · {{ task.pending_cleanup_ids.length }} 个 PikPak 文件待清理</summary>
+            <p class="cleanup-ids">{{ task.pending_cleanup_ids.join('、') }}</p>
+          </details>
+          <n-button
+            v-if="['archive', 'delete'].includes(String(task.params?.auto_cleanup_mode ?? 'archive'))"
+            size="small"
+            v-bind="{ 'aria-disabled': cleanupRetries.has(task.id) }"
+            @click="handleCleanupRetry"
+          >
+            {{
+              cleanupRetries.has(task.id)
+                ? '正在核对清理结果…'
+                : task.params?.auto_cleanup_mode === 'delete'
+                  ? '重试移入回收站'
+                  : '重试归档'
+            }}
+          </n-button>
+        </section>
         <UnconfirmedPartsPanel
           v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
           :key="task.id"
@@ -160,6 +182,8 @@
 // 四个 Tab 展示与数据内聚于 drawer/ 三子组件与 console/TaskLogTerminal。
 import { ref, computed, watch, h, onScopeDispose } from 'vue'
 import { NDrawer, NDrawerContent, NTabs, NTabPane, NTag, NButton, NSpin, NEmpty, NCheckbox } from 'naive-ui'
+import { tasksApi } from '@/api'
+import { errDetail } from '@/utils/errors'
 import { useTaskStore } from '@/stores/taskStore'
 import { useAuthStore } from '@/stores/authStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
@@ -410,6 +434,27 @@ async function handleReconciled(taskId: string) {
   await refreshOffPageDetail(taskId, session)
 }
 
+const cleanupRetries = ref(new Set<string>())
+async function handleCleanupRetry() {
+  const taskId = task.value?.id
+  if (!taskId || cleanupRetries.value.has(taskId)) return
+  cleanupRetries.value.add(taskId)
+  const session = drawerSession
+  try {
+    const { data } = await tasksApi.retryCleanup(taskId)
+    if (isCurrentDrawer(taskId, session)) {
+      if (!data.pending_cleanup_ids.length) message.success('待清理文件已全部处理')
+      else if (!data.attempted) message.warning('任务快照中找不到待清理文件，请核对文件 ID')
+      else message.info(`本次已确认 ${data.resolved} 个文件，仍有 ${data.pending_cleanup_ids.length} 个待清理`)
+    }
+    await handleReconciled(taskId)
+  } catch (err) {
+    if (isCurrentDrawer(taskId, session)) message.error(errDetail(err))
+  } finally {
+    cleanupRetries.value.delete(taskId)
+  }
+}
+
 async function refreshOffPageDetail(taskId: string, session: number) {
   if (!isCurrentDrawer(taskId, session) || listedTask.value) return
   const request = ++detailRequestSeq
@@ -516,6 +561,9 @@ function copyTaskId() {
 </script>
 
 <style scoped>
+.cleanup-ids {
+  overflow-wrap: anywhere;
+}
 .drawer-header-row {
   display: flex;
   justify-content: space-between;

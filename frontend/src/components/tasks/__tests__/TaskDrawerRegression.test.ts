@@ -25,7 +25,13 @@ vi.mock('vue-router', () => ({
 vi.mock('@/api', () => ({
   forwardApi: { getCoverage: vi.fn(), getReceipt: vi.fn() },
   storageApi: { getFiles: vi.fn() },
-  tasksApi: { getSkipCandidate: vi.fn(), getLogs: vi.fn(), updateConcurrency: vi.fn(), list: vi.fn() },
+  tasksApi: {
+    getSkipCandidate: vi.fn(),
+    getLogs: vi.fn(),
+    updateConcurrency: vi.fn(),
+    retryCleanup: vi.fn(),
+    list: vi.fn(),
+  },
 }))
 
 vi.mock('@/utils/discreteApi', () => ({
@@ -132,6 +138,33 @@ describe('Task components drawer and batch regressions', () => {
     expect(failedTable?.text()).toContain('网络超时')
     expect(failedTable?.text()).not.toContain('notes')
     expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
+    wrapper.unmount()
+  })
+
+  it('shows pending IDs on completion and retries only cleanup once per click sequence', async () => {
+    const store = useTaskStore()
+    const row = { ...makeTask('pending', 'pikpak_publish'), pending_cleanup_ids: ['file-one'] }
+    store.tasks = [row]
+    const wrapper = mountDrawer(row.id)
+    expect(wrapper.text()).not.toContain('重试归档')
+    store.tasks[0]!.status = 'completed'
+    await nextTick()
+    expect(wrapper.get('summary').text()).toContain('1 个 PikPak 文件待清理')
+    expect(wrapper.get('details').text()).toContain('file-one')
+    const done = deferred<{ data: { attempted: number; resolved: number; pending_cleanup_ids: string[] } }>()
+    vi.mocked(tasksApi.retryCleanup).mockImplementation(() => done.promise as ReturnType<typeof tasksApi.retryCleanup>)
+    vi.spyOn(store, 'loadTasks').mockImplementation(async () => {
+      store.tasks[0]!.pending_cleanup_ids = []
+    })
+    const button = wrapper.findAll('button').find((item) => item.text() === '重试归档')!
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(tasksApi.retryCleanup).toHaveBeenCalledExactlyOnceWith(row.id)
+    expect(button.attributes('aria-disabled')).toBe('true')
+    done.resolve({ data: { attempted: 1, resolved: 1, pending_cleanup_ids: [] } })
+    await flushPromises()
+    expect(wrapper.find('details').exists()).toBe(false)
+    expect(store.tasks[0]!.status).toBe('completed')
     wrapper.unmount()
   })
 

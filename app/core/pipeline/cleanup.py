@@ -299,30 +299,40 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             return True
         except Exception as e:
             if isinstance(e, PikPakArchiveMoveError) and e.unconfirmed:
-                self._unconfirmed_moves[item.item_id] = (e.folder_id, e.task_id)
-                await self._write_unconfirmed_move(context, item.item_id, move=e)
+                await self._remember_unconfirmed_move(context, [item], e)
             logger.warning("单文件即时归档失败 (保留待收尾对账重试): file=%s err=%s", item.name, e)
             return False
 
-    async def _write_unconfirmed_move(
-        self, context: PublishContext, file_id: str, *, move: PikPakArchiveMoveError | None = None
+    async def _remember_unconfirmed_move(
+        self, context: PublishContext, items: Sequence[PublishItem], move: PikPakArchiveMoveError
+    ) -> None:
+        ids = {item.item_id for item in items}
+        self._unconfirmed_moves.update(dict.fromkeys(ids, (move.folder_id, move.task_id)))
+        await self._write_unconfirmed_moves(context, ids, move=move)
+
+    async def _write_unconfirmed_moves(
+        self, context: PublishContext, ids: set[str], *, move: PikPakArchiveMoveError | None = None
     ) -> bool:
-        """Update one move without overwriting other pending moves in the task."""
+        """Persist the entire submitted group without overwriting unrelated receipts."""
         if not context.task_id:
             return True
         from app.db.task_repository import TaskQueueRepository
 
-        rows = [{"file_id": file_id, "folder_id": move.folder_id, "task_id": move.task_id}] if move else []
+        rows = (
+            [{"file_id": fid, "folder_id": move.folder_id, "task_id": move.task_id} for fid in sorted(ids)]
+            if move
+            else []
+        )
         try:
             return await asyncio.to_thread(
                 TaskQueueRepository.overwrite_params_list,
                 context.task_id,
                 "pending_archive_moves",
                 rows,
-                keep_pred=lambda row: isinstance(row, dict) and row.get("file_id") != file_id,
+                keep_pred=lambda row: isinstance(row, dict) and row.get("file_id") not in ids,
             )
         except Exception as err:
-            logger.warning("更新待核验归档记录失败: file_id=%s err=%s", file_id, err)
+            logger.warning("更新待核验归档记录失败: count=%d err=%s", len(ids), err)
             return False
 
     async def _restore_unconfirmed_moves(self, context: PublishContext) -> None:
@@ -341,7 +351,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                     self._unconfirmed_moves.setdefault(fid, (folder_id, task_id if isinstance(task_id, str) else None))
 
     async def _forget_failed_move(self, context: PublishContext, file_id: str) -> bool:
-        if not await self._write_unconfirmed_move(context, file_id):
+        if not await self._write_unconfirmed_moves(context, {file_id}):
             return False
         del self._unconfirmed_moves[file_id]
         return True
@@ -453,6 +463,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             return moved, tag, cur_root
         except Exception as struct_err:
             if isinstance(struct_err, PikPakArchiveMoveError) and struct_err.unconfirmed:
+                await self._remember_unconfirmed_move(context, group_items, struct_err)
                 logger.warning(
                     "结构化归档移动结果未在核验窗口内确认，跳过平铺回退以防并发移往不同目录 (保留待清理账本): "
                     "parent=%s err=%s",
@@ -484,6 +495,10 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 tag = f"平铺补移 {moved}" if already_moved_count > 0 else f"平铺回退 {moved}"
                 return moved, tag, cur_root
             except Exception as flat_err:
+                if isinstance(flat_err, PikPakArchiveMoveError) and flat_err.unconfirmed:
+                    await self._remember_unconfirmed_move(context, group_items, flat_err)
+                    failures.append(f"目录 {rel or parent_id}: {len(group_items)} 个文件平铺归档结果未确认，待后续核对")
+                    return 0, "", cur_root
                 logger.warning("平铺归档对账回退亦失败 (文件保留原位): parent=%s err=%s", parent_id, flat_err)
                 failures.append(
                     f"目录 {rel or parent_id}: {len(group_items)} 个文件归档失败 "

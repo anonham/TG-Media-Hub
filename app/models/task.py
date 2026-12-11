@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, field_validator
 
 
 class DownloadLinkRequest(BaseModel):
@@ -124,6 +124,12 @@ class TaskProgressDTO(BaseModel):
     flood_wait_seconds: int | None = None
 
 
+def pending_cleanup_ids(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(fid.strip() for fid in raw if isinstance(fid, str) and fid.strip()))
+
+
 class TaskResponse(BaseModel):
     """任务 API 契约 (单轨制): 进度元数据仅存在于嵌套 progress (TaskProgressDTO),
     顶层扁平影子字段已收口删除。仓储层产出 dict 中残留的扁平物理列在 pydantic 校验时
@@ -140,10 +146,26 @@ class TaskResponse(BaseModel):
     next_retry_at: float = 0.0
     error_detail: str | None = ""
     params: dict[str, Any] | None = {}
+    pending_cleanup_ids: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasPath("params", "pending_cleanup_ids"),
+        description="已发布但尚未确认归档或删除的 PikPak 文件 ID",
+    )
     log_count: int = 0
     last_log_seq: int = 0
     created_at: float
     updated_at: float
+
+    @field_validator("pending_cleanup_ids", mode="before")
+    @classmethod
+    def normalize_cleanup_ids(cls, value: Any) -> list[str]:
+        return pending_cleanup_ids(value)
+
+
+class CleanupRetryResponse(BaseModel):
+    attempted: int
+    resolved: int
+    pending_cleanup_ids: list[str]
 
 
 class TaskListResponse(BaseModel):

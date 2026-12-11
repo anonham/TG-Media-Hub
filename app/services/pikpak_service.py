@@ -1049,7 +1049,15 @@ async def _mv_and_verify(
     _raise_if_inline_mv_error(payload)
 
     task_id = _extract_mv_task_id(raw_output, payload)
-    return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
+    try:
+        return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
+    except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError):
+        raise
+    except PikPakError as exc:
+        # mv was accepted. A failed status/parent read cannot authorize a second move.
+        raise PikPakArchiveMoveError(
+            "PikPak 归档移动已提交，但读取核验结果失败", unconfirmed=True, folder_id=target_id, task_id=task_id
+        ) from exc
 
 
 async def _verify_submitted_move(

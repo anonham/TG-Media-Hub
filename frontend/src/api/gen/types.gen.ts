@@ -909,6 +909,24 @@ export type CleanOrphansResponse = {
 };
 
 /**
+ * CleanupRetryResponse
+ */
+export type CleanupRetryResponse = {
+    /**
+     * Attempted
+     */
+    attempted: number;
+    /**
+     * Pending Cleanup Ids
+     */
+    pending_cleanup_ids: Array<string>;
+    /**
+     * Resolved
+     */
+    resolved: number;
+};
+
+/**
  * DownloadFailureItem
  */
 export type DownloadFailureItem = {
@@ -3996,6 +4014,12 @@ export type TaskResponse = {
         [key: string]: unknown;
     } | null;
     /**
+     * Pending Cleanup Ids
+     *
+     * 已发布但尚未确认归档或删除的 PikPak 文件 ID
+     */
+    pending_cleanup_ids?: Array<string>;
+    /**
      * Priority
      */
     priority?: number;
@@ -6770,6 +6794,36 @@ export type RetryTaskApiTasksTaskIdRetryPostResponses = {
 };
 
 export type RetryTaskApiTasksTaskIdRetryPostResponse = RetryTaskApiTasksTaskIdRetryPostResponses[keyof RetryTaskApiTasksTaskIdRetryPostResponses];
+
+export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostData = {
+    body?: never;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/retry-cleanup';
+};
+
+export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostError = RetryTaskCleanupApiTasksTaskIdRetryCleanupPostErrors[keyof RetryTaskCleanupApiTasksTaskIdRetryCleanupPostErrors];
+
+export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: CleanupRetryResponse;
+};
+
+export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponse = RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses[keyof RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses];
 
 export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetData = {
     body?: never;

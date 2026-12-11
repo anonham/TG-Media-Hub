@@ -47,6 +47,7 @@ import {
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
   retryTaskApiTasksTaskIdRetryPost,
+  retryTaskCleanupApiTasksTaskIdRetryCleanupPost,
   cancelTaskApiTasksTaskIdCancelPost,
   deleteTaskApiTasksTaskIdDelete,
   batchTaskActionApiTasksBatchPost,
@@ -360,6 +361,10 @@ export const tasksApi = {
   },
   retry(taskId: string) {
     return retryTaskApiTasksTaskIdRetryPost({ path: { task_id: taskId } })
+  },
+  retryCleanup(taskId: string) {
+    // Each provider verification can exceed the default 30s HTTP timeout.
+    return retryTaskCleanupApiTasksTaskIdRetryCleanupPost({ path: { task_id: taskId }, timeout: 0, throwOnError: true })
   },
   cancel(taskId: string) {
     return cancelTaskApiTasksTaskIdCancelPost({ path: { task_id: taskId } })

@@ -1050,6 +1050,7 @@ class TaskQueueRepository:
                 params["pending_cleanup_ids"] = remaining
             else:
                 params.pop("pending_cleanup_ids", None)
+                params.pop("cleanup_retry_after_id", None)
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),

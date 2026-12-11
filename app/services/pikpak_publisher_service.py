@@ -32,6 +32,7 @@ from app.core.pikpak.expander import (
 # ---------------------------------------------------------------------------
 from app.services import pikpak_service
 from app.services.channel_inspector import ChannelInspector
+from app.services.pikpak_cleanup_service import build_pikpak_cleanup_strategy
 from app.services.pikpak_service import get_download_links
 from app.services.publisher_service import PublishFolderResult, load_publish_sent_placeholder_keys
 
@@ -119,12 +120,8 @@ class PikPakPublisherService:
         from app.core.pipeline import (
             DEFAULT_CLIENT_REGISTRY,
             DEFAULT_TASK_STORE,
-            CleanupStrategy,
-            NoopCleanupStrategy,
-            PikPakDeleteCleanupStrategy,
             PikPakSnapshotSource,
             PikPakStreamTransportEngine,
-            PikPakStructuredArchiveStrategy,
             PublishContext,
             PublishPipeline,
             TelegramChannelNotifier,
@@ -144,24 +141,7 @@ class PikPakPublisherService:
         # 引擎/清理策略的 CLI IO 依赖一律构造注入 (单一来源, 无 services 动态解析)。
         # 经 pikpak_service 模块属性在装配时读取 → 测试 monkeypatch 对应模块属性仍然生效;
         # link 经本模块全局读取 → monkeypatch 本模块同名属性仍然生效。
-        cleanup_strategy: CleanupStrategy
-        if auto_cleanup_mode == "delete":
-            cleanup_strategy = PikPakDeleteCleanupStrategy(
-                delete_files=pikpak_service.delete_files,
-                list_files_raw=pikpak_service.list_files_raw,
-            )
-        elif auto_cleanup_mode == "none":
-            cleanup_strategy = NoopCleanupStrategy()
-        else:
-            cleanup_strategy = PikPakStructuredArchiveStrategy(
-                resolve_archive_folder=pikpak_service.resolve_archive_folder,
-                archive_files_to_folder=pikpak_service.archive_files_to_folder,
-                archive_files=pikpak_service.archive_files,
-                reconcile_archive_move=pikpak_service.reconcile_archive_move,
-                list_files_raw=pikpak_service.list_files_raw,
-                delete_files=pikpak_service.delete_files,
-                invalidate_archive_folder_cache=pikpak_service.invalidate_archive_folder_cache,
-            )
+        cleanup_strategy = build_pikpak_cleanup_strategy(auto_cleanup_mode)
 
         context = PublishContext(
             task_id=task_id,

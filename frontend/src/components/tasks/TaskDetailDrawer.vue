@@ -235,6 +235,7 @@ const drawerWidth = computed(() => (isMobileViewport.value ? '100%' : '680px'))
 const singleTaskDetail = ref<NormalizedTask | null>(null)
 const updatingConcurrency = computed(() => taskStore.isTaskSettingsWritePending(props.taskId))
 let drawerSession = 0
+let drawerDisposed = false
 let detailRequestSeq = 0
 let statusRevision = 0
 let settingsRevision = 0
@@ -242,12 +243,13 @@ let settingsRevision = 0
 const task = computed(() => (singleTaskDetail.value?.id === props.taskId ? singleTaskDetail.value : null))
 const stopTrackingDrawer = taskStore.trackDrawerTask(() => (props.show ? task.value : null))
 onScopeDispose(() => {
+  drawerDisposed = true
   drawerSession += 1
   stopTrackingDrawer()
 })
 
 function isCurrentDrawer(taskId: string, session: number) {
-  return props.show && props.taskId === taskId && drawerSession === session
+  return !drawerDisposed && props.show && props.taskId === taskId && drawerSession === session
 }
 
 watch(
@@ -445,7 +447,7 @@ async function handleCleanupRetry() {
   try {
     const { data } = await tasksApi.retryCleanup(taskId)
     pikpakStore.clearCache()
-    if (isCurrentDrawer(taskId, session) && task.value?.id === taskId) {
+    if (isCurrentDrawer(taskId, drawerSession) && task.value?.id === taskId) {
       detailRequestSeq += 1
       task.value.pending_cleanup_ids = data.pending_cleanup_ids
       if (!data.pending_cleanup_ids.length) message.success('待清理文件已全部处理')
@@ -453,7 +455,7 @@ async function handleCleanupRetry() {
       else message.info(`本次已确认 ${data.resolved} 个文件，仍有 ${data.pending_cleanup_ids.length} 个待清理`)
     }
     await taskStore.loadTasks()
-    await refreshOffPageDetail(taskId, session)
+    await refreshOffPageDetail(taskId, drawerSession)
   } catch (err) {
     if (isCurrentDrawer(taskId, session)) message.error(errDetail(err))
   } finally {

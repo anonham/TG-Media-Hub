@@ -44,6 +44,10 @@ class TaskRetryConflictResponse(BaseModel):
     detail: DownloadTaskConflictDetail | str
 
 
+class CleanupRetryErrorResponse(BaseModel):
+    detail: str
+
+
 class PrecheckAccessRequest(BaseModel):
     chat_identifier: str = Field(..., description="频道/群组 Username、ID 或消息链接")
     account_id: int | None = Field(None, description="拟执行的 Userbot 账号 ID (可选，缺省时检测默认账号)")

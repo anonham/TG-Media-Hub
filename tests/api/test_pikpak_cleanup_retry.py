@@ -4,7 +4,12 @@ from unittest.mock import AsyncMock, call
 import pytest
 from fastapi import HTTPException
 
-from app.core.pikpak.taxonomy import PikPakArchiveMoveError, PikPakNotFoundError, PikPakTransientError
+from app.core.pikpak.taxonomy import (
+    PikPakArchiveMoveError,
+    PikPakCliTimeoutError,
+    PikPakNotFoundError,
+    PikPakTransientError,
+)
 from app.db.task_repository import TaskQueueRepository
 from app.services import pikpak_service, publish_runner
 from app.services.pikpak_cleanup_service import retry_pending_cleanup
@@ -77,52 +82,89 @@ def test_delete_retries_then_settles_only_ledger_leaves(monkeypatch):
 
 
 @pytest.mark.parametrize("structured", [True, False])
-@pytest.mark.parametrize("write_fails", [False, True])
-def test_unconfirmed_group_verifies_original_receipt_before_another_move(monkeypatch, structured, write_fails):
+@pytest.mark.parametrize("receipt_write_fails", [False, True])
+def test_interrupted_archive_verifies_saved_destination_before_another_move(
+    monkeypatch, structured, receipt_write_fails
+):
     ids = ["a", "b"]
-    create_task(ids, dir_tree={"source": "Season", "unrelated": "Other/Sub"} if structured else {})
-    pending = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="destination", task_id="mv-1")
-    move = AsyncMock(side_effect=pending)
-    flat = AsyncMock(side_effect=pending)
-    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", AsyncMock(return_value="destination"))
-    monkeypatch.setattr(pikpak_service, "archive_files_to_folder", move)
-    monkeypatch.setattr(pikpak_service, "archive_files", flat)
-    verify = AsyncMock(side_effect=[None, pending, None])
-    monkeypatch.setattr(pikpak_service, "reconcile_archive_move", verify)
+    create_task(ids, dir_tree={"source": "Season"})
+    destination = "structured" if structured else "flat"
+    resolve = AsyncMock(side_effect=["root" if structured else "", destination])
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
+    write_rows = TaskQueueRepository.overwrite_params_list
 
-    result_pending = {"attempted": 2, "resolved": 0, "pending_cleanup_ids": ids}
-    if write_fails:
-        with monkeypatch.context() as failed_write:
-            failed_write.setattr(TaskQueueRepository, "overwrite_params_list", lambda *args, **kwargs: False)
-            assert retry() == result_pending
-            assert retry() == result_pending
-        assert "pending_archive_moves" not in TaskQueueRepository.get_by_id("cleanup-test")["params"]
-        assert move.await_count + flat.await_count == 1
-        verify.assert_not_awaited()
+    def fail_receipt_write(task_id, key, rows, **kwargs):
+        if rows and rows[0]["task_id"] is not None:
+            return False
+        return write_rows(task_id, key, rows, **kwargs)
 
-        # The next strategy persists the original receipt, then verifies it.
-        verify.side_effect = [pending, pending, None, pending, None]
-    assert retry() == result_pending
-    assert TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"] == [
-        {"file_id": fid, "folder_id": "destination", "task_id": "mv-1"} for fid in ids
-    ]
+    if receipt_write_fails:
+        monkeypatch.setattr(TaskQueueRepository, "overwrite_params_list", fail_receipt_write)
+
+    def saved_moves():
+        return TaskQueueRepository.get_by_id("cleanup-test")["params"].get("pending_archive_moves")
+
+    async def submit(args, **kwargs):
+        assert args == ["mv", *ids, destination, "-F", "json"]
+        assert saved_moves() == [{"file_id": fid, "folder_id": destination, "task_id": None} for fid in ids]
+        return '{"task_id":"mv-1"}'
+
+    move = AsyncMock(side_effect=submit)
+    monkeypatch.setattr(pikpak_service, "_run_cli", move)
+    saved_id = None if receipt_write_fails else "mv-1"
+
+    async def interrupt(*args, **kwargs):
+        assert saved_moves() == [{"file_id": fid, "folder_id": destination, "task_id": saved_id} for fid in ids]
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(pikpak_service, "_verify_submitted_move", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(retry_pending_cleanup("cleanup-test"))
+
+    # The next request builds a fresh strategy and can only recover the saved destination.
+    pending = PikPakArchiveMoveError("pending", unconfirmed=True)
+    verify = AsyncMock(side_effect=[1, pending, 1])
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
     assert retry() == {"attempted": 2, "resolved": 1, "pending_cleanup_ids": ["b"]}
     assert retry() == {"attempted": 1, "resolved": 1, "pending_cleanup_ids": []}
     assert retry() == {"attempted": 0, "resolved": 0, "pending_cleanup_ids": []}
-    assert verify.await_args_list == [
-        call(fid, folder_id="destination", source_parent_id="source", task_id="mv-1")
-        for fid in (("a", "b") if write_fails else ()) + ("a", "b", "b")
-    ]
-    if structured:
-        move.assert_awaited_once_with(ids, folder_id="destination", source_parent_id="source")
-        flat.assert_not_awaited()
-    else:
-        flat.assert_awaited_once_with(ids, source_parent_id="source")
-        move.assert_not_awaited()
+    assert [entry.args for entry in verify.await_args_list] == [([fid], destination) for fid in ("a", "b", "b")]
+    assert [entry.kwargs["task_id"] for entry in verify.await_args_list] == [saved_id] * 3
+    move.assert_awaited_once()
+    assert resolve.await_count == 2
     detail = client.get(URL, headers=auth_headers()).json()
     assert detail["status"] == "completed"
     assert "pending_archive_moves" not in detail["params"]
     assert detail["pending_cleanup_ids"] == []
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_archive_intent_write_failure_prevents_move_and_fallback(monkeypatch, structured):
+    create_task(["a"], dir_tree={"source": "Season"})
+    resolve = AsyncMock(side_effect=["root" if structured else "", "destination"])
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
+    monkeypatch.setattr(TaskQueueRepository, "overwrite_params_list", lambda *args, **kwargs: False)
+    assert retry() == {"attempted": 1, "resolved": 0, "pending_cleanup_ids": ["a"]}
+    assert resolve.await_count == 2
+
+
+def test_archive_cli_timeout_preserves_original_target_and_skips_fallback(monkeypatch):
+    create_task(["a"], dir_tree={"source": "Season"})
+    resolve = AsyncMock(side_effect=["root", "structured"])
+    move = AsyncMock(side_effect=PikPakCliTimeoutError("CLI timed out"))
+    verify = AsyncMock(return_value=1)
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
+    monkeypatch.setattr(pikpak_service, "_run_cli", move)
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
+
+    assert retry() == {"attempted": 1, "resolved": 0, "pending_cleanup_ids": ["a"]}
+    verify.assert_not_awaited()
+    assert retry() == {"attempted": 1, "resolved": 1, "pending_cleanup_ids": []}
+    assert verify.await_args.args == (["a"], "structured")
+    assert verify.await_args.kwargs["task_id"] is None
+    assert resolve.await_count == 2
+    move.assert_awaited_once()
 
 
 def test_bounded_batches_make_progress_past_persistent_failures(monkeypatch):
@@ -162,9 +204,13 @@ def test_verification_read_failure_preserves_accepted_move(monkeypatch):
     ],
 )
 def test_cleanup_rejects_ineligible_tasks(task_type, status, mode):
-    assert client.post(URL + "/retry-cleanup", headers=auth_headers()).status_code == 404
+    missing = client.post(URL + "/retry-cleanup", headers=auth_headers())
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "任务不存在"}
     create_task(["a"], task_type=task_type, status=status, auto_cleanup_mode=mode)
-    assert client.post(URL + "/retry-cleanup", headers=auth_headers()).status_code == 409
+    ineligible = client.post(URL + "/retry-cleanup", headers=auth_headers())
+    assert ineligible.status_code == 409
+    assert ineligible.json() == {"detail": "仅可重试已完成的 PikPak 归档或删除任务的清理"}
 
 
 async def test_overlapping_requests_cannot_submit_two_deletes(monkeypatch):

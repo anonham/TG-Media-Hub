@@ -28,9 +28,10 @@ logger = logging.getLogger(__name__)
 _FAILURE_LOG_CAP = 10
 
 _MoveReceipt = tuple[str, str | None]
-# The publisher and cleanup retry share a process, but use separate strategies.
-# Keep accepted moves here until the task ledger can be written.
-_unwritten_moves: dict[str, dict[str, _MoveReceipt]] = {}
+
+
+class _ArchiveIntentWriteError(RuntimeError):
+    """The archive ledger could not be updated safely."""
 
 
 def _cap_failure_lines(failures: list[str]) -> list[str]:
@@ -73,8 +74,8 @@ def _is_stale_archive_error(exc: Exception, *, during_resolve: bool = False) -> 
     """判断归档异常是否源于归档目录缓存陈旧/被外部删除，应触发清缓存重建重试。"""
     if isinstance(exc, PikPakArchiveTargetNotFoundError):
         return True
-    if isinstance(exc, PikPakArchiveMoveError) and exc.suspect_stale_target:
-        return True
+    if isinstance(exc, PikPakArchiveMoveError):
+        return exc.suspect_stale_target and not exc.unconfirmed
     return during_resolve and isinstance(exc, PikPakNotFoundError)
 
 
@@ -237,14 +238,16 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             raise RuntimeError("归档响应缺少有效 moved 字段 (严格口径, 视为该组失败)")
         return raw
 
-    async def _archive_single_flat(self, item: PublishItem, parent_id: str) -> None:
+    async def _archive_single_flat(self, item: PublishItem, parent_id: str, context: PublishContext) -> None:
         assert self._archive_files is not None
-        res = await self._archive_files([item.item_id], source_parent_id=parent_id)
+        res = await self._submit_archive_move(context, self._archive_files, [item], source_parent_id=parent_id)
         moved = self._strict_moved(res)
         if moved != 1:
             raise RuntimeError(f"单文件平铺归档确认数异常 (expected=1, moved={moved})")
 
-    async def _archive_single_structured(self, item: PublishItem, rel: str, parent_id: str) -> None:
+    async def _archive_single_structured(
+        self, item: PublishItem, rel: str, parent_id: str, context: PublishContext
+    ) -> None:
         assert self._resolve_archive_folder is not None
         assert self._archive_files_to_folder is not None
         for attempt in range(2):
@@ -253,14 +256,14 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             try:
                 root_id = await self._resolve_archive_folder("")
                 if not root_id:
-                    await self._archive_single_flat(item, parent_id)
+                    await self._archive_single_flat(item, parent_id, context)
                     return
                 failed_folder_id = root_id
                 target_folder = await self._resolve_rel_subfolders(root_id, rel)
                 failed_folder_id = target_folder
                 during_resolve = False
-                res = await self._archive_files_to_folder(
-                    [item.item_id], folder_id=target_folder, source_parent_id=parent_id
+                res = await self._submit_archive_move(
+                    context, self._archive_files_to_folder, [item], folder_id=target_folder, source_parent_id=parent_id
                 )
                 moved = self._strict_moved(res)
                 if moved != 1:
@@ -295,41 +298,56 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
 
         try:
             if rel and self._archive_files_to_folder:
-                await self._archive_single_structured(item, rel, parent_id)
+                await self._archive_single_structured(item, rel, parent_id, context)
             else:
-                await self._archive_single_flat(item, parent_id)
+                await self._archive_single_flat(item, parent_id, context)
             self._archived_item_ids.add(item.item_id)
             await _mark_cleanup_done(context, [item.item_id])
             logger.info("📦 单文件即时归档成功: %s -> %s", item.name, rel or "根目录")
             return True
         except Exception as e:
-            if isinstance(e, PikPakArchiveMoveError) and e.unconfirmed:
-                await self._remember_unconfirmed_move(context, [item], e)
             logger.warning("单文件即时归档失败 (保留待收尾对账重试): file=%s err=%s", item.name, e)
             return False
 
-    async def _remember_unconfirmed_move(
-        self, context: PublishContext, items: Sequence[PublishItem], move: PikPakArchiveMoveError
-    ) -> None:
-        ids = {item.item_id for item in items}
-        receipts = dict.fromkeys(ids, (move.folder_id, move.task_id))
-        self._unconfirmed_moves.update(receipts)
-        if context.task_id:
-            _unwritten_moves.setdefault(context.task_id, {}).update(receipts)
-            await self._flush_unwritten_moves(context, ids)
+    async def _submit_archive_move(
+        self, context: PublishContext, archive: Callable[..., Any], items: Sequence[PublishItem], **kwargs: Any
+    ) -> Any:
+        file_ids = [item.item_id for item in items]
+        ids = set(file_ids)
+        intent: _MoveReceipt | None = None
 
-    async def _flush_unwritten_moves(self, context: PublishContext, ids: set[str]) -> None:
-        buffered = _unwritten_moves.get(context.task_id)
-        if not buffered:
-            return
-        receipts = {fid: buffered[fid] for fid in ids if fid in buffered}
-        self._unconfirmed_moves.update(receipts)
-        if receipts and await self._write_unconfirmed_moves(context, set(receipts), receipts=receipts):
-            for fid, receipt in receipts.items():
-                if buffered.get(fid) == receipt:
-                    buffered.pop(fid)
-            if not buffered and _unwritten_moves.get(context.task_id) is buffered:
-                _unwritten_moves.pop(context.task_id)
+        async def record_move(folder_id: str, task_id: str | None) -> None:
+            nonlocal intent
+            receipt = (folder_id, task_id)
+            written = await self._write_unconfirmed_moves(context, ids, receipts=dict.fromkeys(ids, receipt))
+            if not written and task_id is None:
+                raise _ArchiveIntentWriteError("归档目标写入失败，未提交移动")
+            # The stored destination still protects the move if only the task ID update failed.
+            intent = receipt
+
+        if context.task_id:
+            kwargs["record_move"] = record_move
+        try:
+            return await archive(file_ids, **kwargs)
+        except Exception as err:
+            if isinstance(err, PikPakArchiveMoveError) and err.unconfirmed:
+                receipt = intent or (err.folder_id, err.task_id)
+                self._unconfirmed_moves.update(dict.fromkeys(ids, receipt))
+                raise
+            if intent is None:
+                raise
+            self._unconfirmed_moves.update(dict.fromkeys(ids, intent))
+            if isinstance(err, (PikPakArchiveMoveError, PikPakNotFoundError)):
+                if not await self._write_unconfirmed_moves(context, ids):
+                    raise _ArchiveIntentWriteError("清除已失败的归档记录失败，暂缓重试") from err
+                for fid in ids:
+                    self._unconfirmed_moves.pop(fid)
+                raise
+            if isinstance(err, _ArchiveIntentWriteError):
+                raise
+            # A timeout or other ambiguous CLI error can happen after PikPak accepts the move.
+            folder_id, task_id = intent
+            raise PikPakArchiveMoveError(str(err), unconfirmed=True, folder_id=folder_id, task_id=task_id) from err
 
     async def _write_unconfirmed_moves(
         self, context: PublishContext, ids: set[str], *, receipts: dict[str, _MoveReceipt] | None = None
@@ -406,6 +424,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         parent_id: str,
         rel: str,
         root_id: str,
+        context: PublishContext,
         *,
         on_root_rebuilt: Callable[[str], None] | None = None,
     ) -> tuple[int, str]:
@@ -426,8 +445,10 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 parent = await self._resolve_rel_subfolders(cur_root, rel)
                 failed_folder_id = parent
                 during_resolve = False
-                res = await self._archive_files_to_folder(
-                    [i.item_id for i in group_items],
+                res = await self._submit_archive_move(
+                    context,
+                    self._archive_files_to_folder,
+                    group_items,
                     folder_id=parent,
                     source_parent_id=parent_id,
                 )
@@ -472,6 +493,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 parent_id,
                 rel,
                 cur_root,
+                context,
                 on_root_rebuilt=_remember_root,
             )
             if moved < len(group_items):
@@ -482,8 +504,10 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             tag = f"{rel}/ 补移 {moved}" if already_moved_count > 0 else f"{rel}/ {moved}"
             return moved, tag, cur_root
         except Exception as struct_err:
+            if isinstance(struct_err, _ArchiveIntentWriteError):
+                failures.append(f"目录 {rel or parent_id}: {struct_err}")
+                return 0, "", cur_root
             if isinstance(struct_err, PikPakArchiveMoveError) and struct_err.unconfirmed:
-                await self._remember_unconfirmed_move(context, group_items, struct_err)
                 logger.warning(
                     "结构化归档移动结果未在核验窗口内确认，跳过平铺回退以防并发移往不同目录 (保留待清理账本): "
                     "parent=%s err=%s",
@@ -501,7 +525,9 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 struct_err,
             )
             try:
-                res = await self._archive_files([i.item_id for i in group_items], source_parent_id=parent_id)
+                res = await self._submit_archive_move(
+                    context, self._archive_files, group_items, source_parent_id=parent_id
+                )
                 moved = self._strict_moved(res)
                 if moved == 0:
                     raise RuntimeError("平铺归档返回 moved=0")
@@ -515,15 +541,16 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 tag = f"平铺补移 {moved}" if already_moved_count > 0 else f"平铺回退 {moved}"
                 return moved, tag, cur_root
             except Exception as flat_err:
-                if isinstance(flat_err, PikPakArchiveMoveError) and flat_err.unconfirmed:
-                    await self._remember_unconfirmed_move(context, group_items, flat_err)
+                if isinstance(flat_err, _ArchiveIntentWriteError):
+                    failures.append(f"目录 {rel or parent_id}: {flat_err}")
+                elif isinstance(flat_err, PikPakArchiveMoveError) and flat_err.unconfirmed:
                     failures.append(f"目录 {rel or parent_id}: {len(group_items)} 个文件平铺归档结果未确认，待后续核对")
-                    return 0, "", cur_root
-                logger.warning("平铺归档对账回退亦失败 (文件保留原位): parent=%s err=%s", parent_id, flat_err)
-                failures.append(
-                    f"目录 {rel or parent_id}: {len(group_items)} 个文件归档失败 "
-                    f"(结构化: {struct_err}; 平铺回退: {flat_err}) —— 文件已保留原位"
-                )
+                else:
+                    logger.warning("平铺归档对账回退亦失败 (文件保留原位): parent=%s err=%s", parent_id, flat_err)
+                    failures.append(
+                        f"目录 {rel or parent_id}: {len(group_items)} 个文件归档失败 "
+                        f"(结构化: {struct_err}; 平铺回退: {flat_err}) —— 文件已保留原位"
+                    )
                 return 0, "", cur_root
 
     async def cleanup(self, items: list[PublishItem], context: PublishContext) -> str | None:
@@ -540,15 +567,12 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
 
         self._require_deps()
 
-        await self._flush_unwritten_moves(context, {item.item_id for item in items})
         await self._restore_unconfirmed_moves(context)
 
         # 终态兜底对账：过滤尚未即时归档移动的文件
         failures: list[str] = []
         for item in items:
-            if item.item_id in _unwritten_moves.get(context.task_id, {}):
-                failures.append(f"文件 {item.name}: 归档回执写入失败 —— 已保留待后续核对")
-            elif item.item_id in self._unconfirmed_moves:
+            if item.item_id in self._unconfirmed_moves:
                 await self._reconcile_immediate_move(item, context, failures)
         unarchived_items = [
             i for i in items if i.item_id not in self._archived_item_ids and i.item_id not in self._unconfirmed_moves

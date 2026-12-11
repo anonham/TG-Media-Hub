@@ -1375,6 +1375,19 @@
         "title": "CleanOrphansResponse",
         "type": "object"
       },
+      "CleanupRetryErrorResponse": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "CleanupRetryErrorResponse",
+        "type": "object"
+      },
       "CleanupRetryResponse": {
         "properties": {
           "attempted": {
@@ -11197,6 +11210,26 @@
               }
             },
             "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "任务不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "任务不适用或正在重试清理"
           },
           "422": {
             "content": {

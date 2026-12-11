@@ -909,6 +909,16 @@ export type CleanOrphansResponse = {
 };
 
 /**
+ * CleanupRetryErrorResponse
+ */
+export type CleanupRetryErrorResponse = {
+    /**
+     * Detail
+     */
+    detail: string;
+};
+
+/**
  * CleanupRetryResponse
  */
 export type CleanupRetryResponse = {
@@ -6808,6 +6818,14 @@ export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostData = {
 };
 
 export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostErrors = {
+    /**
+     * 任务不存在
+     */
+    404: CleanupRetryErrorResponse;
+    /**
+     * 任务不适用或正在重试清理
+     */
+    409: CleanupRetryErrorResponse;
     /**
      * Validation Error
      */

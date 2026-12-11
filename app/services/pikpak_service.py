@@ -49,6 +49,7 @@ from app.core.redact import redact_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLI_TIMEOUT_S = 60.0
+_RecordArchiveMove = Callable[[str, str | None], Awaitable[None]]
 THUMBNAIL_LOOKUP_TIMEOUT_S = 2.5
 # spawn 限流上限
 _CLI_SPAWN_LIMIT = 3
@@ -1025,12 +1026,15 @@ async def _mv_and_verify(
     folder_id: str,
     *,
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> int:
     """执行 `pikpak mv <ids...> <folder_id> -F json` 并核验服务端异步移动终态，杜绝退出码 0 假阳性。"""
     if not file_ids:
         return 0
-    deadline = time.monotonic() + max(1.0, float(timeout_s))
     target_id = str(folder_id or "")
+    if record_move is not None:
+        await record_move(target_id, None)
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
     try:
         raw_output = await _with_auth_recovery(
             lambda: _run_cli(
@@ -1049,6 +1053,8 @@ async def _mv_and_verify(
     _raise_if_inline_mv_error(payload)
 
     task_id = _extract_mv_task_id(raw_output, payload)
+    if task_id and record_move is not None:
+        await record_move(target_id, task_id)
     try:
         return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
     except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError):
@@ -1137,6 +1143,7 @@ async def archive_files(
     *,
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> dict:
     """auto_cleanup 默认模式 = archive 归档: 建目录取 folder_id → `mv` + 异步终态核验
     → 命中陈旧目标目录时自动清缓存重建并重试一次 → 失效源目录与归档目录的 LRU。"""
@@ -1152,10 +1159,12 @@ async def archive_files(
             timeout_s=timeout_s,
         )
         try:
-            moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+            moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s, record_move=record_move)
             break
         except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
-            is_stale = isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target
+            is_stale = isinstance(exc, PikPakArchiveTargetNotFoundError) or (
+                exc.suspect_stale_target and not exc.unconfirmed
+            )
             if attempt == 0 and is_stale:
                 logger.warning(
                     "PikPak 平铺归档目标目录疑似失效，清除缓存重建并重试: target=%s err=%s",
@@ -1179,13 +1188,14 @@ async def archive_files_to_folder(
     folder_id: str,
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> dict:
     """结构化归档 (包D): mv file_ids 到调用方已解析的归档子目录并核验终态;
     若确认目标目录陈旧/不存在，立即失效归档目录缓存并上抛供调用方重建目录树后重试。"""
     if not file_ids:
         return {"archive_folder_id": folder_id, "moved": 0}
     try:
-        moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+        moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s, record_move=record_move)
     except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
         if isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target:
             invalidate_archive_folder_cache(folder_id)

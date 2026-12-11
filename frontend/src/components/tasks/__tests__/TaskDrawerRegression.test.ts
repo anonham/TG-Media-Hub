@@ -172,6 +172,46 @@ describe('Task components drawer and batch regressions', () => {
     wrapper.unmount()
   })
 
+  it.each([true, false])('updates only the matching drawer after reopening (same task: %s)', async (sameTask) => {
+    const store = useTaskStore()
+    const row = {
+      ...makeTask('first', 'pikpak_publish'),
+      status: 'completed',
+      pending_cleanup_ids: ['first-file'],
+    } as const
+    const other = { ...row, id: 'second', pending_cleanup_ids: ['second-file'] }
+    const fetchDetail = vi
+      .spyOn(store, 'fetchTaskById')
+      .mockResolvedValueOnce({ ...row, pending_cleanup_ids: ['first-file'] })
+      .mockResolvedValueOnce(sameTask ? { ...row, pending_cleanup_ids: ['first-file'] } : other)
+      .mockResolvedValue(null)
+    vi.spyOn(store, 'loadTasks').mockResolvedValue(false)
+    const done = deferred<{ data: { attempted: number; resolved: number; pending_cleanup_ids: string[] } }>()
+    vi.mocked(tasksApi.retryCleanup).mockImplementation(() => done.promise as ReturnType<typeof tasksApi.retryCleanup>)
+
+    const wrapper = mountDrawer(row.id)
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text() === '重试归档')!
+      .trigger('click')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, taskId: sameTask ? row.id : other.id })
+    await flushPromises()
+    expect(wrapper.get('details').text()).toContain(sameTask ? 'first-file' : 'second-file')
+
+    done.resolve({ data: { attempted: 1, resolved: 1, pending_cleanup_ids: [] } })
+    await flushPromises()
+    if (sameTask) {
+      expect(wrapper.find('details').exists()).toBe(false)
+      expect(fetchDetail).toHaveBeenCalledTimes(3)
+    } else {
+      expect(wrapper.get('details').text()).toContain('second-file')
+      expect(fetchDetail).toHaveBeenCalledTimes(2)
+    }
+    wrapper.unmount()
+  })
+
   it('keeps the confirmed file and version on retry and ignores duplicate clicks', async () => {
     const taskStore = useTaskStore()
     const firstPost = deferred<'failed'>()

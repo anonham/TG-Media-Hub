@@ -8,6 +8,7 @@ from app.models.common import TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
     BatchTaskActionResponse,
+    CleanupRetryErrorResponse,
     CleanupRetryResponse,
     PrecheckAccessRequest,
     PrecheckAccessResponse,
@@ -179,7 +180,14 @@ async def cancel_task(task_id: str):
     return await TaskLifecycleService.cancel_task(task_id)
 
 
-@router.post("/{task_id}/retry-cleanup", response_model=CleanupRetryResponse)
+@router.post(
+    "/{task_id}/retry-cleanup",
+    response_model=CleanupRetryResponse,
+    responses={
+        404: {"model": CleanupRetryErrorResponse, "description": "任务不存在"},
+        409: {"model": CleanupRetryErrorResponse, "description": "任务不适用或正在重试清理"},
+    },
+)
 async def retry_task_cleanup(task_id: str):
     """分批重试已完成 PikPak 任务的待清理文件，仅核验或执行归档、回收站操作。"""
     return await retry_pending_cleanup(task_id)

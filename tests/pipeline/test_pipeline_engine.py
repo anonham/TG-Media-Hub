@@ -10,7 +10,7 @@ import asyncio
 import os
 import shutil
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -571,7 +571,9 @@ async def test_pikpak_structured_archive_strategy_success():
         assert "一字马汁汁/ 2" in summary
         mock_resolve.assert_any_call("")
         mock_resolve.assert_any_call("root_archive_id", "一字马汁汁")
-        mock_archive_to.assert_called_once_with(["f1", "f2"], folder_id="sub_archive_id", source_parent_id="p_root")
+        mock_archive_to.assert_called_once_with(
+            ["f1", "f2"], folder_id="sub_archive_id", source_parent_id="p_root", record_move=ANY
+        )
         # D5: 归档成功摘要移出任务日志 (改由频道总结卡归档行呈现)
         mock_log.assert_not_called()
 
@@ -592,7 +594,7 @@ async def test_pikpak_structured_archive_strategy_fallback_to_flat():
 
     summary = await strategy.cleanup(items, ctx)
     assert "平铺回退 1" in summary
-    mock_flat.assert_called_once_with(["f_bare"], source_parent_id="unknown_parent")
+    mock_flat.assert_called_once_with(["f_bare"], source_parent_id="unknown_parent", record_move=ANY)
 
 
 @pytest.mark.asyncio
@@ -832,7 +834,7 @@ async def test_pikpak_structured_archive_strategy_root_resolve_failure_falls_bac
 
     summary = await strategy.cleanup(items, ctx)
     assert "平铺回退 1" in summary
-    mock_flat.assert_called_once_with(["f_root_fail"], source_parent_id="p1")
+    mock_flat.assert_called_once_with(["f_root_fail"], source_parent_id="p1", record_move=ANY)
 
 
 @pytest.mark.asyncio
@@ -983,7 +985,9 @@ async def test_pikpak_structured_archive_strategy_uses_item_rel_path_when_missin
 
     summary = await strategy.cleanup(items, ctx)
     assert "合集目录/ 1" in summary
-    mock_archive_to.assert_called_once_with(["f_sub"], folder_id="sub_id", source_parent_id="p_unknown")
+    mock_archive_to.assert_called_once_with(
+        ["f_sub"], folder_id="sub_id", source_parent_id="p_unknown", record_move=ANY
+    )
 
 
 @pytest.mark.asyncio

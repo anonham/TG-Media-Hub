@@ -608,6 +608,7 @@ async def replan_fmp4_after_oversize(
     get_fresh_url: Callable[[], Awaitable[str]],
     item_id: str,
     task_store: TaskStorePort,
+    threshold: int,
 ) -> tuple[int, str]:
     """超限重规划段: 预算判定 + 已发卷物理回滚 + 强制分卷数递增 + 直链刷新。"""
     if replan_count > max_replan_attempts:
@@ -638,7 +639,6 @@ async def replan_fmp4_after_oversize(
         except Exception as del_err:
             logger.error("回滚孤儿消息异常: %s", del_err)
             raise RetryableTaskError(f"重规划回滚已发分卷失败: {del_err}") from del_err
-        await task_store.clear_part_checkpoint(context.task_id, item_id)
         delivered_message_ids.clear()
         capture_session.mark_parts_discarded("fmp4 replan rollback")
 
@@ -650,6 +650,10 @@ async def replan_fmp4_after_oversize(
             base_parts + 1,
             min(base_parts + FMP4_PART_TTL_MAX_STEP_INCREMENT, scaled_parts),
         )
+    try:
+        await task_store.save_fmp4_replan(context.task_id, item_id, forced_parts, threshold)
+    except Exception as exc:
+        raise RetryableTaskError("无法保存 fMP4 重规划分卷数，保留旧检查点等待重试") from exc
     logger.info(
         "🔄 动态重规划分卷数由 %d 增加至 %d (重规划尝试 %d/%d)",
         base_parts,
@@ -865,6 +869,7 @@ class Fmp4SplitChannel(SplitChannel):
             get_fresh_url=self.get_fresh_url,
             item_id=item_id,
             task_store=task_store,
+            threshold=self.threshold,
         )
         if fresh_url:
             self.stream_input_url = await self.refresh_url(fresh_url)

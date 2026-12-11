@@ -105,8 +105,8 @@ async def _peek_checkpoint_resume_info(
 ) -> _ResumeCheckpoint:
     """探测已保存的分卷计划、消息回执和人工核对标记。
 
-    仅当 strategy 与 threshold 一致且存在已投递消息时返回正整数 saved_total_parts,
-    以便恢复执行时沿用重规划后的分卷数 (forced_parts), 避免重新规划回 N 卷造成重传与孤儿。"""
+    strategy 与 threshold 匹配时优先返回已落盘计划的卷数。fMP4 重规划后、
+    新计划首卷尚未落盘时，仅恢复卷数提示。"""
     if not task_id:
         return _ResumeCheckpoint(None, [], None)
     try:
@@ -124,6 +124,10 @@ async def _peek_checkpoint_resume_info(
             delivered = file_cp.get("delivered") or {}
             msg_ids = [int(v) for v in delivered.values() if v]
             total_parts = int(file_cp.get("total_parts") or 0)
+            if strategy == "fmp4" and not total_parts and not msg_ids:
+                hint = file_cp.get("replan_forced_parts")
+                if type(hint) is int and hint > 1:
+                    total_parts = hint
             raw_sig = file_cp.get("plan_signature")
             plan_sig = raw_sig if isinstance(raw_sig, str) and raw_sig else None
             return _ResumeCheckpoint(total_parts if total_parts > 0 else None, msg_ids, plan_sig, has_manual_receipts)
@@ -265,6 +269,10 @@ async def _dispose_failed_delivery(
                 channel.channel_label,
                 delivered_message_ids,
             )
+    elif channel.channel_name == "fmp4" and (
+        isinstance(last_split_exc, Exception) or (context.is_cancelled and context.is_cancelled())
+    ):
+        await task_store.clear_part_checkpoint(context.task_id, item.item_id, replan_hint_only=True)
     capture_session.fail_pending_parts(f"{channel.channel_name} publish aborted before volume completion")
 
 
@@ -276,37 +284,6 @@ async def _refresh_link_jit(channel: SplitChannel, plan_idx: int, plan: Any) -> 
             await channel.prepare_part(plan_idx, plan)
         except Exception as link_err:
             logger.warning("JIT 索取分卷直链异常: %s", link_err)
-
-
-async def _replan_after_oversize(
-    *,
-    channel: SplitChannel,
-    context: PublishContext,
-    item: PublishItem,
-    capture_session: E2ECaptureSession,
-    client: Any,
-    plans: Any,
-    delivered_message_ids: list[int],
-    replan_count: int,
-    max_replan_attempts: int,
-    last_part_exc: Exception | None,
-    task_store: TaskStorePort,
-) -> int:
-    """超限熔断处置: 通道重规划 (回滚已发卷 + 强制分卷数 + 直链刷新) → 成功后清检查点。"""
-    forced_parts = await channel.handle_oversize(
-        client=client,
-        context=context,
-        capture_session=capture_session,
-        plans=plans,
-        delivered_message_ids=delivered_message_ids,
-        replan_count=replan_count,
-        max_replan_attempts=max_replan_attempts,
-        exc=last_part_exc if last_part_exc is not None else RuntimeError("oversize"),
-        item_id=item.item_id,
-        task_store=task_store,
-    )
-    await task_store.clear_part_checkpoint(context.task_id, item.item_id)
-    return forced_parts
 
 
 def _resolve_plan_signature(channel: SplitChannel, plans: Sequence[SplitVolumePlan]) -> str | None:
@@ -576,7 +553,6 @@ async def execute_split_loop(
     prior_bytes = 0
     publish_success = False
     last_split_exc: BaseException | None = None
-    last_part_exc: Exception | None = None
     replan_count = 0
     forced_parts: int | None = None
     has_manual_receipts = False
@@ -611,7 +587,7 @@ async def execute_split_loop(
                 delivered_message_ids=delivered_message_ids,
             )
 
-            oversize_triggered = False
+            replan_error: Exception | None = None
             for plan_idx, plan in enumerate(plans):
                 _raise_if_control_signal(context)
 
@@ -664,7 +640,6 @@ async def execute_split_loop(
                     fmp4_mod.PartDurationInflatedError,
                     fmp4_mod.PartTtlExpiredError,
                 ) as pe:
-                    last_part_exc = pe
                     logger.warning(
                         "⚡ Part %d/%d 触发 %s 熔断/重规划: %s",
                         plan.part_index,
@@ -673,7 +648,7 @@ async def execute_split_loop(
                         pe,
                     )
                     capture_session.discard_part_sink(plan.part_name)
-                    oversize_triggered = True
+                    replan_error = pe
                     break
 
                 await _persist_checkpoint_with_compensation(
@@ -695,21 +670,20 @@ async def execute_split_loop(
                 if plan_idx < len(plans) - 1:
                     await _inter_part_breathing_delay(context, plan.part_index, len(plans), channel.channel_label)
 
-            if oversize_triggered:
+            if replan_error is not None:
                 if has_manual_receipts:
                     raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
                 replan_count += 1
-                forced_parts = await _replan_after_oversize(
-                    channel=channel,
+                forced_parts = await channel.handle_oversize(
                     context=context,
-                    item=item,
+                    item_id=item.item_id,
                     capture_session=capture_session,
                     client=client,
                     plans=plans,
                     delivered_message_ids=delivered_message_ids,
                     replan_count=replan_count,
                     max_replan_attempts=max_replan_attempts,
-                    last_part_exc=last_part_exc,
+                    exc=replan_error,
                     task_store=task_store,
                 )
                 prior_bytes = 0

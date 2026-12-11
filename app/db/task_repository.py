@@ -209,6 +209,7 @@ class TaskQueueRepository:
         "get_task_logs",
         "prune_task_logs",
         "record_part_checkpoint",
+        "save_fmp4_replan",
         "begin_part_rollback",
         "forget_missing_part",
         "reconcile_unconfirmed_part",
@@ -814,6 +815,26 @@ class TaskQueueRepository:
             return False
 
     @staticmethod
+    def save_fmp4_replan(task_id: str, file_id: str, forced_parts: int, threshold: int) -> None:
+        """Replace the rolled-back plan and its receipts with the next plan's sizing hint."""
+        if not task_id:
+            return
+        with db_immediate_tx() as cursor:
+            row = cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                return
+            params = json.loads(row[0] or "{}")
+            checkpoints = params.get("pikpak_part_checkpoints")
+            if not isinstance(checkpoints, dict):
+                checkpoints = {}
+                params["pikpak_part_checkpoints"] = checkpoints
+            checkpoints[file_id] = {"strategy": "fmp4", "threshold": threshold, "replan_forced_parts": forced_parts}
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+
+    @staticmethod
     def record_part_checkpoint(
         task_id: str,
         file_id: str,
@@ -864,6 +885,7 @@ class TaskQueueRepository:
                 file_cp["threshold"] = threshold
                 file_cp["plan_signature"] = plan_signature
                 file_cp["delivered"] = {}
+                file_cp.pop("replan_forced_parts", None)
             delivered = file_cp.get("delivered")
             if not isinstance(delivered, dict):
                 delivered = {}
@@ -1144,8 +1166,8 @@ class TaskQueueRepository:
                 )
 
     @staticmethod
-    def clear_part_checkpoint(task_id: str, file_id: str) -> None:
-        """清理指定文件的分卷检查点条目 (文件全量投递或动态重规划后)"""
+    def clear_part_checkpoint(task_id: str, file_id: str, *, replan_hint_only: bool = False) -> None:
+        """Clear an item checkpoint. Hint-only cleanup must preserve any replacement receipts."""
         if not task_id:
             return
         with db_immediate_tx() as cursor:
@@ -1159,6 +1181,9 @@ class TaskQueueRepository:
                 params = {}
             checkpoints = params.get("pikpak_part_checkpoints")
             if isinstance(checkpoints, dict) and str(file_id) in checkpoints:
+                checkpoint = checkpoints[str(file_id)]
+                if replan_hint_only and (not isinstance(checkpoint, dict) or "replan_forced_parts" not in checkpoint):
+                    return
                 checkpoints.pop(str(file_id), None)
                 cursor.execute(
                     "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
@@ -1626,6 +1651,7 @@ class TaskQueueRepository:
     get_task_logs_async = _AsyncFace(get_task_logs)
     prune_task_logs_async = _AsyncFace(prune_task_logs)
     record_part_checkpoint_async = _AsyncFace(record_part_checkpoint)
+    save_fmp4_replan_async = _AsyncFace(save_fmp4_replan)
     begin_part_rollback_async = _AsyncFace(begin_part_rollback)
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)

@@ -164,7 +164,7 @@ async def test_prepare_part_jit_refresh_and_failure_tolerance() -> None:
 
 @pytest.mark.asyncio
 async def test_oversize_replans_with_forced_parts_then_succeeds() -> None:
-    """超限熔断: 丢弃 sink → 清检查点 → handle_oversize 返回强制分卷数 → 重规划后全量成功。"""
+    """重规划后沿用通道返回的卷数，并保留通道已落盘的检查点。"""
     first = [_make_plan(1, 2), _make_plan(2, 2)]
     second = [_make_plan(1, 3), _make_plan(2, 3), _make_plan(3, 3)]
     channel = _make_channel([first, second])
@@ -193,7 +193,7 @@ async def test_oversize_replans_with_forced_parts_then_succeeds() -> None:
     channel.handle_oversize.assert_awaited_once()
     assert channel.handle_oversize.await_args.kwargs["replan_count"] == 1
     capture.discard_part_sink.assert_called_once()
-    m_clr.assert_awaited_once()  # 重规划时清理，发送成功后保留到文件入账
+    m_clr.assert_not_awaited()
     assert outcome.message_ids == [911, 912, 913]
 
 
@@ -427,36 +427,17 @@ async def test_split_loop_compensates_delivery_when_checkpoint_persist_fails() -
 
 
 @pytest.mark.asyncio
-async def test_split_loop_preserves_checkpoint_when_replan_or_dispose_delete_fails() -> None:
-    """_replan_after_oversize 与 _dispose_failed_delivery 在回滚删除失败时保留检查点."""
-    from app.core.pipeline.engines.pikpak.split_loop import _dispose_failed_delivery, _replan_after_oversize
-    from app.core.scheduler import RetryableTaskError
+async def test_split_loop_preserves_checkpoint_when_dispose_delete_fails() -> None:
+    from app.core.pipeline.engines.pikpak.split_loop import _dispose_failed_delivery
 
     store = AsyncMock()
     store.clear_part_checkpoint = AsyncMock()
     channel = MagicMock()
     channel.channel_name = "fmp4"
     channel.channel_label = "fMP4"
-    channel.handle_oversize = AsyncMock(side_effect=RetryableTaskError("rollback failed"))
     ctx = PublishContext(task_id="t_sp_rb", target_chat_id=-1004)
     item = PublishItem(item_id="fid_1", name="m.mp4", size_bytes=100, source_type="pikpak")
     capture = MagicMock()
-
-    with pytest.raises(RetryableTaskError):
-        await _replan_after_oversize(
-            channel=channel,
-            context=ctx,
-            item=item,
-            capture_session=capture,
-            client=AsyncMock(),
-            plans=[],
-            delivered_message_ids=[11],
-            replan_count=1,
-            max_replan_attempts=3,
-            last_part_exc=None,
-            task_store=store,
-        )
-    store.clear_part_checkpoint.assert_not_awaited()
 
     client = AsyncMock()
     with patch(
@@ -779,6 +760,35 @@ async def test_split_loop_zero_only_delivered_checkpoint_treated_as_undelivered(
             chat_id=-100123,
         )
         assert res == {}
+
+
+@pytest.mark.parametrize(
+    ("failure", "keep_hint"), [(UploadCancelledError(), False), (RuntimeError(), False), (UploadPausedError(), True)]
+)
+async def test_fmp4_hint_cleanup_before_replacement_delivery(failure, keep_hint):
+    item = _make_item()
+    ctx = _make_context()
+    TaskQueueRepository.create(ctx.task_id, "pikpak_publish", {})
+    TaskQueueRepository.record_part_checkpoint(ctx.task_id, "other", "vsse", 2, 100, 1, 101)
+    TaskQueueRepository.save_fmp4_replan(ctx.task_id, item.item_id, 3, 100)
+    channel = _make_channel([[_make_plan(i, 3) for i in (1, 2, 3)]])
+    channel.channel_name = "fmp4"
+    channel.stream_part = AsyncMock(side_effect=failure)
+    with pytest.raises(type(failure)):
+        await execute_split_loop(
+            channel=channel,
+            item=item,
+            context=ctx,
+            threshold=100,
+            client=AsyncMock(),
+            capture_session=MagicMock(),
+            link_provider=AsyncMock(),
+            reporter=MagicMock(),
+        )
+    channel.plan_volumes.assert_called_once_with(3)
+    checkpoints = TaskQueueRepository.get_by_id(ctx.task_id)["params"]["pikpak_part_checkpoints"]
+    assert (item.item_id in checkpoints) == keep_hint
+    assert checkpoints["other"]["delivered"] == {"1": 101}
 
 
 @pytest.mark.parametrize("confirmed_id", [None, 333])

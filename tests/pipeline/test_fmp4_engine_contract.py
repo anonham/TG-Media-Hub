@@ -1476,6 +1476,7 @@ async def test_replan_fmp4_rollback_failure_preserves_checkpoint_and_raises_retr
         Fmp4PartPlan(part_index=1, total_parts=2, start_sec=0.0, end_sec=10.0, duration_sec=10.0, part_name="p1.mp4")
     ]
     delivered = [101, 102]
+    store = AsyncMock()
 
     with pytest.raises(RetryableTaskError) as exc_info:
         await pik_fmp4.replan_fmp4_after_oversize(
@@ -1489,15 +1490,17 @@ async def test_replan_fmp4_rollback_failure_preserves_checkpoint_and_raises_retr
             last_part_exc=PartOversizeError(1, 200, 100, "oversize"),
             get_fresh_url=AsyncMock(return_value="https://cdn.test/new"),
             item_id="fid",
-            task_store=AsyncMock(),
+            task_store=store,
+            threshold=100,
         )
 
     assert exc_info.value.retry_after == 33.0
     assert delivered == [101, 102]
+    store.save_fmp4_replan.assert_not_awaited()
     capture.mark_parts_discarded.assert_not_called()
 
 
-async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
+async def test_oversize_rollback_saves_replan_before_cancelled_refresh():
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     store = AsyncMock()
@@ -1506,7 +1509,7 @@ async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
     delivered = [101]
 
     async def cancelled_refresh():
-        store.clear_part_checkpoint.assert_awaited_once_with("task", "file")
+        store.save_fmp4_replan.assert_awaited_once_with("task", "file", 3, 100)
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
@@ -1514,7 +1517,7 @@ async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
             client,
             PublishContext(task_id="task", target_chat_id=-1001),
             MagicMock(),
-            [],
+            [MagicMock(), MagicMock()],
             delivered,
             replan_count=1,
             max_replan_attempts=3,
@@ -1522,8 +1525,88 @@ async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
             get_fresh_url=cancelled_refresh,
             item_id="file",
             task_store=store,
+            threshold=100,
         )
     assert delivered == []
+
+
+@pytest.mark.parametrize(("old_receipt", "replacement_count"), [(False, 3), (True, 4)])
+async def test_fmp4_restart_before_first_replacement_checkpoint(old_receipt, replacement_count):
+    from app.core.fmp4_pipe_uploader import PartTtlExpiredError
+    from app.core.pipeline.engines.pikpak.fmp4 import Fmp4SplitChannel
+    from app.core.pipeline.engines.pikpak.split_loop import execute_split_loop
+    from app.core.scheduler import UploadPausedError
+    from app.db.task_repository import TaskQueueRepository
+
+    item = PublishItem(item_id="movie", name="movie.mp4", size_bytes=150)
+    ctx = _make_context(split_threshold_bytes=100)
+    TaskQueueRepository.create(ctx.task_id, "pikpak_publish", {})
+    client = AsyncMock()
+    client.get_messages.return_value = [None]
+
+    def new_channel():
+        return Fmp4SplitChannel(
+            item, ctx, 100, AsyncMock(return_value="offline"), "offline", ".mp4", True, 600.0, None, None
+        )
+
+    async def run(channel, sends):
+        results = iter(sends)
+
+        async def stream(*, job, **kwargs):
+            attempts.append((job.part_index, job.total_parts))
+            result = next(results)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        with patch.object(channel, "stream_part", side_effect=stream):
+            return await execute_split_loop(
+                channel=channel,
+                item=item,
+                context=ctx,
+                threshold=100,
+                client=client,
+                capture_session=MagicMock(),
+                link_provider=AsyncMock(),
+                reporter=MagicMock(),
+            )
+
+    attempts = []
+    initial_sends = (
+        [(101, 50, 1.0), PartTtlExpiredError(2, 100 * 60, 45 * 60)]
+        if old_receipt
+        else [PartOversizeError(1, 200, 100, "oversize")]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run(new_channel(), [*initial_sends, asyncio.CancelledError()])
+    assert attempts == ([(1, 2), (2, 2)] if old_receipt else [(1, 2)]) + [(1, replacement_count)]
+    if old_receipt:
+        client.delete_messages.assert_awaited_once_with(ctx.target_chat_id, [101])
+    else:
+        client.delete_messages.assert_not_awaited()
+    checkpoint = TaskQueueRepository.get_by_id(ctx.task_id)["params"]["pikpak_part_checkpoints"][item.item_id]
+    assert checkpoint["replan_forced_parts"] == replacement_count
+    assert not checkpoint.get("delivered")
+    assert not checkpoint.get("rollback_started")
+
+    # A fresh channel must infer its very first plan solely from the database.
+    attempts.clear()
+    resumed = new_channel()
+    with pytest.raises(UploadPausedError):
+        await run(resumed, [(201, 50, 1.0), UploadPausedError("pause")])
+    assert attempts == [(1, replacement_count), (2, replacement_count)]
+    task = TaskQueueRepository.get_by_id(ctx.task_id)
+    checkpoint = task["params"]["pikpak_part_checkpoints"][item.item_id]
+    assert checkpoint["delivered"] == {"1": 201}
+    assert checkpoint["plan_signature"] == resumed.get_plan_signature(resumed.current_plans)
+    assert "replan_forced_parts" not in checkpoint
+
+    attempts.clear()
+    outcome = await run(new_channel(), [(200 + i, 50, 1.0) for i in range(2, replacement_count + 1)])
+    assert attempts == [(i, replacement_count) for i in range(2, replacement_count + 1)]
+    assert outcome.message_ids == list(range(201, 201 + replacement_count))
+    assert TaskQueueRepository.commit_pikpak_item_published(ctx.task_id, clear_checkpoint_fid=item.item_id)
+    assert item.item_id not in TaskQueueRepository.get_by_id(ctx.task_id)["params"]["pikpak_part_checkpoints"]
 
 
 def test_throttle_signature_whole_word_only():
@@ -1855,6 +1938,7 @@ async def test_fmp4_short_vs_repeated_file_part_missing_adaptive_escalation(monk
         get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fresh.mp4"),
         item_id="fid_short_missing",
         task_store=AsyncMock(),
+        threshold=2000,
     )
     assert forced_parts == 4
 
@@ -1890,6 +1974,7 @@ async def test_fmp4_replan_rollback_preserves_flood_premium_wait_as_retryable():
             get_fresh_url=AsyncMock(return_value="https://cdn.example.com/fresh.mp4"),
             item_id="fid_rollback_flood",
             task_store=AsyncMock(),
+            threshold=2000,
         )
     assert exc_info.value.retry_after == 42.0
     assert exc_info.value.is_flood_wait is False

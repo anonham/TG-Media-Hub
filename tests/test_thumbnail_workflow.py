@@ -236,7 +236,7 @@ async def test_document_without_official_cover_skips_frame_extraction(name):
     )
     assert await provider() is None
     lookup.assert_awaited_once_with("cover-file")
-    data_url.assert_not_awaited()
+    data_url.assert_not_called()
 
 
 async def test_slow_cli_cleanup_does_not_block_ffmpeg_or_release_its_slot(monkeypatch, cover_jpeg):

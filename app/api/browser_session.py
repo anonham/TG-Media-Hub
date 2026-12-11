@@ -3,7 +3,7 @@
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -80,23 +80,30 @@ def _check_capacity() -> None:
 
 
 @contextmanager
-def reserve_native_grant(request: Request) -> Iterator[None]:
-    """Hold capacity across Telegram completion without holding the lock across an await."""
+def native_grant_reservation(request: Request) -> Iterator[Callable[[], None]]:
+    """Snapshot the browser session now and reserve capacity only after challenge validation."""
     if not settings.API_KEY or not is_browser_request(request):
-        yield
+        yield lambda: None
         return
     slot = object()
-    with _lock:
-        previous = lookup(request)
-        request.state.native_previous = previous
-        if previous is None:
-            _check_capacity()
-            _reservations.add(slot)
-            request.state.native_slot = slot
-        else:
-            _native_sessions[slot] = previous
+    previous = lookup(request)
+    request.state.native_previous = previous
+
+    def reserve() -> None:
+        with _lock:
+            # An intervening logout or rotation must prevent a late browser grant.
+            if lookup(request) != previous:
+                return
+            if previous is None:
+                _check_capacity()
+                _reservations.add(slot)
+                request.state.native_slot = slot
+            else:
+                _native_sessions[slot] = previous
+            request.state.native_grant_reserved = True
+
     try:
-        yield
+        yield reserve
     finally:
         with _lock:
             _reservations.discard(slot)
@@ -180,5 +187,5 @@ def clear_for_tests() -> None:
 
 def grant_native_if_current(request: Request, response: Response) -> None:
     with _lock:
-        if lookup(request) == request.state.native_previous:
+        if getattr(request.state, "native_grant_reserved", False) and lookup(request) == request.state.native_previous:
             grant(request, response, two_fa=True)

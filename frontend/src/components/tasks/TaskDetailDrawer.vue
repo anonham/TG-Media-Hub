@@ -185,6 +185,7 @@ import { NDrawer, NDrawerContent, NTabs, NTabPane, NTag, NButton, NSpin, NEmpty,
 import { tasksApi } from '@/api'
 import { errDetail } from '@/utils/errors'
 import { useTaskStore } from '@/stores/taskStore'
+import { usePikpakStore } from '@/stores/pikpakStore'
 import { useAuthStore } from '@/stores/authStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { dialog, message } from '@/utils/discreteApi'
@@ -440,14 +441,19 @@ async function handleCleanupRetry() {
   if (!taskId || cleanupRetries.value.has(taskId)) return
   cleanupRetries.value.add(taskId)
   const session = drawerSession
+  const pikpakStore = usePikpakStore()
   try {
     const { data } = await tasksApi.retryCleanup(taskId)
-    if (isCurrentDrawer(taskId, session)) {
+    pikpakStore.clearCache()
+    if (isCurrentDrawer(taskId, session) && task.value?.id === taskId) {
+      detailRequestSeq += 1
+      task.value.pending_cleanup_ids = data.pending_cleanup_ids
       if (!data.pending_cleanup_ids.length) message.success('待清理文件已全部处理')
       else if (!data.attempted) message.warning('任务快照中找不到待清理文件，请核对文件 ID')
       else message.info(`本次已确认 ${data.resolved} 个文件，仍有 ${data.pending_cleanup_ids.length} 个待清理`)
     }
-    await handleReconciled(taskId)
+    await taskStore.loadTasks()
+    await refreshOffPageDetail(taskId, session)
   } catch (err) {
     if (isCurrentDrawer(taskId, session)) message.error(errDetail(err))
   } finally {

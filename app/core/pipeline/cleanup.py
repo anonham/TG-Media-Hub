@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 
 _FAILURE_LOG_CAP = 10
 
+_MoveReceipt = tuple[str, str | None]
+# The publisher and cleanup retry share a process, but use separate strategies.
+# Keep accepted moves here until the task ledger can be written.
+_unwritten_moves: dict[str, dict[str, _MoveReceipt]] = {}
+
 
 def _cap_failure_lines(failures: list[str]) -> list[str]:
     """封顶: 前 10 条逐条 + 剩余计数一行。"""
@@ -188,7 +193,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         self._invalidate_archive_folder_cache = invalidate_archive_folder_cache
         self._archived_item_ids: set[str] = set()
         self._reconcile_archive_move = reconcile_archive_move
-        self._unconfirmed_moves: dict[str, tuple[str, str | None]] = {}
+        self._unconfirmed_moves: dict[str, _MoveReceipt] = {}
 
     def _invalidate_archive_cache(self, folder_id: str | None = None) -> None:
         if self._invalidate_archive_folder_cache is None:
@@ -307,22 +312,37 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
         self, context: PublishContext, items: Sequence[PublishItem], move: PikPakArchiveMoveError
     ) -> None:
         ids = {item.item_id for item in items}
-        self._unconfirmed_moves.update(dict.fromkeys(ids, (move.folder_id, move.task_id)))
-        await self._write_unconfirmed_moves(context, ids, move=move)
+        receipts = dict.fromkeys(ids, (move.folder_id, move.task_id))
+        self._unconfirmed_moves.update(receipts)
+        if context.task_id:
+            _unwritten_moves.setdefault(context.task_id, {}).update(receipts)
+            await self._flush_unwritten_moves(context, ids)
+
+    async def _flush_unwritten_moves(self, context: PublishContext, ids: set[str]) -> None:
+        buffered = _unwritten_moves.get(context.task_id)
+        if not buffered:
+            return
+        receipts = {fid: buffered[fid] for fid in ids if fid in buffered}
+        self._unconfirmed_moves.update(receipts)
+        if receipts and await self._write_unconfirmed_moves(context, set(receipts), receipts=receipts):
+            for fid, receipt in receipts.items():
+                if buffered.get(fid) == receipt:
+                    buffered.pop(fid)
+            if not buffered and _unwritten_moves.get(context.task_id) is buffered:
+                _unwritten_moves.pop(context.task_id)
 
     async def _write_unconfirmed_moves(
-        self, context: PublishContext, ids: set[str], *, move: PikPakArchiveMoveError | None = None
+        self, context: PublishContext, ids: set[str], *, receipts: dict[str, _MoveReceipt] | None = None
     ) -> bool:
         """Persist the entire submitted group without overwriting unrelated receipts."""
         if not context.task_id:
             return True
         from app.db.task_repository import TaskQueueRepository
 
-        rows = (
-            [{"file_id": fid, "folder_id": move.folder_id, "task_id": move.task_id} for fid in sorted(ids)]
-            if move
-            else []
-        )
+        rows = [
+            {"file_id": fid, "folder_id": folder_id, "task_id": task_id}
+            for fid, (folder_id, task_id) in sorted((receipts or {}).items())
+        ]
         try:
             return await asyncio.to_thread(
                 TaskQueueRepository.overwrite_params_list,
@@ -520,12 +540,15 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
 
         self._require_deps()
 
+        await self._flush_unwritten_moves(context, {item.item_id for item in items})
         await self._restore_unconfirmed_moves(context)
 
         # 终态兜底对账：过滤尚未即时归档移动的文件
         failures: list[str] = []
         for item in items:
-            if item.item_id in self._unconfirmed_moves:
+            if item.item_id in _unwritten_moves.get(context.task_id, {}):
+                failures.append(f"文件 {item.name}: 归档回执写入失败 —— 已保留待后续核对")
+            elif item.item_id in self._unconfirmed_moves:
                 await self._reconcile_immediate_move(item, context, failures)
         unarchived_items = [
             i for i in items if i.item_id not in self._archived_item_ids and i.item_id not in self._unconfirmed_moves

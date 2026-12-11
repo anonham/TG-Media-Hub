@@ -77,7 +77,8 @@ def test_delete_retries_then_settles_only_ledger_leaves(monkeypatch):
 
 
 @pytest.mark.parametrize("structured", [True, False])
-def test_unconfirmed_group_verifies_original_receipt_before_another_move(monkeypatch, structured):
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_unconfirmed_group_verifies_original_receipt_before_another_move(monkeypatch, structured, write_fails):
     ids = ["a", "b"]
     create_task(ids, dir_tree={"source": "Season", "unrelated": "Other/Sub"} if structured else {})
     pending = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="destination", task_id="mv-1")
@@ -89,7 +90,19 @@ def test_unconfirmed_group_verifies_original_receipt_before_another_move(monkeyp
     verify = AsyncMock(side_effect=[None, pending, None])
     monkeypatch.setattr(pikpak_service, "reconcile_archive_move", verify)
 
-    assert retry() == {"attempted": 2, "resolved": 0, "pending_cleanup_ids": ids}
+    result_pending = {"attempted": 2, "resolved": 0, "pending_cleanup_ids": ids}
+    if write_fails:
+        with monkeypatch.context() as failed_write:
+            failed_write.setattr(TaskQueueRepository, "overwrite_params_list", lambda *args, **kwargs: False)
+            assert retry() == result_pending
+            assert retry() == result_pending
+        assert "pending_archive_moves" not in TaskQueueRepository.get_by_id("cleanup-test")["params"]
+        assert move.await_count + flat.await_count == 1
+        verify.assert_not_awaited()
+
+        # The next strategy persists the original receipt, then verifies it.
+        verify.side_effect = [pending, pending, None, pending, None]
+    assert retry() == result_pending
     assert TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"] == [
         {"file_id": fid, "folder_id": "destination", "task_id": "mv-1"} for fid in ids
     ]
@@ -97,7 +110,8 @@ def test_unconfirmed_group_verifies_original_receipt_before_another_move(monkeyp
     assert retry() == {"attempted": 1, "resolved": 1, "pending_cleanup_ids": []}
     assert retry() == {"attempted": 0, "resolved": 0, "pending_cleanup_ids": []}
     assert verify.await_args_list == [
-        call(fid, folder_id="destination", source_parent_id="source", task_id="mv-1") for fid in ("a", "b", "b")
+        call(fid, folder_id="destination", source_parent_id="source", task_id="mv-1")
+        for fid in (("a", "b") if write_fails else ()) + ("a", "b", "b")
     ]
     if structured:
         move.assert_awaited_once_with(ids, folder_id="destination", source_parent_id="source")

@@ -8,6 +8,7 @@ import UnconfirmedPartsPanel from '../drawer/UnconfirmedPartsPanel.vue'
 import TaskMetricsHeader from '../TaskMetricsHeader.vue'
 import TaskBatchActionBar from '../TaskBatchActionBar.vue'
 import { useTaskStore } from '@/stores/taskStore'
+import { usePikpakStore } from '@/stores/pikpakStore'
 import { useAuthStore } from '@/stores/authStore'
 import { useTelegramAuthStore } from '@/stores/telegramAuthStore'
 import { forwardApi, storageApi, tasksApi } from '@/api'
@@ -143,6 +144,9 @@ describe('Task components drawer and batch regressions', () => {
 
   it('shows pending IDs on completion and retries only cleanup once per click sequence', async () => {
     const store = useTaskStore()
+    const pikpak = usePikpakStore()
+    const entry = { items: [], loading: false, loaded: true, nextPageToken: null, error: null }
+    pikpak.folderCache = { '': entry, source: entry }
     const row = { ...makeTask('pending', 'pikpak_publish'), pending_cleanup_ids: ['file-one'] }
     store.tasks = [row]
     const wrapper = mountDrawer(row.id)
@@ -153,9 +157,7 @@ describe('Task components drawer and batch regressions', () => {
     expect(wrapper.get('details').text()).toContain('file-one')
     const done = deferred<{ data: { attempted: number; resolved: number; pending_cleanup_ids: string[] } }>()
     vi.mocked(tasksApi.retryCleanup).mockImplementation(() => done.promise as ReturnType<typeof tasksApi.retryCleanup>)
-    vi.spyOn(store, 'loadTasks').mockImplementation(async () => {
-      store.tasks[0]!.pending_cleanup_ids = []
-    })
+    const refresh = vi.spyOn(store, 'loadTasks').mockResolvedValue(false)
     const button = wrapper.findAll('button').find((item) => item.text() === '重试归档')!
     await button.trigger('click')
     await button.trigger('click')
@@ -163,7 +165,9 @@ describe('Task components drawer and batch regressions', () => {
     expect(button.attributes('aria-disabled')).toBe('true')
     done.resolve({ data: { attempted: 1, resolved: 1, pending_cleanup_ids: [] } })
     await flushPromises()
+    expect(refresh).toHaveBeenCalledOnce()
     expect(wrapper.find('details').exists()).toBe(false)
+    expect(pikpak.folderCache).toEqual({})
     expect(store.tasks[0]!.status).toBe('completed')
     wrapper.unmount()
   })

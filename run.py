@@ -88,7 +88,7 @@ def get_graceful_shutdown_timeout(extra_margin: int = 8) -> int:
 
 def build_uvicorn_kwargs(trusted_proxies: str) -> dict:
     """构造 uvicorn.run 关键字参数; 非 Windows 启用 uvloop + httptools 提升事件循环调度
-    与 HTTP 解析性能。Windows 无 uvloop 轮子 (requirements 环境标记已排除), 保持默认
+    与 HTTP 解析性能。Windows 无 uvloop 轮子 (pyproject.toml 环境标记已排除), 保持默认
     asyncio + h11 平稳降级; 抽成函数以便双平台参数断言可测。
     """
     uvicorn_kwargs = {

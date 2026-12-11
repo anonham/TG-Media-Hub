@@ -44,7 +44,7 @@ export default defineConfig({
             if (norm.includes('/@vicons/')) {
               return 'icons-vendor'
             }
-            if (norm.includes('/axios/') || norm.includes('/@hey-api/')) {
+            if (norm.includes('/axios/')) {
               return 'http-vendor'
             }
             if (

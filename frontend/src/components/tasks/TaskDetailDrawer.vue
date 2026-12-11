@@ -248,8 +248,12 @@ onScopeDispose(() => {
   stopTrackingDrawer()
 })
 
+function isShowingTask(taskId: string) {
+  return !drawerDisposed && props.show && props.taskId === taskId
+}
+
 function isCurrentDrawer(taskId: string, session: number) {
-  return !drawerDisposed && props.show && props.taskId === taskId && drawerSession === session
+  return isShowingTask(taskId) && drawerSession === session
 }
 
 watch(
@@ -442,12 +446,11 @@ async function handleCleanupRetry() {
   const taskId = task.value?.id
   if (!taskId || cleanupRetries.value.has(taskId)) return
   cleanupRetries.value.add(taskId)
-  const session = drawerSession
   const pikpakStore = usePikpakStore()
   try {
     const { data } = await tasksApi.retryCleanup(taskId)
     pikpakStore.clearCache()
-    if (isCurrentDrawer(taskId, drawerSession) && task.value?.id === taskId) {
+    if (isShowingTask(taskId) && task.value?.id === taskId) {
       detailRequestSeq += 1
       task.value.pending_cleanup_ids = data.pending_cleanup_ids
       if (!data.pending_cleanup_ids.length) message.success('待清理文件已全部处理')
@@ -457,7 +460,7 @@ async function handleCleanupRetry() {
     await taskStore.loadTasks()
     await refreshOffPageDetail(taskId, drawerSession)
   } catch (err) {
-    if (isCurrentDrawer(taskId, session)) message.error(errDetail(err))
+    if (isShowingTask(taskId)) message.error(errDetail(err))
   } finally {
     cleanupRetries.value.delete(taskId)
   }

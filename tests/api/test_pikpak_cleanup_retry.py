@@ -1,5 +1,6 @@
 import asyncio
-from unittest.mock import AsyncMock, call
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from fastapi import HTTPException
@@ -13,6 +14,7 @@ from app.core.pikpak.taxonomy import (
 from app.db.task_repository import TaskQueueRepository
 from app.services import pikpak_service, publish_runner
 from app.services.pikpak_cleanup_service import retry_pending_cleanup
+from app.services.pikpak_service import _run_cli as run_pikpak_cli
 
 from .test_tasks_api import auth_headers, client
 
@@ -149,10 +151,47 @@ def test_archive_intent_write_failure_prevents_move_and_fallback(monkeypatch, st
     assert resolve.await_count == 2
 
 
-def test_archive_cli_timeout_preserves_original_target_and_skips_fallback(monkeypatch):
+@pytest.mark.parametrize("failure", ["slot timeout", "launch", "auth", "quota"])
+def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
+    create_task(["a"], dir_tree={"source": "Season"})
+    monkeypatch.setattr(pikpak_service, "_run_cli", run_pikpak_cli)
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", AsyncMock(side_effect=["root", "target"] * 2))
+    sem = Mock(acquire=AsyncMock(side_effect=[TimeoutError(), True] if failure == "slot timeout" else [True, True]))
+    monkeypatch.setattr(pikpak_service, "_get_spawn_semaphore", lambda: sem)
+    probe = AsyncMock(return_value="auth")
+    monkeypatch.setattr(pikpak_service, "_credential_recovery_barrier", probe)
+    verify = AsyncMock(return_value=1)
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
+
+    accepted = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'{"task_id":"mv-1"}', b"")))
+    outcomes = []
+    if failure == "launch":
+        outcomes.append(FileNotFoundError("CLI missing"))
+    elif failure in ("auth", "quota"):
+        code = b"UNAUTHORIZED" if failure == "auth" else b"CONNECTED_APPS_QUOTA_EXCEEDED"
+        outcomes.append(SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(b"", b"Code: " + code))))
+    spawn = AsyncMock(side_effect=[*outcomes, accepted])
+    monkeypatch.setattr(pikpak_service.asyncio, "create_subprocess_exec", spawn)
+
+    assert retry() == {"attempted": 1, "resolved": 0, "pending_cleanup_ids": ["a"]}
+    assert not TaskQueueRepository.get_by_id("cleanup-test")["params"].get("pending_archive_moves")
+    assert spawn.await_count == len(outcomes)
+    assert probe.await_count == (1 if failure == "auth" else 0)
+    verify.assert_not_awaited()
+
+    assert retry() == {"attempted": 1, "resolved": 1, "pending_cleanup_ids": []}
+    assert spawn.await_count == len(outcomes) + 1
+    assert spawn.await_args.args[1:] == ("mv", "a", "target", "-F", "json")
+    verify.assert_awaited_once()
+    assert verify.await_args.args == (["a"], "target")
+    assert verify.await_args.kwargs["task_id"] == "mv-1"
+
+
+@pytest.mark.parametrize("error", [PikPakCliTimeoutError, PikPakTransientError])
+def test_archive_ambiguous_submission_preserves_original_target_and_skips_fallback(monkeypatch, error):
     create_task(["a"], dir_tree={"source": "Season"})
     resolve = AsyncMock(side_effect=["root", "structured"])
-    move = AsyncMock(side_effect=PikPakCliTimeoutError("CLI timed out"))
+    move = AsyncMock(side_effect=error("move result unknown"))
     verify = AsyncMock(return_value=1)
     monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
     monkeypatch.setattr(pikpak_service, "_run_cli", move)

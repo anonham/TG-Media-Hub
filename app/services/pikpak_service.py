@@ -34,9 +34,12 @@ from app.config import settings
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
+    PikPakArchiveMoveNotSubmittedError,
     PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
+    PikPakCliStartError,
+    PikPakCliStartTimeoutError,
     PikPakCliTimeoutError,
     PikPakError,
     PikPakNotFoundError,
@@ -217,7 +220,7 @@ def _reject_batch_launcher_metachars(argv: list[str]) -> None:
         return
     for a in argv:
         if _BATCH_METACHAR_RE.search(a):
-            raise PikPakCliError(
+            raise PikPakCliStartError(
                 f"PIKPAK_CLI_BIN 为 Windows 批处理启动器, 参数含 shell 元字符已拒绝执行 "
                 f"(请改用直接可执行文件): {redact_text(a)}"
             )
@@ -246,6 +249,19 @@ async def _communicate_with_deadline(
         # 信号量槽, 否则孤儿 CLI 继续存活且 spawn 并发上限被绕过; 控制流异常原样上抛
         await _kill_process_tree(proc)
         raise
+
+
+async def _spawn_cli(argv: Sequence[str], env: dict[str, str]) -> asyncio.subprocess.Process:
+    try:
+        return await asyncio.create_subprocess_exec(
+            settings.PIKPAK_CLI_BIN,
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        raise PikPakCliStartError("无法启动 PikPak CLI，请检查可执行文件和权限") from exc
 
 
 async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOUT_S, json_mode: bool = True) -> Any:
@@ -292,19 +308,13 @@ async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOU
         await asyncio.wait_for(sem.acquire(), timeout=max(0.01, deadline - time.monotonic()))
     except TimeoutError:
         logger.warning("PikPak CLI 等待并发槽超时: %s", cmd_name)
-        raise PikPakCliTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
+        raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
 
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise PikPakCliTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)")
-        proc = await asyncio.create_subprocess_exec(
-            settings.PIKPAK_CLI_BIN,
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+            raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)")
+        proc = await _spawn_cli(argv, env)
         stdout_b, stderr_b = await _communicate_with_deadline(proc, cmd_name, deadline, timeout_s)
     finally:
         sem.release()
@@ -1043,6 +1053,9 @@ async def _mv_and_verify(
                 timeout_s=max(1.0, deadline - time.monotonic()),
             )
         )
+    except (PikPakCliStartError, PikPakAuthError, PikPakQuotaError) as exc:
+        # Only errors from the submission call can prove that the move was not accepted.
+        raise PikPakArchiveMoveNotSubmittedError(str(exc)) from exc
     except PikPakNotFoundError as exc:
         if "INVALID_PARENT_ID" in str(exc).upper():
             raise PikPakArchiveTargetNotFoundError(str(exc)) from exc

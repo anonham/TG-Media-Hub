@@ -17,6 +17,7 @@ from typing import Any
 
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
+    PikPakArchiveMoveNotSubmittedError,
     PikPakArchiveTargetNotFoundError,
     PikPakNotFoundError,
 )
@@ -504,7 +505,7 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             tag = f"{rel}/ 补移 {moved}" if already_moved_count > 0 else f"{rel}/ {moved}"
             return moved, tag, cur_root
         except Exception as struct_err:
-            if isinstance(struct_err, _ArchiveIntentWriteError):
+            if isinstance(struct_err, (_ArchiveIntentWriteError, PikPakArchiveMoveNotSubmittedError)):
                 failures.append(f"目录 {rel or parent_id}: {struct_err}")
                 return 0, "", cur_root
             if isinstance(struct_err, PikPakArchiveMoveError) and struct_err.unconfirmed:

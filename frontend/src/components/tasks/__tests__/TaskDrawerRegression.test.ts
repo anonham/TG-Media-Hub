@@ -42,10 +42,12 @@ vi.mock('@/utils/discreteApi', () => ({
 
 function deferred<T>() {
   let resolve!: (val: T) => void
-  const promise = new Promise<T>((r) => {
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((r, fail) => {
     resolve = r
+    reject = fail
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 function makeTask(id: string, taskType = 'download_link', concurrency = 8): NormalizedTask {
@@ -211,6 +213,37 @@ describe('Task components drawer and batch regressions', () => {
     }
     wrapper.unmount()
   })
+
+  it.each(['same task', 'different task', 'closed', 'unmounted'])(
+    'scopes cleanup retry errors after the drawer changes to %s',
+    async (drawer) => {
+      const store = useTaskStore()
+      const row = { ...makeTask('first', 'pikpak_publish'), status: 'completed', pending_cleanup_ids: ['file-one'] }
+      const other = { ...row, id: 'second' }
+      store.tasks = [row, other]
+      const done = deferred<Awaited<ReturnType<typeof tasksApi.retryCleanup>>>()
+      vi.mocked(tasksApi.retryCleanup).mockReturnValueOnce(done.promise)
+
+      const wrapper = mountDrawer(row.id)
+      const retryButton = () => wrapper.findAll('button').find((item) => item.text() === '重试归档')!
+      await retryButton().trigger('click')
+      await wrapper.setProps({ show: false })
+      if (drawer === 'unmounted') wrapper.unmount()
+      else if (drawer !== 'closed')
+        await wrapper.setProps({ show: true, taskId: drawer === 'same task' ? row.id : other.id })
+
+      done.reject(new Error('cleanup failed'))
+      await flushPromises()
+
+      if (drawer === 'same task') {
+        expect(message.error).toHaveBeenCalledExactlyOnceWith('cleanup failed')
+        expect(retryButton().attributes('aria-disabled')).toBe('false')
+      } else {
+        expect(message.error).not.toHaveBeenCalled()
+      }
+      if (drawer !== 'unmounted') wrapper.unmount()
+    },
+  )
 
   it('keeps the confirmed file and version on retry and ignores duplicate clicks', async () => {
     const taskStore = useTaskStore()

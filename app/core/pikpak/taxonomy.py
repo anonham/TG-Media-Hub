@@ -68,8 +68,20 @@ class PikPakArchiveMoveError(PikPakCliError):
         self.task_id = task_id
 
 
+class PikPakArchiveMoveNotSubmittedError(PikPakArchiveMoveError):
+    """The move command did not start or the provider explicitly rejected submission."""
+
+
 class PikPakCliTimeoutError(PikPakCliError):
     """PikPak CLI 等待并发槽或子进程执行超时"""
+
+
+class PikPakCliStartError(PikPakCliError):
+    """The CLI command never started."""
+
+
+class PikPakCliStartTimeoutError(PikPakCliStartError, PikPakCliTimeoutError):
+    """The CLI command exceeded its deadline before starting."""
 
 
 # ---------------------------------------------------------------------------

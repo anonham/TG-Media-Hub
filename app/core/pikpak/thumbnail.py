@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from app.config import settings
+from app.core.media_sniff import DOCUMENT_EXTENSIONS
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.thumbnail_image import (
     THUMBNAIL_HARD_MAX_BYTES,
@@ -773,12 +774,14 @@ def make_thumb_provider(
 
     视频链路: 有效 provided_bytes → 列表 thumbnail_link → 单次注入 thumbnail_link_provider
     → 其图片 → FFmpeg 抽帧 (失败返回 None，跳过封面，不复用失败占位卡海报)。
-    非视频仅尝试 provided_bytes 与列表 thumbnail_link, 缺失返回 None。
+    音频和普通文档也可按 file_id 回查官方封面，仅视频尝试 FFmpeg 抽帧。
     """
     seek_sec = compute_thumb_seek_sec(getattr(item, "duration_s", None))
     ext = os.path.splitext(item.name or item.file_id)[1].lower()
+    is_document = ext in DOCUMENT_EXTENSIONS
     is_video = (
         not item.is_dir
+        and not is_document
         and ext not in settings.AUDIO_EXTENSIONS
         and ext not in settings.IMAGE_EXTENSIONS
         and (ext in settings.VIDEO_EXTENSIONS or bool(item.duration_s))
@@ -803,8 +806,8 @@ def make_thumb_provider(
         elif _is_http_url(item.thumbnail_link):
             list_note = "budget_exhausted"
         if not is_video:
-            is_audio = not item.is_dir and ext in settings.AUDIO_EXTENSIONS
-            if is_audio and thumbnail_link_provider is not None and _remaining_time(deadline) > 0:
+            can_lookup = not item.is_dir and (is_document or ext in settings.AUDIO_EXTENSIONS)
+            if can_lookup and thumbnail_link_provider is not None and _remaining_time(deadline) > 0:
                 looked_up, _ = await _call_remote_provider(
                     lambda: thumbnail_link_provider(item.file_id),
                     "补查官方封面链接",

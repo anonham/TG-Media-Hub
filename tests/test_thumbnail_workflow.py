@@ -226,12 +226,17 @@ async def test_valid_bytes_short_circuit_and_missing_video_returns_none(caplog):
     lookup.assert_awaited_once_with("cover-file")
     assert any("file_id=cover-file" in r.message and "stages=[" in r.message for r in caplog.records)
 
-    lookup.reset_mock()
+
+@pytest.mark.parametrize("name", ["notes.txt", "slides.PPTX", "book.epub"])
+async def test_document_without_official_cover_skips_frame_extraction(name):
+    lookup = AsyncMock(return_value=None)
+    data_url = AsyncMock()
     provider = thumbnail.make_thumb_provider(
-        replace(_item(duration_s=None), name="notes.txt"), thumbnail_link_provider=lookup
+        replace(_item(duration_s=None), name=name), url_provider=data_url, thumbnail_link_provider=lookup
     )
     assert await provider() is None
-    lookup.assert_not_called()
+    lookup.assert_awaited_once_with("cover-file")
+    data_url.assert_not_awaited()
 
 
 async def test_slow_cli_cleanup_does_not_block_ffmpeg_or_release_its_slot(monkeypatch, cover_jpeg):

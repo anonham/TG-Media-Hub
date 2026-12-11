@@ -1715,18 +1715,17 @@ async def test_nonmedia_stays_in_place_before_oversize_and_cleanup(source_type, 
     monkeypatch.setattr("app.config.settings.DOWNLOAD_DIR", str(tmp_path))
     names = [
         "notes",
-        "poster.txt",
         "index.nfo",
         "sub.srt",
         "archive.zip",
         "archive.RAR",
-        "paper.pdf",
         "metadata.JSON",
         "page.html",
-        "manifest.csv",
         "player.js",
         "movie.mp4.PART",
     ]
+    if source_type == "local":
+        names.extend(["poster.txt", "paper.pdf", "manifest.csv"])
     payload = b"plain text".ljust(4096, b"x")
     ranges = []
     async with _RangeHttpServer(_make_byte_range_handler(payload, recorded_ranges=ranges)) as srv:

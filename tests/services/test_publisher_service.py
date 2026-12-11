@@ -1757,6 +1757,58 @@ async def test_thumbnail_injection_and_content_type_reject(
         await server.close()
 
 
+@pytest.mark.parametrize("cover_status", ["available", "missing", "proxy", "timeout"])
+async def test_pikpak_document_publishes_with_optional_official_cover(
+    cover_status, publisher_env, cover_jpeg, allow_thumbnail_test_server, monkeypatch
+):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from app.core.pikpak import thumbnail
+
+    requests = []
+
+    async def serve_cover(request):
+        requests.append(request.path)
+        return web.Response(body=cover_jpeg, content_type="image/jpeg")
+
+    app = web.Application()
+    app.router.add_get("/{cover}", serve_cover)
+    async with TestServer(app) as server:
+        allow_thumbnail_test_server(server)
+        if cover_status == "proxy":
+            monkeypatch.setattr("app.core.cdn_transport._get_effective_proxy_url", lambda: "http://proxy.invalid")
+        if cover_status == "timeout":
+            monkeypatch.setattr(thumbnail, "LOOKUP_STAGE_BUDGET_S", 0.05)
+
+        async def lookup_cover(_file_id):
+            if cover_status == "timeout":
+                await asyncio.sleep(1)
+            return None if cover_status == "missing" else str(server.make_url("/official"))
+
+        lookup = AsyncMock(side_effect=lookup_cover)
+        monkeypatch.setattr("app.services.pikpak_service.get_thumbnail_link", lookup)
+        # A duration in the snapshot must not turn a known document into a video.
+        item = _make_item(
+            file_id="doc-1", name="report.PDF", duration_s="12", thumbnail_link=str(server.make_url("/snapshot"))
+        )
+        result = await _publish(publisher_env, [item])
+
+    assert result.published_count == 1
+    publisher_env.client.send_file.assert_awaited_once()
+    kwargs = publisher_env.client.send_file.await_args.kwargs
+    assert not kwargs["supports_streaming"] and "attributes" not in kwargs
+    lookup.assert_awaited_once_with("doc-1")
+    thumbnail.extract_frame_ffmpeg.assert_not_awaited()
+    if cover_status == "available":
+        assert requests == ["/official"]
+        assert kwargs["thumb"].name == "thumbnail.jpg"
+        assert kwargs["thumb"].getvalue() == cover_jpeg
+    else:
+        assert requests == []
+        assert "thumb" not in kwargs
+
+
 async def test_concurrency_defaults_and_override(publisher_env):
     """并发默认消费稳健档 2×1 (config L150/L151), 显式参数覆写生效。"""
     await _publish(publisher_env, [_make_item()])

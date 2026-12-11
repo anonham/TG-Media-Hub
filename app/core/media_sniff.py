@@ -13,7 +13,7 @@ from app.config import settings
 TS_AMBIGUOUS_EXTENSIONS: tuple[str, ...] = (".ts", ".m2ts", ".mts")
 MEDIA_HEAD_BYTES = 2048
 UNKNOWN_MEDIA_REASON = "文件名无可识别后缀，文件头也未匹配受支持的媒体格式，已自动过滤"
-_NON_MEDIA_EXTENSIONS = frozenset(
+DOCUMENT_EXTENSIONS = frozenset(
     {
         # 文档与办公
         ".chm",
@@ -33,6 +33,10 @@ _NON_MEDIA_EXTENSIONS = frozenset(
         ".azw3",
         ".epub",
         ".mobi",
+    }
+)
+_NON_MEDIA_EXTENSIONS = DOCUMENT_EXTENSIONS | frozenset(
+    {
         # 压缩与镜像
         ".7z",
         ".bz2",
@@ -279,8 +283,10 @@ def normalized_file_extension(name: str) -> str:
     return ""
 
 
-def media_suffix_rejection(name: str) -> str | None:
+def media_suffix_rejection(name: str, *, allow_documents: bool = False) -> str | None:
     ext = normalized_file_extension(name)
+    if allow_documents and ext in DOCUMENT_EXTENSIONS:
+        return None
     if ext == ".d.ts":
         return "TypeScript 类型声明文件 (.d.ts)，已自动过滤"
     if ext and ext not in settings.VALID_MEDIA_EXTENSIONS:

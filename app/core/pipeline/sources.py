@@ -309,7 +309,7 @@ class PikPakSnapshotSource(ItemSource):
         # - 根级直含文件: parent = 选中根 (dir_tree 有根条目) → 拥有自己的批次卡。
         by_parent: dict[str, list[PublishItem]] = {}
         for item in items:
-            if not item.is_dir and (reason := media_suffix_rejection(item.name or item.item_id)):
+            if not item.is_dir and (reason := media_suffix_rejection(item.name or item.item_id, allow_documents=True)):
                 context.ignored_files.append({"file_name": item.name or item.item_id, "reason": reason})
                 continue
             by_parent.setdefault(item.parent_folder_id or "", []).append(item)
@@ -350,7 +350,7 @@ class PikPakSnapshotSource(ItemSource):
             return f"{item.name or item.item_id}: 目录不支持流式发布"
         if item.size_bytes <= 0:
             return f"{item.name or item.item_id}: 零字节文件, 跳过上传"
-        if reason := media_suffix_rejection(item.name or item.item_id):
+        if reason := media_suffix_rejection(item.name or item.item_id, allow_documents=True):
             return f"{item.name or item.item_id}: {reason}"
         return None
 

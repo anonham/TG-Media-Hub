@@ -13,7 +13,7 @@ from telethon.errors import FilePartInvalidError, FilePartMissingError, FilePart
 from app.config import settings
 from app.core.entity_resolver import parse_chat_identifier
 from app.core.fast_telethon import SpeedTracker
-from app.core.media_sniff import local_media_extension, normalized_file_extension
+from app.core.media_sniff import DOCUMENT_EXTENSIONS, local_media_extension, normalized_file_extension
 from app.core.path_utils import walk_publish_files
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ def is_video_item(item: Any) -> bool:
         bool(getattr(item, "duration_s", None))
         and not getattr(item, "detected_ext", None)
         and ext not in settings.AUDIO_EXTENSIONS
+        and ext not in DOCUMENT_EXTENSIONS
     )
 
 

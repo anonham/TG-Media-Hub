@@ -163,7 +163,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         return True, None
 
     async def preflight_item(self, item: PublishItem, context: PublishContext) -> tuple[bool, str | None]:
-        if reason := media_suffix_rejection(item.name or item.item_id):
+        if reason := media_suffix_rejection(item.name or item.item_id, allow_documents=True):
             return False, reason
         ext = _media_ext(item)
         link_provider = self._link_provider

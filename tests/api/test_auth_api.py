@@ -1074,41 +1074,241 @@ def test_prepared_login_only_confirms_its_live_cookie(monkeypatch):
     assert browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()["browser_key_verified"] is True
 
 
-def test_native_qr_poll_reserves_capacity_before_claim_and_releases_pending_slot(monkeypatch):
+def test_prepared_sessions_yield_capacity_to_new_browser_login(monkeypatch):
+    from app.api import browser_session
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 2)
+    headers = {"X-Console-Request": "1", "X-API-Key": TEST_KEY}
+    url = "/api/auth/browser-session"
+    verified = TestClient(app, base_url="http://127.0.0.1")
+    abandoned = TestClient(app, base_url="http://127.0.0.1")
+    newcomer = TestClient(app, base_url="http://127.0.0.1")
+    first = verified.post(url, params={"prepare": True}, headers=headers)
+    assert verified.post(url, params={"expected_revision": first.json()["revision"]}, headers=headers).is_success
+    old = abandoned.post(url, params={"prepare": True}, headers=headers)
+    assert old.is_success
+
+    prepared = newcomer.post(url, params={"prepare": True}, headers=headers)
+    assert prepared.is_success
+    assert abandoned.post(url, params={"expected_revision": old.json()["revision"]}, headers=headers).status_code == 409
+    assert newcomer.post(url, params={"expected_revision": prepared.json()["revision"]}, headers=headers).is_success
+    assert abandoned.post(url, params={"prepare": True}, headers=headers).status_code == 429
+    for browser in (verified, newcomer):
+        assert browser.get("/api/auth/status", headers=headers).json()["browser_key_verified"] is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-qr",
+        "pending-qr",
+        "missing-otp",
+        "missing-password",
+        "missing-qr-password",
+        "missing-code",
+        "awaiting-otp-password",
+        "unexpected-password",
+    ],
+)
+def test_native_challenge_validation_preserves_prepared_session(monkeypatch, case):
+    from app.api import browser_session
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    browser = TestClient(app, base_url="http://127.0.0.1")
+    other = TestClient(app, base_url="http://127.0.0.1")
+    url = "/api/auth/browser-session"
+    prepared = other.post(url, params={"prepare": True}, headers=headers)
+    assert prepared.is_success
+
+    if case == "pending-qr":
+        challenge = _seed_capacity_challenge(monkeypatch, method="qr", state="qr_pending")
+        result = browser.get(
+            "/api/telegram/qr/status", params={"challenge_id": challenge.challenge_id}, headers=headers
+        )
+        assert result.status_code == 200
+        assert result.json()["state"] == "qr_pending"
+    elif case == "missing-qr":
+        result = browser.get("/api/telegram/qr/status", params={"challenge_id": "missing"}, headers=headers)
+        assert result.status_code == 400
+        assert result.json()["error_code"] == "challenge_not_found"
+    elif case in ("missing-code", "awaiting-otp-password", "unexpected-password"):
+        path, state, payload, status, error = {
+            "missing-code": ("native/verify-code", "code_sent", {}, 400, "invalid_code"),
+            "awaiting-otp-password": ("native/verify-code", "password_required", {}, 200, "password_required"),
+            "unexpected-password": ("native/password", "code_sent", {"password": "dummy"}, 400, "challenge_invalid"),
+        }[case]
+        challenge = _seed_capacity_challenge(monkeypatch, method="otp", state=state)
+        result = browser.post(
+            f"/api/telegram/{path}", json={"challenge_id": challenge.challenge_id, **payload}, headers=headers
+        )
+        assert result.status_code == status
+        assert result.json()["error_code"] == error
+    else:
+        path, payload = {
+            "missing-otp": ("native/verify-code", {"code": "12345"}),
+            "missing-password": ("native/password", {"password": "dummy"}),
+            "missing-qr-password": ("qr/password", {"password": "dummy"}),
+        }[case]
+        result = browser.post(f"/api/telegram/{path}", json={"challenge_id": "missing", **payload}, headers=headers)
+        assert result.status_code == 400
+        assert result.json()["error_code"] == "challenge_not_found"
+
+    assert other.post(url, params={"expected_revision": prepared.json()["revision"]}, headers=headers).is_success
+
+
+def _seed_capacity_challenge(monkeypatch, *, method, state):
+    from app.services.telegram_login_service import LoginChallenge, telegram_login_service
+
+    monkeypatch.setattr("app.api.telegram_auth.extract_login_initiator", lambda *args, **kwargs: "capacity-test")
+    account = client_manager.get_default_account_strict()
+    assert account is not None
+    challenge = LoginChallenge(
+        challenge_id="capacity-challenge",
+        flow="native",
+        method=method,
+        account_id=account.account_id,
+        initiator_fingerprint="capacity-test",
+        target_phone="+12025550116",
+        expected_user_id=account.user_id,
+        state=state,
+        created_at_monotonic=time.monotonic(),
+        expires_at_monotonic=time.monotonic() + 60,
+        expires_at_epoch=time.time() + 60,
+        _phone_code_hash="example",
+        _temp_client=_mock_isolated_otp_client(),
+    )
+    monkeypatch.setitem(telegram_login_service._challenges, challenge.challenge_id, challenge)
+    monkeypatch.setitem(telegram_login_service._active_by_account, account.account_id, challenge.challenge_id)
+    return challenge
+
+
+@pytest.mark.parametrize("reuse_prepared_cookie", [False, True])
+@pytest.mark.parametrize(
+    ("path", "method", "state", "payload"),
+    [
+        ("qr/status", "qr", "qr_ready", None),
+        ("native/verify-code", "otp", "code_sent", {"code": "12345"}),
+        ("native/password", "otp", "password_required", {"password": "dummy"}),
+        ("qr/password", "qr", "password_required", {"password": "dummy"}),
+    ],
+)
+def test_prepared_sessions_yield_capacity_to_native_login(
+    monkeypatch, reuse_prepared_cookie, path, method, state, payload
+):
     from app.api import browser_session
     from app.services.telegram_login_service import telegram_login_service
 
     monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
-    browser = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
-    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
-    url = "/api/telegram/qr/status"
-    params = {"challenge_id": "same-challenge"}
-
-    async def poll(**kwargs):
-        assert kwargs["challenge_id"] == params["challenge_id"]
-        # This in-flight operation owns the only slot.
-        with pytest.raises(HTTPException) as full:
-            browser_session._check_capacity()
-        assert full.value.status_code == 429
-        return {"challenge_id": kwargs["challenge_id"], "state": "qr_pending", "message": "pending"}
-
-    service = AsyncMock(side_effect=poll)
-    monkeypatch.setattr(telegram_login_service, "get_qr_status", service)
-    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 0)
-    assert browser.get(url, params=params, headers=headers).status_code == 429
-    service.assert_not_awaited()
     monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    prepare_url = "/api/auth/browser-session?prepare=true"
+    browser = TestClient(app, base_url="http://127.0.0.1")
+    other = TestClient(app, base_url="http://127.0.0.1")
+    prepared_browser = browser if reuse_prepared_cookie else other
+    assert prepared_browser.post(prepare_url, headers=headers).is_success
+    if not reuse_prepared_cookie:
+        other.cookies.clear()
+
+    challenge = _seed_capacity_challenge(monkeypatch, method=method, state=state)
+
+    async def complete(ch, *_args, **_kwargs):
+        # Preparing another session must respect the in-flight native grant.
+        assert other.post(prepare_url, headers=headers).status_code == 429
+        return {
+            "challenge_id": ch.challenge_id,
+            "state": "authenticated",
+            "authenticated": True,
+            "message": "bound",
+        }
+
+    monkeypatch.setattr(telegram_login_service, "_complete_verified_login", complete)
+    params = {"challenge_id": challenge.challenge_id}
+    if payload is None:
+        result = browser.get(f"/api/telegram/{path}", params=params, headers=headers)
+    else:
+        result = browser.post(f"/api/telegram/{path}", json={**params, **payload}, headers=headers)
+    assert result.is_success
+    assert result.json()["authenticated"] is True
+    assert other.post(prepare_url, headers=headers).status_code == 429
+    assert browser.get("/api/auth/status", headers=headers).json()["browser_2fa_verified"] is True
+
+
+def test_native_qr_ready_with_no_capacity_can_retry_same_challenge(monkeypatch):
+    from app.api import browser_session
+    from app.services.telegram_login_service import telegram_login_service
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    monkeypatch.setattr(browser_session, "_MAX_SESSIONS", 1)
+    browser = TestClient(app, base_url="http://127.0.0.1")
+    other = TestClient(app, base_url="http://127.0.0.1")
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    session_url = "/api/auth/browser-session"
+    prepared = other.post(session_url, params={"prepare": True}, headers=headers)
+    assert other.post(
+        session_url, params={"expected_revision": prepared.json()["revision"]}, headers=headers
+    ).is_success
+
+    url = "/api/telegram/qr/status"
+    challenge = _seed_capacity_challenge(monkeypatch, method="qr", state="qr_pending")
+    params = {"challenge_id": challenge.challenge_id}
+    complete = AsyncMock(return_value={"message": "bound"})
+    monkeypatch.setattr(telegram_login_service, "_complete_verified_login", complete)
+    pending = browser.get(url, params=params, headers=headers)
+    assert pending.status_code == 200
+    assert pending.json()["state"] == "qr_pending"
+
+    challenge.state = "qr_ready"
+    assert browser.get(url, params=params, headers=headers).status_code == 429
+    complete.assert_not_awaited()
+    assert challenge.state == "qr_ready"
+    assert not challenge.consumed
+
+    assert other.delete(session_url, headers=headers).is_success
     assert browser.get(url, params=params, headers=headers).status_code == 200
-    service.side_effect = None
-    service.return_value = {
-        "challenge_id": params["challenge_id"],
-        "state": "authenticated",
-        "authenticated": True,
-        "message": "bound",
-    }
-    assert browser.get(url, params=params, headers=headers).status_code == 200
-    status = browser.get("/api/auth/status", headers={"X-Console-Request": "1"}).json()
+    complete.assert_awaited_once()
+    status = browser.get("/api/auth/status", headers=headers).json()
     assert status["browser_2fa_verified"] is True
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_native_qr_keeps_challenge_when_browser_session_changes_before_reservation(monkeypatch, rotate):
+    from app.api import browser_session
+    from app.services.telegram_login_service import telegram_login_service
+
+    monkeypatch.setattr(settings, "API_KEY", TEST_KEY)
+    headers = {"X-API-Key": TEST_KEY, "X-Console-Request": "1", "X-2FA-Token": issue_2fa_token()}
+    browser = TestClient(app, base_url="http://127.0.0.1")
+    other_tab = TestClient(app, base_url="http://127.0.0.1")
+    session_url = "/api/auth/browser-session"
+    prepared = browser.post(session_url, params={"prepare": True}, headers=headers)
+    assert prepared.is_success
+    other_tab.cookies.set(browser_session.COOKIE_NAME, browser.cookies[browser_session.COOKIE_NAME])
+
+    challenge = _seed_capacity_challenge(monkeypatch, method="qr", state="qr_ready")
+    account = client_manager.get_default_account_strict()
+
+    async def resolve_account(*args):
+        if rotate:
+            assert other_tab.post(
+                session_url, params={"expected_revision": prepared.json()["revision"]}, headers=headers
+            ).is_success
+        else:
+            assert other_tab.delete(session_url, headers=headers).is_success
+        return account
+
+    monkeypatch.setattr(telegram_login_service, "_resolve_target_account", resolve_account)
+    complete = AsyncMock(return_value={"message": "bound"})
+    monkeypatch.setattr(telegram_login_service, "_complete_verified_login", complete)
+    result = browser.get("/api/telegram/qr/status", params={"challenge_id": challenge.challenge_id}, headers=headers)
+    assert result.status_code == 409
+    complete.assert_not_awaited()
+    assert challenge.state == "qr_ready"
+    assert not challenge.consumed
+    assert browser_session.COOKIE_NAME not in result.cookies
+    assert browser.get("/api/auth/status", headers=headers).json()["browser_2fa_verified"] is False
 
 
 def test_default_cors_origins_rejects_cross_port_loopback_origin(tmp_path):

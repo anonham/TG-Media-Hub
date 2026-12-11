@@ -6,9 +6,7 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 # 串行发布所有版本标签；分支的手动构建使用独立队列。
 concurrency:
@@ -20,6 +18,9 @@ jobs:
     name: Build & Push Image to GHCR
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout repository

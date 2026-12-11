@@ -1210,6 +1210,22 @@ class TelegramLoginService:
                 ch, acc.account_id, "该账号启用了两步验证 (2FA)，请输入密码后继续完成授权"
             )
 
+    @staticmethod
+    def _reserve_otp_completion(
+        ch: LoginChallenge,
+        clean_code: str,
+        clean_password: str | None,
+        reserve_completion: Callable[[], None] | None,
+    ) -> None:
+        # An OTP request can also return an intermediate password prompt without signing in.
+        can_sign_in = (
+            clean_password
+            if ch.state == "password_required"
+            else (clean_code and ch._phone_code_hash and ch.target_phone)
+        )
+        if reserve_completion is not None and can_sign_in:
+            reserve_completion()
+
     async def verify_otp(
         self,
         *,
@@ -1220,6 +1236,7 @@ class TelegramLoginService:
         password: str | None,
         initiator_fingerprint: str,
         issue_token_fn: Callable[[], str | None] | None = None,
+        reserve_completion: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         ch_preview = self._get_live_challenge(
             challenge_id,
@@ -1248,6 +1265,7 @@ class TelegramLoginService:
             clean_password = password if (password is not None and password.strip()) else None
             clean_code = str(code).strip().replace(" ", "").replace("-", "") if code else ""
 
+            self._reserve_otp_completion(ch, clean_code, clean_password, reserve_completion)
             try:
                 if not client.is_connected():
                     await client.connect()
@@ -1286,6 +1304,7 @@ class TelegramLoginService:
         password: str,
         initiator_fingerprint: str,
         issue_token_fn: Callable[[], str | None] | None = None,
+        reserve_completion: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         ch_preview = self._get_live_challenge(
             challenge_id,
@@ -1315,6 +1334,8 @@ class TelegramLoginService:
             client = ch._temp_client
             if client is None:
                 raise TelegramLoginError(400, "challenge_stale", "登录客户端已释放，请重新发起")
+            if reserve_completion is not None:
+                reserve_completion()
             try:
                 if not client.is_connected():
                     await client.connect()
@@ -1589,6 +1610,7 @@ class TelegramLoginService:
         challenge_id: str,
         initiator_fingerprint: str,
         issue_token_fn: Callable[[], str | None] | None = None,
+        reserve_completion: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         ch = self._get_live_challenge(
             challenge_id,
@@ -1617,6 +1639,7 @@ class TelegramLoginService:
                 account_id=account_id,
                 initiator_fingerprint=initiator_fingerprint,
                 issue_token_fn=issue_token_fn,
+                reserve_completion=reserve_completion,
             )
 
         remaining = (
@@ -1674,6 +1697,7 @@ class TelegramLoginService:
         account_id: int | None,
         initiator_fingerprint: str,
         issue_token_fn: Callable[[], str | None] | None,
+        reserve_completion: Callable[[], None] | None,
     ) -> dict[str, Any]:
         ch_preview = self._get_live_challenge(
             challenge_id,
@@ -1701,6 +1725,8 @@ class TelegramLoginService:
             if client is None:
                 raise TelegramLoginError(400, "challenge_stale", "扫码临时客户端已释放，请重新发起")
 
+            if reserve_completion is not None:
+                reserve_completion()
             completed = await self._complete_verified_login(ch, acc, client, issue_token_fn=issue_token_fn)
             return {
                 "status": "ok",

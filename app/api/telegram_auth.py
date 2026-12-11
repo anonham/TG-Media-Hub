@@ -360,7 +360,7 @@ async def native_verify_code(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        with browser_session.reserve_native_grant(request):
+        with browser_session.native_grant_reservation(request) as reserve_completion:
             result = await telegram_login_service.verify_otp(
                 flow="native",
                 account_id=None,
@@ -369,6 +369,7 @@ async def native_verify_code(
                 password=payload.password,
                 initiator_fingerprint=initiator,
                 issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+                reserve_completion=reserve_completion,
             )
             return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
@@ -388,7 +389,7 @@ async def native_submit_password(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        with browser_session.reserve_native_grant(request):
+        with browser_session.native_grant_reservation(request) as reserve_completion:
             result = await telegram_login_service.submit_password(
                 flow="native",
                 account_id=None,
@@ -397,6 +398,7 @@ async def native_submit_password(
                 password=payload.password,
                 initiator_fingerprint=initiator,
                 issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+                reserve_completion=reserve_completion,
             )
             return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
@@ -456,13 +458,14 @@ async def native_qr_status(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        with browser_session.reserve_native_grant(request):
+        with browser_session.native_grant_reservation(request) as reserve_completion:
             result = await telegram_login_service.get_qr_status(
                 flow="native",
                 account_id=None,
                 challenge_id=challenge_id,
                 initiator_fingerprint=initiator,
                 issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+                reserve_completion=reserve_completion,
             )
             return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:
@@ -482,7 +485,7 @@ async def native_qr_password(
     ctx_token = read_login_context(request, auth_mode=auth_mode)
     initiator = extract_login_initiator(request, flow="native", auth_mode=auth_mode, context_token=ctx_token)
     try:
-        with browser_session.reserve_native_grant(request):
+        with browser_session.native_grant_reservation(request) as reserve_completion:
             result = await telegram_login_service.submit_password(
                 flow="native",
                 account_id=None,
@@ -491,6 +494,7 @@ async def native_qr_password(
                 password=payload.password,
                 initiator_fingerprint=initiator,
                 issue_token_fn=None if browser_session.is_browser_request(request) else issue_2fa_token,
+                reserve_completion=reserve_completion,
             )
             return _finalize_login_result(result, auth_mode, request, response)
     except TelegramLoginError as exc:

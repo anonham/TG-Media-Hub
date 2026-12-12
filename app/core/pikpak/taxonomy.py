@@ -7,6 +7,7 @@ import 注记: CLI 域 PikPakRiskControlError (pikpak_service 控制面) 与 Pro
 PikPakRiskControlError (stream_chunk_provider 数据面) 同名不同层, 消费方分别以别名导入, 不得混用。
 """
 
+from asyncio import CancelledError
 from typing import Any
 
 from app.core.pikpak.expander import ParsedFileItem
@@ -82,6 +83,14 @@ class PikPakCliStartError(PikPakCliError):
 
 class PikPakCliStartTimeoutError(PikPakCliStartError, PikPakCliTimeoutError):
     """The CLI command exceeded its deadline before starting."""
+
+
+class PikPakCliStartCancelled(CancelledError):
+    """The caller cancelled while the CLI was still waiting for a launch slot."""
+
+
+class PikPakArchiveMoveStartCancelled(CancelledError):
+    """The move command was cancelled before launch."""
 
 
 # ---------------------------------------------------------------------------

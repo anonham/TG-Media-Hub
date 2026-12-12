@@ -12,12 +12,14 @@
 import asyncio
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
     PikPakArchiveMoveNotSubmittedError,
+    PikPakArchiveMoveStartCancelled,
     PikPakArchiveTargetNotFoundError,
     PikPakNotFoundError,
 )
@@ -28,7 +30,17 @@ logger = logging.getLogger(__name__)
 
 _FAILURE_LOG_CAP = 10
 
-_MoveReceipt = tuple[str, str | None]
+
+class _MoveReceipt(NamedTuple):
+    folder_id: str
+    task_id: str | None
+    rejected: bool = False
+
+
+# If storage cannot record a rejection, a later retry in this process can still clear it.
+# If this cache is lost, the durable intent remains on the safe verification path.
+_MAX_UNWRITTEN_REJECTIONS = 10_000
+_unwritten_rejections: OrderedDict[tuple[str, str], _MoveReceipt] = OrderedDict()
 
 
 class _ArchiveIntentWriteError(RuntimeError):
@@ -319,8 +331,20 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
 
         async def record_move(folder_id: str, task_id: str | None) -> None:
             nonlocal intent
-            receipt = (folder_id, task_id)
-            written = await self._write_unconfirmed_moves(context, ids, receipts=dict.fromkeys(ids, receipt))
+            receipt = _MoveReceipt(folder_id, task_id)
+            write = self._write_unconfirmed_moves(context, ids, receipts=dict.fromkeys(ids, receipt))
+            if task_id is not None:
+                written = await write
+            else:
+                # Cancelling to_thread doesn't stop a running DB write. Wait for it
+                # before discarding the record for a move that never launched.
+                pending = asyncio.create_task(write)
+                try:
+                    written = await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    if await asyncio.shield(pending):
+                        await self._discard_failed_moves(context, ids, receipt)
+                    raise
             if not written and task_id is None:
                 raise _ArchiveIntentWriteError("归档目标写入失败，未提交移动")
             # The stored destination still protects the move if only the task ID update failed.
@@ -330,25 +354,28 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             kwargs["record_move"] = record_move
         try:
             return await archive(file_ids, **kwargs)
+        except PikPakArchiveMoveStartCancelled:
+            if intent is not None:
+                await self._discard_failed_moves(context, ids, intent)
+            raise
         except Exception as err:
             if isinstance(err, PikPakArchiveMoveError) and err.unconfirmed:
-                receipt = intent or (err.folder_id, err.task_id)
+                receipt = intent or _MoveReceipt(err.folder_id, err.task_id)
                 self._unconfirmed_moves.update(dict.fromkeys(ids, receipt))
                 raise
             if intent is None:
                 raise
             self._unconfirmed_moves.update(dict.fromkeys(ids, intent))
             if isinstance(err, (PikPakArchiveMoveError, PikPakNotFoundError)):
-                if not await self._write_unconfirmed_moves(context, ids):
+                if not await self._discard_failed_moves(context, ids, intent):
                     raise _ArchiveIntentWriteError("清除已失败的归档记录失败，暂缓重试") from err
-                for fid in ids:
-                    self._unconfirmed_moves.pop(fid)
                 raise
             if isinstance(err, _ArchiveIntentWriteError):
                 raise
             # A timeout or other ambiguous CLI error can happen after PikPak accepts the move.
-            folder_id, task_id = intent
-            raise PikPakArchiveMoveError(str(err), unconfirmed=True, folder_id=folder_id, task_id=task_id) from err
+            raise PikPakArchiveMoveError(
+                str(err), unconfirmed=True, folder_id=intent.folder_id, task_id=intent.task_id
+            ) from err
 
     async def _write_unconfirmed_moves(
         self, context: PublishContext, ids: set[str], *, receipts: dict[str, _MoveReceipt] | None = None
@@ -358,10 +385,12 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
             return True
         from app.db.task_repository import TaskQueueRepository
 
-        rows = [
-            {"file_id": fid, "folder_id": folder_id, "task_id": task_id}
-            for fid, (folder_id, task_id) in sorted((receipts or {}).items())
-        ]
+        rows = []
+        for fid, receipt in sorted((receipts or {}).items()):
+            row: dict[str, Any] = {"file_id": fid, "folder_id": receipt.folder_id, "task_id": receipt.task_id}
+            if receipt.rejected:
+                row["rejected"] = True
+            rows.append(row)
         try:
             return await asyncio.to_thread(
                 TaskQueueRepository.overwrite_params_list,
@@ -387,16 +416,38 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                     continue
                 fid, folder_id, task_id = row.get("file_id"), row.get("folder_id"), row.get("task_id")
                 if isinstance(fid, str) and fid in context.recovered_cleanup_ids and isinstance(folder_id, str):
-                    self._unconfirmed_moves.setdefault(fid, (folder_id, task_id if isinstance(task_id, str) else None))
+                    remote_task_id = task_id if isinstance(task_id, str) else None
+                    rejected = row.get("rejected") is True
+                    cached = _unwritten_rejections.get((context.task_id, fid))
+                    if cached and cached.folder_id == folder_id and remote_task_id in (None, cached.task_id):
+                        rejected = True
+                    self._unconfirmed_moves.setdefault(fid, _MoveReceipt(folder_id, remote_task_id, rejected))
 
-    async def _forget_failed_move(self, context: PublishContext, file_id: str) -> bool:
-        if not await self._write_unconfirmed_moves(context, {file_id}):
-            return False
-        del self._unconfirmed_moves[file_id]
-        return True
+    async def _discard_failed_moves(self, context: PublishContext, ids: set[str], receipt: _MoveReceipt) -> bool:
+        if await self._write_unconfirmed_moves(context, ids):
+            for fid in ids:
+                self._unconfirmed_moves.pop(fid, None)
+                _unwritten_rejections.pop((context.task_id, fid), None)
+            return True
+        rejected = receipt._replace(rejected=True)
+        receipts = dict.fromkeys(ids, rejected)
+        self._unconfirmed_moves.update(receipts)
+        if not await self._write_unconfirmed_moves(context, ids, receipts=receipts):
+            for fid in ids:
+                key = (context.task_id, fid)
+                _unwritten_rejections[key] = rejected
+                _unwritten_rejections.move_to_end(key)
+            while len(_unwritten_rejections) > _MAX_UNWRITTEN_REJECTIONS:
+                _unwritten_rejections.popitem(last=False)
+        return False
 
     async def _reconcile_immediate_move(self, item: PublishItem, context: PublishContext, failures: list[str]) -> None:
-        folder_id, task_id = self._unconfirmed_moves[item.item_id]
+        receipt = self._unconfirmed_moves[item.item_id]
+        if receipt.rejected:
+            if not await self._discard_failed_moves(context, {item.item_id}, receipt):
+                failures.append(f"文件 {item.name}: 清除已失败的归档记录失败，暂缓重试")
+            return
+        folder_id, task_id = receipt.folder_id, receipt.task_id
         if self._reconcile_archive_move is not None and folder_id:
             try:
                 await self._reconcile_archive_move(
@@ -404,10 +455,10 @@ class PikPakStructuredArchiveStrategy(CleanupStrategy):
                 )
             except PikPakArchiveTargetNotFoundError:
                 self._invalidate_archive_cache(folder_id)
-                if await self._forget_failed_move(context, item.item_id):
+                if await self._discard_failed_moves(context, {item.item_id}, receipt):
                     return
             except PikPakArchiveMoveError as exc:
-                if not exc.unconfirmed and await self._forget_failed_move(context, item.item_id):
+                if not exc.unconfirmed and await self._discard_failed_moves(context, {item.item_id}, receipt):
                     return
             except Exception as exc:
                 logger.warning("即时归档结果核验失败: file=%s err=%s", item.name, exc)

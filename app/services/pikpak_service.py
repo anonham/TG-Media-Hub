@@ -19,6 +19,7 @@ import 时不得混用。
 
 import asyncio
 import collections
+import errno
 import json
 import logging
 import os
@@ -35,9 +36,11 @@ from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
     PikPakArchiveMoveNotSubmittedError,
+    PikPakArchiveMoveStartCancelled,
     PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
+    PikPakCliStartCancelled,
     PikPakCliStartError,
     PikPakCliStartTimeoutError,
     PikPakCliTimeoutError,
@@ -260,8 +263,22 @@ async def _spawn_cli(argv: Sequence[str], env: dict[str, str]) -> asyncio.subpro
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+    except OSError as exc:
+        if not isinstance(exc, (FileNotFoundError, NotADirectoryError, PermissionError)) and exc.errno != errno.ENOEXEC:
+            raise
         raise PikPakCliStartError("无法启动 PikPak CLI，请检查可执行文件和权限") from exc
+
+
+async def _acquire_cli_slot(cmd_name: str, deadline: float, timeout_s: float) -> asyncio.Semaphore:
+    sem = _get_spawn_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=max(0.01, deadline - time.monotonic()))
+    except TimeoutError:
+        logger.warning("PikPak CLI 等待并发槽超时: %s", cmd_name)
+        raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
+    except asyncio.CancelledError as exc:
+        raise PikPakCliStartCancelled(*exc.args) from exc
+    return sem
 
 
 async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOUT_S, json_mode: bool = True) -> Any:
@@ -303,12 +320,7 @@ async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOU
 
     cmd_name = str(argv[0]) if argv else "<empty>"
     deadline = time.monotonic() + max(0.01, float(timeout_s))
-    sem = _get_spawn_semaphore()
-    try:
-        await asyncio.wait_for(sem.acquire(), timeout=max(0.01, deadline - time.monotonic()))
-    except TimeoutError:
-        logger.warning("PikPak CLI 等待并发槽超时: %s", cmd_name)
-        raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
+    sem = await _acquire_cli_slot(cmd_name, deadline, timeout_s)
 
     try:
         remaining = deadline - time.monotonic()
@@ -1056,6 +1068,8 @@ async def _mv_and_verify(
     except (PikPakCliStartError, PikPakAuthError, PikPakQuotaError) as exc:
         # Only errors from the submission call can prove that the move was not accepted.
         raise PikPakArchiveMoveNotSubmittedError(str(exc)) from exc
+    except PikPakCliStartCancelled as exc:
+        raise PikPakArchiveMoveStartCancelled(*exc.args) from exc
     except PikPakNotFoundError as exc:
         if "INVALID_PARENT_ID" in str(exc).upper():
             raise PikPakArchiveTargetNotFoundError(str(exc)) from exc

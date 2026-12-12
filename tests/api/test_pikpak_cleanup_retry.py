@@ -1,4 +1,6 @@
 import asyncio
+import errno
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -7,14 +9,17 @@ from fastapi import HTTPException
 
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
+    PikPakCliStartCancelled,
     PikPakCliTimeoutError,
     PikPakNotFoundError,
+    PikPakQuotaError,
     PikPakTransientError,
 )
 from app.db.task_repository import TaskQueueRepository
 from app.services import pikpak_service, publish_runner
 from app.services.pikpak_cleanup_service import retry_pending_cleanup
 from app.services.pikpak_service import _run_cli as run_pikpak_cli
+from app.services.task_lifecycle_service import TaskLifecycleService
 
 from .test_tasks_api import auth_headers, client
 
@@ -117,7 +122,8 @@ def test_interrupted_archive_verifies_saved_destination_before_another_move(
 
     async def interrupt(*args, **kwargs):
         assert saved_moves() == [{"file_id": fid, "folder_id": destination, "task_id": saved_id} for fid in ids]
-        raise asyncio.CancelledError
+        # The status/parent-check CLI can be cancelled while waiting for its own slot.
+        raise PikPakCliStartCancelled
 
     with monkeypatch.context() as interrupted:
         interrupted.setattr(pikpak_service, "_verify_submitted_move", interrupt)
@@ -151,7 +157,7 @@ def test_archive_intent_write_failure_prevents_move_and_fallback(monkeypatch, st
     assert resolve.await_count == 2
 
 
-@pytest.mark.parametrize("failure", ["slot timeout", "launch", "not a directory", "auth", "quota"])
+@pytest.mark.parametrize("failure", ["slot timeout", "launch", "not a directory", "bad executable", "auth", "quota"])
 def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
     create_task(["a"], dir_tree={"source": "Season"})
     monkeypatch.setattr(pikpak_service, "_run_cli", run_pikpak_cli)
@@ -169,6 +175,8 @@ def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
         outcomes.append(FileNotFoundError("CLI missing"))
     elif failure == "not a directory":
         outcomes.append(NotADirectoryError("CLI path component is not a directory"))
+    elif failure == "bad executable":
+        outcomes.append(OSError(errno.ENOEXEC, "CLI is not executable"))
     elif failure in ("auth", "quota"):
         code = b"UNAUTHORIZED" if failure == "auth" else b"CONNECTED_APPS_QUOTA_EXCEEDED"
         outcomes.append(SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(b"", b"Code: " + code))))
@@ -189,11 +197,14 @@ def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
     assert verify.await_args.kwargs["task_id"] == "mv-1"
 
 
-@pytest.mark.parametrize("error", [PikPakCliTimeoutError, PikPakTransientError])
+@pytest.mark.parametrize(
+    "error",
+    [PikPakCliTimeoutError("CLI timed out"), PikPakTransientError("transport lost"), OSError(errno.EIO, "I/O error")],
+)
 def test_archive_ambiguous_submission_preserves_original_target_and_skips_fallback(monkeypatch, error):
     create_task(["a"], dir_tree={"source": "Season"})
     resolve = AsyncMock(side_effect=["root", "structured"])
-    move = AsyncMock(side_effect=error("move result unknown"))
+    move = AsyncMock(side_effect=error)
     verify = AsyncMock(return_value=1)
     monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
     monkeypatch.setattr(pikpak_service, "_run_cli", move)
@@ -206,6 +217,164 @@ def test_archive_ambiguous_submission_preserves_original_target_and_skips_fallba
     assert verify.await_args.kwargs["task_id"] is None
     assert resolve.await_count == 2
     move.assert_awaited_once()
+
+
+@pytest.mark.parametrize("save_rejection", [True, False])
+def test_rejected_move_retries_receipt_removal_before_another_move(monkeypatch, save_rejection):
+    create_task(["a"], dir_tree={"source": "Season"})
+    resolve = AsyncMock(side_effect=["root", "target"] * 2)
+    move = AsyncMock(side_effect=[PikPakQuotaError("quota"), '{"task_id":"mv-1"}'])
+    verify = AsyncMock(return_value=1)
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", resolve)
+    monkeypatch.setattr(pikpak_service, "_run_cli", move)
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
+    write = TaskQueueRepository.overwrite_params_list
+
+    def fail_rejection_writes(task_id, key, rows, **kwargs):
+        if not rows or (rows[0].get("rejected") and not save_rejection):
+            return False
+        return write(task_id, key, rows, **kwargs)
+
+    with monkeypatch.context() as failed_writes:
+        failed_writes.setattr(TaskQueueRepository, "overwrite_params_list", fail_rejection_writes)
+        assert retry() == {"attempted": 1, "resolved": 0, "pending_cleanup_ids": ["a"]}
+        saved = TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"]
+        assert bool(saved[0].get("rejected")) is save_rejection
+        assert retry() == {"attempted": 1, "resolved": 0, "pending_cleanup_ids": ["a"]}
+        move.assert_awaited_once()
+        verify.assert_not_awaited()
+
+    assert retry() == {"attempted": 1, "resolved": 1, "pending_cleanup_ids": []}
+    assert move.await_count == 2
+    verify.assert_awaited_once()
+    assert verify.await_args.kwargs["task_id"] == "mv-1"
+
+
+async def test_cancel_while_waiting_for_cli_slot_clears_intent_and_allows_retry(monkeypatch):
+    create_task(["a"], dir_tree={"source": "Season"})
+    monkeypatch.setattr(pikpak_service, "_run_cli", run_pikpak_cli)
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", AsyncMock(side_effect=["root", "target"] * 2))
+    waiting = asyncio.Event()
+
+    async def wait_for_slot():
+        waiting.set()
+        await asyncio.Future()
+
+    sem = Mock(acquire=AsyncMock(side_effect=wait_for_slot))
+    monkeypatch.setattr(pikpak_service, "_get_spawn_semaphore", lambda: sem)
+    accepted = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'{"task_id":"mv-1"}', b"")))
+    spawn = AsyncMock(return_value=accepted)
+    monkeypatch.setattr(pikpak_service.asyncio, "create_subprocess_exec", spawn)
+    verify = AsyncMock(return_value=1)
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
+
+    first = asyncio.create_task(retry_pending_cleanup("cleanup-test"))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        assert TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"]
+    finally:
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    spawn.assert_not_awaited()
+    sem.release.assert_not_called()
+    params = TaskQueueRepository.get_by_id("cleanup-test")["params"]
+    assert not params.get("pending_archive_moves")
+    assert params["pending_cleanup_ids"] == ["a"]
+
+    sem.acquire.side_effect = None
+    sem.acquire.return_value = True
+    assert (await retry_pending_cleanup("cleanup-test")).resolved == 1
+    spawn.assert_awaited_once()
+    verify.assert_awaited_once()
+    assert verify.await_args.kwargs["task_id"] == "mv-1"
+
+
+async def test_cancel_during_intent_write_clears_record_after_write_finishes(monkeypatch):
+    create_task(["a"], dir_tree={"source": "Season"})
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", AsyncMock(side_effect=["root", "target"]))
+    writing, finish = Event(), Event()
+    write = TaskQueueRepository.overwrite_params_list
+
+    def block_intent_write(task_id, key, rows, **kwargs):
+        if rows:
+            writing.set()
+            assert finish.wait(timeout=5)
+        return write(task_id, key, rows, **kwargs)
+
+    monkeypatch.setattr(TaskQueueRepository, "overwrite_params_list", block_intent_write)
+    cleanup = asyncio.create_task(retry_pending_cleanup("cleanup-test"))
+    try:
+        assert await asyncio.to_thread(writing.wait, 5)
+        cleanup.cancel()
+        # Give cancellation a turn while the DB write is still in progress.
+        await asyncio.sleep(0)
+        assert not cleanup.done()
+    finally:
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+    params = TaskQueueRepository.get_by_id("cleanup-test")["params"]
+    assert not params.get("pending_archive_moves")
+    assert params["pending_cleanup_ids"] == ["a"]
+
+
+async def test_active_cleanup_blocks_single_delete_and_is_skipped_by_bulk_delete(monkeypatch):
+    create_task(["a"], dir_tree={"source": "Season"})
+    TaskQueueRepository.create("other", "pikpak_publish", {}, status="completed")
+    monkeypatch.setattr(pikpak_service, "resolve_archive_folder", AsyncMock(side_effect=["root", "target"]))
+    move = AsyncMock(return_value='{"task_id":"mv-1"}')
+    monkeypatch.setattr(pikpak_service, "_run_cli", move)
+    verifying, finish = asyncio.Event(), asyncio.Event()
+
+    async def verify(*args, **kwargs):
+        verifying.set()
+        await finish.wait()
+        return 1
+
+    monkeypatch.setattr(pikpak_service, "_verify_submitted_move", verify)
+    cleanup = asyncio.create_task(retry_pending_cleanup("cleanup-test"))
+    try:
+        await asyncio.wait_for(verifying.wait(), timeout=5)
+        with pytest.raises(HTTPException) as conflict:
+            await TaskLifecycleService.delete_task("cleanup-test")
+        assert conflict.value.status_code == 409
+        await TaskLifecycleService.clear_finished_tasks()
+        assert TaskQueueRepository.get_by_id("other") is None
+        assert TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"][0]["task_id"] == "mv-1"
+    finally:
+        finish.set()
+        assert (await cleanup).resolved == 1
+    assert (await TaskLifecycleService.delete_task("cleanup-test"))["status"] == "deleted"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_delete_claim_blocks_cleanup_until_commit(monkeypatch, bulk):
+    from app.db import task_repository
+
+    create_task(["a"])
+    deleting, finish = Event(), Event()
+    original = task_repository._cascade_task_cleanup
+
+    def cascade(cursor, task_ids):
+        deleting.set()
+        assert finish.wait(timeout=5)
+        original(cursor, task_ids)
+
+    monkeypatch.setattr(task_repository, "_cascade_task_cleanup", cascade)
+    delete = (
+        TaskLifecycleService.clear_finished_tasks if bulk else lambda: TaskLifecycleService.delete_task("cleanup-test")
+    )
+    removal = asyncio.create_task(delete())
+    try:
+        assert await asyncio.to_thread(deleting.wait, 5)
+        with pytest.raises(HTTPException) as conflict:
+            await retry_pending_cleanup("cleanup-test")
+        assert conflict.value.status_code == 409
+    finally:
+        finish.set()
+        await removal
+    assert TaskQueueRepository.get_by_id("cleanup-test") is None
 
 
 def test_bounded_batches_make_progress_past_persistent_failures(monkeypatch):

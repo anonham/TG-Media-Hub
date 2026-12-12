@@ -7,14 +7,12 @@ from app.core.pipeline.cleanup import NoopCleanupStrategy, PikPakDeleteCleanupSt
 from app.core.pipeline.interfaces import CleanupStrategy
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.pipeline.sources import PikPakSnapshotSource
+from app.db.task_cleanup_claims import claim_idle_tasks
 from app.db.task_repository import TaskQueueRepository
 from app.models.task import CleanupRetryResponse, pending_cleanup_ids
 from app.services import pikpak_service
 
 _BATCH_SIZE = 10
-# The scheduler and API share one process. Claim before the first await so
-# overlapping clicks cannot submit a second move for the same task.
-_active_retries: set[str] = set()
 
 
 def build_pikpak_cleanup_strategy(mode: str) -> CleanupStrategy:
@@ -70,10 +68,9 @@ async def _read_task(task_id: str) -> dict[str, Any]:
 
 
 async def retry_pending_cleanup(task_id: str) -> CleanupRetryResponse:
-    if task_id in _active_retries:
-        raise HTTPException(status_code=409, detail="此任务正在重试清理")
-    _active_retries.add(task_id)
-    try:
+    with claim_idle_tasks([task_id]) as claimed:
+        if not claimed:
+            raise HTTPException(status_code=409, detail="此任务正在重试清理或删除")
         task = await _read_task(task_id)
         params = task.get("params") or {}
         mode = params.get("auto_cleanup_mode", "archive")
@@ -106,5 +103,3 @@ async def retry_pending_cleanup(task_id: str) -> CleanupRetryResponse:
         return CleanupRetryResponse(
             attempted=len(items), resolved=len(attempted.difference(remaining)), pending_cleanup_ids=remaining
         )
-    finally:
-        _active_retries.remove(task_id)

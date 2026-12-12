@@ -958,9 +958,7 @@ class TaskLifecycleService:
             task_id, allowed_statuses=("completed", "cancelled", "failed", "paused")
         )
         if not deleted:
-            raise HTTPException(
-                status_code=409, detail="任务已被调度器认领运行或状态已变更，无法删除，请先【取消】任务后再删除"
-            )
+            raise HTTPException(status_code=409, detail="任务正在清理、删除或状态已变更，请刷新后重试")
         try:
             files_deleted, files_skipped = await asyncio.to_thread(
                 _sync_purge_task_files_and_meta, task_id, delete_files, bp_snapshot

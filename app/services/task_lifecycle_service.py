@@ -190,6 +190,33 @@ def _validated_plans(params: Record) -> dict[str, Record]:
         raise HTTPException(status_code=409, detail="分卷账本不完整或有冲突，已保留记录，请人工核对") from exc
 
 
+def _unconfirmed_checkpoints(params: dict[str, Any]) -> list[UnconfirmedPart]:
+    checkpoints = params.get("pikpak_part_checkpoints")
+    parts = []
+    if isinstance(checkpoints, dict):
+        for file_id, checkpoint in checkpoints.items():
+            if not isinstance(checkpoint, dict):
+                continue
+            delivered = checkpoint.get("delivered")
+            total_parts = checkpoint.get("total_parts")
+            if (
+                not isinstance(delivered, dict)
+                or not isinstance(checkpoint.get("manual_delivered", {}), dict)
+                or type(total_parts) is not int
+            ):
+                continue
+            for index, receipt in delivered.items():
+                if receipt != -1:
+                    continue
+                try:
+                    part_index = int(index)
+                except ValueError:
+                    continue
+                if str(part_index) == index and 1 <= part_index <= total_parts:
+                    parts.append(UnconfirmedPart(file_id=file_id, part_index=part_index, total_parts=total_parts))
+    return parts
+
+
 def _volume_retry_patch(task: dict[str, Any], missing_only: bool, status: str) -> dict[str, Any]:
     repair: dict[str, list[str]] = {}
     params = task.get("params") or {}
@@ -200,7 +227,7 @@ def _volume_retry_patch(task: dict[str, Any], missing_only: bool, status: str) -
         for gap in entries:
             if not gap["pending"]:
                 repair.setdefault(gap["file_id"], []).append(gap["volume"])
-        if not repair or any(gap["pending"] for gap in entries):
+        if not repair or any(gap["pending"] for gap in entries) or _unconfirmed_checkpoints(params):
             raise HTTPException(status_code=409, detail="缺卷为空或存在未核对回执，请先恢复对账")
     if repair or params.get("volume_repair"):
         return dict(volume_repair=repair, volume_repair_id=secrets.token_hex(8) if repair else "")
@@ -758,29 +785,7 @@ class TaskLifecycleService:
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
         params = task["params"] if isinstance(task["params"], dict) else {}
-        checkpoints = params.get("pikpak_part_checkpoints")
-        parts = []
-        if isinstance(checkpoints, dict):
-            for file_id, checkpoint in checkpoints.items():
-                if not isinstance(checkpoint, dict):
-                    continue
-                delivered = checkpoint.get("delivered")
-                total_parts = checkpoint.get("total_parts")
-                if (
-                    not isinstance(delivered, dict)
-                    or not isinstance(checkpoint.get("manual_delivered", {}), dict)
-                    or type(total_parts) is not int
-                ):
-                    continue
-                for index, receipt in delivered.items():
-                    if receipt != -1:
-                        continue
-                    try:
-                        part_index = int(index)
-                    except ValueError:
-                        continue
-                    if str(part_index) == index and 1 <= part_index <= total_parts:
-                        parts.append(UnconfirmedPart(file_id=file_id, part_index=part_index, total_parts=total_parts))
+        parts = _unconfirmed_checkpoints(params)
         for fid, plan in _validated_plans(params).items():
             for v in plan["volumes"]:
                 if op := v.get("pending"):

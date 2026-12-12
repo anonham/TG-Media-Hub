@@ -171,6 +171,27 @@ class _AsyncFace[**P, R]:
         return face
 
 
+def _checkpoint_params(payload: str, file_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        params = json.loads(payload)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("任务参数 JSON 损坏，拒绝覆盖分卷检查点") from exc
+    if not isinstance(params, dict) or not isinstance(params.get("volume_plans", {}), dict):
+        raise ValueError("任务参数结构损坏，拒绝覆盖分卷检查点")
+    checkpoints = params.get("pikpak_part_checkpoints")
+    if checkpoints is None:
+        checkpoints = {}
+        params["pikpak_part_checkpoints"] = checkpoints
+    if not isinstance(checkpoints, dict) or not isinstance(checkpoints.get(str(file_id), {}), dict):
+        raise ValueError("分卷检查点损坏，拒绝覆盖")
+    if file_id in params.get("volume_plans", {}):
+        raise ValueError("该文件已绑定持久化分卷计划")
+    file_cp = checkpoints.get(str(file_id), {})
+    if any(not isinstance(file_cp.get(key, {}), dict) for key in ("delivered", "manual_delivered")):
+        raise ValueError("分卷回执损坏，拒绝覆盖")
+    return params, checkpoints
+
+
 def _review_volume(params: dict[str, Any], file_id: str, part_index: int, msg_id: int | None, volume_key: str) -> bool:
     try:
         plan = params.get("volume_plans", {}).get(file_id)
@@ -933,13 +954,7 @@ class TaskQueueRepository:
             row = cursor.fetchone()
             if not row:
                 return
-            params = json.loads(row[0] or "{}")
-            checkpoints = params.get("pikpak_part_checkpoints")
-            if not isinstance(checkpoints, dict):
-                checkpoints = {}
-                params["pikpak_part_checkpoints"] = checkpoints
-            if file_id in params.get("volume_plans", {}):
-                raise ValueError("该文件已绑定持久化分卷计划")
+            params, checkpoints = _checkpoint_params(row[0], file_id)
             file_cp = checkpoints.get(str(file_id))
             if not isinstance(file_cp, dict):
                 file_cp = {
@@ -964,10 +979,7 @@ class TaskQueueRepository:
                 file_cp["threshold"] = threshold
                 file_cp["plan_signature"] = plan_signature
                 file_cp["delivered"] = {}
-            delivered = file_cp.get("delivered")
-            if not isinstance(delivered, dict):
-                delivered = {}
-                file_cp["delivered"] = delivered
+            delivered = file_cp.setdefault("delivered", {})
             if msg_id == -1 and str(part_index) in delivered:
                 raise ValueError("分卷已有发送记录，请先核对检查点")
             if msg_id == 0:

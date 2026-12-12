@@ -1,8 +1,10 @@
 """Telegram operations for a durable volume. Upload, edit and send have different retry rules."""
 
+import asyncio
 import base64
 import logging
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -63,6 +65,13 @@ def link(peer: int, msg: int) -> str:
     return f"https://t.me/c/{utils.resolve_id(peer)[0]}/{msg}" if str(peer).startswith("-100") else ""
 
 
+def _remember_update(cache: OrderedDict[int, int], update: types.UpdateMessageID) -> None:
+    cache[update.random_id] = update.id
+    cache.move_to_end(update.random_id)
+    if len(cache) > 2048:
+        cache.popitem(last=False)
+
+
 def observe_message_ids(client: Any) -> OrderedDict[int, int]:
     # Keep a single handler for this authenticated client across reconnects.
     cache = getattr(client, "_volume_message_ids", None)
@@ -71,9 +80,7 @@ def observe_message_ids(client: Any) -> OrderedDict[int, int]:
     cache = OrderedDict()
 
     async def record(update: Any) -> None:
-        cache[update.random_id] = update.id
-        if len(cache) > 2048:
-            cache.popitem(last=False)
+        _remember_update(cache, update)
 
     client.add_event_handler(record, events.Raw(types.UpdateMessageID))
     client._volume_message_ids = cache
@@ -167,6 +174,30 @@ class VolumeDelivery:
                 raise
             await self.save()
 
+    async def recent_candidates(self, op: Record) -> list[Any]:
+        # Bound both the read cost and the time spent blocking other volumes.
+        cutoff = op["sent_at"] - 60
+        candidates: list[Any] = []
+        offset = 0
+        async with asyncio.timeout(20):
+            for _ in range(10):
+                _raise_if_control_signal(self.context)
+                kwargs = {"offset_id": offset} if offset else {}
+                page = await self.client.get_messages(self.peer, limit=100, **kwargs)
+                candidates.extend(page)
+                if len(page) < 100:
+                    return candidates
+                oldest = page[-1]
+                if getattr(oldest, "date", None) and oldest.date.timestamp() < cutoff:
+                    return candidates
+                if not oldest.id or (offset and oldest.id >= offset):
+                    break
+                offset = oldest.id
+        # Reaching a scan limit is never evidence of absence.
+        if not any(self.matches(msg, op) for msg in candidates):
+            raise PendingReceipt("回执检索已达上限，请核对频道消息 ID")
+        return candidates
+
     async def reconcile(self, v: Record, result: Any = None) -> None:
         op = v["pending"]
         # The persisted request was checked against the volume, account and
@@ -174,7 +205,7 @@ class VolumeDelivery:
         updates = getattr(result, "updates", [])
         for update in updates:
             if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
-                self.updates[update.random_id] = update.id
+                _remember_update(self.updates, update)
         mid = op["edit"] or self.updates.get(op["random_id"]) or op.get("reviewed_id")
         for update in updates:
             message = getattr(update, "message", None)
@@ -186,7 +217,7 @@ class VolumeDelivery:
                 candidates = [await self.client.get_messages(self.peer, ids=mid)]
             else:
                 # An uploaded document id, or the unique token on a shared poster, binds the operation.
-                candidates = await self.client.get_messages(self.peer, limit=100)
+                candidates = await self.recent_candidates(op)
             found = [msg for msg in candidates if self.matches(msg, op) and (not mid or msg.id == mid)]
         except _CONTROL:
             raise
@@ -235,6 +266,7 @@ class VolumeDelivery:
         return True
 
     async def prepare_request(self, v: Record, op: Record) -> None:
+        op["sent_at"] = time.time()
         v["pending"] = op
         await self.save()
         try:

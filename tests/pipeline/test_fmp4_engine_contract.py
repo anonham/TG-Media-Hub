@@ -1656,9 +1656,8 @@ def test_compute_fmp4_plan_signature_distinguishes_blind_and_boundaries():
 
 
 @pytest.mark.asyncio
-async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_without_blind_retries(monkeypatch):
-    """Issue #59: fMP4 长耗时上传 (>= 45 min) 在 SendMediaRequest 遭遇 FilePartMissingError 时，
-    首卷未送达时直接缩容重规划 (2 -> 3)，不按原分卷大小盲目重跑。"""
+async def test_fmp4_long_upload_missing_after_delivery_preserves_sent_volume(monkeypatch):
+    """非队列发布首卷已送达，第二卷长耗时后缺块时停止，保留首卷且不重规划。"""
     from telethon.errors import FilePartMissingError
 
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
@@ -1682,9 +1681,6 @@ async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_with
     mock_client.send_file.side_effect = [
         MagicMock(id=101),  # 初始 2 卷计划 Part 1 成功
         part_missing_err,  # 初始 2 卷计划 Part 2 耗时 74 min 后触发 FILE_PART_1_MISSING
-        MagicMock(id=201),  # 缩容至 3 卷后 Part 1
-        MagicMock(id=202),  # 缩容至 3 卷后 Part 2
-        MagicMock(id=203),  # 缩容至 3 卷后 Part 3
     ]
     ctx = _make_context(userbot_client=mock_client, split_strategy="fmp4_universal")
 
@@ -1692,18 +1688,12 @@ async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_with
         Fmp4PartPlan(1, 2, 0.0, 1800.0, 1800.0, "long_ttl.part001.mp4", is_blind=True),
         Fmp4PartPlan(2, 2, 1800.0, 3600.0, 1800.0, "long_ttl.part002.mp4", is_blind=True),
     ]
-    replanned_plans = [
-        Fmp4PartPlan(1, 3, 0.0, 1200.0, 1200.0, "long_ttl.part001.mp4", is_blind=True),
-        Fmp4PartPlan(2, 3, 1200.0, 2400.0, 1200.0, "long_ttl.part002.mp4", is_blind=True),
-        Fmp4PartPlan(3, 3, 2400.0, 3600.0, 1200.0, "long_ttl.part003.mp4", is_blind=True),
-    ]
-
     forced_calls: list[int | None] = []
 
     def fake_plan(*_args, **kwargs):
         forced = kwargs.get("force_num_parts")
         forced_calls.append(forced)
-        return replanned_plans if forced == 3 else initial_plans
+        return initial_plans
 
     sim_mono = [1000.0]
     monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])

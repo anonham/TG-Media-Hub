@@ -295,6 +295,8 @@ async def _stage_with_prefix_repair(
         await stage(file, kwargs, ranges)
     except FilePartMissingError as exc:
         _raise_if_control_signal(context)
+        if not settings.PIKPAK_FMP4_PREFIX_REPAIR:
+            raise pipe_expiry(plan, started) from exc
         # Reserve the request timeout before the conservative TTL threshold.
         if time.monotonic() - started >= FMP4_PART_TTL_REPLAN_THRESHOLD_S - 30:
             raise pipe_expiry(plan, started) from exc
@@ -343,7 +345,7 @@ async def _attempt_fmp4_part_upload(
     )
 
     is_mpegts = ext in REMUX_TARGET_EXTENSIONS
-    if stage is not None:
+    if stage is not None and settings.PIKPAK_FMP4_PREFIX_REPAIR:
         uploader.prefix_cache = {}
     if strict:
         uploader.verify_audio_tracks = len(item.audio_codecs or ()) if is_mpegts else int(bool(item.audio_codec))

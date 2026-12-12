@@ -57,18 +57,20 @@ def _make_channel(plans_by_call: list[list[MagicMock]]) -> MagicMock:
     return channel
 
 
-def _repo_patches(row: dict[str, Any] | None = None) -> tuple[contextlib.ExitStack, MagicMock]:
-    """统一 patch 面，返回 ExitStack 和用于断言未自动删帖的 mock。"""
+def _repo_patches(row: dict[str, Any] | None = None) -> tuple[contextlib.ExitStack, MagicMock, AsyncMock]:
+    """返回上下文以及删帖、清除检查点的 mock。"""
     stack = contextlib.ExitStack()
     m_rollback = stack.enter_context(patch(f"{CKPT_MODULE}.delete_published_messages", new_callable=AsyncMock))
     for ctx in [
         patch.object(TaskQueueRepository, "get_by_id_async", new_callable=AsyncMock, return_value=row),
         patch.object(TaskQueueRepository, "record_part_checkpoint_async", new_callable=AsyncMock),
-        patch.object(TaskQueueRepository, "clear_part_checkpoint_async", new_callable=AsyncMock),
         patch(f"{CKPT_MODULE}._inter_part_breathing_delay", new_callable=AsyncMock),
     ]:
         stack.enter_context(ctx)
-    return stack, m_rollback
+    clear = stack.enter_context(
+        patch.object(TaskQueueRepository, "clear_part_checkpoint_async", new_callable=AsyncMock)
+    )
+    return stack, m_rollback, clear
 
 
 @pytest.mark.asyncio
@@ -117,7 +119,7 @@ async def test_checkpoint_hit_skips_stream_part_idempotently() -> None:
         }
     }
     capture = MagicMock()
-    stack, _ = _repo_patches(row=row)
+    stack, _, _ = _repo_patches(row=row)
     with stack:
         outcome = await execute_split_loop(
             channel=channel,
@@ -145,7 +147,7 @@ async def test_prepare_part_jit_refresh_and_failure_tolerance() -> None:
     channel = _make_channel([plans])
     channel.prepare_part = AsyncMock(side_effect=RuntimeError("link stale"))
     channel.stream_part = AsyncMock(side_effect=[(111, 500, 1.0), (222, 500, 1.0)])
-    stack, _ = _repo_patches()
+    stack, _, _ = _repo_patches()
     with stack:
         outcome = await execute_split_loop(
             channel=channel,
@@ -212,7 +214,7 @@ async def test_preserve_exceptions_keep_delivered_volumes(exc: Exception) -> Non
     channel = _make_channel([plans])
     channel.stream_part = AsyncMock(side_effect=[(111, 500, 1.0), exc])
     capture = MagicMock()
-    stack, m_rollback = _repo_patches()
+    stack, m_rollback, _ = _repo_patches()
     with stack, pytest.raises(type(exc)):
         await execute_split_loop(
             channel=channel,
@@ -238,7 +240,7 @@ async def test_cancelled_and_generic_exceptions_preserve_receipts() -> None:
         channel.stream_part = AsyncMock(side_effect=[(111, 500, 1.0), stream_exc])
         capture = MagicMock()
         client = MagicMock()
-        stack, m_rollback = _repo_patches()
+        stack, m_rollback, clear = _repo_patches()
         with stack, pytest.raises(type(stream_exc)):
             await execute_split_loop(
                 channel=channel,
@@ -251,6 +253,7 @@ async def test_cancelled_and_generic_exceptions_preserve_receipts() -> None:
                 reporter=MagicMock(),
             )
         m_rollback.assert_not_awaited()
+        clear.assert_not_awaited()
         capture.mark_rolled_back.assert_not_called()
 
 
@@ -261,7 +264,7 @@ async def test_aclose_always_runs_and_swallows_errors() -> None:
     channel = _make_channel([plans])
     channel.stream_part = AsyncMock(return_value=(311, 500, 1.0))
     channel.aclose = AsyncMock(side_effect=RuntimeError("close failed"))
-    stack, _ = _repo_patches()
+    stack, _, _ = _repo_patches()
     with stack:
         outcome = await execute_split_loop(
             channel=channel,

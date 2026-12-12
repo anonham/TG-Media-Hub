@@ -63,6 +63,14 @@ async def _log_dedup_skip(
             await TaskQueueRepository.append_log_async(context.task_id, skip_msg)
 
 
+def _defer_for_retry(item: PublishItem, context: PublishContext, b: BatchState) -> None:
+    reason = "本次仅补缺卷，该文件尚未处理，请用普通重试继续"
+    b.failed.append(f"{item.name}: {reason}")
+    b.failed_details.append(
+        {"file_name": item.name, "reason": reason, "client_label": context.account_display, "deferred": True}
+    )
+
+
 async def _reject_item(source: ItemSource, item: PublishItem, context: PublishContext, b: BatchState) -> bool:
     reject_reason = source.reject_item(item, context)
     if reject_reason:
@@ -301,7 +309,7 @@ class BatchFilter:
                 if not context.volume_repair or item.item_id in context.volume_repair:
                     publishable.append(item)
                 else:
-                    b.failed.append(f"{item.name}: 本次仅补缺卷")
+                    _defer_for_retry(item, context, b)
                 continue
             if item.item_id in context.volume_history or (
                 was_published and (already_published_by_current_task or not context.force_republish)
@@ -338,7 +346,7 @@ class BatchFilter:
                 continue
 
             if context.volume_repair:
-                b.failed.append(f"{item.name}: 本次仅补缺卷")
+                _defer_for_retry(item, context, b)
                 continue
             if was_published and context.task_id:
                 republish_msg = (

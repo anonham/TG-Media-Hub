@@ -427,10 +427,13 @@ async def test_source_change_and_unsafe_cut_block_cleanup(case, monkeypatch):
     assert "f" in params()["volume_plans"]
 
 
-async def test_cache_repairs_one_exact_block_only(case):
+async def test_cache_repairs_one_exact_block_only(case, monkeypatch):
     import time
 
+    from app.config import settings
     from app.core.pipeline.engines.pikpak.fmp4 import _stage_with_prefix_repair
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", True)
 
     client = AsyncMock(return_value=True)
     uploader = pipe.ZeroDiskFmp4StreamUploader(client=client, max_workers=2, queue_size=8)
@@ -508,8 +511,16 @@ async def test_mixed_batch_only_fully_confirmed_files_enter_cleanup(case, monkey
     case.fail.clear()
     case.reads.clear()
     await repair()
+    source.get_batches.return_value[0].items.append(PublishItem("new", "new.mp4", 50, source_type="pikpak"))
     result = await pipeline.execute(case.ctx)
-    assert result.published_count == 2 and not result.failed_files
+    assert result.published_count == 2 and len(result.failed_files) == 1
+    assert len(result.failed_details) == 1
+    assert result.failed_details[0]["file_name"] == "new.mp4"
+    assert "普通重试" in result.failed_details[0]["reason"]
+    from app.services.publish_runner import _publish_summary
+
+    desc, summary = _publish_summary(result, 2, 3, result.failed_files, [], result.failed_details, True, True)
+    assert "1 个文件未处理" in desc and "普通重试" in summary
     assert case.reads == ["part003"]
     assert params()["pending_cleanup_ids"] == ["ok", "f"]
     assert not params()["volume_plans"]
@@ -841,3 +852,81 @@ async def test_keyframe_scan_uses_absolute_end_and_normalizes_pts(monkeypatch):
     assert "62.000000%80.000000" in probe.await_args.args
     assert await nearby_keyframe("link", 0, 120, [60]) == 60
     assert probe.await_count == 2
+
+
+async def test_history_recovery_pages_without_duplicate_send(case):
+    case.client.hidden = True
+    case.client.action = "lost"
+    assert (await case.run()).pending_volumes == ["1"]
+    page = [Obj(id=i, document=None) for i in range(300, 200, -1)]
+    case.client.get_messages = AsyncMock(side_effect=[page, [case.client.messages[100]]])
+    result = await case.run()
+    assert result.message_ids == list(range(100, 105))
+    assert case.client.get_messages.await_args.kwargs == {"limit": 100, "offset_id": 201}
+    assert len(case.client.requests) == 5
+
+
+async def test_rpc_and_raw_updates_share_cache_bound(case):
+    case.client.action = "lost"
+    case.client.hidden = True
+    await case.run()
+    cache = tg.observe_message_ids(case.client)
+    for i in range(2049):
+        await case.client.observe(types.UpdateMessageID(random_id=-i, id=1))
+    assert len(cache) == 2048 and 0 not in cache
+    plan = params()["volume_plans"]["f"]
+    v = plan["volumes"][0]
+    update = types.UpdateMessageID(random_id=v["pending"]["random_id"], id=100)
+    delivery = tg.VolumeDelivery(case.client, types.InputPeerChannel(123, 0), case.ctx, plan, AsyncMock())
+    await delivery.reconcile(v, Obj(updates=[update]))
+    assert len(cache) == 2048 and -1 not in cache
+    assert v["message"]["id"] == 100
+
+
+@pytest.mark.parametrize("payload", ["{", "[]", '{"pikpak_part_checkpoints":["bad"]}'])
+async def test_corrupt_task_checkpoint_is_not_overwritten(case, payload):
+    from app.db.database import db_immediate_tx
+
+    with db_immediate_tx() as cur:
+        cur.execute("UPDATE task_queue SET params_json=? WHERE id='task'", (payload,))
+    with pytest.raises(ValueError, match="拒绝覆盖"):
+        Repo.record_part_checkpoint("task", "f", "raw", 2, 100, 1, 123)
+    with db_immediate_tx() as cur:
+        assert cur.execute("SELECT params_json FROM task_queue WHERE id='task'").fetchone()[0] == payload
+
+
+async def test_other_unconfirmed_checkpoint_blocks_repair(case):
+    from fastapi import HTTPException
+
+    case.fail["part003"] = TimeoutError()
+    await case.run()
+    cp = {"total_parts": 2, "strategy": "raw", "delivered": {"1": -1}}
+    Repo.merge_params("task", {"pikpak_part_checkpoints": {"other": cp}})
+    with pytest.raises(HTTPException) as blocked:
+        await repair()
+    assert blocked.value.status_code == 409
+    assert not params().get("volume_repair")
+
+
+async def test_prefix_repair_disabled_does_not_cache_or_replay(case, monkeypatch):
+    import time
+
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak.fmp4 import _stage_with_prefix_repair
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", False)
+    original = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    async def stream(uploader, **kw):
+        assert uploader.prefix_cache is None
+        return await original(uploader, **kw)
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+    assert len((await case.run()).message_ids) == 5
+    uploader = AsyncMock()
+    plan = Fmp4PartPlan(1, 2, 0, 4, 4, "1.mp4")
+    stage = AsyncMock(side_effect=errors.FilePartMissingError(None, capture=1))
+    with pytest.raises(pipe.PartTtlExpiredError):
+        await _stage_with_prefix_repair(stage, uploader, Obj(parts=100), {}, case.ctx, plan, time.monotonic(), False)
+    uploader.repair_prefix_part.assert_not_awaited()
+    assert stage.await_count == 1

@@ -155,7 +155,9 @@ describe('Task components drawer and batch regressions', () => {
       ],
     }
     store.tasks = [row]
-    vi.spyOn(store, 'loadTasks').mockResolvedValue(false)
+    const reload = vi.spyOn(store, 'loadTasks').mockImplementation(async () => {
+      store.tasks = [{ ...row, volume_gaps: row.volume_gaps.map((gap) => ({ ...gap, pending: true })) }]
+    })
     const wrapper = mountDrawer(row.id)
     expect(wrapper.text()).toContain('部分完成，待补传')
     expect(wrapper.text()).toContain('第 3.2 卷')
@@ -164,10 +166,28 @@ describe('Task components drawer and batch regressions', () => {
       .find((b) => b.text() === '只补缺卷')!
       .trigger('click')
     expect(tasksApi.retryMissing).toHaveBeenCalledExactlyOnceWith(row.id)
-    store.tasks[0]!.volume_gaps![0]!.pending = true
-    await nextTick()
+    await flushPromises()
+    expect(reload).toHaveBeenCalledOnce()
+    expect(tasksApi.retryMissing).toHaveBeenCalledBefore(reload)
     expect(wrapper.text()).not.toContain('只补缺卷')
     expect(wrapper.text()).toContain('回执待核对')
+    wrapper.unmount()
+  })
+
+  it.each(['paused', 'cancelled'])('explains how to resume a %s task with gaps', (status) => {
+    const store = useTaskStore()
+    store.tasks = [
+      {
+        ...makeTask('gap', 'pikpak_publish'),
+        status,
+        volume_gaps: [
+          { file_id: 'fid', volume: '3', name: 'demo.mp4', start: 20, end: 40, reason: '超限', pending: false },
+        ],
+      },
+    ]
+    const wrapper = mountDrawer('gap')
+    expect(wrapper.text()).toContain('请先恢复任务')
+    expect(wrapper.findAll('button').some((button) => button.text() === '只补缺卷')).toBe(false)
     wrapper.unmount()
   })
 

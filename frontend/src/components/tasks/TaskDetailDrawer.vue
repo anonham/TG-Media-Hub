@@ -100,8 +100,11 @@
               <span v-if="gap.card_id"> · 占位消息 {{ gap.card_id }}</span>
             </p>
           </details>
-          <p v-if="task.volume_gaps.some((g) => g.pending)">
+          <p v-if="task.volume_gaps.some((g) => g.pending) || receiptPanel?.hasPending">
             请核对频道消息，再重试任务以恢复回执。未确认前不会重复发送。
+          </p>
+          <p v-else-if="task.status === 'paused' || task.status === 'cancelled'">
+            任务已{{ task.status === 'paused' ? '暂停' : '取消' }}，请先恢复任务。结束后若仍有缺卷，再选择「只补缺卷」。
           </p>
           <n-button
             v-else-if="task.status === 'failed'"
@@ -135,6 +138,7 @@
           </n-button>
         </section>
         <UnconfirmedPartsPanel
+          ref="receiptPanel"
           v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
           :key="task.id"
           :task-id="task.id"
@@ -465,6 +469,7 @@ async function handleReconciled(taskId: string) {
   await refreshOffPageDetail(taskId, session)
 }
 
+const receiptPanel = ref<{ hasPending: boolean } | null>(null)
 const volumeRetries = ref(new Set<string>())
 async function handleVolumeRetry() {
   const id = task.value?.id

@@ -55,6 +55,7 @@ const emit = defineEmits<{ reconciled: [taskId: string] }>()
 const titleId = useId()
 const confirmation = ref<HTMLDialogElement | null>(null)
 const snapshot = ref<UnconfirmedPartsResponse | null>(null)
+defineExpose({ hasPending: computed(() => Boolean(snapshot.value?.parts.length)) })
 const selection = ref<{
   part: UnconfirmedPart
   version: number

@@ -930,3 +930,17 @@ async def test_prefix_repair_disabled_does_not_cache_or_replay(case, monkeypatch
         await _stage_with_prefix_repair(stage, uploader, Obj(parts=100), {}, case.ctx, plan, time.monotonic(), False)
     uploader.repair_prefix_part.assert_not_awaited()
     assert stage.await_count == 1
+
+
+async def test_failed_poster_retried_on_resume_without_replaying_video(case, monkeypatch):
+    case.fail["part001"] = TimeoutError()
+    with monkeypatch.context() as patch:
+        patch.setattr(tg, "load_static_poster", lambda: None)
+        assert (await case.run()).missing_volumes == ["1"]
+    assert params()["volume_plans"]["f"]["volumes"][0]["card_due"]
+    case.reads.clear()
+    for _ in range(2):
+        assert (await case.run()).missing_volumes == ["1"]
+    assert not case.reads
+    assert len(case.client.requests) == 5 and case.client.messages[104].photo
+    assert "card_due" not in params()["volume_plans"]["f"]["volumes"][0]

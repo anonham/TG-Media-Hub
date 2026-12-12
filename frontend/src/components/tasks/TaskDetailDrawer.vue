@@ -88,8 +88,14 @@
       </div>
 
       <div v-else class="drawer-body" data-testid="task-detail-drawer">
-        <section v-if="task.task_type === 'pikpak_publish' && task.volume_gaps?.length && task.status !== 'running'">
-          <details open>
+        <section
+          v-if="
+            task.task_type === 'pikpak_publish' &&
+            (task.volume_gaps?.length || receiptPanel?.hasPending) &&
+            task.status !== 'running'
+          "
+        >
+          <details v-if="task.volume_gaps?.length" open>
             <summary>
               {{ task.volume_gaps.some((g) => g.pending) ? '分卷回执待核对' : '部分完成，待补传' }} ·
               {{ task.volume_gaps.length }} 卷
@@ -100,7 +106,7 @@
               <span v-if="gap.card_id"> · 占位消息 {{ gap.card_id }}</span>
             </p>
           </details>
-          <p v-if="task.volume_gaps.some((g) => g.pending) || receiptPanel?.hasPending">
+          <p v-if="task.volume_gaps?.some((g) => g.pending) || receiptPanel?.hasPending">
             请核对频道消息，再重试任务以恢复回执。未确认前不会重复发送。
           </p>
           <p v-else-if="task.status === 'paused' || task.status === 'cancelled'">

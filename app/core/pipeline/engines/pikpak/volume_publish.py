@@ -196,7 +196,7 @@ class VolumePublisher:
                 except PikPakPublishError as exc:
                     await self.mark_local_failure(root, exc)
             elif not children and root.get("card_due") and root.get("gap") and not root.get("pending"):
-                await self.send_due_card(root)
+                await self.delivery.card(root, [])
             if children and not root.get("pending"):
                 await self.group(root, children)
             ordered.extend(children or [root])
@@ -412,10 +412,5 @@ class VolumePublisher:
             v["card_due"] = True
         await self.save()
         if v.get("card_due"):
-            await self.send_due_card(v)
-
-    async def send_due_card(self, v: Record) -> None:
-        # Interruptions retain intent. Ambiguous sends are reconciled by random_id.
-        await self.delivery.card(v, [])
-        if not v.get("pending") and v.pop("card_due", None):
-            await self.save()
+            # Only a confirmed receipt or a replacement split clears the intent.
+            await self.delivery.card(v, [])

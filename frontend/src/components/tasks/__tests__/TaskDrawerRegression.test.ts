@@ -70,7 +70,7 @@ function makeTask(id: string, taskType = 'download_link', concurrency = 8): Norm
   } as unknown as NormalizedTask
 }
 
-function mountDrawer(taskId: string) {
+function mountDrawer(taskId: string, pendingReceipt = false) {
   return mount(TaskDetailDrawer, {
     props: { show: true, taskId },
     global: {
@@ -83,7 +83,7 @@ function mountDrawer(taskId: string) {
         TaskRealtimeMetricsTab: true,
         TaskParamsMetadataTab: true,
         TaskDiagnosisTab: true,
-        UnconfirmedPartsPanel: true,
+        UnconfirmedPartsPanel: pendingReceipt ? { template: '<div />', setup: () => ({ hasPending: true }) } : true,
       },
     },
   })
@@ -171,6 +171,17 @@ describe('Task components drawer and batch regressions', () => {
     expect(tasksApi.retryMissing).toHaveBeenCalledBefore(reload)
     expect(wrapper.text()).not.toContain('只补缺卷')
     expect(wrapper.text()).toContain('回执待核对')
+    wrapper.unmount()
+  })
+
+  it('shows receipt guidance for a checkpoint without fMP4 gaps', async () => {
+    const store = useTaskStore()
+    store.tasks = [{ ...makeTask('raw', 'pikpak_publish'), status: 'failed' }]
+    const wrapper = mountDrawer('raw', true)
+    await nextTick()
+    expect(wrapper.text()).toContain('请核对频道消息')
+    expect(wrapper.text()).not.toContain('部分完成，待补传')
+    expect(wrapper.text()).not.toContain('只补缺卷')
     wrapper.unmount()
   })
 

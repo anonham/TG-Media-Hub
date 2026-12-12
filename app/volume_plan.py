@@ -26,6 +26,40 @@ def card_binding(plan: Record, volume: Record, card: Record) -> str:
     return digest([plan["token"], volume["key"], card["id"], card["media_id"], card["caption"]])
 
 
+def card_caption(plan: Record, v: Record, children: list[Record]) -> str:
+    spec = v["spec"]
+    header = f"{plan['identity']['name'][:180]}\n第 {v['key']} 卷 · {spec['start_sec']:.3f}–{spec['end_sec']:.3f} 秒"
+    if children:
+        done = sum(bool(x.get("message")) for x in children)
+        lines = [f"📋 分卷目录 · 已补齐 {done}/{len(children)}", header]
+        for x in children:
+            receipt = x.get("message")
+            status = "回执待核对" if x.get("pending") else "⏳ 待补传"
+            if receipt:
+                status = receipt["link"] or f"消息 {receipt['id']}"
+            lines.append(f"第 {x['key']} 卷 · {x['spec']['start_sec']:.3f}–{x['spec']['end_sec']:.3f} 秒 · {status}")
+    else:
+        lines = ["⏳ 分卷待补传", header, "后续将优先在此处补齐。"]
+    return "\n".join(lines) + f"\n#{plan['token']}_{v['key'].replace('.', '_')}"
+
+
+def unfinished_directories(plan: Record) -> list[str]:
+    """Derive outstanding final updates from confirmed child and card receipts."""
+    children_by_parent: dict[str, list[Record]] = {}
+    for v in plan["volumes"]:
+        if v["parent"]:
+            children_by_parent.setdefault(v["parent"], []).append(v)
+    return [
+        root["key"]
+        for root in plan["volumes"]
+        if root.get("directory")
+        and not root.get("pending")
+        and (children := children_by_parent.get(root["key"]))
+        and all(v.get("message") for v in children)
+        and root.get("card", {}).get("caption") != card_caption(plan, root, children)
+    ]
+
+
 def discard_media(volume: Record) -> None:
     for key in ("media", "binding", "ranges"):
         volume.pop(key, None)
@@ -143,6 +177,8 @@ def completed_mapping(plan: Record) -> Record:
     parents = {v["parent"] for v in plan["volumes"]}
     if gaps(plan) or any(v["key"] not in parents and not v.get("message") for v in plan["volumes"]):
         raise ValueError("分卷尚未全部确认，禁止入账或清理")
+    if unfinished_directories(plan):
+        raise ValueError("分卷目录尚未更新，禁止入账或清理")
     return dict(
         signature=plan["signature"],
         peer=plan["identity"]["peer"],

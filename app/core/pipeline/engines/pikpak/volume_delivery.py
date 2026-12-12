@@ -17,7 +17,7 @@ from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
-from app.volume_plan import Record, card_binding, discard_media
+from app.volume_plan import Record, card_binding, card_caption, discard_media
 
 logger = logging.getLogger(__name__)
 _EDIT_REFUSED = (
@@ -357,22 +357,7 @@ class VolumeDelivery:
         return request, rid
 
     async def card(self, v: Record, children: list[Record]) -> None:
-        spec = v["spec"]
-        header = f"{self.identity['name'][:180]}\n第 {v['key']} 卷 · {spec['start_sec']:.3f}–{spec['end_sec']:.3f} 秒"
-        if children:
-            done = sum(bool(x.get("message")) for x in children)
-            lines = [f"📋 分卷目录 · 已补齐 {done}/{len(children)}", header]
-            for x in children:
-                receipt = x.get("message")
-                status = "回执待核对" if x.get("pending") else "⏳ 待补传"
-                if receipt:
-                    status = receipt["link"] or f"消息 {receipt['id']}"
-                lines.append(
-                    f"第 {x['key']} 卷 · {x['spec']['start_sec']:.3f}–{x['spec']['end_sec']:.3f} 秒 · {status}"
-                )
-        else:
-            lines = ["⏳ 分卷待补传", header, "后续将优先在此处补齐。"]
-        caption = "\n".join(lines) + f"\n#{self.plan['token']}_{v['key'].replace('.', '_')}"
+        caption = card_caption(self.plan, v, children)
         if v.get("card", {}).get("caption") == caption:
             return
         try:

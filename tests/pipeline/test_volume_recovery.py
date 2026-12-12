@@ -240,7 +240,8 @@ async def test_flood_wait_reuses_media_and_random_id(case):
     assert case.client.requests[0].random_id == case.client.requests[1].random_id
 
 
-async def test_directory_and_only_remaining_child(case):
+@pytest.mark.parametrize("reject_final", [False, True])
+async def test_directory_and_only_remaining_child(case, monkeypatch, reject_final):
     case.fail["part003"] = TimeoutError()
     await case.run()
     await repair()
@@ -252,7 +253,46 @@ async def test_directory_and_only_remaining_child(case):
     case.fail.clear()
     case.reads.clear()
     await repair()
-    assert not (await case.run()).missing_volumes
+    if reject_final:
+        send = Telegram.__call__
+        rejected = []
+
+        async def reject_final_directory(client, request):
+            if isinstance(request, functions.messages.EditMessageRequest) and "已补齐 2/2" in request.message:
+                rejected.append(request)
+                raise errors.BadRequestError(request, "TEST_REJECTED")
+            return await send(client, request)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Telegram, "__call__", reject_final_directory)
+            result = await case.run()
+        assert len(rejected) == 2
+        assert not (result.missing_volumes or result.pending_volumes or result.unfinished_volumes)
+        assert result.unfinished_directories == ["3"]
+        assert case.reads == ["part003-02"]
+        assert "1/2" in case.client.messages[102].message
+
+        history = Mock()
+        with pytest.raises(ValueError, match="目录尚未更新"):
+            Repo.commit_pikpak_item_published(
+                "task", record_history_fn=history, clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"]
+            )
+        history.assert_not_called()
+        assert not params().get("pending_cleanup_ids")
+        assert "f" in params()["volume_plans"]
+
+        Repo.merge_params("task", {"volume_repair": {}, "volume_repair_id": ""})
+        n_uploads, n_requests = len(case.client.uploads), len(case.client.requests)
+        resumed = await case.run()
+        assert resumed.message_ids == result.message_ids
+        assert not resumed.unfinished_directories
+        assert (len(case.client.uploads), len(case.client.requests)) == (n_uploads, n_requests + 1)
+        assert isinstance(case.client.requests[-1], functions.messages.EditMessageRequest)
+        assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+        assert params()["pending_cleanup_ids"] == ["f"]
+    else:
+        result = await case.run()
+        assert not (result.missing_volumes or result.unfinished_directories)
     assert case.reads == ["part003-02"]
     assert "2/2" in case.client.messages[102].message
     assert "https://t.me/c/123/105" in case.client.messages[102].message

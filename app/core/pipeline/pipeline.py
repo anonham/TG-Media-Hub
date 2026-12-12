@@ -747,13 +747,19 @@ class PublishPipeline:
             self._finalize_failed_fallback_slot(fallback_slot, fallback_kind, "占位卡被删且回退发送仍失败")
             await self._handle_transport_failure(exc, item, context, b, is_pikpak=is_pikpak)
             return
-        if outcome.missing_volumes or outcome.pending_volumes or outcome.unfinished_volumes:
+        if (
+            outcome.missing_volumes
+            or outcome.pending_volumes
+            or outcome.unfinished_volumes
+            or outcome.unfinished_directories
+        ):
             reason = " · ".join(
                 f"{label} 第 {'、'.join(keys)} 卷"
                 for label, keys in (
                     ("回执待核对", outcome.pending_volumes),
                     ("部分完成，待补传", outcome.missing_volumes),
                     ("未发送，请普通重试", outcome.unfinished_volumes),
+                    ("目录待更新，请普通重试", outcome.unfinished_directories),
                 )
                 if keys
             )
@@ -766,6 +772,7 @@ class PublishPipeline:
                     missing_volumes=outcome.missing_volumes,
                     pending_volumes=outcome.pending_volumes,
                     unfinished_volumes=outcome.unfinished_volumes,
+                    unfinished_directories=outcome.unfinished_directories,
                 )
             )
             if context.task_id:

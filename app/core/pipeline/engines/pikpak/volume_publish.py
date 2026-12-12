@@ -29,7 +29,7 @@ from app.core.pipeline.interfaces import TaskStorePort
 from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
 from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
-from app.volume_plan import Record, discard_media, media_binding, signature, validate
+from app.volume_plan import Record, discard_media, media_binding, signature, unfinished_directories, validate
 
 _REPLAN = (pipe.PartOversizeError, pipe.PartDurationInflatedError, pipe.PartTtlExpiredError)
 _TRANSIENT = (TimeoutError, ConnectionError, aiohttp.ClientError, PikPakTransientError, PikPakCliTimeoutError)
@@ -218,6 +218,7 @@ class VolumePublisher:
             unfinished_volumes=[
                 v["key"] for v in ordered if not (v.get("message") or v.get("gap") or v.get("pending"))
             ],
+            unfinished_directories=unfinished_directories(self.plan),
             speed_mb_s=self.speed,
             client_label=self.ctx.account_display or "Userbot",
         )

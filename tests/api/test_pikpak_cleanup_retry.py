@@ -339,6 +339,7 @@ async def test_active_cleanup_blocks_single_delete_and_is_skipped_by_bulk_delete
         with pytest.raises(HTTPException) as conflict:
             await TaskLifecycleService.delete_task("cleanup-test")
         assert conflict.value.status_code == 409
+        assert conflict.value.detail == "任务正在清理或删除，请稍后重试"
         await TaskLifecycleService.clear_finished_tasks()
         assert TaskQueueRepository.get_by_id("other") is None
         assert TaskQueueRepository.get_by_id("cleanup-test")["params"]["pending_archive_moves"][0]["task_id"] == "mv-1"

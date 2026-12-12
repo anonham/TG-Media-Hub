@@ -29,7 +29,7 @@ from app.core.task_strategy import StrategyRegistry
 from app.db.account_repository import AccountRepository
 from app.db.download_repository import DownloadBreakpointRepository
 from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryRepository
-from app.db.task_repository import DuplicateDownloadTaskError, TaskQueueRepository
+from app.db.task_repository import DuplicateDownloadTaskError, TaskDeletionBusyError, TaskQueueRepository
 from app.models.common import TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
@@ -954,11 +954,16 @@ class TaskLifecycleService:
         # 先快照断点路径 (任务行删除会 DB 级联清掉断点行) → 原子预留删除 (409 时绝不触碰
         # 断点/meta, 旧顺序的"任务仍在但上传元数据已丢"残局不再存在) → 按快照清理文件与元数据
         bp_snapshot = DownloadBreakpointRepository.get_breakpoint_paths_by_task(task_id) if delete_files else None
-        deleted = await TaskQueueRepository.delete_async(
-            task_id, allowed_statuses=("completed", "cancelled", "failed", "paused")
-        )
+        try:
+            deleted = await TaskQueueRepository.delete_async(
+                task_id, allowed_statuses=("completed", "cancelled", "failed", "paused")
+            )
+        except TaskDeletionBusyError as exc:
+            raise HTTPException(status_code=409, detail="任务正在清理或删除，请稍后重试") from exc
         if not deleted:
-            raise HTTPException(status_code=409, detail="任务正在清理、删除或状态已变更，请刷新后重试")
+            raise HTTPException(
+                status_code=409, detail="任务已被调度器认领运行或状态已变更，无法删除，请先【取消】任务后再删除"
+            )
         try:
             files_deleted, files_skipped = await asyncio.to_thread(
                 _sync_purge_task_files_and_meta, task_id, delete_files, bp_snapshot

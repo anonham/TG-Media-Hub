@@ -34,6 +34,10 @@ class DuplicateDownloadTaskError(Exception):
         self.retry_source_status: str | None = None
 
 
+class TaskDeletionBusyError(Exception):
+    """An active cleanup or deletion already holds the task claim."""
+
+
 class _ManualSkipHistoryConflict(Exception):
     """Sentinel raised inside commit_manual_skip_if_unchanged to trigger rollback."""
 
@@ -1381,13 +1385,13 @@ class TaskQueueRepository:
 
     @staticmethod
     def delete(task_id: str, allowed_statuses: tuple[str, ...] | None = None) -> bool:
-        """物理删除任务记录。若指定 allowed_statuses 则原子校验当前状态，防范 TOCTOU 竞态"""
+        """原子校验状态并删除任务。清理或删除已占用任务时抛出 TaskDeletionBusyError。"""
         if allowed_statuses is not None and not allowed_statuses:
             return False
         with ExitStack() as stack:
             claimed = stack.enter_context(claim_idle_tasks([task_id]))
             if not claimed:
-                return False
+                raise TaskDeletionBusyError(task_id)
             cursor = stack.enter_context(db_immediate_tx())
             if allowed_statuses is None or "completed" in allowed_statuses:
                 _preserve_completed_download_history(cursor, [task_id])

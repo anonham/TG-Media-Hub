@@ -31,6 +31,7 @@ vi.mock('@/api', () => ({
     getLogs: vi.fn(),
     updateConcurrency: vi.fn(),
     retryCleanup: vi.fn(),
+    retryMissing: vi.fn(),
     list: vi.fn(),
   },
 }))
@@ -141,6 +142,32 @@ describe('Task components drawer and batch regressions', () => {
     expect(failedTable?.text()).toContain('网络超时')
     expect(failedTable?.text()).not.toContain('notes')
     expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
+    wrapper.unmount()
+  })
+
+  it('repairs only missing volumes and blocks uncertain sends', async () => {
+    const store = useTaskStore()
+    const row = {
+      ...makeTask('gap', 'pikpak_publish'),
+      status: 'failed',
+      volume_gaps: [
+        { file_id: 'fid', volume: '3.2', name: 'demo.mp4', start: 20, end: 40, reason: '超限', pending: false },
+      ],
+    }
+    store.tasks = [row]
+    vi.spyOn(store, 'loadTasks').mockResolvedValue(false)
+    const wrapper = mountDrawer(row.id)
+    expect(wrapper.text()).toContain('部分完成，待补传')
+    expect(wrapper.text()).toContain('第 3.2 卷')
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text() === '只补缺卷')!
+      .trigger('click')
+    expect(tasksApi.retryMissing).toHaveBeenCalledExactlyOnceWith(row.id)
+    store.tasks[0]!.volume_gaps![0]!.pending = true
+    await nextTick()
+    expect(wrapper.text()).not.toContain('只补缺卷')
+    expect(wrapper.text()).toContain('回执待核对')
     wrapper.unmount()
   })
 

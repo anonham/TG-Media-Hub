@@ -23,6 +23,7 @@ from app.core.pikpak.taxonomy import PikPakPublishError
 from app.core.pipeline.cleanup import NoopCleanupStrategy
 from app.core.pipeline.engines.album_delivery import UnconfirmedAlbumError
 from app.core.pipeline.engines.exceptions import TransportError
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.filtering import BatchFilter
 from app.core.pipeline.interfaces import (
     CleanupStrategy,
@@ -356,6 +357,8 @@ class PublishPipeline:
             concurrency_total=conc,
         )
 
+        if is_pikpak:
+            check_signals(context)
         await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
 
     async def _track_and_run_post_publish_cleanup(
@@ -718,8 +721,10 @@ class PublishPipeline:
         self, item: PublishItem, context: PublishContext, counters: Counters, b: BatchState, *, is_pikpak: bool
     ) -> None:
         # 发送前占位槽回填探测 (命中且 CAS 成功 → 原地 edit, 两段式)
-        handled, fallback_slot, fallback_kind = await self._resolve_pre_send_backfill(
-            item, context, counters, b, is_pikpak=is_pikpak
+        handled, fallback_slot, fallback_kind = (
+            (False, None, None)
+            if item.item_id in context.volume_plans
+            else await self._resolve_pre_send_backfill(item, context, counters, b, is_pikpak=is_pikpak)
         )
         if handled:
             return
@@ -732,6 +737,30 @@ class PublishPipeline:
         except Exception as exc:
             self._finalize_failed_fallback_slot(fallback_slot, fallback_kind, "占位卡被删且回退发送仍失败")
             await self._handle_transport_failure(exc, item, context, b, is_pikpak=is_pikpak)
+            return
+        if outcome.missing_volumes or outcome.pending_volumes or outcome.unfinished_volumes:
+            reason = " · ".join(
+                f"{label} 第 {'、'.join(keys)} 卷"
+                for label, keys in (
+                    ("回执待核对", outcome.pending_volumes),
+                    ("部分完成，待补传", outcome.missing_volumes),
+                    ("未发送，请普通重试", outcome.unfinished_volumes),
+                )
+                if keys
+            )
+            b.failed.append(f"{item.name}: {reason}")
+            b.failed_details.append(
+                dict(
+                    file_name=item.name,
+                    reason=reason,
+                    client_label=context.account_display,
+                    missing_volumes=outcome.missing_volumes,
+                    pending_volumes=outcome.pending_volumes,
+                    unfinished_volumes=outcome.unfinished_volumes,
+                )
+            )
+            if context.task_id:
+                await TaskQueueRepository.append_log_async(context.task_id, f"[{item.name}] {reason}")
             return
         # J5: 落库消息 ID 缺失 (空 outcome / 末条 0 哨兵) → 计入失败且零入库
         msg_id = outcome.message_ids[-1] if outcome.message_ids else 0
@@ -764,7 +793,7 @@ class PublishPipeline:
         singles_seen = 0
         leftovers: list[PublishItem] = []
         async for group in self._pikpak_groups(publishable, context, counters, b):
-            if context.album_mode and is_image_item(group[0]):
+            if context.album_mode and group[0].item_id not in context.volume_plans and is_image_item(group[0]):
                 leftovers.extend(await self._transport_pikpak_album(group, context, counters, b, all_skipped))
                 continue
             item = group[0]
@@ -785,6 +814,12 @@ class PublishPipeline:
         pending: list[PublishItem] = []
         for item in items:
             check_signals(context)
+            if item.item_id in context.volume_plans:
+                if not context.album_mode:
+                    yield [item]
+                    continue
+                pending.append(item)
+                continue
             if not _media_ext(item) and not await self._admit_remote_item(item, context, counters, b):
                 continue
             if context.album_mode and not is_image_item(item):
@@ -945,6 +980,11 @@ class PublishPipeline:
         index: int,
     ) -> None:
         check_signals(context)
+        if item.item_id in context.volume_plans:
+            if index > 0:
+                await wait_with_signals(context, await context.get_current_send_delay_seconds())
+            await self._transport_single(item, context, counters, b, is_pikpak=True)
+            return
         if (
             not item.detected_ext
             and _media_ext(item) in TS_AMBIGUOUS_EXTENSIONS
@@ -1066,6 +1106,10 @@ class PublishPipeline:
                 task_params = task.get("params") or {}
                 if task_params.get("pending_album_delivery"):
                     raise UnconfirmedAlbumError()
+                context.volume_plans = task_params.get("volume_plans", {})
+                context.volume_history = set(task_params.get("volume_history", {}))
+                context.volume_repair = task_params.get("volume_repair", {})
+                context.repair_id = task_params.get("volume_repair_id", "")
                 persisted_pending = task_params.get("pending_cleanup_ids")
                 if isinstance(persisted_pending, list):
                     context.pending_cleanup_ids.update(
@@ -1073,6 +1117,8 @@ class PublishPipeline:
                     )
         context.ignored_files.clear()
         batches = await self.source.get_batches(context)
+        if context.volume_plans.keys() - {item.item_id for batch in batches for item in batch.items}:
+            raise UnconfirmedPartError("恢复清单缺少已有分卷计划的源文件，请人工核对")
         # 包3 (K3): medium 标识唯一权威 = context.source_type (两门面装配显式设置, 见
         # models.PublishContext 字段注释)。旧的 isinstance 双查 + 死条件 getattr +
         # 逐条 item 扫描启发式与编排层对具体策略类的延迟 import 一并删除 —— 执行期
@@ -1160,6 +1206,8 @@ class PublishPipeline:
                         context.auto_cleanup_mode,
                     )
 
+                if is_pikpak:
+                    check_signals(context)
                 # Phase 6: 批内清理 (失败不影响终态)
                 archive_summary, archive_failed = "", False
                 context.cleanup_had_failures = False
@@ -1177,6 +1225,8 @@ class PublishPipeline:
                 if archive_summary:
                     all_archive_summaries.append(archive_summary)
 
+                if is_pikpak:
+                    check_signals(context)
                 # Phase 5: 批次告示 (发送异常仅落日志)
                 batch_result = PublishResult(
                     published_count=b.published,
@@ -1204,6 +1254,8 @@ class PublishPipeline:
 
             # 双卡制: 任务级汇总卡 (存在文件夹批次时发送一次; 执行口径供否决:
             # 纯散装任务不发; 全量防重跳过且无失败/跳过时抑制 —— 对齐批次卡防刷屏裁决)
+            if is_pikpak:
+                check_signals(context)
             if any(br.is_folder_publish for br in batch_reports) and not (
                 counters.newly == 0 and not all_failed and not all_skipped
             ):

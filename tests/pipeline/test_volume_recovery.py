@@ -1,0 +1,693 @@
+"""Offline fMP4 delivery with real task transactions and real Telethon request types."""
+
+import asyncio
+import shutil
+import subprocess
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from telethon import errors
+from telethon.tl import functions, types
+
+from app.core import fmp4_pipe_uploader as pipe
+from app.core.iso_bmff.fragmented import Fmp4PartPlan
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
+from app.core.pipeline.engines.pikpak import engine as eng
+from app.core.pipeline.engines.pikpak import volume_delivery as tg
+from app.core.pipeline.models import PublishContext, PublishItem
+from app.core.scheduler import RetryableTaskError, UploadCancelledError
+from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
+from app.db.task_repository import TaskQueueRepository as Repo
+from app.models.task import TaskResponse
+from app.services.task_lifecycle_service import TaskLifecycleService
+
+pytestmark = pytest.mark.asyncio
+
+
+class Telegram:
+    def __init__(self):
+        self.messages = {}
+        self.requests = []
+        self.uploads = []
+        self.action = None
+        self.hidden = False
+        self.account = 41
+
+    def add_event_handler(self, fn, _):
+        self.observe = fn
+
+    async def get_input_entity(self, target):
+        return types.InputPeerChannel(123, 0)
+
+    async def get_me(self):
+        return Obj(id=self.account)
+
+    async def get_messages(self, peer, ids=None, limit=None):
+        if ids:
+            return self.messages.get(ids)
+        return [] if self.hidden else list(self.messages.values())
+
+    async def upload_file(self, *args, **kwargs):
+        return "poster"
+
+    async def __call__(self, req):
+        photo = isinstance(req.media, (types.InputMediaPhoto, types.InputMediaUploadedPhoto))
+        if isinstance(req, functions.messages.UploadMediaRequest):
+            self.uploads.append(req.media.file)
+            media = Obj(id=len(self.uploads), access_hash=12, file_reference=b"private")
+            return Obj(photo=media, document=media)
+        self.requests.append(req)
+        action = self.action
+        self.action = None
+        if isinstance(action, Exception):
+            raise action
+        mid = getattr(req, "id", 100 + len(self.messages))
+        obj = Obj(id=req.media.id.id, access_hash=12, file_reference=b"valid")
+        msg = Obj(
+            id=mid,
+            peer_id=types.PeerChannel(123),
+            message=req.message,
+            photo=obj if photo else None,
+            document=None if photo else obj,
+        )
+        self.messages[mid] = msg
+        if action == "lost":
+            raise TimeoutError
+        if action == "duplicate":
+            await self.observe(types.UpdateMessageID(id=mid, random_id=req.random_id))
+            raise errors.RandomIdDuplicateError(req)
+        return Obj(updates=[Obj(message=msg)])
+
+
+def params():
+    return Repo.get_by_id("task")["params"]
+
+
+@pytest.fixture
+def case(monkeypatch, fast_breathing):
+    Repo.create(
+        "task",
+        "pikpak_publish",
+        {
+            "remote_files": [{"file_id": "f", "name": "movie.mp4", "size_bytes": 500}],
+            "target_channel": "-1000000000123",
+        },
+        status="running",
+    )
+    client = Telegram()
+    ctx = PublishContext(
+        task_id="task",
+        target_chat_id=-1000000000123,
+        source_type="pikpak",
+        breathing=fast_breathing,
+        userbot_client=client,
+        video_split_threshold_bytes=100,
+        split_strategy="fmp4_universal",
+    )
+    engine = eng.PikPakStreamTransportEngine(link_provider=AsyncMock(return_value=["link"]))
+    engine._probe_and_precheck_stream_url = AsyncMock(return_value="link")
+    engine._fetch_engine_thumb = AsyncMock(return_value=None)
+    probe = AsyncMock(return_value=(".mp4", True, 40.0, [4, 12, 20, 28, 36]))
+    monkeypatch.setattr(eng, "probe_fmp4_media", probe)
+    monkeypatch.setattr(tg, "load_static_poster", lambda: b"poster")
+    plans = [Fmp4PartPlan(i, 5, (i - 1) * 8, i * 8, 8, "old.mp4") for i in range(1, 6)]
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
+    reads = []
+    fail = {}
+
+    async def stream(self, **kw):
+        name = kw["file_name"].split(".")[1]
+        reads.append(name)
+        if name in fail:
+            raise fail[name]
+        self.output_ranges = {"v0": [kw["start_sec"], kw["end_sec"]]}
+        return name, kw["end_sec"] - kw["start_sec"]
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+
+    async def run():
+        state = params()
+        ctx.volume_plans = state.get("volume_plans", {})
+        ctx.volume_repair = state.get("volume_repair", {})
+        ctx.repair_id = state.get("volume_repair_id", "")
+        return await engine.send_item(PublishItem("f", "movie.mp4", 500, source_type="pikpak"), ctx)
+
+    return Obj(client=client, ctx=ctx, reads=reads, fail=fail, run=run, probe=probe, engine=engine)
+
+
+async def repair():
+    Repo.update_status("task", "failed")
+    sched = Mock(is_running=False)
+    sched.is_task_running.return_value = False
+    result = await TaskLifecycleService.retry_task("task", sched=sched, missing_only=True)
+    assert result["status"] == "queued"
+    Repo.update_status("task", "running")
+
+
+async def test_restart_between_split_and_first_child(case):
+    case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    case.fail["part003-01"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await case.run()
+    saved = params()["volume_plans"]["f"]
+    assert [x["key"] for x in saved["volumes"]] == ["1", "2", "3", "4", "5", "3.1", "3.2"]
+    assert len(case.client.messages) == 2
+    case.reads.clear()
+    case.fail.clear()
+    result = await case.run()
+    assert case.reads == ["part003-01", "part003-02", "part004", "part005"]
+    assert result.message_ids == list(range(100, 106))
+    assert case.client.messages[102].message == "[03/05 · 1/2] movie.mp4"
+    assert case.probe.await_count == 1
+    assert not result.missing_volumes
+    assert (await case.run()).message_ids == result.message_ids
+    assert len(case.client.uploads) == 6
+    assert case.engine._probe_and_precheck_stream_url.await_count == 1
+    with pytest.raises(ValueError, match="账本冲突"):
+        Repo.save_volume_plan("task", "f", saved, saved["revision"])
+
+
+@pytest.mark.parametrize("action", ["lost", "refused", "expired"])
+async def test_missing_backfill_and_atomic_cleanup(case, action):
+    case.fail["part003"] = TimeoutError()
+    result = await case.run()
+    assert result.missing_volumes == ["3"] and result.message_ids == [100, 101, 103, 104]
+    assert case.reads.count("part003") == 3
+    assert case.client.messages[102].photo
+    dto = TaskResponse.model_validate(Repo.get_by_id("task"))
+    assert dto.volume_gaps[0].card_id == 102
+    assert "volume_plans" not in dto.params
+    history = Mock()
+
+    def commit():
+        return Repo.commit_pikpak_item_published(
+            "task", record_history_fn=history, clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"]
+        )
+
+    with pytest.raises(ValueError, match="尚未全部确认"):
+        commit()
+    history.assert_not_called()
+    Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="other", add_pending_cleanup_ids=["other"])
+    assert params()["pending_cleanup_ids"] == ["other"]
+    case.reads.clear()
+    case.fail.clear()
+    assert (await case.run()).missing_volumes == ["3"]
+    assert not case.reads
+    await repair()
+    case.client.action = {
+        "lost": "lost",
+        "refused": errors.MessageEditTimeExpiredError(None),
+        "expired": errors.FileReferenceExpiredError(None),
+    }[action]
+    result = await case.run()
+    assert case.reads == ["part003"] * (2 if action == "expired" else 1)
+    assert result.message_ids == [100, 101, 105 if action == "refused" else 102, 103, 104]
+    if action == "refused":
+        edit, send = case.client.requests[-2:]
+        assert edit.media.id.id == send.media.id.id
+    assert commit() and commit()
+    history.assert_called_once()
+    assert params()["pending_cleanup_ids"] == ["other", "f"]
+    assert not params()["volume_plans"]
+    assert params()["volume_history"]["f"]["messages"]["3"]["message"]["id"] == result.message_ids[2]
+
+
+async def test_unknown_receipt_reconnect_and_scope(case):
+    case.client.action = "lost"
+    case.client.hidden = True
+    assert (await case.run()).pending_volumes == ["1"]
+    rid = case.client.requests[0].random_id
+    assert params()["volume_plans"]["f"]["volumes"][0]["pending"]["random_id"] == rid
+    case.client.account += 1
+    with pytest.raises(UnconfirmedPartError):
+        await case.run()
+    case.client.account -= 1
+    assert (await case.run()).pending_volumes == ["1"]
+    assert len(case.client.requests) == 5
+    await case.client.observe(types.UpdateMessageID(random_id=rid, id=100))
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.client.requests) == 5
+
+
+async def test_flood_wait_reuses_media_and_random_id(case):
+    case.client.action = errors.FloodWaitError(None, capture=42)
+    with pytest.raises(RetryableTaskError):
+        await case.run()
+    assert params()["volume_gaps"] == []
+    await case.run()
+    assert len(case.reads) == 5
+    assert case.client.requests[0].random_id == case.client.requests[1].random_id
+
+
+async def test_directory_and_only_remaining_child(case):
+    case.fail["part003"] = TimeoutError()
+    await case.run()
+    await repair()
+    case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    case.fail["part003-02"] = TimeoutError()
+    result = await case.run()
+    assert result.missing_volumes == ["3.1", "3.2"]
+    assert "0/2" in case.client.messages[102].message
+    case.fail.clear()
+    case.reads.clear()
+    await repair()
+    assert not (await case.run()).missing_volumes
+    assert case.reads == ["part003-02"]
+    assert "2/2" in case.client.messages[102].message
+    assert "https://t.me/c/123/105" in case.client.messages[102].message
+    assert any("1/2" in req.message and "分卷目录" in req.message for req in case.client.requests)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires ffmpeg")
+@pytest.mark.parametrize(("ext", "b_frames"), [("mp4", 0), ("ts", 0), ("mp4", 3)])
+async def test_actual_output_packet_join(tmp_path, ext, b_frames):
+    source = tmp_path / ("sample." + ext)
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x96:r=10:d=16",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=16:r=48000",
+            "-c:v",
+            "libx264",
+            "-sc_threshold",
+            "0",
+            "-g",
+            "40",
+            "-bf",
+            str(b_frames),
+            "-c:a",
+            "aac",
+            str(source),
+        ],
+        check=True,
+    )
+    cut = await nearby_keyframe(str(source), 4, 12, [])
+
+    async def produce(a, b):
+        chunks = {}
+
+        async def sink(idx, total, data):
+            chunks[idx] = data
+
+        uploader = pipe.ZeroDiskFmp4StreamUploader(client=None, max_workers=2, queue_size=8)
+        uploader.verify_audio_tracks = 1
+        await uploader.stream_to_telegram(
+            pikpak_url=str(source),
+            start_sec=a,
+            end_sec=b,
+            file_name="sample.mp4",
+            copy_audio=True,
+            inspect_sink=sink,
+            audio_copy_tracks=(0,) if ext == "ts" else None,
+            force_single_input=ext == "ts",
+        )
+        output = tmp_path / f"{a}.mp4"
+        output.write_bytes(b"".join(chunks[i] for i in sorted(chunks)))
+        return uploader.output_ranges, output
+
+    left, one = await produce(cut - 4, cut)
+    right, two = await produce(cut, cut + 4)
+    verify_join(left, right)
+
+    def frames(file):
+        raw = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-xerror", "-i", str(file), "-map", "0:v:0", "-f", "framemd5", "-"]
+        )
+        return [line.split(b",")[5] for line in raw.splitlines() if not line.startswith(b"#")]
+
+    assert frames(one) + frames(two) == frames(source)[40:120]
+
+    def audio_packets(file):
+        raw = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                str(file),
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "copy",
+                *(["-bsf:a", "aac_adtstoasc"] if file.suffix == ".ts" else []),
+                "-f",
+                "framemd5",
+                "-",
+            ]
+        )
+        if file.suffix == ".mp4":
+            assert b"#extradata" in raw
+        return [line.split(b",")[5] for line in raw.splitlines() if not line.startswith(b"#")]
+
+    original = audio_packets(source)
+    joined = audio_packets(one) + audio_packets(two)
+    assert len(joined) == 8 * 48000 // 1024
+    # AAC priming and TS start time can shift the first packet. The entire
+    # recovered sequence must still be contiguous in the original audio.
+    assert any(original[i : i + len(joined)] == joined for i in range(186, 191))
+    with pytest.raises(UnsafeCut):
+        await produce(cut - 2, cut + 2)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_manual_review_never_trusts_unverified_id(case, delivered):
+    from app.models.task import ReconcilePartRequest
+
+    case.client.hidden = True
+    case.client.action = "lost" if delivered else TimeoutError()
+    assert (await case.run()).pending_volumes == ["1"]
+    Repo.update_status("task", "failed")
+    preview = await TaskLifecycleService.get_unconfirmed_parts("task")
+    part = preview.parts[0]
+    assert part.volume_key == "1" and part.operation == "发送视频"
+    req = ReconcilePartRequest(
+        file_id="f",
+        part_index=1,
+        volume_key="1",
+        msg_id=100 if delivered else None,
+        expected_updated_at=preview.updated_at,
+    )
+    await TaskLifecycleService.reconcile_part("task", req)
+    assert "pending" in params()["volume_plans"]["f"]["volumes"][0]
+    result = await case.run()
+    assert sorted(result.message_ids) == list(range(100, 105))
+    assert len(case.reads) == 5
+    assert len(case.client.requests) == (5 if delivered else 6)
+    if not delivered:
+        assert case.client.requests[0].random_id == case.client.requests[-1].random_id
+
+
+async def test_card_response_lost_and_db_failure(case, monkeypatch):
+    case.fail["part001"] = TimeoutError()
+    case.client.action = "lost"
+    save = Repo.save_volume_plan
+    failed = False
+
+    def once(task, file, plan, revision):
+        nonlocal failed
+        if not failed and plan["volumes"][0].get("card"):
+            failed = True
+            raise RuntimeError("simulated busy")
+        save(task, file, plan, revision)
+
+    monkeypatch.setattr(Repo, "save_volume_plan", staticmethod(once))
+    assert (await case.run()).missing_volumes == ["1"]
+    assert failed and len(case.client.messages) == 5
+    assert params()["volume_gaps"][0]["card_id"] == 100
+    assert len(case.client.uploads) == 5
+
+
+async def test_source_change_and_unsafe_cut_block_cleanup(case, monkeypatch):
+    metadata = {"id": "f", "size": "500", "hash": "first"}
+    case.engine._source_metadata = AsyncMock(return_value=metadata)
+    case.fail["part003"] = pipe.PartTtlExpiredError(3, 3000)
+    monkeypatch.setattr(
+        "app.core.pipeline.engines.pikpak.volume_publish.nearby_keyframe", AsyncMock(side_effect=UnsafeCut("无切点"))
+    )
+    assert (await case.run()).missing_volumes == ["3"]
+    assert params()["volume_gaps"][0]["reason"] == "无切点"
+    metadata["hash"] = "changed"
+    with pytest.raises(UnconfirmedPartError):
+        await case.run()
+    assert len(case.reads) == 5
+    assert not params().get("pending_cleanup_ids")
+    Repo.update_status("task", "cancelled")
+    assert "task" not in Repo.clear_finished()
+    assert "f" in params()["volume_plans"]
+
+
+async def test_cache_repairs_one_exact_block_only(case):
+    import time
+
+    from app.core.pipeline.engines.pikpak.fmp4 import _stage_with_prefix_repair
+
+    client = AsyncMock(return_value=True)
+    uploader = pipe.ZeroDiskFmp4StreamUploader(client=client, max_workers=2, queue_size=8)
+    uploader.prefix_cache = {1: b"bytes"}
+    stage = AsyncMock(side_effect=[errors.FilePartMissingError(None, capture=1), None])
+    plan = Fmp4PartPlan(1, 2, 0, 4, 4, "1.mp4")
+    await _stage_with_prefix_repair(stage, uploader, Obj(parts=100), {}, case.ctx, plan, time.monotonic(), False)
+    req = client.await_args.args[0]
+    assert (req.file_id, req.file_part, req.bytes) == (uploader.file_id, 1, b"bytes")
+    assert stage.await_count == 2
+    assert not await uploader.repair_prefix_part(1, 100)
+    uploader.prefix_cache = {1: b"bytes"}
+    with pytest.raises(pipe.PartTtlExpiredError):
+        await _stage_with_prefix_repair(
+            AsyncMock(side_effect=errors.FilePartMissingError(None, capture=1)),
+            uploader,
+            Obj(parts=100),
+            {},
+            case.ctx,
+            plan,
+            time.monotonic() - 3000,
+            False,
+        )
+    client.assert_awaited_once()
+
+
+async def test_mixed_batch_only_fully_confirmed_files_enter_cleanup(case, monkeypatch):
+    from app.core.pipeline.models import PublishBatch, TransportOutcome
+    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.sources import PikPakSnapshotSource
+    from app.db.publish_repository import PublishHistoryRepository
+
+    monkeypatch.setattr("app.core.pipeline.pipeline.phase1_preflight", AsyncMock(return_value=None))
+    source = Mock(spec=PikPakSnapshotSource)
+    source.reject_item.return_value = None
+    source.audit_block_reason.return_value = None
+    source.oversize_limit_bytes.return_value = None
+    source.dedup_query.side_effect = lambda item, ctx: Obj(
+        local_path="", size_bytes=item.size_bytes, file_hash="", source_type="pikpak", remote_file_id=item.item_id
+    )
+    source.get_batches = AsyncMock(
+        return_value=[
+            PublishBatch(
+                "batch",
+                "",
+                items=[
+                    PublishItem("f", "movie.mp4", 500, source_type="pikpak"),
+                    PublishItem("ok", "other.mp4", 50, source_type="pikpak"),
+                ],
+            )
+        ]
+    )
+    cleanup = AsyncMock()
+    cleanup.archive_single_item.return_value = False
+    cleanup.cleanup.return_value = ""
+    engine = case.engine
+    original = engine.send_item
+
+    async def send(item, ctx):
+        return await original(item, ctx) if item.item_id == "f" else TransportOutcome(message_ids=[1234])
+
+    engine.send_item = AsyncMock(side_effect=send)
+    pipeline = PublishPipeline(source, engine, cleanup=cleanup, notifier=AsyncMock())
+    case.ctx.auto_cleanup_mode = "delete"
+    case.ctx.delay_seconds = 0
+    case.fail["part003"] = TimeoutError()
+    initial = await pipeline.execute(case.ctx)
+    assert initial.published_count == 1
+    assert initial.failed_details[0]["missing_volumes"] == ["3"]
+    assert params()["pending_cleanup_ids"] == ["ok"]
+    assert [it.item_id for it in cleanup.cleanup.await_args.args[0]] == ["ok"]
+    assert not PublishHistoryRepository.is_published(
+        case.ctx.target_chat_id, "", 0, source_type="pikpak", remote_file_id="f"
+    )
+    case.fail.clear()
+    case.reads.clear()
+    await repair()
+    result = await pipeline.execute(case.ctx)
+    assert result.published_count == 2 and not result.failed_files
+    assert case.reads == ["part003"]
+    assert params()["pending_cleanup_ids"] == ["ok", "f"]
+    assert not params()["volume_plans"]
+
+
+async def test_duplicate_random_id_uses_update_without_another_upload(case):
+    case.client.hidden = True
+    case.client.action = "duplicate"
+    result = await case.run()
+    assert result.message_ids == list(range(100, 105))
+    assert len(case.client.uploads) == len(case.client.requests) == 5
+    first = params()["volume_plans"]["f"]["volumes"][0]["message"]
+    assert first["random_id"] == case.client.requests[0].random_id
+
+
+async def test_unknown_card_does_not_block_other_volumes_or_get_reposted(case):
+    from fastapi import HTTPException
+
+    case.client.hidden = True
+    case.client.action = "lost"
+    case.fail["part001"] = TimeoutError()
+    outcome = await case.run()
+    assert outcome.pending_volumes == ["1"]
+    assert outcome.message_ids == [101, 102, 103, 104]
+    with pytest.raises(HTTPException) as err:
+        await repair()
+    assert err.value.status_code == 409
+    assert (await case.run()).pending_volumes == ["1"]
+    case.client.hidden = False
+    assert (await case.run()).missing_volumes == ["1"]
+    assert len(case.client.requests) == 5
+    assert params()["volume_gaps"][0]["card_id"] == 100
+
+
+async def test_poster_failure_keeps_gap_and_continues(case, monkeypatch):
+    case.fail["part002"] = TimeoutError()
+    monkeypatch.setattr(tg, "load_static_poster", lambda: None)
+    outcome = await case.run()
+    assert outcome.missing_volumes == ["2"] and len(outcome.message_ids) == 4
+    assert params()["volume_gaps"][0]["card_id"] is None
+    await repair()
+    case.fail.clear()
+    case.reads.clear()
+    assert not (await case.run()).missing_volumes
+    assert case.reads == ["part002"]
+
+
+async def test_repair_does_not_consume_unsent_roots_after_cancel(case):
+    case.fail["part001"] = TimeoutError()
+    case.fail["part003"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await case.run()
+    case.fail.clear()
+    case.reads.clear()
+    await repair()
+    outcome = await case.run()
+    assert outcome.unfinished_volumes == ["3", "4", "5"]
+    assert not outcome.missing_volumes
+    assert case.reads == ["part001"]
+    with pytest.raises(ValueError, match="尚未全部确认"):
+        Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+    Repo.update_status("task", "failed")
+    sched = Mock(is_running=False)
+    sched.is_task_running.return_value = False
+    await TaskLifecycleService.retry_task("task", sched=sched)
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert case.reads == ["part001", "part003", "part004", "part005"]
+
+
+async def test_relink_exhaustion_is_local_and_quota_is_shared(case):
+    from app.core.pikpak.taxonomy import PikPakPublishError, PikPakQuotaError
+
+    case.engine._link_provider = AsyncMock(
+        side_effect=[TimeoutError(), TimeoutError(), TimeoutError(), ["u"], ["u"], ["u"]]
+    )
+    assert (await case.run()).missing_volumes == ["2"]
+    assert case.reads == ["part001", "part003", "part004", "part005"]
+    await repair()
+    case.engine._link_provider = AsyncMock(side_effect=PikPakQuotaError("quota"))
+    with pytest.raises(PikPakPublishError) as err:
+        await case.run()
+    assert err.value.category == "quota"
+    case.engine._link_provider.assert_awaited_once()
+    assert len(case.client.messages) == 5
+
+
+@pytest.mark.parametrize("conflict", ["media", "spec", "card", "scope", "legacy"])
+async def test_conflicting_plan_or_request_stops_before_media_read(case, conflict):
+    case.fail["part002"] = TimeoutError()
+    case.client.hidden = True
+    case.client.action = "lost"
+    await case.run()
+    state = params()
+    first, second, third, *_ = state["volume_plans"]["f"]["volumes"]
+    if conflict == "media":
+        third["media"]["id"] += 1
+    elif conflict == "spec":
+        third["spec"]["start_sec"] += 0.1
+    elif conflict == "card":
+        second["card"]["id"] += 99
+    elif conflict == "scope":
+        first["pending"]["random_id"] += 1
+    else:
+        state["pikpak_part_checkpoints"] = {"f": {"delivered": {"1": 123}}}
+    Repo.merge_params("task", state)
+    case.reads.clear()
+    with pytest.raises(UnconfirmedPartError):
+        await case.run()
+    assert not case.reads and len(case.client.requests) == 5
+    assert params()["volume_plans"] == state["volume_plans"]
+
+
+async def test_fresh_upload_after_unsafe_join_only_replaces_failed_children(case, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish
+
+    case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    with monkeypatch.context() as context:
+        context.setattr(volume_publish, "verify_join", Mock(side_effect=UnsafeCut("bad join")))
+        assert (await case.run()).missing_volumes == ["3.1", "3.2"]
+    assert len([msg for msg in case.client.messages.values() if msg.document]) == 4
+    case.reads.clear()
+    await repair()
+    assert not (await case.run()).missing_volumes
+    assert case.reads == ["part003-01", "part003-02"]
+
+
+async def test_timestamp_validation_rejects_same_duration_duplicate_frame():
+    from app.core.volume_timing import OutputTiming
+
+    timing = OutputTiming()
+    for dts, pts in enumerate((0, 1, 1, 3)):
+        timing.consume(f"[vost#0:0/copy] muxer <- pts:{pts} dts:{dts} duration:1 duration_time:1")
+    with pytest.raises(UnsafeCut, match="采样"):
+        timing.verify(0, 4, [(10, 4, True)], 1, 0)
+
+
+async def test_cancel_during_last_send_retains_all_receipts_before_settlement(case):
+    case.ctx.is_cancelled = lambda: len(case.client.messages) == 5
+    with pytest.raises(UploadCancelledError):
+        await case.run()
+    assert len(params()["volume_plans"]["f"]["volumes"]) == 5
+    assert not params()["volume_gaps"] and not params().get("pending_cleanup_ids")
+    case.ctx.is_cancelled = lambda: False
+    case.reads.clear()
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert not case.reads and len(case.client.requests) == 5
+
+
+async def test_cancel_after_preparing_send_reuses_request_and_staged_media(case, monkeypatch):
+    saved = Repo.save_volume_plan
+    interrupted = False
+
+    def stop(task, file, plan, revision):
+        nonlocal interrupted
+        saved(task, file, plan, revision)
+        if plan["volumes"][0].get("pending"):
+            interrupted = True
+
+    with monkeypatch.context() as context:
+        context.setattr(Repo, "save_volume_plan", staticmethod(stop))
+        case.ctx.is_cancelled = lambda: interrupted
+        with pytest.raises(UploadCancelledError):
+            await case.run()
+    first = params()["volume_plans"]["f"]["volumes"][0]
+    assert "pending" not in first and first["media"]
+    assert not case.client.requests
+    case.ctx.is_cancelled = lambda: False
+    await case.run()
+    assert len(case.reads) == 5
+    assert case.client.requests[0].random_id == first["request"]["id"]
+
+
+async def test_shared_channel_denial_stops_sends_without_creating_gaps(case):
+    case.client.action = errors.ChatWriteForbiddenError(None)
+    with pytest.raises(errors.ChatWriteForbiddenError):
+        await case.run()
+    assert not params()["volume_gaps"]
+    assert case.reads == ["part001"]
+    await case.run()
+    assert len(case.reads) == 5
+    assert case.client.requests[0].random_id == case.client.requests[1].random_id

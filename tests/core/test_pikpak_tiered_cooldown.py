@@ -11,7 +11,7 @@
 import asyncio
 import os
 import time
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -615,7 +615,7 @@ async def test_vsse_checkpoint_skipping_and_strict_rollback():
                     await engine._publish_vsse_split_item(MagicMock(), item, 2044723200, context_cancelled)
 
                 # 取消时物理回滚 Part 1
-                mock_delete_cancel.assert_called_once_with(ANY, -1001, [9001])
+                mock_delete_cancel.assert_not_called()
         finally:
             TaskQueueRepository.delete(task_id_cancel)
 
@@ -623,167 +623,19 @@ async def test_vsse_checkpoint_skipping_and_strict_rollback():
         TaskQueueRepository.delete(task_id)
 
 
-@pytest.mark.asyncio
-async def test_fmp4_checkpoint_skipping_and_strict_rollback():
-    """测试 fMP4 分卷检查点命中时跳过已发分卷，以及重规划与取消回滚"""
-    engine = PikPakStreamTransportEngine(link_provider=AsyncMock(return_value="http://cdn/video.mkv"))
-    task_id = f"t_fmp4_cp_{int(time.time() * 1000)}"
+async def test_legacy_fmp4_checkpoint_blocks_probe_and_preserves_deliveries():
+    from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 
-    TaskQueueRepository.create(
-        task_id=task_id,
-        task_type="pikpak_publish",
-        params={
-            "target_channel": "-1001",
-            "pikpak_part_checkpoints": {
-                "fid_fmp4": {
-                    "strategy": "fmp4",
-                    "total_parts": 2,
-                    "threshold": 2044723200,
-                    "delivered": {"1": 9501},
-                }
-            },
-        },
-    )
-
-    try:
-        item = PublishItem(item_id="fid_fmp4", name="video.mkv", size_bytes=3000000000)
-        context = PublishContext(task_id=task_id, target_chat_id="-1001", is_premium=False, delay_seconds=0.0)
-
-        mock_plan1 = MagicMock(part_index=1, total_parts=2, estimated_size=1000, part_name="part1.mp4")
-        mock_plan2 = MagicMock(part_index=2, total_parts=2, estimated_size=1000, part_name="part2.mp4")
-        plans = [mock_plan1, mock_plan2]
-
-        with (
-            patch.object(engine, "_precheck_cdn_range", new_callable=AsyncMock),
-            patch(
-                "app.core.pipeline.engines.pikpak.engine.probe_fmp4_media",
-                new_callable=AsyncMock,
-                return_value=(".mkv", True, 100.0, None),
-            ),
-            patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", return_value=plans),
-            patch.object(engine, "_fetch_engine_thumb", new_callable=AsyncMock, return_value=None),
-            patch(
-                "app.core.pipeline.engines.pikpak.fmp4.stream_fmp4_volume",
-                new_callable=AsyncMock,
-                return_value=(9502, 1000, 20.0, "http://cdn/video.mkv"),
-            ) as mock_fmp4_stream,
-            patch(
-                "app.core.pipeline.engines.pikpak.split_loop.delete_published_messages", new_callable=AsyncMock
-            ) as mock_fmp4_delete,
-        ):
-            outcome = await engine._publish_fmp4_split_item(MagicMock(), item, 2044723200, context)
-
-            # Part 1 跳过，仅调用 Part 2 传输 1 次
-            assert mock_fmp4_stream.call_count == 1
-            assert outcome.message_ids == [9501, 9502]
-            mock_fmp4_delete.assert_not_called()
-
-            # 全部完成后检查点被清理
-            row = TaskQueueRepository.get_by_id(task_id)
-            assert row["params"]["pikpak_part_checkpoints"]["fid_fmp4"]["delivered"] == {"1": 9501, "2": 9502}
-            TaskQueueRepository.clear_part_checkpoint(task_id, "fid_fmp4")
-
-        # 严格回滚测试：发生中断时非惩罚性保全
-        with (
-            patch.object(engine, "_precheck_cdn_range", new_callable=AsyncMock),
-            patch(
-                "app.core.pipeline.engines.pikpak.engine.probe_fmp4_media",
-                new_callable=AsyncMock,
-                return_value=(".mkv", True, 100.0, None),
-            ),
-            patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", return_value=plans),
-            patch.object(engine, "_fetch_engine_thumb", new_callable=AsyncMock, return_value=None),
-            patch(
-                "app.core.pipeline.engines.pikpak.fmp4.stream_fmp4_volume",
-                side_effect=[(9501, 1000, 10.0, "http://cdn/video.mkv"), PikPakThrottledError("503")],
-            ),
-            patch(
-                "app.core.pipeline.engines.pikpak.split_loop.delete_published_messages", new_callable=AsyncMock
-            ) as mock_fmp4_delete_paused,
-        ):
-            with pytest.raises(PikPakThrottledError):
-                await engine._publish_fmp4_split_item(MagicMock(), item, 2044723200, context)
-
-            # 频控中断不删除
-            mock_fmp4_delete_paused.assert_not_called()
-
-        # 严格回滚测试：发生底层分块预读瞬态异常时同样严禁删除已发分卷
-        from app.core.stream_chunk_provider import ChunkFetchTransientError
-
-        await TaskQueueRepository.clear_part_checkpoint_async(task_id, item.item_id)
-        with (
-            patch.object(engine, "_precheck_cdn_range", new_callable=AsyncMock),
-            patch(
-                "app.core.pipeline.engines.pikpak.engine.probe_fmp4_media",
-                new_callable=AsyncMock,
-                return_value=(".mkv", True, 100.0, None),
-            ),
-            patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", return_value=plans),
-            patch.object(engine, "_fetch_engine_thumb", new_callable=AsyncMock, return_value=None),
-            patch(
-                "app.core.pipeline.engines.pikpak.fmp4.stream_fmp4_volume",
-                side_effect=[(9501, 1000, 10.0, "http://cdn/video.mkv"), ChunkFetchTransientError("chunk timeout")],
-            ),
-            patch(
-                "app.core.pipeline.engines.pikpak.split_loop.delete_published_messages", new_callable=AsyncMock
-            ) as mock_fmp4_delete_reset,
-        ):
-            with pytest.raises(ChunkFetchTransientError):
-                await engine._publish_fmp4_split_item(MagicMock(), item, 2044723200, context)
-
-            # 分块瞬态异常严禁删除已发送的 Part 1
-            mock_fmp4_delete_reset.assert_not_called()
-
-        # 严格回滚测试：取消时物理回滚
-        task_id_fmp4_cancel = f"t_fmp4_cancel_{int(time.time() * 1000)}"
-        TaskQueueRepository.create(
-            task_id=task_id_fmp4_cancel, task_type="pikpak_publish", params={"target_channel": "-1001"}
-        )
-        try:
-            is_fmp4_cancelled = False
-
-            def check_fmp4_cancelled():
-                return is_fmp4_cancelled
-
-            context_fmp4_cancel = PublishContext(
-                task_id=task_id_fmp4_cancel,
-                target_chat_id="-1001",
-                is_premium=False,
-                is_cancelled=check_fmp4_cancelled,
-                delay_seconds=0.0,
-            )
-
-            async def stream_fmp4_part(*args, **kwargs):
-                nonlocal is_fmp4_cancelled
-                plan = args[2] if len(args) > 2 else kwargs.get("plan")
-                if plan and plan.part_index == 1:
-                    return 9501, 1000, 10.0, "http://cdn/video.mkv"
-                is_fmp4_cancelled = True
-                raise UploadCancelledError("取消上传")
-
-            with (
-                patch.object(engine, "_precheck_cdn_range", new_callable=AsyncMock),
-                patch(
-                    "app.core.pipeline.engines.pikpak.engine.probe_fmp4_media",
-                    new_callable=AsyncMock,
-                    return_value=(".mkv", True, 100.0, None),
-                ),
-                patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", return_value=plans),
-                patch.object(engine, "_fetch_engine_thumb", new_callable=AsyncMock, return_value=None),
-                patch("app.core.pipeline.engines.pikpak.fmp4.stream_fmp4_volume", side_effect=stream_fmp4_part),
-                patch(
-                    "app.core.pipeline.engines.pikpak.split_loop.delete_published_messages", new_callable=AsyncMock
-                ) as mock_fmp4_delete_cancel,
-            ):
-                with pytest.raises(UploadCancelledError):
-                    await engine._publish_fmp4_split_item(MagicMock(), item, 2044723200, context_fmp4_cancel)
-
-                mock_fmp4_delete_cancel.assert_called_once_with(ANY, -1001, [9501])
-        finally:
-            TaskQueueRepository.delete(task_id_fmp4_cancel)
-
-    finally:
-        TaskQueueRepository.delete(task_id)
+    engine = PikPakStreamTransportEngine(link_provider=AsyncMock())
+    checkpoint = {"strategy": "fmp4", "total_parts": 2, "threshold": 2044723200, "delivered": {"1": 9501}}
+    TaskQueueRepository.create("legacy", "pikpak_publish", {"pikpak_part_checkpoints": {"fid": checkpoint}})
+    context = PublishContext(task_id="legacy", target_chat_id="-1001")
+    client = AsyncMock()
+    with pytest.raises(UnconfirmedPartError, match="旧分卷计划"):
+        await engine._publish_fmp4_split_item(client, PublishItem("fid", "video.mkv", 3000000000), 2044723200, context)
+    assert TaskQueueRepository.get_by_id("legacy")["params"]["pikpak_part_checkpoints"] == {"fid": checkpoint}
+    engine._link_provider.assert_not_awaited()
+    client.delete_messages.assert_not_awaited()
 
 
 @pytest.mark.asyncio

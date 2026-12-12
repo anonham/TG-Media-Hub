@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import secrets
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -49,6 +50,7 @@ from app.models.task import (
 from app.services.forward_service import ForwardService
 from app.services.storage_service import StorageService
 from app.services.upload_meta_gc import gc_task_meta
+from app.volume_plan import Record, gaps, validate
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +178,35 @@ async def _apply_pikpak_resume_mode(
     await TaskQueueRepository.set_error_detail_async(task_id, "")
 
 
+def _validated_plans(params: Record) -> dict[str, Record]:
+    try:
+        plans: dict[str, Record] = params.get("volume_plans", {})
+        for fid, plan in plans.items():
+            validate(plan)
+            if fid != plan["identity"]["file"] or fid in params.get("pikpak_part_checkpoints", {}):
+                raise ValueError("分卷来源冲突")
+        return plans
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="分卷账本不完整或有冲突，已保留记录，请人工核对") from exc
+
+
+def _volume_retry_patch(task: dict[str, Any], missing_only: bool, status: str) -> dict[str, Any]:
+    repair: dict[str, list[str]] = {}
+    params = task.get("params") or {}
+    if missing_only:
+        if task.get("task_type") != "pikpak_publish" or status != "failed":
+            raise HTTPException(status_code=409, detail="仅部分完成的 PikPak 任务可补缺卷")
+        entries = [entry for plan in _validated_plans(params).values() for entry in gaps(plan)]
+        for gap in entries:
+            if not gap["pending"]:
+                repair.setdefault(gap["file_id"], []).append(gap["volume"])
+        if not repair or any(gap["pending"] for gap in entries):
+            raise HTTPException(status_code=409, detail="缺卷为空或存在未核对回执，请先恢复对账")
+    if repair or params.get("volume_repair"):
+        return dict(volume_repair=repair, volume_repair_id=secrets.token_hex(8) if repair else "")
+    return {}
+
+
 async def _load_skippable_task(task_id: str, expected_updated_at: float | None = None) -> dict[str, Any]:
     task = await TaskQueueRepository.get_by_id_async(task_id)
     if not task:
@@ -213,6 +244,8 @@ def _locate_skip_candidate(task: dict[str, Any], target_fid: str | None) -> _Ski
         fid = str(item.get("file_id") or "")
         if not fid.strip() or (target_fid is not None and fid != target_fid):
             continue
+        if fid in params.get("volume_plans", {}):
+            raise HTTPException(status_code=409, detail="文件已有分卷计划，请在任务详情核对分卷")
         name = str(item.get("file_name") or item.get("name") or fid)
         size = int(item.get("file_size_bytes") or item.get("size_bytes") or item.get("file_size") or 0)
         parent = item.get("parent_folder_id") or item.get("parent_id") or ""
@@ -744,6 +777,21 @@ class TaskLifecycleService:
                         continue
                     if str(part_index) == index and 1 <= part_index <= total_parts:
                         parts.append(UnconfirmedPart(file_id=file_id, part_index=part_index, total_parts=total_parts))
+        for fid, plan in _validated_plans(params).items():
+            for v in plan["volumes"]:
+                if op := v.get("pending"):
+                    operation = ("编辑" if op["edit"] else "发送") + (
+                        "占位卡或目录" if op["kind"] == "card" else "视频"
+                    )
+                    parts.append(
+                        UnconfirmedPart(
+                            file_id=fid,
+                            part_index=v["spec"]["part_index"],
+                            total_parts=v["spec"]["total_parts"],
+                            volume_key=v["key"],
+                            operation=operation,
+                        )
+                    )
         return UnconfirmedPartsResponse(
             target_channel=str(params.get("target_channel") or params.get("target_chat") or ""),
             updated_at=task["updated_at"],
@@ -755,7 +803,7 @@ class TaskLifecycleService:
         if task_scheduler.is_task_running(task_id):
             raise HTTPException(status_code=409, detail="请等待执行器停止后再核对分卷")
         if not await TaskQueueRepository.reconcile_unconfirmed_part_async(
-            task_id, req.file_id, req.part_index, req.expected_updated_at, req.msg_id
+            task_id, req.file_id, req.part_index, req.expected_updated_at, req.msg_id, req.volume_key
         ):
             if not await TaskQueueRepository.get_by_id_async(task_id):
                 raise HTTPException(status_code=404, detail="任务不存在")
@@ -850,6 +898,8 @@ class TaskLifecycleService:
         task_id: str,
         sched: TaskScheduler | None = None,
         drain_polls: int = 32,
+        *,
+        missing_only: bool = False,
     ) -> dict[str, Any]:
         active_sched = sched or task_scheduler
         task = await TaskQueueRepository.get_by_id_async(task_id)
@@ -868,7 +918,9 @@ class TaskLifecycleService:
         task = await _await_executor_drain(task_id, status, active_sched, "重试", max_polls=drain_polls)
 
         version = task.get("updated_at")
+        repair_patch = _volume_retry_patch(task, missing_only, status)
         prep_res = await prepare_task_resume(task, persist=False)
+        prep_res.setdefault("patch", {}).update(repair_patch)
         if prep_res.get("completed"):
             if active_sched.is_task_running(task_id):
                 raise HTTPException(status_code=409, detail="任务执行器尚未完全退出 (收尾中)，请稍后再试重试操作")

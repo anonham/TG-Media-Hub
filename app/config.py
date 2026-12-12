@@ -140,8 +140,7 @@ class Settings:
     # 禁放 static/ (前端构建 emptyOutDir 清仓); 资产缺失时发卡降级纯文本, 永不致命。
     PLACEHOLDER_ASSET_PATH: str = os.getenv(
         "PLACEHOLDER_ASSET_PATH",
-        os.path.join(BASE_DIR, "app", "assets", "placeholder_poster.jpg"),
-    )
+    ) or os.path.join(BASE_DIR, "app", "assets", "placeholder_poster.jpg")
 
     # SQLite WAL 自保参数 (由 app/db/database.py 消费; 基础设施级, 不入运行时设置表)
     WAL_CHECKPOINT_INTERVAL_SECONDS: float = float(os.getenv("WAL_CHECKPOINT_INTERVAL_SECONDS", "300.0"))

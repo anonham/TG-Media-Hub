@@ -181,6 +181,7 @@ class PikPakPublisherService:
         # 端口显式装配 (默认=现状单例适配器; 为未来多账号编排留缝)
         transport_engine = PikPakStreamTransportEngine(
             link_provider=jit_link_fn,
+            source_metadata=pikpak_service.get_file_raw,
             thumbnail_link_provider=pikpak_service.get_thumbnail_link,
             registry=DEFAULT_CLIENT_REGISTRY,
             store=DEFAULT_TASK_STORE,

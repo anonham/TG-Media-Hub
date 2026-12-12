@@ -54,8 +54,11 @@
 | `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。本地目录发布的写权限由 `POST /api/publish/inspect` 检查，PikPak 发布使用 `POST /api/pikpak/inspect` | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
-| `DELETE` | `/api/tasks` | 清理所有已完成、已失败或已取消的历史任务 | - |
+| `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，保留有未结算 fMP4 计划的任务 | - |
 | `GET` | `/api/tasks/{task_id}` | 获取指定任务的详细元数据与嵌套 `progress`。`pending_cleanup_ids` 列出已发布、仍待归档或移入回收站的 PikPak 文件 ID | 路径参数 `task_id` |
+| `POST` | `/api/tasks/{task_id}/retry-missing` | 对有缺卷的 PikPak 发布任务执行「只补缺卷」 | 无请求体。仅允许已停止的 `failed` 任务。存在待核对回执或没有缺卷时返回 409 |
+| `GET` | `/api/tasks/{task_id}/unconfirmed-parts` | 查询待核对的分卷操作 | fMP4 记录包含稳定卷号 `volume_key` 和操作 `operation`，任务版本由 `updated_at` 给出 |
+| `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
 | `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
@@ -255,3 +258,9 @@
 系统保持 FastAPI 原生错误响应约定：
 - **业务与鉴权异常（`400` / `401` / `403` / `404` / `409` / `429` / `500`）**：普通错误的 `detail` 为文本，下载冲突的 `detail` 是含 `code` 和 `message` 的对象；准入门禁也可能返回顶层 `error_code`；
 - **请求体校验失败（`422 Unprocessable Entity`）**：返回 Pydantic 标准字段级校验错误列表 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}`。
+
+### PikPak 分卷恢复
+
+任务列表和详情的 `volume_gaps` 返回源文件、主卷或子卷号、起止秒数、失败原因、待核对标记和占位消息 ID。为兼容队列和筛选器，部分完成的任务使用 `failed` 状态。普通恢复继续未完成操作，补传已耗尽重试的卷需使用 `retry-missing`。已确认卷不会被其他卷的失败、取消或重启撤回。完成后的 `params.volume_history` 保存卷号、计划签名和目标消息映射。临时媒体引用只保存在服务端。
+
+子卷先上传到 Telegram 暂存。发布前会校验关键帧、输出时长、音视频包时间戳和相邻采样范围。FFmpeg 不提供可识别的时间戳或切点不安全时，任务保留缺口。消息回执不明时保留该操作，其他卷继续发布。核对后普通重试会先回读 Telegram。手动补传不会发送上次中断时尚未开始的其他卷，这些卷可用普通重试继续。旧检查点无法证明计划一致时需人工核对。首版仅支持一次二分，不做递归切分或定时补传。

@@ -1,0 +1,147 @@
+"""Fail closed on uncertain stream-copy boundaries. Never buffer the media itself."""
+
+import asyncio
+import heapq
+import json
+import math
+import re
+from typing import Any
+
+
+class UnsafeCut(ValueError):
+    pass
+
+
+async def nearby_keyframe(url: str, start: float, end: float, cached: list[float]) -> float:
+    midpoint = (start + end) / 2
+    margin = max(1.0, (end - start) / 4)
+
+    def choose(points: list[float]) -> float | None:
+        return min(
+            (x for x in points if start + margin <= x <= end - margin), key=lambda x: abs(x - midpoint), default=None
+        )
+
+    if hit := choose(cached):
+        return hit
+    # Bound both the packet interval and demuxer probing. No full index rebuild.
+    low = max(start, midpoint - 8)
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v",
+        "error",
+        "-probesize",
+        "2097152",
+        "-analyzeduration",
+        "2000000",
+        "-read_intervals",
+        f"{low:.6f}%+{min(end - low, 18):.6f}",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,flags:format=start_time",
+        "-of",
+        "json",
+        url,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        data, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        if proc.returncode:
+            raise UnsafeCut("局部关键帧探测失败")
+        parsed = json.loads(data)
+        offset = float(parsed["format"]["start_time"])
+        pts = [
+            float(packet["pts_time"]) - offset
+            for packet in parsed["packets"]
+            if "K" in packet["flags"] and "pts_time" in packet
+        ]
+        if hit := choose(pts):
+            return hit
+    except (TimeoutError, ValueError, KeyError, TypeError) as exc:
+        raise UnsafeCut("无法验证局部关键帧") from exc
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    raise UnsafeCut("父卷内没有可靠的关键帧切点")
+
+
+# debug_ts reports packets actually submitted to the muxer before make_zero
+# rebases the timestamps. moof alone loses the source seek offset.
+_PACKET = re.compile(
+    r"\[([va])ost#0:(\d+)/.*?muxer <- .*?pts:(-?\d+) .*?dts:(-?\d+) .*?duration:(\d+) duration_time:([\d.e+-]+)"
+)
+
+
+def _advance(track: dict[str, Any]) -> bool:
+    pts, ticks = heapq.heappop(track["reorder"])
+    contiguous = track["expected"] is None or pts == track["expected"]
+    track["expected"] = pts + ticks
+    return bool(contiguous)
+
+
+class OutputTiming:
+    def __init__(self) -> None:
+        self.tracks: dict[str, dict[str, Any]] = {}
+        self.invalid = False
+
+    def consume(self, line: str) -> None:
+        if "muxer <-" not in line:
+            return
+        match = _PACKET.search(line)
+        if not match:
+            self.invalid = True
+            return
+        kind, index, p, d, n, seconds = match.groups()
+        pts, dts, ticks = int(p), int(d), int(n)
+        if not ticks or float(seconds) <= 0:
+            self.invalid = True
+            return
+        scale = round(ticks / float(seconds))
+        track = self.tracks.setdefault(
+            kind + index, dict(first=pts, end=pts, next=dts, scale=scale, packet=ticks, reorder=[], expected=None)
+        )
+        # Decode order alone cannot detect a duplicated presentation sample
+        # paired with a missing one. Allow bounded reordering for B frames.
+        heapq.heappush(track["reorder"], (pts, ticks))
+        if len(track["reorder"]) > 32 and not _advance(track):
+            self.invalid = True
+        if not scale or track["next"] != dts or scale != track["scale"]:
+            self.invalid = True
+        track.update(first=min(track["first"], pts), end=max(track["end"], pts + ticks), next=dts + ticks)
+
+    def verify(
+        self, start: float, end: float, fragments: list[tuple[int, int, bool | None]], timescale: int, audio_count: int
+    ) -> dict[str, list[float]]:
+        if (
+            self.invalid
+            or "v0" not in self.tracks
+            or not fragments
+            or fragments[0][2] is not True
+            or timescale <= 0
+            or abs(sum(f[1] for f in fragments) / timescale - (end - start)) > 0.001
+            or len(self.tracks) - 1 < audio_count
+        ):
+            raise UnsafeCut("输出分卷关键帧、轨道或时间戳无法验证")
+        result = {}
+        for key, t in self.tracks.items():
+            while t["reorder"]:
+                if not _advance(t):
+                    raise UnsafeCut("输出分卷存在重复或缺失的音视频采样")
+            first = t["first"] / t["scale"]
+            last = t["end"] / t["scale"]
+            tolerance = 0.001 if key == "v0" else min(0.05, t["packet"] / t["scale"] + 0.001)
+            if not -0.001 <= first <= tolerance or not -0.001 <= last - (end - start) <= tolerance:
+                raise UnsafeCut("输出分卷的音视频范围偏离父卷")
+            result[key] = [start + first, start + last]
+        return result
+
+
+def verify_join(left: dict[str, list[float]], right: dict[str, list[float]]) -> None:
+    if (
+        "v0" not in left
+        or left.keys() != right.keys()
+        or any(not math.isclose(t[1], right[k][0], abs_tol=0.0001) for k, t in left.items())
+    ):
+        raise UnsafeCut("子卷音视频采样存在重叠或缺失")

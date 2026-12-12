@@ -189,6 +189,7 @@ def pik_env(tmp_dir, monkeypatch):
         return [f"https://cdn.fake.test/dl/{fid}?X-Sign=FAKESIGN" for fid in file_ids]
 
     monkeypatch.setattr("app.services.pikpak_service.get_download_links", fake_links)
+    monkeypatch.setattr("app.services.pikpak_service.get_thumbnail_link", AsyncMock(return_value=None))
     monkeypatch.setattr("app.core.stream_chunk_provider.PikPakStreamChunkProvider", _StubProvider)
 
     async def fake_inspect(*a, **k):

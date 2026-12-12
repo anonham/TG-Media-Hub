@@ -61,7 +61,13 @@
             :class="{ 'status-tag-running': task.status === 'running' }"
           >
             <span v-if="task.status === 'running'" class="pulse-dot-inline"></span>
-            {{ task.status }}
+            {{
+              task.status === 'failed' && task.volume_gaps?.length
+                ? task.volume_gaps.some((g) => g.pending)
+                  ? '回执待核对'
+                  : '部分完成，待补传'
+                : task.status
+            }}
           </n-tag>
         </template>
         <span

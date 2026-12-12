@@ -7,8 +7,15 @@
     <template v-if="snapshot?.parts.length">
       <strong>待核对分卷</strong>
       <p>请先在目标频道 {{ snapshot.target_channel }} 核对以下分卷。</p>
-      <div v-for="part in snapshot.parts" :key="JSON.stringify([part.file_id, part.part_index])" class="part">
-        <span>文件 {{ part.file_id }} · 第 {{ part.part_index }} / {{ part.total_parts }} 卷</span>
+      <div
+        v-for="part in snapshot.parts"
+        :key="JSON.stringify([part.file_id, part.volume_key ?? part.part_index])"
+        class="part"
+      >
+        <span
+          >文件 {{ part.file_id }} · 第 {{ part.volume_key ?? part.part_index }} / {{ part.total_parts }} 卷
+          {{ part.operation }}</span
+        >
         <n-button size="small" @click="review(part, false)">未送达</n-button>
         <n-button size="small" @click="review(part, true)">已送达</n-button>
       </div>
@@ -17,13 +24,15 @@
       <form v-if="selection" @submit.prevent="submit">
         <strong :id="titleId">{{ selection.delivered ? '登记已送达消息' : '确认恢复时重发此卷？' }}</strong>
         <p>
-          目标频道 {{ selection.channel }} · 文件 {{ selection.part.file_id }} · 第 {{ selection.part.part_index }} 卷
+          目标频道 {{ selection.channel }} · 文件 {{ selection.part.file_id }} · 第
+          {{ selection.part.volume_key ?? selection.part.part_index }} 卷 {{ selection.part.operation }}
         </p>
         <label v-if="selection.delivered">
           频道消息 ID
           <input v-model="messageId" type="text" inputmode="numeric" pattern="[1-9][0-9]*" required />
         </label>
-        <p>{{ selection.delivered ? '恢复时会跳过此卷。' : '仅在确认该卷未送达时重发。' }}</p>
+        <p v-if="selection.part.volume_key">恢复时会先向 Telegram 核对媒体和说明。仅在确认原操作未生效时选择未送达。</p>
+        <p v-else>{{ selection.delivered ? '恢复时会跳过此卷。' : '仅在确认该卷未送达时重发。' }}</p>
         <div class="actions">
           <button type="button" autofocus :disabled="saving" @click="confirmation?.close()">取消</button>
           <button type="submit" :disabled="saving || (selection.delivered && !validMessageId)">确认核对结果</button>
@@ -100,6 +109,7 @@ async function submit() {
       expected_updated_at: result.version,
       file_id: result.part.file_id,
       part_index: result.part.part_index,
+      ...(result.part.volume_key ? { volume_key: result.part.volume_key } : {}),
       msg_id: result.delivered ? Number(messageId.value) : null,
     })
     message.success('分卷核对结果已保存')

@@ -103,6 +103,9 @@ class TransportOutcome:
     retry_after_s: int = 0
     flood_marked: bool = False
     history_recorded: bool = False
+    missing_volumes: list[str] = field(default_factory=list)
+    pending_volumes: list[str] = field(default_factory=list)
+    unfinished_volumes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -176,6 +179,11 @@ class PublishContext:
     # 仅暂停触发, 取消不排水照常立即中断。上下文每次执行新建, resume 自然复位。
     sent_placeholder_keys: set[str] = field(default_factory=set)  # 已发送占位卡特征键账本 (任务级发卡幂等)
     pending_cleanup_ids: set[str] = field(default_factory=set)  # 已发布但尚未完成清理的远端 file_id 账本 (跨重试恢复)
+    repair_id: str = ""
+    volume_plans: dict[str, Any] = field(default_factory=dict, repr=False)
+    volume_repair: dict[str, list[str]] = field(default_factory=dict)
+    volume_history: set[str] = field(default_factory=set)
+    volume_poster: dict[str, Any] = field(default_factory=dict, repr=False)
     split_strategy: str | None = None  # 超限大文件流式切片策略 ("fmp4_universal" | "raw")
     auto_remux_mpegts_to_mp4: bool = (
         False  # 由发布门面从 system_settings 注入 (生产默认 True; 裸构造保底 False 不破坏纯 raw 单测)

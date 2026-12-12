@@ -3297,6 +3297,10 @@ export type ReconcilePartRequest = {
      * Part Index
      */
     part_index: number;
+    /**
+     * Volume Key
+     */
+    volume_key?: string | null;
 };
 
 /**
@@ -4050,6 +4054,10 @@ export type TaskResponse = {
      * Updated At
      */
     updated_at: number;
+    /**
+     * Volume Gaps
+     */
+    volume_gaps?: Array<VolumeGap>;
 };
 
 /**
@@ -4301,6 +4309,10 @@ export type UnconfirmedPart = {
      */
     file_id: string;
     /**
+     * Operation
+     */
+    operation?: string | null;
+    /**
      * Part Index
      */
     part_index: number;
@@ -4308,6 +4320,10 @@ export type UnconfirmedPart = {
      * Total Parts
      */
     total_parts: number;
+    /**
+     * Volume Key
+     */
+    volume_key?: string | null;
 };
 
 /**
@@ -4372,6 +4388,44 @@ export type ValidationError = {
      * Error Type
      */
     type: string;
+};
+
+/**
+ * VolumeGap
+ */
+export type VolumeGap = {
+    /**
+     * Card Id
+     */
+    card_id?: number | null;
+    /**
+     * End
+     */
+    end: number;
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Pending
+     */
+    pending: boolean;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Start
+     */
+    start: number;
+    /**
+     * Volume
+     */
+    volume: string;
 };
 
 /**
@@ -6842,6 +6896,40 @@ export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses = {
 };
 
 export type RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponse = RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses[keyof RetryTaskCleanupApiTasksTaskIdRetryCleanupPostResponses];
+
+export type RetryMissingApiTasksTaskIdRetryMissingPostData = {
+    body?: never;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/retry-missing';
+};
+
+export type RetryMissingApiTasksTaskIdRetryMissingPostErrors = {
+    /**
+     * 任务状态冲突或已有活跃的相同下载任务
+     */
+    409: TaskRetryConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RetryMissingApiTasksTaskIdRetryMissingPostError = RetryMissingApiTasksTaskIdRetryMissingPostErrors[keyof RetryMissingApiTasksTaskIdRetryMissingPostErrors];
+
+export type RetryMissingApiTasksTaskIdRetryMissingPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskActionResponse;
+};
+
+export type RetryMissingApiTasksTaskIdRetryMissingPostResponse = RetryMissingApiTasksTaskIdRetryMissingPostResponses[keyof RetryMissingApiTasksTaskIdRetryMissingPostResponses];
 
 export type GetSkipCandidateApiTasksTaskIdSkipCurrentGetData = {
     body?: never;

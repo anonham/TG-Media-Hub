@@ -1471,6 +1471,50 @@ def test_retry_endpoint_clears_safe_paused_strikes_and_global_cooldown():
         TaskQueueRepository.delete(task_id)
 
 
+def test_volume_repair_api_keeps_media_references_private_and_validates_the_journal():
+    from types import SimpleNamespace
+
+    from app.core.iso_bmff.fragmented import Fmp4PartPlan
+    from app.core.pipeline.engines.pikpak.volume_publish import create_plan
+
+    task_id = "repair-volume"
+    url = f"/api/tasks/{task_id}"
+    headers = auth_headers()
+    channel = SimpleNamespace(
+        item=SimpleNamespace(upload_name="demo.mp4"),
+        plan_volumes=lambda: [Fmp4PartPlan(1, 1, 0, 8, 8, "demo.mp4")],
+    )
+    plan = create_plan(channel, {"version": 1, "file": "f", "name": "demo.mp4", "duration": 8})
+    plan["poster"] = {"ref": "private-media-reference"}
+    plan["volumes"][0]["gap"] = "无安全切点"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {"target_channel": "@target", "remote_files": [{"file_id": "f", "name": "demo.mp4", "size_bytes": 100}]},
+        status="failed",
+    )
+    assert client.post(url + "/retry-missing", headers=headers).status_code == 409
+    TaskQueueRepository.save_volume_plan(task_id, "f", plan, 0)
+    detail = client.get(url, headers=headers)
+    page = client.get("/api/tasks?page=1", headers=headers)
+    for response in (detail, page):
+        assert response.status_code == 200
+        assert "private-media-reference" not in response.text
+        assert "volume_plans" not in response.text
+    assert detail.json()["volume_gaps"][0]["reason"] == "无安全切点"
+    assert page.json()["items"][0]["volume_gaps"] == detail.json()["volume_gaps"]
+    assert client.post(url + "/retry-missing", headers=headers).json()["status"] == "queued"
+    assert TaskQueueRepository.get_by_id(task_id)["params"]["volume_repair"] == {"f": ["1"]}
+    assert client.post(url + "/retry-missing", headers=headers).status_code != 200
+
+    TaskQueueRepository.update_status(task_id, "failed")
+    plan["signature"] = "invalid"
+    TaskQueueRepository.merge_params(task_id, {"volume_plans": {"f": plan}})
+    assert client.post(url + "/retry-missing", headers=headers).status_code == 409
+    assert client.get(url + "/unconfirmed-parts", headers=headers).status_code == 409
+    assert TaskQueueRepository.get_by_id(task_id)["params"]["volume_plans"]["f"] == plan
+
+
 def test_unconfirmed_part_contract(monkeypatch):
     task_id = "reconcile"
     url = f"/api/tasks/{task_id}/unconfirmed-parts"

@@ -101,13 +101,14 @@ RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
         --enable-decoder=h264,hevc,libdav1d,vp8,vp9,mpeg4,mpeg2video,mpeg1video,wmv3,vc1,theora,flv,h263,mjpeg,png,webp,gif,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,mp1,opus,vorbis,flac,alac,wmav1,wmav2,wmapro,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_u8,pcm_alaw,pcm_mulaw \
         --enable-encoder=aac,mjpeg \
         --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mpegaudio,aac,aac_latm,ac3,dca,opus,vorbis,flac,mjpeg,mlp \
-        --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,dump_extra,null \
+        --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,dump_extra,noise,null \
         --enable-filter=scale,setsar,format,aformat,aresample,anull,null,transpose,vflip,hflip,rotate \
     && make -j"$(nproc)" \
     && make install \
     && strip --strip-all /out/bin/ffmpeg /out/bin/ffprobe \
     && /out/bin/ffmpeg -hide_banner -h muxer=mp4 | grep -F "min_frag_duration" >/dev/null \
     && /out/bin/ffmpeg -hide_banner -decoders | grep -F "libdav1d" >/dev/null \
+    && /out/bin/ffmpeg -hide_banner -bsfs | grep -Fx "noise" >/dev/null \
     && /out/bin/ffprobe -version >/dev/null
 
 

@@ -7,21 +7,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from telethon.errors import FloodError, FloodPremiumWaitError, FloodWaitError
+from telethon.errors import FloodError, FloodWaitError
 from telethon.tl.types import MessageEmpty
 
 from app.core import fmp4_pipe_uploader as fmp4_mod
-from app.core import stream_chunk_provider as scp_mod
 from app.core.e2e_capture import E2ECaptureSession
-from app.core.pikpak.taxonomy import (
-    PikPakPublishRetryableError,
-    PikPakPublishRiskControlError,
-    PikPakPublishThrottledError,
-    PikPakTransientError,
-)
-from app.core.pikpak.taxonomy import (
-    PikPakRiskControlError as CliPikPakRiskControlError,
-)
 from app.core.pipeline.engines._common import (
     ProgressReporter,
     _inter_part_breathing_delay,
@@ -196,35 +186,6 @@ async def get_saved_checkpoints(
     return {}
 
 
-_PRESERVE_DELIVERY_EXC_TYPES = (
-    UnconfirmedPartError,
-    FloodWaitError,
-    FloodError,
-    UploadPausedError,
-    scp_mod.PikPakThrottledError,
-    PikPakPublishThrottledError,
-    scp_mod.PikPakRiskControlError,
-    CliPikPakRiskControlError,
-    PikPakPublishRiskControlError,
-    RetryableTaskError,
-    PikPakPublishRetryableError,
-    scp_mod.ChunkFetchTransientError,
-    PikPakTransientError,
-    scp_mod.PikPakLinkExpiredError,
-)
-
-
-def _should_preserve_delivered_volumes(context: PublishContext, last_split_exc: BaseException | None) -> bool:
-    """非惩罚性保全谓词:
-    暂停 / CDN 频控冷却 / 风控 / 瞬态重试一律保全已发分卷; 显式取消或致命错误 (含 Telegram send_file 连续 FloodWait 耗尽) 优先物理回滚。"""
-    is_cancelled = bool(
-        (context.is_cancelled and context.is_cancelled()) or isinstance(last_split_exc, UploadCancelledError)
-    )
-    is_paused = bool((context.is_paused and context.is_paused()) or isinstance(last_split_exc, UploadPausedError))
-    is_preserve_exc = isinstance(last_split_exc, _PRESERVE_DELIVERY_EXC_TYPES)
-    return (is_paused or is_preserve_exc) and not is_cancelled
-
-
 async def _dispose_failed_delivery(
     *,
     channel: SplitChannel,
@@ -237,34 +198,9 @@ async def _dispose_failed_delivery(
     task_store: TaskStorePort,
     has_manual_receipts: bool = False,
 ) -> None:
-    """失败处置: 严格回滚谓词 → 非惩罚性保全 / 物理回滚 +
-    检查点清理, 末尾统一 fail_pending_parts。"""
-    # 严格回滚谓词: 显式取消或致命不可恢复异常物理回滚; 暂停/冷却/风控/瞬态重试一律非惩罚性保全已发分卷
-    if (
-        has_manual_receipts
-        or isinstance(last_split_exc, UnconfirmedPartError)
-        or _should_preserve_delivered_volumes(context, last_split_exc)
-    ):
-        if delivered_message_ids:
-            logger.info(
-                "🛡️ %s 非惩罚性保全: 任务中断 (暂停/冷却/重试)，保全已交付的 %d 条分卷消息 (IDs: %s)",
-                channel.channel_label,
-                len(delivered_message_ids),
-                delivered_message_ids,
-            )
-    elif delivered_message_ids:
-        # 直调模块函数 (原经 channel.engine 属性 getattr 的测试兼容垫片废除)
-        await task_store.begin_part_rollback(context.task_id, item.item_id)
-        deleted_ok = await delete_published_messages(client, context.target_chat_id, delivered_message_ids)
-        if deleted_ok:
-            capture_session.mark_rolled_back()
-            await task_store.clear_part_checkpoint(context.task_id, item.item_id)
-        else:
-            logger.warning(
-                "⚠️ %s 回滚清理已交付分卷失败，保留检查点以便后续恢复或清理 (IDs: %s)",
-                channel.channel_label,
-                delivered_message_ids,
-            )
+    """Interruption never revokes messages, even on explicit cancellation."""
+    if delivered_message_ids:
+        logger.info("保留 %d 条已确认的分卷消息", len(delivered_message_ids))
     capture_session.fail_pending_parts(f"{channel.channel_name} publish aborted before volume completion")
 
 
@@ -292,8 +228,8 @@ async def _replan_after_oversize(
     last_part_exc: Exception | None,
     task_store: TaskStorePort,
 ) -> int:
-    """超限熔断处置: 通道重规划 (回滚已发卷 + 强制分卷数 + 直链刷新) → 成功后清检查点。"""
-    forced_parts = await channel.handle_oversize(
+    """非队列通道仅在未交付任何卷时允许调整初始卷数。"""
+    return await channel.handle_oversize(
         client=client,
         context=context,
         capture_session=capture_session,
@@ -305,8 +241,6 @@ async def _replan_after_oversize(
         item_id=item.item_id,
         task_store=task_store,
     )
-    await task_store.clear_part_checkpoint(context.task_id, item.item_id)
-    return forced_parts
 
 
 def _resolve_plan_signature(channel: SplitChannel, plans: Sequence[SplitVolumePlan]) -> str | None:
@@ -333,41 +267,16 @@ async def _reconcile_resume_plan_count(
     item: PublishItem,
     task_store: TaskStorePort,
 ) -> list[int]:
-    """恢复规划分卷数或切分边界签名与检查点不一致时先清理陈旧消息再清空检查点；删失败保留检查点并上抛重试."""
-    count_mismatch = saved_total_parts is not None and len(plans) != saved_total_parts
-    signature_mismatch = saved_plan_signature != plan_signature
-    if replan_count == 0 and (count_mismatch or signature_mismatch):
-        if has_manual_receipts:
-            raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
-        if not saved_delivered_ids:
-            return []
-        logger.warning(
-            "⚠️ %s 恢复分卷计划与历史检查点不一致 (count: %d vs %s, signature_match=%s)，先清理 %d 条陈旧已发消息再重传",
-            channel.channel_label,
-            len(plans),
-            saved_total_parts,
-            not signature_mismatch,
-            len(saved_delivered_ids),
+    """An incompatible receipt is evidence for manual reconciliation."""
+    if (
+        replan_count == 0
+        and (saved_delivered_ids or has_manual_receipts)
+        and (
+            (saved_total_parts is not None and len(plans) != saved_total_parts)
+            or saved_plan_signature != plan_signature
         )
-        try:
-            await task_store.begin_part_rollback(context.task_id, item.item_id)
-            deleted_ok = await delete_published_messages(
-                client,
-                context.target_chat_id,
-                saved_delivered_ids,
-                propagate_flood_wait=True,
-            )
-        except (FloodWaitError, FloodError) as fw_err:
-            wait_sec = float(getattr(fw_err, "seconds", 60) or 60)
-            raise RetryableTaskError(
-                f"分卷计划变更清理历史消息遇 FloodWait ({int(wait_sec)}s)，保留检查点等待重试",
-                retry_after=wait_sec,
-                is_flood_wait=not isinstance(fw_err, FloodPremiumWaitError),
-            ) from fw_err
-        if deleted_ok is False:
-            raise RetryableTaskError("分卷计划变更清理历史消息失败，保留检查点等待重试")
-        await task_store.clear_part_checkpoint(context.task_id, item.item_id)
-        return []
+    ):
+        raise UnconfirmedPartError(_MANUAL_RECEIPT_PLAN_CONFLICT)
     return saved_delivered_ids
 
 
@@ -421,7 +330,7 @@ async def _persist_checkpoint_with_compensation(
     client: Any,
     delivered_message_ids: list[int],
 ) -> None:
-    """持久化单卷检查点 (重试 1 次); 仍失败则补偿删除本次未记账分卷并转 RetryableTaskError."""
+    """持久化单卷检查点，失败时保留待确认记录。"""
     if msg_id and msg_id not in delivered_message_ids:
         delivered_message_ids.append(msg_id)
     for cp_attempt in range(2):
@@ -443,29 +352,6 @@ async def _persist_checkpoint_with_compensation(
         except Exception as cp_err:
             if cp_attempt == 0:
                 continue
-            if msg_id:
-                try:
-                    await task_store.begin_part_rollback(context.task_id, item.item_id)
-                except Exception as mark_err:
-                    raise UnconfirmedPartError() from mark_err
-                comp_ok = await delete_published_messages(client, context.target_chat_id, [msg_id])
-                if comp_ok:
-                    await _persist_part_checkpoint(
-                        task_store=task_store,
-                        context=context,
-                        item=item,
-                        channel=channel,
-                        total_parts=total_parts,
-                        threshold=threshold,
-                        part_index=part_index,
-                        msg_id=0,
-                        plan_signature=plan_signature,
-                    )
-                    if msg_id in delivered_message_ids:
-                        delivered_message_ids.remove(msg_id)
-                    raise RetryableTaskError(
-                        f"分卷 Part {part_index}/{total_parts} 检查点落盘失败，已回滚当前分卷等待重试: {cp_err}"
-                    ) from cp_err
             raise UnconfirmedPartError() from cp_err
 
 
@@ -567,7 +453,7 @@ async def execute_split_loop(
 
     将 VSSE 虚拟分卷与 fMP4 动态分卷中同构的检查点记录与清理、
     幂等跳过已发分卷、JIT 跨卷索链刷新、分卷间呼吸等待、
-    异常判定与非惩罚性保全/物理回滚逻辑统一收敛。
+    已交付卷在任何中断下保留。
     持久层经 TaskStorePort 注入 (None → 默认单例适配器)。
     """
     task_store = store or DEFAULT_TASK_STORE
@@ -734,7 +620,6 @@ async def execute_split_loop(
             logger.debug("关闭 channel 异常 (非致命): %s", cl_err)
 
         if not publish_success:
-            # 保全/回滚谓词与失败处置下沉 _dispose_failed_delivery
             await _dispose_failed_delivery(
                 channel=channel,
                 item=item,

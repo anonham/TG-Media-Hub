@@ -1,7 +1,7 @@
 """execute_split_loop 分卷主循环契约测试 (characterization).
 
 锁定统一分卷主循环的编排契约: 检查点幂等跳过 / JIT 索链 / oversize 重规划 /
-非惩罚性保全 vs 物理回滚判定矩阵 / aclose 兜底。行为以当前实现为准 (重构安全网)。
+中断后保留成功卷与回执 / aclose 兜底。行为以当前实现为准 (重构安全网)。
 """
 
 import contextlib
@@ -58,8 +58,7 @@ def _make_channel(plans_by_call: list[list[MagicMock]]) -> MagicMock:
 
 
 def _repo_patches(row: dict[str, Any] | None = None) -> tuple[contextlib.ExitStack, MagicMock]:
-    """统一 patch 面: 返回 (ExitStack, 回滚函数 mock) —— 回滚经 split_loop 模块函数直调
-    。"""
+    """统一 patch 面，返回 ExitStack 和用于断言未自动删帖的 mock。"""
     stack = contextlib.ExitStack()
     m_rollback = stack.enter_context(patch(f"{CKPT_MODULE}.delete_published_messages", new_callable=AsyncMock))
     for ctx in [
@@ -193,7 +192,7 @@ async def test_oversize_replans_with_forced_parts_then_succeeds() -> None:
     channel.handle_oversize.assert_awaited_once()
     assert channel.handle_oversize.await_args.kwargs["replan_count"] == 1
     capture.discard_part_sink.assert_called_once()
-    m_clr.assert_awaited_once()  # 重规划时清理，发送成功后保留到文件入账
+    m_clr.assert_not_awaited()
     assert outcome.message_ids == [911, 912, 913]
 
 
@@ -231,8 +230,8 @@ async def test_preserve_exceptions_keep_delivered_volumes(exc: Exception) -> Non
 
 
 @pytest.mark.asyncio
-async def test_cancelled_and_generic_exceptions_physically_rollback() -> None:
-    """严格回滚谓词: 显式取消与未知异常 → 物理删除已发孤儿消息 + 标记回滚 + 清检查点。"""
+async def test_cancelled_and_generic_exceptions_preserve_receipts() -> None:
+    """显式取消与未知异常均保留已发消息与检查点。"""
     for stream_exc in (UploadCancelledError("cancelled"), RuntimeError("boom")):
         plans = [_make_plan(1, 2), _make_plan(2, 2)]
         channel = _make_channel([plans])
@@ -251,8 +250,8 @@ async def test_cancelled_and_generic_exceptions_physically_rollback() -> None:
                 link_provider=AsyncMock(),
                 reporter=MagicMock(),
             )
-        m_rollback.assert_awaited_once_with(client, -100123, [111])
-        capture.mark_rolled_back.assert_called_once()
+        m_rollback.assert_not_awaited()
+        capture.mark_rolled_back.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -329,7 +328,7 @@ async def test_checkpoint_read_failure_preserves_delivery_until_retry(failure_re
 
 @pytest.mark.asyncio
 async def test_split_loop_resume_tracks_saved_ids_on_early_cancel() -> None:
-    """恢复执行在首次分卷检查前即被取消时，仍必须回滚删除所有已保存分卷消息."""
+    """恢复执行在首次分卷检查前即被取消时，仍保留所有已保存分卷消息。"""
     plans = [
         MagicMock(part_index=1, total_parts=2, part_name="p1.mp4"),
         MagicMock(part_index=2, total_parts=2, part_name="p2.mp4"),
@@ -371,13 +370,12 @@ async def test_split_loop_resume_tracks_saved_ids_on_early_cancel() -> None:
             link_provider=AsyncMock(),
             reporter=MagicMock(),
         )
-    m_del.assert_awaited_once_with(client, -1001, [101, 102])
+    m_del.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_split_loop_compensates_delivery_when_checkpoint_persist_fails() -> None:
-    """stream_part 成功后若检查点持久化失败，先补偿删除当前分卷并转 RetryableTaskError."""
-    from app.core.scheduler import RetryableTaskError
+async def test_split_loop_retains_delivery_when_checkpoint_persist_fails() -> None:
+    """检查点写入失败保留消息，等待人工核对。"""
 
     plans = [
         MagicMock(part_index=1, total_parts=2, part_name="p1.mp4"),
@@ -409,7 +407,7 @@ async def test_split_loop_compensates_delivery_when_checkpoint_persist_fails() -
             new_callable=AsyncMock,
             return_value=True,
         ) as m_del,
-        pytest.raises(RetryableTaskError),
+        pytest.raises(UnconfirmedPartError),
     ):
         await execute_split_loop(
             channel=channel,
@@ -421,14 +419,13 @@ async def test_split_loop_compensates_delivery_when_checkpoint_persist_fails() -
             link_provider=AsyncMock(),
             reporter=MagicMock(),
         )
-    # 仅补偿删除未记账的 Part 2 (202)，Part 1 (101) 得以保全
-    m_del.assert_awaited_once_with(client, -1001, [202])
+    m_del.assert_not_awaited()
     m_clr.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_split_loop_preserves_checkpoint_when_replan_or_dispose_delete_fails() -> None:
-    """_replan_after_oversize 与 _dispose_failed_delivery 在回滚删除失败时保留检查点."""
+async def test_split_loop_preserves_checkpoint_on_interrupted_replan() -> None:
+    """重规划中断时保留检查点，不尝试删除已发消息。"""
     from app.core.pipeline.engines.pikpak.split_loop import _dispose_failed_delivery, _replan_after_oversize
     from app.core.scheduler import RetryableTaskError
 
@@ -474,14 +471,14 @@ async def test_split_loop_preserves_checkpoint_when_replan_or_dispose_delete_fai
             last_split_exc=RuntimeError("boom"),
             task_store=store,
         )
-    m_del.assert_awaited_once_with(client, ctx.target_chat_id, [11])
+    m_del.assert_not_awaited()
     capture.mark_rolled_back.assert_not_called()
     store.clear_part_checkpoint.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_split_loop_resume_uses_saved_total_parts_and_cleans_mismatch():
-    """恢复执行时沿用保存的分卷数 forced_parts; 若仍不匹配则清理旧消息与检查点."""
+async def test_split_loop_resume_uses_saved_total_parts_and_blocks_mismatch():
+    """恢复执行时沿用保存的分卷数 forced_parts，若仍不匹配则保留旧消息与检查点。"""
     row = {
         "params": {
             "pikpak_part_checkpoints": {
@@ -552,8 +549,9 @@ async def test_split_loop_resume_uses_saved_total_parts_and_cleans_mismatch():
             new_callable=AsyncMock,
             side_effect=_trace_delete,
         ) as m_del,
+        pytest.raises(UnconfirmedPartError),
     ):
-        out2 = await execute_split_loop(
+        await execute_split_loop(
             channel=channel,
             item=item,
             context=ctx,
@@ -563,11 +561,9 @@ async def test_split_loop_resume_uses_saved_total_parts_and_cleans_mismatch():
             link_provider=AsyncMock(),
             reporter=MagicMock(),
         )
-    m_del.assert_awaited_once_with(client2, ctx.target_chat_id, [111], propagate_flood_wait=True)
-    m_clr.assert_awaited_once()
-    assert events.index("delete") < events.index("stream:1")
-    assert events.index("clear") < events.index("stream:1")
-    assert out2.message_ids == [444, 555]
+    m_del.assert_not_awaited()
+    m_clr.assert_not_awaited()
+    assert events == []
 
 
 @pytest.mark.parametrize(
@@ -576,7 +572,6 @@ async def test_split_loop_resume_uses_saved_total_parts_and_cleans_mismatch():
 )
 async def test_resume_plan_cleanup_preserves_checkpoint_on_telegram_throttle(error_type, is_flood_wait):
     from app.core.pipeline.engines.pikpak.split_loop import _reconcile_resume_plan_count
-    from app.core.scheduler import RetryableTaskError
 
     context = _make_context()
     item = _make_item()
@@ -584,7 +579,7 @@ async def test_resume_plan_cleanup_preserves_checkpoint_on_telegram_throttle(err
     rejection = error_type(request=None, capture=23)
     client = MagicMock(delete_messages=AsyncMock(side_effect=rejection))
 
-    with pytest.raises(RetryableTaskError) as raised:
+    with pytest.raises(UnconfirmedPartError):
         await _reconcile_resume_plan_count(
             replan_count=0,
             saved_total_parts=2,
@@ -598,11 +593,8 @@ async def test_resume_plan_cleanup_preserves_checkpoint_on_telegram_throttle(err
             task_store=store,
         )
 
-    assert raised.value.__cause__ is rejection
-    assert raised.value.retry_after == 23.0
-    assert raised.value.is_flood_wait is is_flood_wait
-    store.begin_part_rollback.assert_awaited_once_with(context.task_id, item.item_id)
-    client.delete_messages.assert_awaited_once_with(context.target_chat_id, [111])
+    store.begin_part_rollback.assert_not_awaited()
+    client.delete_messages.assert_not_awaited()
     store.clear_part_checkpoint.assert_not_awaited()
 
 
@@ -610,8 +602,6 @@ async def test_resume_plan_cleanup_preserves_checkpoint_on_telegram_throttle(err
 async def test_split_loop_keeps_checkpoint_when_delete_fails_and_closes_on_peek_cancel():
     """删消息失败不清理检查点; peek 期间取消仍调用 channel.aclose()."""
     import asyncio
-
-    from app.core.scheduler import RetryableTaskError
 
     row = {
         "params": {
@@ -637,7 +627,7 @@ async def test_split_loop_keeps_checkpoint_when_delete_fails_and_closes_on_peek_
     with (
         patch.object(TaskQueueRepository, "get_by_id_async", new_callable=AsyncMock, return_value=row),
         patch.object(TaskQueueRepository, "clear_part_checkpoint_async", new_callable=AsyncMock) as m_clr,
-        pytest.raises(RetryableTaskError),
+        pytest.raises(UnconfirmedPartError),
     ):
         await execute_split_loop(
             channel=channel,
@@ -676,11 +666,9 @@ async def test_split_loop_keeps_checkpoint_when_delete_fails_and_closes_on_peek_
 
 
 @pytest.mark.asyncio
-async def test_split_loop_delete_messages_flood_wait_preserves_retry_after():
-    """分卷变更清理旧消息遇 FloodWaitError 时必须透传 retry_after 与因果链, 不得被吞."""
+async def test_split_loop_incompatible_plan_never_deletes_even_if_delete_would_flood():
+    """分卷变更时不发起删除请求，避免误删与额外限流。"""
     from telethon.errors import FloodWaitError
-
-    from app.core.scheduler import RetryableTaskError
 
     row = {
         "params": {
@@ -709,7 +697,7 @@ async def test_split_loop_delete_messages_flood_wait_preserves_retry_after():
     with (
         patch.object(TaskQueueRepository, "get_by_id_async", new_callable=AsyncMock, return_value=row),
         patch.object(TaskQueueRepository, "clear_part_checkpoint_async", new_callable=AsyncMock) as m_clr,
-        pytest.raises(RetryableTaskError) as exc_info,
+        pytest.raises(UnconfirmedPartError),
     ):
         await execute_split_loop(
             channel=channel,
@@ -721,8 +709,7 @@ async def test_split_loop_delete_messages_flood_wait_preserves_retry_after():
             link_provider=AsyncMock(),
             reporter=MagicMock(),
         )
-    assert exc_info.value.retry_after == 42.0
-    assert exc_info.value.__cause__ is fw
+    mock_client.delete_messages.assert_not_awaited()
     m_clr.assert_not_awaited()
 
 

@@ -45,6 +45,7 @@ from app.core.stream_chunk_provider import (
 from app.core.stream_chunk_provider import (
     PikPakNotFoundError as ProviderPikPakNotFoundError,
 )
+from app.core.volume_timing import OutputTiming
 
 __all__ = [
     "PART_SIZE",
@@ -642,16 +643,46 @@ def _inject_sidx_and_patch_durations(
     patch_all_durations(part_0_buffer, real_duration)
 
 
+def _enable_packet_timing(cmd: list[str], start: float, end: float) -> None:
+    cmd[cmd.index("-loglevel") + 1] = "info"
+    cmd[1:1] = ["-debug_ts", "-nostats", "-xerror"]
+    # Input seeking can repeat an audio packet from the preceding child.
+    # Drop preroll before timestamp rebasing, preserving any ADTS conversion.
+    drop = r"noise=drop=lt(pts*tb\,0)"
+    pos = cmd.index("-c:v") if "-c:v" in cmd else cmd.index("-map")
+    # -t on the input stops on DTS. B frames can otherwise pull the first
+    # packets of the next GOP into this segment. Keep preroll video visible
+    # to the verifier so an off-keyframe seek still fails closed.
+    for idx, arg in enumerate(cmd):
+        if arg == "-ss":
+            cmd[idx + 1] = f"{start:.6f}"
+        elif arg == "-t":
+            cmd[idx + 1] = f"{end - start:.6f}"
+    stop = rf"noise=drop=gte(pts*tb\,{end - start - 0.000001:.6f})"
+    cmd[pos:pos] = ["-bsf:a", drop, "-bsf:v", stop]
+    for idx, arg in enumerate(cmd):
+        if arg.startswith("-bsf:a:"):
+            # Drop preroll before aac_adtstoasc attaches AudioSpecificConfig
+            # to its first output packet, or the MP4 can lose its decoder config.
+            cmd[idx + 1] = drop + "," + cmd[idx + 1]
+
+
 async def _drain_stderr_lines(
     proc_stderr: asyncio.StreamReader,
     stderr_lines: collections.deque[str],
+    timing: OutputTiming | None = None,
 ) -> None:
     while True:
         try:
             line = await proc_stderr.readline()
             if not line:
                 break
-            stderr_lines.append(line.decode(errors="replace"))
+            decoded = line.decode(errors="replace")
+            if timing is not None:
+                timing.consume(decoded)
+                if " -> " in decoded or " <- " in decoded:
+                    continue
+            stderr_lines.append(decoded)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -802,6 +833,9 @@ class _Fmp4StreamSession:
         if self.inspect_sink:
             await self.inspect_sink(part_idx, total_flag, data)
         else:
+            cache = self.uploader.prefix_cache
+            if cache is not None and 0 <= part_idx < 8 and len(data) <= PART_SIZE:
+                cache[part_idx] = data
             await self.uploader._enqueue_chunk(
                 (part_idx, total_flag, data),
                 is_cancelled=self.is_cancelled,
@@ -1032,6 +1066,7 @@ class ZeroDiskFmp4StreamUploader:
         self.queue_size = queue_size
         self.chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
         self.file_id = secrets.randbits(63)
+        self.prefix_cache: dict[int, bytes] | None = None
         # E2E 捕获 (docs/testing/E2E_GUIDE.md §5.1 D3/E1): 伴随真实上传的产物取证,
         # (idx, total_flag, data) 同步可调用, 定位写 seek(idx*PART_SIZE); 与 inspect_sink
         # (干跑, 整体跳过真实上传) 互不干扰——capture 挂 _enqueue_chunk 入口, inspect 分支不走 enqueue。
@@ -1039,6 +1074,8 @@ class ZeroDiskFmp4StreamUploader:
         self.last_speed = 0.0
         self.total_emitted_bytes = 0
         self.stream_started_at: float | None = None
+        self.verify_audio_tracks: int | None = None
+        self.output_ranges: dict[str, list[float]] = {}
         self.video_width = 0
         self.video_height = 0
         self._proc: asyncio.subprocess.Process | None = None
@@ -1157,6 +1194,17 @@ class ZeroDiskFmp4StreamUploader:
                         logger.debug("fMP4 释放 Sender %d 异常: %s", idx, close_err)
         finally:
             self._worker_senders.clear()
+
+    async def repair_prefix_part(self, index: int, parts: int) -> bool:
+        """At most one 512 KiB replay of the original big-file upload, never a new file."""
+        from telethon.tl.functions.upload import SaveBigFilePartRequest
+
+        cache, self.prefix_cache = self.prefix_cache, None
+        if not cache or index not in cache or self._use_small_file_parts or index >= parts:
+            return False
+        req = SaveBigFilePartRequest(file_id=self.file_id, file_part=index, file_total_parts=parts, bytes=cache[index])
+        await self._send_part_request(None, req)
+        return True
 
     async def _send_part_request(self, sender: Any, req: Any) -> None:
         res: Any = True
@@ -1558,6 +1606,9 @@ class ZeroDiskFmp4StreamUploader:
             video_codec=video_codec,
         )
 
+        timing = OutputTiming() if self.verify_audio_tracks is not None else None
+        if timing is not None:
+            _enable_packet_timing(cmd, start_sec, end_sec)
         pipe_http = full_stream and not custom_cmd and urls_for_stderr[0].startswith(("http://", "https://"))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1589,7 +1640,7 @@ class ZeroDiskFmp4StreamUploader:
         )
 
         try:
-            stderr_task = asyncio.create_task(_drain_stderr_lines(proc.stderr, stderr_lines))
+            stderr_task = asyncio.create_task(_drain_stderr_lines(proc.stderr, stderr_lines, timing))
             if pipe_http:
                 assert proc.stdin is not None
                 http_input_task = asyncio.create_task(
@@ -1638,6 +1689,10 @@ class ZeroDiskFmp4StreamUploader:
                 if (session.video_timescale > 0 and total_ticks > 0)
                 else duration
             )
+            if timing is not None:
+                self.output_ranges = timing.verify(
+                    start_sec, end_sec, session.fragments_meta, session.video_timescale, self.verify_audio_tracks or 0
+                )
             _validate_part_duration(part_index, real_duration, start_sec, end_sec, is_blind, full_stream=full_stream)
             _inject_sidx_and_patch_durations(
                 session.part_0_buffer,

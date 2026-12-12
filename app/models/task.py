@@ -134,6 +134,17 @@ def pending_cleanup_ids(raw: Any) -> list[str]:
     return list(dict.fromkeys(fid.strip() for fid in raw if isinstance(fid, str) and fid.strip()))
 
 
+class VolumeGap(BaseModel):
+    file_id: str
+    name: str
+    volume: str
+    start: float
+    end: float
+    reason: str
+    pending: bool
+    card_id: int | None = None
+
+
 class TaskResponse(BaseModel):
     """任务 API 契约 (单轨制): 进度元数据仅存在于嵌套 progress (TaskProgressDTO),
     顶层扁平影子字段已收口删除。仓储层产出 dict 中残留的扁平物理列在 pydantic 校验时
@@ -150,6 +161,19 @@ class TaskResponse(BaseModel):
     next_retry_at: float = 0.0
     error_detail: str | None = ""
     params: dict[str, Any] | None = {}
+    volume_gaps: list[VolumeGap] = Field(default_factory=list, validation_alias=AliasPath("params", "volume_gaps"))
+
+    @field_validator("params", mode="before")
+    @classmethod
+    def hide_private_references(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                k: v
+                for k, v in value.items()
+                if k not in {"volume_plans", "volume_gaps", "volume_repair", "volume_repair_id"}
+            }
+        return value
+
     pending_cleanup_ids: list[str] = Field(
         default_factory=list,
         validation_alias=AliasPath("params", "pending_cleanup_ids"),
@@ -252,6 +276,8 @@ class TaskLogsIncrementalResponse(BaseModel):
 
 
 class UnconfirmedPart(BaseModel):
+    volume_key: str | None = None
+    operation: str | None = None
     file_id: str
     part_index: int
     total_parts: int
@@ -264,6 +290,7 @@ class UnconfirmedPartsResponse(BaseModel):
 
 
 class ReconcilePartRequest(BaseModel):
+    volume_key: str | None = Field(default=None, pattern=r"^[1-9][0-9]*(?:\.[12])?$")
     file_id: str = Field(min_length=1, pattern=r"\S")
     part_index: int = Field(gt=0, strict=True)
     expected_updated_at: float = Field(allow_inf_nan=False)

@@ -4993,6 +4993,18 @@
             "exclusiveMinimum": 0.0,
             "title": "Part Index",
             "type": "integer"
+          },
+          "volume_key": {
+            "anyOf": [
+              {
+                "pattern": "^[1-9][0-9]*(?:\\.[12])?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volume Key"
           }
         },
         "required": [
@@ -6072,6 +6084,13 @@
           "updated_at": {
             "title": "Updated At",
             "type": "number"
+          },
+          "volume_gaps": {
+            "items": {
+              "$ref": "#/components/schemas/VolumeGap"
+            },
+            "title": "Volume Gaps",
+            "type": "array"
           }
         },
         "required": [
@@ -6434,6 +6453,17 @@
             "title": "File Id",
             "type": "string"
           },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
           "part_index": {
             "title": "Part Index",
             "type": "integer"
@@ -6441,6 +6471,17 @@
           "total_parts": {
             "title": "Total Parts",
             "type": "integer"
+          },
+          "volume_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volume Key"
           }
         },
         "required": [
@@ -6545,6 +6586,60 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "VolumeGap": {
+        "properties": {
+          "card_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Card Id"
+          },
+          "end": {
+            "title": "End",
+            "type": "number"
+          },
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pending": {
+            "title": "Pending",
+            "type": "boolean"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "volume": {
+            "title": "Volume",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "name",
+          "volume",
+          "start",
+          "end",
+          "reason",
+          "pending"
+        ],
+        "title": "VolumeGap",
         "type": "object"
       },
       "Web2FAVerifyRequest": {
@@ -11249,6 +11344,65 @@
           }
         ],
         "summary": "Retry Task Cleanup",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/retry-missing": {
+      "post": {
+        "description": "仅重试已记录的 fMP4 缺卷，已确认消息保持原位。",
+        "operationId": "retry_missing_api_tasks__task_id__retry_missing_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRetryConflictResponse"
+                }
+              }
+            },
+            "description": "任务状态冲突或已有活跃的相同下载任务"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Retry Missing",
         "tags": [
           "Tasks"
         ]

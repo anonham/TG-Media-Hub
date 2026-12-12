@@ -31,6 +31,7 @@ vi.mock('@/api', () => ({
     getLogs: vi.fn(),
     updateConcurrency: vi.fn(),
     retryCleanup: vi.fn(),
+    retryMissing: vi.fn(),
     list: vi.fn(),
   },
 }))
@@ -69,7 +70,7 @@ function makeTask(id: string, taskType = 'download_link', concurrency = 8): Norm
   } as unknown as NormalizedTask
 }
 
-function mountDrawer(taskId: string) {
+function mountDrawer(taskId: string, pendingReceipt = false) {
   return mount(TaskDetailDrawer, {
     props: { show: true, taskId },
     global: {
@@ -82,7 +83,7 @@ function mountDrawer(taskId: string) {
         TaskRealtimeMetricsTab: true,
         TaskParamsMetadataTab: true,
         TaskDiagnosisTab: true,
-        UnconfirmedPartsPanel: true,
+        UnconfirmedPartsPanel: pendingReceipt ? { template: '<div />', setup: () => ({ hasPending: true }) } : true,
       },
     },
   })
@@ -141,6 +142,63 @@ describe('Task components drawer and batch regressions', () => {
     expect(failedTable?.text()).toContain('网络超时')
     expect(failedTable?.text()).not.toContain('notes')
     expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
+    wrapper.unmount()
+  })
+
+  it('repairs only missing volumes and blocks uncertain sends', async () => {
+    const store = useTaskStore()
+    const row = {
+      ...makeTask('gap', 'pikpak_publish'),
+      status: 'failed',
+      volume_gaps: [
+        { file_id: 'fid', volume: '3.2', name: 'demo.mp4', start: 20, end: 40, reason: '超限', pending: false },
+      ],
+    }
+    store.tasks = [row]
+    const reload = vi.spyOn(store, 'loadTasks').mockImplementation(async () => {
+      store.tasks = [{ ...row, volume_gaps: row.volume_gaps.map((gap) => ({ ...gap, pending: true })) }]
+    })
+    const wrapper = mountDrawer(row.id)
+    expect(wrapper.text()).toContain('部分完成，待补传')
+    expect(wrapper.text()).toContain('第 3.2 卷')
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text() === '只补缺卷')!
+      .trigger('click')
+    expect(tasksApi.retryMissing).toHaveBeenCalledExactlyOnceWith(row.id)
+    await flushPromises()
+    expect(reload).toHaveBeenCalledOnce()
+    expect(tasksApi.retryMissing).toHaveBeenCalledBefore(reload)
+    expect(wrapper.text()).not.toContain('只补缺卷')
+    expect(wrapper.text()).toContain('回执待核对')
+    wrapper.unmount()
+  })
+
+  it('shows receipt guidance for a checkpoint without fMP4 gaps', async () => {
+    const store = useTaskStore()
+    store.tasks = [{ ...makeTask('raw', 'pikpak_publish'), status: 'failed' }]
+    const wrapper = mountDrawer('raw', true)
+    await nextTick()
+    expect(wrapper.text()).toContain('请核对频道消息')
+    expect(wrapper.text()).not.toContain('部分完成，待补传')
+    expect(wrapper.text()).not.toContain('只补缺卷')
+    wrapper.unmount()
+  })
+
+  it.each(['paused', 'cancelled'])('explains how to resume a %s task with gaps', (status) => {
+    const store = useTaskStore()
+    store.tasks = [
+      {
+        ...makeTask('gap', 'pikpak_publish'),
+        status,
+        volume_gaps: [
+          { file_id: 'fid', volume: '3', name: 'demo.mp4', start: 20, end: 40, reason: '超限', pending: false },
+        ],
+      },
+    ]
+    const wrapper = mountDrawer('gap')
+    expect(wrapper.text()).toContain('请先恢复任务')
+    expect(wrapper.findAll('button').some((button) => button.text() === '只补缺卷')).toBe(false)
     wrapper.unmount()
   })
 

@@ -120,6 +120,68 @@ def _is_manual_skip_row(row: Any) -> bool:
     return isinstance(row, dict) and row.get("oversize_kind") == "manual_skip"
 
 
+def _volume_summary(
+    published_count: int, total_count: int, failed_files: list, failed_details: list, item_desc: str, summary_log: str
+) -> tuple[str, str]:
+    missing = sum(len(d.get("missing_volumes", [])) for d in failed_details)
+    pending = sum(len(d.get("pending_volumes", [])) for d in failed_details)
+    if pending:
+        item_desc = f"[{published_count}/{total_count}] 分卷回执待核对 {pending} 卷"
+        summary_log = f"⏳ {item_desc}，请先核对目标频道消息，再重试任务"
+    elif missing:
+        item_desc = f"[{published_count}/{total_count}] 部分完成，待补传 {missing} 卷"
+        summary_log = f"⏳ {item_desc}，请在任务详情选择「只补缺卷」"
+    deferred = sum(1 for d in failed_details if d.get("deferred"))
+    if deferred:
+        if not missing and not pending and deferred == len(failed_files):
+            item_desc = f"[{published_count}/{total_count}] 补传完成，尚有 {deferred} 个文件未处理"
+            summary_log = f"⏳ {item_desc}，请用普通重试继续"
+        else:
+            summary_log += f"（另有 {deferred} 个文件需普通重试继续）"
+    return item_desc, summary_log
+
+
+def _publish_summary(
+    res: Any,
+    published_count: int,
+    total_count: int,
+    failed_files: list,
+    skipped_files: list,
+    failed_details: list,
+    has_failures: bool,
+    pikpak: bool,
+) -> tuple[str, str]:
+    if has_failures:
+        item_desc = f"[{published_count}/{total_count}] 发布结束 (部分失败: {len(failed_files)} 个文件)"
+        if pikpak:
+            summary_log = (
+                f"⚠️ PikPak 发布未全量完成: 成功 {published_count}/{total_count} 个，"
+                f"失败 {len(failed_files)} 个文件 (已发布文件已入库防重，可重试断点续传)"
+            )
+        else:
+            summary_log = (
+                f"⚠️ 发布未全量完成: 成功 {published_count}/{total_count} 个，"
+                f"失败 {len(failed_files)} 个文件 (已发布文件已入库，可点击【重试】断点续传)"
+            )
+    else:
+        item_desc = f"[{published_count}/{total_count}] 全部发布完成"
+        if pikpak:
+            summary_log = f"🎉 成功发布 {published_count} 个 PikPak 文件/媒体到目标频道！"
+        else:
+            summary_log = f"🎉 成功发布 {published_count} 个文件/媒体到目标频道！"
+        if skipped_files:
+            summary_log += f" (跳过超限 {len(skipped_files)} 个文件)"
+
+    item_desc, summary_log = _volume_summary(
+        published_count, total_count, failed_files, failed_details, item_desc, summary_log
+    )
+    ignored_files = getattr(res, "ignored_files", [])
+    if ignored_files:
+        summary_log += f" (已过滤并保留原位 {len(ignored_files)} 个文件)"
+
+    return item_desc, summary_log
+
+
 async def _finalize_publish_result(task_id: str, res, target_channel: str, progress_cb, *, pikpak: bool) -> None:
     """发布结果终态化 (两发布任务共享): 诊断落库 → 失败判定 (skipped 豁免, D3) →
     占位槽 ❌ 终态化 → 汇总日志 + 终态进度回写 + 双广播。
@@ -160,31 +222,9 @@ async def _finalize_publish_result(task_id: str, res, target_channel: str, progr
             if not has_failures
             else (round((published_count / total_count * 100), 1) if total_count > 0 else 100.0)
         )
-        if has_failures:
-            item_desc = f"[{published_count}/{total_count}] 发布结束 (部分失败: {len(failed_files)} 个文件)"
-            if pikpak:
-                summary_log = (
-                    f"⚠️ PikPak 发布未全量完成: 成功 {published_count}/{total_count} 个，"
-                    f"失败 {len(failed_files)} 个文件 (已发布文件已入库防重，可重试断点续传)"
-                )
-            else:
-                summary_log = (
-                    f"⚠️ 发布未全量完成: 成功 {published_count}/{total_count} 个，"
-                    f"失败 {len(failed_files)} 个文件 (已发布文件已入库，可点击【重试】断点续传)"
-                )
-        else:
-            item_desc = f"[{published_count}/{total_count}] 全部发布完成"
-            if pikpak:
-                summary_log = f"🎉 成功发布 {published_count} 个 PikPak 文件/媒体到目标频道！"
-            else:
-                summary_log = f"🎉 成功发布 {published_count} 个文件/媒体到目标频道！"
-            if skipped_files:
-                summary_log += f" (跳过超限 {len(skipped_files)} 个文件)"
-
-        ignored_files = getattr(res, "ignored_files", [])
-        if ignored_files:
-            summary_log += f" (已过滤并保留原位 {len(ignored_files)} 个文件)"
-
+        item_desc, summary_log = _publish_summary(
+            res, published_count, total_count, failed_files, skipped_files, failed_details, has_failures, pikpak
+        )
         final_last_done, final_all_bytes = progress_cb.last_progress_bytes()
         if pikpak:
             final_done_bytes = final_all_bytes if not has_failures else final_last_done

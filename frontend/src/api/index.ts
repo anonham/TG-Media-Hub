@@ -46,6 +46,7 @@ import {
   reconcilePartApiTasksTaskIdUnconfirmedPartsPost,
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
+  retryMissingApiTasksTaskIdRetryMissingPost,
   retryTaskApiTasksTaskIdRetryPost,
   retryTaskCleanupApiTasksTaskIdRetryCleanupPost,
   cancelTaskApiTasksTaskIdCancelPost,
@@ -361,6 +362,9 @@ export const tasksApi = {
   },
   retry(taskId: string) {
     return retryTaskApiTasksTaskIdRetryPost({ path: { task_id: taskId } })
+  },
+  retryMissing(taskId: string) {
+    return retryMissingApiTasksTaskIdRetryMissingPost({ path: { task_id: taskId }, throwOnError: true })
   },
   retryCleanup(taskId: string) {
     // Each provider verification can exceed the default 30s HTTP timeout.

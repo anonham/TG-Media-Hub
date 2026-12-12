@@ -937,6 +937,35 @@ async def _remux_and_upload_pikpak_ts(
             logger.warning("[%s] 重封装上传遇 FILE_PARTS_INVALID，重新生成分片并上传一次", item.name)
 
 
+async def _send_unsplit_or_raw(
+    engine: Any, client: Any, item: PublishItem, context: PublishContext, parts: list[Any], threshold: int
+) -> TransportOutcome:
+    if len(parts) == 1 and is_mpegts_remux_candidate(item.upload_name, context):
+        if context.task_id:
+            await get_saved_checkpoints(
+                context.task_id,
+                item.item_id,
+                "raw",
+                1,
+                threshold,
+                store=engine._store,
+                client=client,
+                chat_id=context.target_chat_id,
+            )
+        try:
+            remux_outcome = await _remux_and_upload_pikpak_ts(engine, client, item, context)
+            if remux_outcome is not None:
+                return remux_outcome
+        except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+            raise
+        except Exception as remux_exc:
+            if isinstance(remux_exc, _PikpakFailureMatchingTypes):
+                raise engine._wrap_failure(remux_exc) from remux_exc
+            raise
+
+    return await _publish_raw_with_relink(engine, client, item, parts, context)
+
+
 async def send_item(engine: Any, item: PublishItem, context: PublishContext) -> TransportOutcome:
     """单文件发布编排: 切片策略命中 → 双轨通道 / 未命中 → raw 换链重试。"""
     _raise_if_control_signal(context)
@@ -946,6 +975,11 @@ async def send_item(engine: Any, item: PublishItem, context: PublishContext) -> 
         client = engine._registry.userbot
 
     threshold = context.video_split_threshold_bytes or ss_mod.derive_split_threshold(context.is_premium)
+    if item.item_id in context.volume_plans:
+        try:
+            return cast(TransportOutcome, await engine._publish_fmp4_split_item(client, item, threshold, context))
+        except _PikpakFailureMatchingTypes as exc:
+            raise engine._wrap_failure(exc) from exc
     parts = ss_mod.VirtualStreamSplitter.split(item.size_bytes, threshold)
     if not parts:
         logger.info(
@@ -975,30 +1009,7 @@ async def send_item(engine: Any, item: PublishItem, context: PublishContext) -> 
             vcodec,
         )
 
-    if len(parts) == 1 and is_mpegts_remux_candidate(item.upload_name, context):
-        if context.task_id:
-            await get_saved_checkpoints(
-                context.task_id,
-                item.item_id,
-                "raw",
-                1,
-                threshold,
-                store=engine._store,
-                client=client,
-                chat_id=context.target_chat_id,
-            )
-        try:
-            remux_outcome = await _remux_and_upload_pikpak_ts(engine, client, item, context)
-            if remux_outcome is not None:
-                return remux_outcome
-        except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
-            raise
-        except Exception as remux_exc:
-            if isinstance(remux_exc, _PikpakFailureMatchingTypes):
-                raise engine._wrap_failure(remux_exc) from remux_exc
-            raise
-
-    return await _publish_raw_with_relink(engine, client, item, parts, context)
+    return await _send_unsplit_or_raw(engine, client, item, context, parts, threshold)
 
 
 async def send_album(engine: Any, items: list[PublishItem], context: PublishContext) -> list[TransportOutcome]:

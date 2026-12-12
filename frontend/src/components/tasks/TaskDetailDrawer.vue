@@ -89,6 +89,39 @@
 
       <div v-else class="drawer-body" data-testid="task-detail-drawer">
         <section
+          v-if="
+            task.task_type === 'pikpak_publish' &&
+            (task.volume_gaps?.length || receiptPanel?.hasPending) &&
+            task.status !== 'running'
+          "
+        >
+          <details v-if="task.volume_gaps?.length" open>
+            <summary>
+              {{ task.volume_gaps.some((g) => g.pending) ? '分卷回执待核对' : '部分完成，待补传' }} ·
+              {{ task.volume_gaps.length }} 卷
+            </summary>
+            <p v-for="gap in task.volume_gaps" :key="gap.file_id + ':' + gap.volume" class="cleanup-ids">
+              {{ gap.name }} · 第 {{ gap.volume }} 卷 · {{ gap.start.toFixed(3) }}–{{ gap.end.toFixed(3) }} 秒 ·
+              {{ gap.reason }}
+              <span v-if="gap.card_id"> · 占位消息 {{ gap.card_id }}</span>
+            </p>
+          </details>
+          <p v-if="task.volume_gaps?.some((g) => g.pending) || receiptPanel?.hasPending">
+            请核对频道消息，再重试任务以恢复回执。未确认前不会重复发送。
+          </p>
+          <p v-else-if="task.status === 'paused' || task.status === 'cancelled'">
+            任务已{{ task.status === 'paused' ? '暂停' : '取消' }}，请先恢复任务。结束后若仍有缺卷，再选择「只补缺卷」。
+          </p>
+          <n-button
+            v-else-if="task.status === 'failed'"
+            type="warning"
+            size="small"
+            :loading="volumeRetries.has(task.id)"
+            @click="handleVolumeRetry"
+            >只补缺卷</n-button
+          >
+        </section>
+        <section
           v-if="task.task_type === 'pikpak_publish' && task.status === 'completed' && task.pending_cleanup_ids?.length"
         >
           <details>
@@ -111,6 +144,7 @@
           </n-button>
         </section>
         <UnconfirmedPartsPanel
+          ref="receiptPanel"
           v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
           :key="task.id"
           :task-id="task.id"
@@ -439,6 +473,25 @@ async function handleReconciled(taskId: string) {
   const session = drawerSession
   await taskStore.loadTasks()
   await refreshOffPageDetail(taskId, session)
+}
+
+const receiptPanel = ref<{ hasPending: boolean } | null>(null)
+const volumeRetries = ref(new Set<string>())
+async function handleVolumeRetry() {
+  const id = task.value?.id
+  const session = drawerSession
+  if (!id || volumeRetries.value.has(id)) return
+  volumeRetries.value.add(id)
+  try {
+    await tasksApi.retryMissing(id)
+    if (isCurrentDrawer(id, session)) message.success('已排队，只补缺卷')
+    await taskStore.loadTasks()
+    await refreshOffPageDetail(id, session)
+  } catch (err) {
+    if (isCurrentDrawer(id, session)) message.error(errDetail(err))
+  } finally {
+    volumeRetries.value.delete(id)
+  }
 }
 
 const cleanupRetries = ref(new Set<string>())

@@ -127,6 +127,8 @@ class TaskStorePort(Protocol):
 
     async def get_by_id(self, task_id: str) -> dict[str, Any] | None: ...
 
+    async def save_volume_plan(self, task_id: str, file_id: str, plan: dict[str, Any], revision: int) -> None: ...
+
     async def record_part_checkpoint(
         self,
         task_id: str,
@@ -180,6 +182,9 @@ class _DefaultTaskStore:
 
     async def get_by_id(self, task_id: str) -> dict[str, Any] | None:
         return await tr_mod.TaskQueueRepository.get_by_id_async(task_id)
+
+    async def save_volume_plan(self, task_id: str, file_id: str, plan: dict[str, Any], revision: int) -> None:
+        await tr_mod.TaskQueueRepository.save_volume_plan_async(task_id, file_id, plan, revision)
 
     async def record_part_checkpoint(
         self,

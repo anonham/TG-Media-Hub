@@ -137,7 +137,7 @@ async def steady_resume_task(task_id: str):
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
 
 
-@router.get("/{task_id}/unconfirmed-parts", response_model=UnconfirmedPartsResponse)
+@router.get("/{task_id}/unconfirmed-parts", response_model=UnconfirmedPartsResponse, response_model_exclude_none=True)
 async def get_unconfirmed_parts(task_id: str):
     """列出目标频道中需要人工核对的分卷及当前任务版本。"""
     return await TaskLifecycleService.get_unconfirmed_parts(task_id)
@@ -173,6 +173,12 @@ async def skip_current_file(task_id: str, req: SkipCurrentFileRequest):
 async def retry_task(task_id: str):
     """针对 failed / cancelled / paused 任务的一键重试与重调度接口"""
     return await TaskLifecycleService.retry_task(task_id, sched=task_scheduler)
+
+
+@router.post("/{task_id}/retry-missing", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)
+async def retry_missing(task_id: str):
+    """仅重试已记录的 fMP4 缺卷，已确认消息保持原位。"""
+    return await TaskLifecycleService.retry_task(task_id, sched=task_scheduler, missing_only=True)
 
 
 @router.post("/{task_id}/cancel", response_model=TaskStatusResponse)

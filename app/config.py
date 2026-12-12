@@ -140,8 +140,7 @@ class Settings:
     # 禁放 static/ (前端构建 emptyOutDir 清仓); 资产缺失时发卡降级纯文本, 永不致命。
     PLACEHOLDER_ASSET_PATH: str = os.getenv(
         "PLACEHOLDER_ASSET_PATH",
-        os.path.join(BASE_DIR, "app", "assets", "placeholder_poster.jpg"),
-    )
+    ) or os.path.join(BASE_DIR, "app", "assets", "placeholder_poster.jpg")
 
     # SQLite WAL 自保参数 (由 app/db/database.py 消费; 基础设施级, 不入运行时设置表)
     WAL_CHECKPOINT_INTERVAL_SECONDS: float = float(os.getenv("WAL_CHECKPOINT_INTERVAL_SECONDS", "300.0"))
@@ -238,6 +237,7 @@ class Settings:
     # PikPak 发布默认并发档 (稳健档: 2 通道 x 单连接 1 在途
     # 实测非 Premium 每 ~20MB 触发 FloodPremiumWaitError 15s 冷却 + 直链下行 0.24~0.64 MB/s 为链路瓶颈
     # 存量本地发布路径默认并发 UPLOAD_PARALLEL_CONNECTIONS=2 不动)
+    PIKPAK_FMP4_PREFIX_REPAIR: bool = os.getenv("PIKPAK_FMP4_PREFIX_REPAIR", "false").lower() in ("true", "1", "yes")
     PIKPAK_UPLOAD_CONCURRENCY: int = int(os.getenv("PIKPAK_UPLOAD_CONCURRENCY", "2"))
     PIKPAK_UPLOAD_IN_FLIGHT: int = int(os.getenv("PIKPAK_UPLOAD_IN_FLIGHT", "1"))
     PIKPAK_PREFETCH_CONCURRENCY: int = int(os.getenv("PIKPAK_PREFETCH_CONCURRENCY", "3"))

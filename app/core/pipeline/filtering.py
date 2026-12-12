@@ -63,6 +63,62 @@ async def _log_dedup_skip(
             await TaskQueueRepository.append_log_async(context.task_id, skip_msg)
 
 
+def _defer_for_retry(item: PublishItem, context: PublishContext, b: BatchState) -> None:
+    reason = "本次仅补缺卷，该文件尚未处理，请用普通重试继续"
+    b.failed.append(f"{item.name}: {reason}")
+    b.failed_details.append(
+        {"file_name": item.name, "reason": reason, "client_label": context.account_display, "deferred": True}
+    )
+
+
+async def _reject_item(source: ItemSource, item: PublishItem, context: PublishContext, b: BatchState) -> bool:
+    reject_reason = source.reject_item(item, context)
+    if reject_reason:
+        b.failed.append(reject_reason)
+        # 包1 (K1): 结构化失败明细 (诊断视图失败表) —— 全前缀匹配剥离 (非朴素
+        # split(": "), 抗文件名含 ": ")。name 基准必须与 hook 文案构造逐字一致
+        # (sources.reject_item 用 item.name or item.item_id); 不命中兜底 reason=全文
+        # (未来 hook 文案形态变化时优雅降级, file_name 仍单独正确)。
+        reject_name = item.name or item.item_id
+        reject_prefix = f"{reject_name}: "
+        reject_detail = (
+            reject_reason[len(reject_prefix) :] if reject_reason.startswith(reject_prefix) else reject_reason
+        )
+        b.failed_details.append(
+            {
+                "file_name": reject_name,
+                "reason": reject_detail,
+                "client_label": context.account_display,
+            }
+        )
+        return True
+
+    block_reason = source.audit_block_reason(item, context)
+    if block_reason:
+        logger.warning(
+            "🚫 audit 拦截 (UI 标红数据源): file_id=%s name=%s reason=%s",
+            item.item_id,
+            item.name,
+            block_reason,
+        )
+        if context.task_id:
+            block_msg = f"🚫 跳过 [{item.name}] (audit 拦截): {block_reason}"
+            await TaskQueueRepository.append_log_async(context.task_id, block_msg)
+        b.failed.append(f"{item.name}: {block_reason}")
+        # 包1 (K1): block_reason 原始变量在分支作用域内 —— 免解析直填结构化明细
+        # (与 reject 分支的前缀剥离路径对照)。
+        b.failed_details.append(
+            {
+                "file_name": item.name,
+                "reason": block_reason,
+                "client_label": context.account_display,
+            }
+        )
+        return True
+
+    return False
+
+
 class BatchFilter:
     """Phase 3 通用过滤器 (source hooks 的编排侧消费者)"""
 
@@ -219,50 +275,8 @@ class BatchFilter:
         for item in batch.items:
             check_signals(context)
 
-            reject_reason = self.source.reject_item(item, context)
-            if reject_reason:
-                b.failed.append(reject_reason)
-                # 包1 (K1): 结构化失败明细 (诊断视图失败表) —— 全前缀匹配剥离 (非朴素
-                # split(": "), 抗文件名含 ": ")。name 基准必须与 hook 文案构造逐字一致
-                # (sources.reject_item 用 item.name or item.item_id); 不命中兜底 reason=全文
-                # (未来 hook 文案形态变化时优雅降级, file_name 仍单独正确)。
-                reject_name = item.name or item.item_id
-                reject_prefix = f"{reject_name}: "
-                reject_detail = (
-                    reject_reason[len(reject_prefix) :] if reject_reason.startswith(reject_prefix) else reject_reason
-                )
-                b.failed_details.append(
-                    {
-                        "file_name": reject_name,
-                        "reason": reject_detail,
-                        "client_label": context.account_display,
-                    }
-                )
+            if await _reject_item(self.source, item, context, b):
                 continue
-
-            block_reason = self.source.audit_block_reason(item, context)
-            if block_reason:
-                logger.warning(
-                    "🚫 audit 拦截 (UI 标红数据源): file_id=%s name=%s reason=%s",
-                    item.item_id,
-                    item.name,
-                    block_reason,
-                )
-                if context.task_id:
-                    block_msg = f"🚫 跳过 [{item.name}] (audit 拦截): {block_reason}"
-                    await TaskQueueRepository.append_log_async(context.task_id, block_msg)
-                b.failed.append(f"{item.name}: {block_reason}")
-                # 包1 (K1): block_reason 原始变量在分支作用域内 —— 免解析直填结构化明细
-                # (与 reject 分支的前缀剥离路径对照)。
-                b.failed_details.append(
-                    {
-                        "file_name": item.name,
-                        "reason": block_reason,
-                        "client_label": context.account_display,
-                    }
-                )
-                continue
-
             if not is_pikpak:
                 limit_bytes = self.source.oversize_limit_bytes(item, context)
                 # 单文件超限谓词为 > (等值文件可不分卷直传) —— 与相册入组门槛 >= (D1 严格
@@ -291,7 +305,15 @@ class BatchFilter:
                 pub_info is not None and context.task_id and pub_info.task_id == context.task_id
             )
 
-            if was_published and (already_published_by_current_task or not context.force_republish):
+            if item.item_id in context.volume_plans:
+                if not context.volume_repair or item.item_id in context.volume_repair:
+                    publishable.append(item)
+                else:
+                    _defer_for_retry(item, context, b)
+                continue
+            if item.item_id in context.volume_history or (
+                was_published and (already_published_by_current_task or not context.force_republish)
+            ):
                 # 包4 (J7): 防重命中明细聚合 (诊断视图防重表数据源); 计数语义不变
                 b.dedup_hits.append({"file_name": item.name, "size_bytes": item.size_bytes})
                 if (
@@ -323,6 +345,9 @@ class BatchFilter:
                 )
                 continue
 
+            if context.volume_repair:
+                _defer_for_retry(item, context, b)
+                continue
             if was_published and context.task_id:
                 republish_msg = (
                     f"🔁 [{item.name}] 已发布过, 强制重传 (忽略防重)"

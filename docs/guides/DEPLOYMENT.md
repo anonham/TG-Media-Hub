@@ -96,7 +96,7 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 - **操作系统**：Linux (推荐) 或 Windows 10/11
 - **Python**：3.12+ (推荐使用 `uv` 自动管理 `.venv`)
 - **Node.js**：24+ 与 pnpm 11+ (如需自行从源码重新编译前端)
-- **FFmpeg（裸机部署按需安装）**：FFmpeg 5.0+。`fmp4_pipe_uploader.py` 的全能保底分卷切片与封面自适应抽帧依赖 FFmpeg。**官方 Docker 镜像（`Dockerfile` 第四阶段最终运行镜像）已内置预装静态编译的 `ffmpeg`/`ffprobe` 与 `pikpak` CLI 二进制，开箱即用无需额外修改**；仅在裸机直接部署且需启用 fMP4 切片/抽帧时，需确保宿主机 `ffmpeg` 命令在 `PATH` 中可用。
+- **FFmpeg（裸机部署按需安装）**：请使用 FFmpeg 8.1.3+ 和配套的 `ffprobe`，并将两者加入 `PATH`。fMP4 子卷切分需要 `noise` 位流过滤器，可用 `ffmpeg -hide_banner -bsfs` 确认列表中包含 `noise`。`fmp4_pipe_uploader.py` 的全能保底分卷切片与封面自适应抽帧依赖 FFmpeg。**官方 Docker 镜像（`Dockerfile` 第四阶段最终运行镜像）已内置预装静态编译的 `ffmpeg`/`ffprobe` 与 `pikpak` CLI 二进制，开箱即用无需额外修改**。
 
 ### 2.2 部署步骤
 

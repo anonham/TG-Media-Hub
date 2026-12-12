@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Literal
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
 from app.db.task_cleanup_claims import claim_idle_tasks
+from app.volume_plan import completed_mapping, gaps, validate
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,87 @@ class _AsyncFace[**P, R]:
         return face
 
 
+def _checkpoint_params(payload: str, file_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        params = json.loads(payload)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("任务参数 JSON 损坏，拒绝覆盖分卷检查点") from exc
+    if not isinstance(params, dict) or not isinstance(params.get("volume_plans", {}), dict):
+        raise ValueError("任务参数结构损坏，拒绝覆盖分卷检查点")
+    checkpoints = params.get("pikpak_part_checkpoints")
+    if checkpoints is None:
+        checkpoints = {}
+        params["pikpak_part_checkpoints"] = checkpoints
+    if not isinstance(checkpoints, dict) or not isinstance(checkpoints.get(str(file_id), {}), dict):
+        raise ValueError("分卷检查点损坏，拒绝覆盖")
+    if file_id in params.get("volume_plans", {}):
+        raise ValueError("该文件已绑定持久化分卷计划")
+    file_cp = checkpoints.get(str(file_id), {})
+    if any(not isinstance(file_cp.get(key, {}), dict) for key in ("delivered", "manual_delivered")):
+        raise ValueError("分卷回执损坏，拒绝覆盖")
+    return params, checkpoints
+
+
+def _review_volume(params: dict[str, Any], file_id: str, part_index: int, msg_id: int | None, volume_key: str) -> bool:
+    try:
+        plan = params.get("volume_plans", {}).get(file_id)
+        if not plan or file_id in params.get("pikpak_part_checkpoints", {}):
+            return False
+        validate(plan)
+        if plan["identity"]["file"] != file_id:
+            return False
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return False
+    volume = next((v for v in plan["volumes"] if v["key"] == volume_key), None)
+    if not volume or volume["spec"]["part_index"] != part_index or not volume.get("pending"):
+        return False
+    op = volume["pending"]
+    if msg_id and (
+        (op["edit"] and msg_id != op["edit"])
+        or any(
+            v.get("message", {}).get("id") == msg_id or (v.get("card", {}).get("id") == msg_id and msg_id != op["edit"])
+            for v in plan["volumes"]
+        )
+    ):
+        return False
+    # The user supplies a lookup hint. Only Telegram readback can confirm a receipt.
+    op["reviewed_id"] = msg_id
+    plan["revision"] += 1
+    return True
+
+
+def _review_legacy(params: dict[str, Any], file_id: str, part_index: int, msg_id: int | None) -> bool:
+    checkpoints = params.get("pikpak_part_checkpoints") if isinstance(params, dict) else None
+    checkpoint = checkpoints.get(file_id) if isinstance(checkpoints, dict) else None
+    if not isinstance(checkpoints, dict) or not isinstance(checkpoint, dict):
+        return False
+    delivered = checkpoint.get("delivered")
+    total_parts = checkpoint.get("total_parts")
+    manual_delivered = checkpoint.get("manual_delivered", {})
+    key = str(part_index)
+    if (
+        not isinstance(delivered, dict)
+        or not isinstance(manual_delivered, dict)
+        or type(total_parts) is not int
+        or not 1 <= part_index <= total_parts
+        or delivered.get(key) != -1
+    ):
+        return False
+    if msg_id is None:
+        del delivered[key]
+    else:
+        if msg_id <= 0 or any(
+            msg_id in receipts.values()
+            for cp in checkpoints.values()
+            if isinstance(cp, dict) and isinstance(receipts := cp.get("delivered"), dict)
+        ):
+            return False
+        delivered[key] = msg_id
+        manual_delivered[key] = msg_id
+        checkpoint["manual_delivered"] = manual_delivered
+    return True
+
+
 class TaskQueueRepository:
     # 依赖反转观察者钩子 (由 app/core/metrics 与 app/core/connection_manager 注册，保持 app/db 零向上依赖)
     _status_transition_hook: ClassVar[Callable[[str], None] | None] = None
@@ -213,6 +295,7 @@ class TaskQueueRepository:
         "get_all",
         "get_task_logs",
         "prune_task_logs",
+        "save_volume_plan",
         "record_part_checkpoint",
         "begin_part_rollback",
         "forget_missing_part",
@@ -819,6 +902,40 @@ class TaskQueueRepository:
             return False
 
     @staticmethod
+    def save_volume_plan(task_id: str, file_id: str, plan: dict[str, Any], revision: int) -> None:
+        """Compare and swap one file without clobbering control flags or sibling receipts."""
+        validate(plan)
+        with db_immediate_tx() as cursor:
+            row = cursor.execute("SELECT params_json FROM task_queue WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError("分卷任务不存在")
+            params = json.loads(row[0])
+            plans = params.setdefault("volume_plans", {})
+            previous = plans.get(file_id)
+            if (
+                file_id in params.get("pikpak_part_checkpoints", {})
+                or file_id in params.get("volume_history", {})
+                or file_id in params.get("pending_cleanup_ids", [])
+                or plan["identity"]["file"] != file_id
+                or (previous["revision"] if previous else 0) != revision
+            ):
+                raise ValueError("分卷账本冲突，请人工核对")
+            if previous:
+                if previous["identity"] != plan["identity"]:
+                    raise ValueError("分卷身份冲突")
+                updated = {v["key"]: v for v in plan["volumes"]}
+                for v in previous["volumes"]:
+                    current = updated[v["key"]]
+                    if v["spec"] != current["spec"] or (v.get("message") and current.get("message") != v["message"]):
+                        raise ValueError("禁止覆盖已有分卷或回执")
+            plans[file_id] = {**plan, "revision": revision + 1}
+            params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
+            cursor.execute(
+                "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+
+    @staticmethod
     def record_part_checkpoint(
         task_id: str,
         file_id: str,
@@ -837,14 +954,7 @@ class TaskQueueRepository:
             row = cursor.fetchone()
             if not row:
                 return
-            try:
-                params = json.loads(row[0] or "{}") if row[0] else {}
-            except Exception:
-                params = {}
-            checkpoints = params.get("pikpak_part_checkpoints")
-            if not isinstance(checkpoints, dict):
-                checkpoints = {}
-                params["pikpak_part_checkpoints"] = checkpoints
+            params, checkpoints = _checkpoint_params(row[0], file_id)
             file_cp = checkpoints.get(str(file_id))
             if not isinstance(file_cp, dict):
                 file_cp = {
@@ -862,17 +972,14 @@ class TaskQueueRepository:
                 or file_cp.get("threshold") != threshold
                 or file_cp.get("plan_signature") != plan_signature
             ):
-                if file_cp.get("manual_delivered"):
+                if file_cp.get("manual_delivered") or file_cp.get("delivered"):
                     raise ValueError("分卷计划已变更，含人工核对回执的检查点需要人工处理")
                 file_cp["strategy"] = strategy
                 file_cp["total_parts"] = total_parts
                 file_cp["threshold"] = threshold
                 file_cp["plan_signature"] = plan_signature
                 file_cp["delivered"] = {}
-            delivered = file_cp.get("delivered")
-            if not isinstance(delivered, dict):
-                delivered = {}
-                file_cp["delivered"] = delivered
+            delivered = file_cp.setdefault("delivered", {})
             if msg_id == -1 and str(part_index) in delivered:
                 raise ValueError("分卷已有发送记录，请先核对检查点")
             if msg_id == 0:
@@ -890,6 +997,8 @@ class TaskQueueRepository:
         cleaned = [str(fid).strip() for fid in item_ids if str(fid or "").strip()]
         if not cleaned:
             return False
+        if any(fid in params.get("volume_plans", {}) for fid in item_ids):
+            raise ValueError("未完成分卷禁止清理")
         raw_existing = params.get("pending_cleanup_ids")
         existing = (
             [str(fid).strip() for fid in raw_existing if str(fid or "").strip()]
@@ -956,15 +1065,18 @@ class TaskQueueRepository:
             row = cursor.fetchone()
             if not row:
                 return False
+            params = json.loads(row[0] or "{}")
+            plans = params.get("volume_plans", {})
+            mutated = False
+            if clear_checkpoint_fid in params.get("volume_history", {}):
+                return True
+            if clear_checkpoint_fid in plans:
+                mapping = completed_mapping(plans.pop(clear_checkpoint_fid))
+                params.setdefault("volume_history", {})[clear_checkpoint_fid] = mapping
+                params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
+                mutated = True
             if record_history_fn is not None:
                 record_history_fn(cursor)
-            try:
-                params = json.loads(row[0] or "{}")
-            except Exception:
-                params = {}
-            if not isinstance(params, dict):
-                params = {}
-            mutated = False
             if add_pending_cleanup_ids and TaskQueueRepository._merge_pending_cleanup_ids(
                 params, add_pending_cleanup_ids
             ):
@@ -1080,7 +1192,12 @@ class TaskQueueRepository:
 
     @staticmethod
     def reconcile_unconfirmed_part(
-        task_id: str, file_id: str, part_index: int, expected_updated_at: float, msg_id: int | None
+        task_id: str,
+        file_id: str,
+        part_index: int,
+        expected_updated_at: float,
+        msg_id: int | None,
+        volume_key: str | None = None,
     ) -> bool:
         """Only replace a still-unconfirmed receipt from the reviewed, inactive task version."""
         with db_immediate_tx() as cursor:
@@ -1095,34 +1212,13 @@ class TaskQueueRepository:
                 params = json.loads(row[0])
             except (TypeError, ValueError):
                 return False
-            checkpoints = params.get("pikpak_part_checkpoints") if isinstance(params, dict) else None
-            checkpoint = checkpoints.get(file_id) if isinstance(checkpoints, dict) else None
-            if not isinstance(checkpoints, dict) or not isinstance(checkpoint, dict):
+            if not isinstance(params, dict):
                 return False
-            delivered = checkpoint.get("delivered")
-            total_parts = checkpoint.get("total_parts")
-            manual_delivered = checkpoint.get("manual_delivered", {})
-            key = str(part_index)
-            if (
-                not isinstance(delivered, dict)
-                or not isinstance(manual_delivered, dict)
-                or type(total_parts) is not int
-                or not 1 <= part_index <= total_parts
-                or delivered.get(key) != -1
-            ):
-                return False
-            if msg_id is None:
-                del delivered[key]
-            else:
-                if msg_id <= 0 or any(
-                    msg_id in receipts.values()
-                    for cp in checkpoints.values()
-                    if isinstance(cp, dict) and isinstance(receipts := cp.get("delivered"), dict)
-                ):
+            if volume_key:
+                if not _review_volume(params, file_id, part_index, msg_id, volume_key):
                     return False
-                delivered[key] = msg_id
-                manual_delivered[key] = msg_id
-                checkpoint["manual_delivered"] = manual_delivered
+            elif not _review_legacy(params, file_id, part_index, msg_id):
+                return False
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1414,7 +1510,15 @@ class TaskQueueRepository:
         excluded = {str(tid) for tid in (exclude_ids or ()) if tid}
         # Keep the claims until the SQL transaction has committed or rolled back.
         with ExitStack() as claims, db_immediate_tx() as cursor:
-            cursor.execute("SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed')")
+            cursor.execute(
+                "SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed') "
+                "AND CASE WHEN json_valid(params_json) THEN "
+                "NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.volume_plans')) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.pikpak_part_checkpoints') cp "
+                "WHERE CASE WHEN cp.type = 'object' THEN "
+                "EXISTS (SELECT 1 FROM json_each(cp.value, '$.delivered') WHERE value != 0) "
+                "OR EXISTS (SELECT 1 FROM json_each(cp.value, '$.manual_delivered')) ELSE 1 END) ELSE 0 END"
+            )
             finished_ids = claims.enter_context(
                 claim_idle_tasks(r[0] for r in cursor.fetchall() if r[0] not in excluded)
             )
@@ -1638,6 +1742,7 @@ class TaskQueueRepository:
     get_all_async = _AsyncFace(get_all)
     get_task_logs_async = _AsyncFace(get_task_logs)
     prune_task_logs_async = _AsyncFace(prune_task_logs)
+    save_volume_plan_async = _AsyncFace(save_volume_plan)
     record_part_checkpoint_async = _AsyncFace(record_part_checkpoint)
     begin_part_rollback_async = _AsyncFace(begin_part_rollback)
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)

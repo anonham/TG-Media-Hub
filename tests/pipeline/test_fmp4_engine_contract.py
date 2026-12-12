@@ -25,6 +25,7 @@ from app.core.iso_bmff.fragmented import Fmp4PartPlan, plan_video_fmp4_parts
 from app.core.keyframe_prober import CuesProbeResult, MkvCuesProber, Mp4StssProber
 from app.core.pikpak.taxonomy import PikPakPublishFatalError
 from app.core.pipeline.engines import PikPakStreamTransportEngine, _maybe_log_codec_compat_hint
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.models import BreathingPolicy, PublishContext, PublishItem
 
 
@@ -99,7 +100,7 @@ async def test_fmp4_never_silent_fallback_to_raw():
 
 
 @pytest.mark.asyncio
-async def test_fmp4_atomic_rollback_on_failure():
+async def test_fmp4_retains_delivery_on_failure():
     """Requirement 2.2: Delete delivered messages if any subsequent part fails."""
     mock_link_fn = AsyncMock(return_value=["https://cdn.example.com/video.mp4"])
     engine = PikPakStreamTransportEngine(link_provider=mock_link_fn)
@@ -150,8 +151,7 @@ async def test_fmp4_atomic_rollback_on_failure():
         with pytest.raises(PikPakPublishFatalError):
             await engine.send_item(item, ctx)
 
-        # Verify atomic rollback deleted message 101
-        mock_client.delete_messages.assert_awaited_once_with(ctx.target_chat_id, [101])
+        mock_client.delete_messages.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -705,16 +705,10 @@ async def test_fmp4_oversize_dynamic_replanning_self_healing():
         patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", side_effect=fake_plan),
         patch("app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram", new=upload_stream_mock),
     ):
-        outcome = await engine.send_item(item, ctx)
-
-        # Assert delivered orphan message [101] was deleted on oversize error
-        mock_client.delete_messages.assert_awaited_with(ctx.target_chat_id, [101])
-
-        # Assert replanning was called with force_num_parts=3
-        assert 3 in plan_calls
-
-        # Assert final outcome has the 3 message IDs from replanned send
-        assert outcome.message_ids == [201, 202, 203]
+        with pytest.raises(PikPakPublishFatalError, match="保留已发卷"):
+            await engine.send_item(item, ctx)
+        mock_client.delete_messages.assert_not_awaited()
+        assert 3 not in plan_calls
 
 
 @pytest.mark.asyncio
@@ -883,16 +877,10 @@ async def test_fmp4_duration_inflated_dynamic_replanning_self_healing():
         patch("app.core.iso_bmff.fragmented.plan_video_fmp4_parts", side_effect=fake_plan),
         patch("app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram", new=upload_stream_mock),
     ):
-        outcome = await engine.send_item(item, ctx)
-
-        # Assert delivered orphan message [101] was deleted on duration inflated error
-        mock_client.delete_messages.assert_awaited_with(ctx.target_chat_id, [101])
-
-        # Assert replanning was called with force_num_parts=3
-        assert 3 in plan_calls
-
-        # Assert final outcome has the 3 message IDs from replanned send
-        assert outcome.message_ids == [301, 302, 303]
+        with pytest.raises(PikPakPublishFatalError, match="保留已发卷"):
+            await engine.send_item(item, ctx)
+        mock_client.delete_messages.assert_not_awaited()
+        assert 3 not in plan_calls
 
 
 @pytest.mark.asyncio
@@ -1460,10 +1448,9 @@ async def test_fmp4_transient_network_exhaustion_raises_retryable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_replan_fmp4_rollback_failure_preserves_checkpoint_and_raises_retryable() -> None:
-    """fMP4 重规划回滚删消息失败时不得清空 delivered_message_ids 或检查点，须抛 RetryableTaskError."""
+async def test_replan_fmp4_refuses_to_replace_delivered_parts_without_journal() -> None:
+    """非队列重规划缺少可靠计划时保留已发卷及检查点。"""
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
-    from app.core.scheduler import RetryableTaskError
 
     client = AsyncMock()
     fw = FloodWaitError(request=None)
@@ -1477,7 +1464,7 @@ async def test_replan_fmp4_rollback_failure_preserves_checkpoint_and_raises_retr
     ]
     delivered = [101, 102]
 
-    with pytest.raises(RetryableTaskError) as exc_info:
+    with pytest.raises(PikPakPublishFatalError, match="保留已发卷"):
         await pik_fmp4.replan_fmp4_after_oversize(
             client,
             ctx,
@@ -1492,12 +1479,12 @@ async def test_replan_fmp4_rollback_failure_preserves_checkpoint_and_raises_retr
             task_store=AsyncMock(),
         )
 
-    assert exc_info.value.retry_after == 33.0
+    client.delete_messages.assert_not_awaited()
     assert delivered == [101, 102]
     capture.mark_parts_discarded.assert_not_called()
 
 
-async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
+async def test_oversize_retains_checkpoint_before_refresh():
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     store = AsyncMock()
@@ -1506,10 +1493,9 @@ async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
     delivered = [101]
 
     async def cancelled_refresh():
-        store.clear_part_checkpoint.assert_awaited_once_with("task", "file")
-        raise asyncio.CancelledError
+        pytest.fail("存在已确认消息时不得刷新整份计划")
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(PikPakPublishFatalError, match="保留已发卷"):
         await pik_fmp4.replan_fmp4_after_oversize(
             client,
             PublishContext(task_id="task", target_chat_id=-1001),
@@ -1523,7 +1509,8 @@ async def test_oversize_rollback_clears_checkpoint_before_cancelled_refresh():
             item_id="file",
             task_store=store,
         )
-    assert delivered == []
+    assert delivered == [101]
+    store.clear_part_checkpoint.assert_not_awaited()
 
 
 def test_throttle_signature_whole_word_only():
@@ -1539,7 +1526,6 @@ async def test_fmp4_checkpoint_signature_rejects_degraded_blind_split_same_part_
     """fMP4 恢复时关键帧探测失败退化为盲切且总卷数仍相等时，必须校验边界签名并清理重传."""
     from app.core.pipeline.engines.pikpak.fmp4 import Fmp4SplitChannel
     from app.core.pipeline.engines.pikpak.split_loop import execute_split_loop, get_saved_checkpoints
-    from app.core.scheduler import RetryableTaskError
     from app.db.task_repository import TaskQueueRepository
 
     item = PublishItem(item_id="fid_sig", name="movie.mp4", size_bytes=3000, source_type="pikpak")
@@ -1597,8 +1583,8 @@ async def test_fmp4_checkpoint_signature_rejects_degraded_blind_split_same_part_
         client.delete_messages = AsyncMock()
         client.get_messages = AsyncMock(return_value=[None])
 
-        with patch("app.core.pipeline.engines.pikpak.split_loop._inter_part_breathing_delay", new_callable=AsyncMock):
-            outcome = await execute_split_loop(
+        with pytest.raises(UnconfirmedPartError):
+            await execute_split_loop(
                 channel=ch_blind,
                 item=item,
                 context=PublishContext(task_id="t_fmp4_sig", target_chat_id=-1001),
@@ -1608,9 +1594,8 @@ async def test_fmp4_checkpoint_signature_rejects_degraded_blind_split_same_part_
                 link_provider=AsyncMock(),
                 reporter=MagicMock(),
             )
-        client.delete_messages.assert_awaited_once_with(-1001, [111])
-        assert ch_blind.stream_part.await_count == 2
-        assert outcome.message_ids == [211, 212]
+        client.delete_messages.assert_not_awaited()
+        ch_blind.stream_part.assert_not_awaited()
 
         await TaskQueueRepository.record_part_checkpoint_async(
             "t_fmp4_sig", "fid_sig", "fmp4", 2, threshold, 1, 333, plan_signature=kf_sig
@@ -1631,7 +1616,7 @@ async def test_fmp4_checkpoint_signature_rejects_degraded_blind_split_same_part_
         ch_blind2.aclose = AsyncMock()
         client_fail = MagicMock()
         client_fail.delete_messages = AsyncMock(side_effect=RuntimeError("tg delete err"))
-        with pytest.raises(RetryableTaskError):
+        with pytest.raises(UnconfirmedPartError):
             await execute_split_loop(
                 channel=ch_blind2,
                 item=item,
@@ -1671,9 +1656,8 @@ def test_compute_fmp4_plan_signature_distinguishes_blind_and_boundaries():
 
 
 @pytest.mark.asyncio
-async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_without_blind_retries(monkeypatch):
-    """Issue #59: fMP4 长耗时上传 (>= 45 min) 在 SendMediaRequest 遭遇 FilePartMissingError 时，
-    禁止按原分卷大小盲目重跑 3 次，必须立即回滚已发分卷并自适应缩容重规划 (2 -> 3)。"""
+async def test_fmp4_long_upload_missing_after_delivery_preserves_sent_volume(monkeypatch):
+    """非队列发布首卷已送达，第二卷长耗时后缺块时停止，保留首卷且不重规划。"""
     from telethon.errors import FilePartMissingError
 
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
@@ -1697,9 +1681,6 @@ async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_with
     mock_client.send_file.side_effect = [
         MagicMock(id=101),  # 初始 2 卷计划 Part 1 成功
         part_missing_err,  # 初始 2 卷计划 Part 2 耗时 74 min 后触发 FILE_PART_1_MISSING
-        MagicMock(id=201),  # 缩容至 3 卷后 Part 1
-        MagicMock(id=202),  # 缩容至 3 卷后 Part 2
-        MagicMock(id=203),  # 缩容至 3 卷后 Part 3
     ]
     ctx = _make_context(userbot_client=mock_client, split_strategy="fmp4_universal")
 
@@ -1707,18 +1688,12 @@ async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_with
         Fmp4PartPlan(1, 2, 0.0, 1800.0, 1800.0, "long_ttl.part001.mp4", is_blind=True),
         Fmp4PartPlan(2, 2, 1800.0, 3600.0, 1800.0, "long_ttl.part002.mp4", is_blind=True),
     ]
-    replanned_plans = [
-        Fmp4PartPlan(1, 3, 0.0, 1200.0, 1200.0, "long_ttl.part001.mp4", is_blind=True),
-        Fmp4PartPlan(2, 3, 1200.0, 2400.0, 1200.0, "long_ttl.part002.mp4", is_blind=True),
-        Fmp4PartPlan(3, 3, 2400.0, 3600.0, 1200.0, "long_ttl.part003.mp4", is_blind=True),
-    ]
-
     forced_calls: list[int | None] = []
 
     def fake_plan(*_args, **kwargs):
         forced = kwargs.get("force_num_parts")
         forced_calls.append(forced)
-        return replanned_plans if forced == 3 else initial_plans
+        return initial_plans
 
     sim_mono = [1000.0]
     monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
@@ -1743,15 +1718,12 @@ async def test_fmp4_long_upload_file_part_missing_triggers_immediate_replan_with
             "app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram",
             side_effect=fake_stream_to_telegram,
         ),
+        pytest.raises(PikPakPublishFatalError, match="保留已发卷"),
     ):
-        outcome = await engine.send_item(item, ctx)
-
-    # 核心断言 1: 绝未对 74 分钟失败分卷做 3 次盲目重试 (总流式调用 = 初始 2 次 + 重规划 3 次 = 5 次)
-    assert len(stream_calls) == 5
-    # 核心断言 2: 已发孤儿分卷 [101] 被物理回滚，且重规划分卷数自适应由 2 -> 3
-    mock_client.delete_messages.assert_awaited_once_with(ctx.target_chat_id, [101])
-    assert forced_calls == [None, 3]
-    assert outcome.message_ids == [201, 202, 203]
+        await engine.send_item(item, ctx)
+    assert len(stream_calls) == 2
+    mock_client.delete_messages.assert_not_awaited()
+    assert forced_calls == [None]
 
 
 @pytest.mark.asyncio
@@ -1860,14 +1832,12 @@ async def test_fmp4_short_vs_repeated_file_part_missing_adaptive_escalation(monk
 
 
 @pytest.mark.asyncio
-async def test_fmp4_replan_rollback_preserves_flood_premium_wait_as_retryable():
-    """Issue #59: 重规划物理回滚遭遇 FloodPremiumWaitError (FloodError 子类) 时，
-    必须按 RetryableTaskError(retry_after=seconds) 透传冷却而非误降级为通用删除失败。"""
+async def test_fmp4_ttl_never_attempts_rollback_even_when_delete_would_be_throttled():
+    """TTL 过期仍保留成功卷，禁止发起可能触发额外限流的删帖。"""
     from telethon.errors import FloodPremiumWaitError
 
     from app.core.fmp4_pipe_uploader import PartTtlExpiredError
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
-    from app.core.scheduler import RetryableTaskError
 
     client = AsyncMock()
     client.delete_messages = AsyncMock(side_effect=FloodPremiumWaitError(request=None, capture=42))
@@ -1877,7 +1847,7 @@ async def test_fmp4_replan_rollback_preserves_flood_premium_wait_as_retryable():
         Fmp4PartPlan(2, 2, 900.0, 1800.0, 900.0, "a.part002.mp4"),
     ]
 
-    with pytest.raises(RetryableTaskError) as exc_info:
+    with pytest.raises(PikPakPublishFatalError, match="保留已发卷"):
         await pik_fmp4.replan_fmp4_after_oversize(
             client,
             ctx,
@@ -1891,8 +1861,7 @@ async def test_fmp4_replan_rollback_preserves_flood_premium_wait_as_retryable():
             item_id="fid_rollback_flood",
             task_store=AsyncMock(),
         )
-    assert exc_info.value.retry_after == 42.0
-    assert exc_info.value.is_flood_wait is False
+    client.delete_messages.assert_not_awaited()
 
 
 @pytest.mark.asyncio

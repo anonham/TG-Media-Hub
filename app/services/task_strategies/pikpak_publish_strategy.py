@@ -69,6 +69,8 @@ class PikPakPublishStrategy(TaskTypeStrategy):
         params = task.get("params") or {}
         remote_files = params.get("remote_files") or []
         target_channel = params.get("target_channel") or params.get("target_chat")
+        if params.get("volume_plans"):
+            return False, {}, ""
         task_id = str(task.get("id") or "")
         force_republish = bool(params.get("force_republish"))
         auto_cleanup_mode = str(params.get("auto_cleanup_mode") or "archive")

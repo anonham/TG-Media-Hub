@@ -85,6 +85,7 @@
 | `PIKPAK_STREAM_PREFETCH_MB` | `int` | 否 | `32` | `app/config.py` | 保留配置。当前传输引擎尚未读取此值，调整它不会改变预读窗口。 |
 | `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | L1 内存缓存总开关：同时控制 Provider 上传的 `SlidingWindowRingBuffer`（PikPak 单发/`raw`/VSSE）与 fMP4 分页代理 `LocalPagedRangeProxy` 的统一共享分页池预算扩展（低内存环境置 `false` 时关闭环形缓存，分页代理退回 `4 × 2 MiB = 8 MiB` 最小共享页池） |
 | `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 单活跃任务 L1 内存缓存字节预算（按 MiB 计费即 `* 1024 * 1024`，默认 `50` MiB；运行时可经设置中心 `pikpak_ring_buffer_mb` 在 `10~1024` 间覆盖）。同时供 Provider 上传路径（`SlidingWindowRingBuffer`）与 fMP4 分页代理路径（`LocalPagedRangeProxy` 统一共享 `2 MiB` 页池）复用，内存占用按 `PIKPAK_RING_BUFFER_MB × 活跃并发任务数` 叠加在约 `200~250 MiB` 基础 RSS 之上；不启用代理的直连 `fmp4_universal` 仍仅使用其有界上传队列 |
+| `PIKPAK_FMP4_PREFIX_REPAIR` | `bool` | 否 | `false` | `app/core/pipeline/engines/pikpak/fmp4.py` | 实验性功能。队列 fMP4 上传最多缓存前 8 块（每个活动上传最多 4 MiB），仅在缺块命中缓存且未临近过期时补发一次。未开启时不缓存。 |
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |

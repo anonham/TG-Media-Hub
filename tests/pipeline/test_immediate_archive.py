@@ -188,7 +188,12 @@ def pik_env(tmp_dir, monkeypatch):
     async def fake_links(file_ids, **kw):
         return [f"https://cdn.fake.test/dl/{fid}?X-Sign=FAKESIGN" for fid in file_ids]
 
-    monkeypatch.setattr("app.services.pikpak_service.get_download_links", fake_links)
+    # The publisher imports the function directly. Patch its bound name and
+    # guard against accidental live CLI use, even when thumbnail errors are caught.
+    monkeypatch.setattr("app.services.pikpak_publisher_service.get_download_links", fake_links)
+    spawn_cli = AsyncMock(side_effect=AssertionError("归档测试不得启动 PikPak CLI"))
+    monkeypatch.setattr("app.services.pikpak_service._spawn_cli", spawn_cli)
+    monkeypatch.setattr("app.services.pikpak_service.get_thumbnail_link", AsyncMock(return_value=None))
     monkeypatch.setattr("app.core.stream_chunk_provider.PikPakStreamChunkProvider", _StubProvider)
 
     async def fake_inspect(*a, **k):
@@ -225,7 +230,8 @@ def pik_env(tmp_dir, monkeypatch):
     monkeypatch.setattr("app.core.pipeline.runtime.asyncio.sleep", AsyncMock())
     monkeypatch.setattr("app.core.pipeline.notifier.asyncio.sleep", AsyncMock())
 
-    return SimpleNamespace(client=client, sandbox=sandbox)
+    yield SimpleNamespace(client=client, sandbox=sandbox)
+    spawn_cli.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

@@ -46,11 +46,13 @@ from app.core.pipeline.engines._common import (
     _SpeedMeasuringProvider,
     precheck_cdn_range,
 )
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.engines.pikpak.fmp4 import (
     Fmp4SplitChannel,
     probe_fmp4_media,
 )
 from app.core.pipeline.engines.pikpak.split_loop import execute_split_loop
+from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher, restore
 from app.core.pipeline.engines.pikpak.vsse import (
     VsseSplitChannel,
     probe_vsse_envelope,
@@ -107,12 +109,14 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         self,
         link_provider: Callable[[list[str]], Awaitable[list[str]]] | None = None,
         *,
+        source_metadata: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         thumbnail_link_provider: Callable[[str], Awaitable[str | None]] | None = None,
         registry: ClientRegistryPort | None = None,
         store: TaskStorePort | None = None,
     ):
         # JIT 索链 IO 由门面构造注入 (pikpak_service.get_download_links),
         # core 引擎不再动态解析 services —— 单一来源 (缺注入在使用点明确报错)。
+        self._source_metadata = source_metadata
         self._link_provider = link_provider
         self._thumbnail_link_provider = thumbnail_link_provider
         # 账号池/持久层依赖端口化 —— 默认参数 = 现状单例适配器
@@ -445,7 +449,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         use_paged_proxy: bool = False,
         estimated_output_bytes: int | None = None,
     ) -> TransportOutcome:
-        """全能保底通道 (编排): MKV/MP4 探测回填 → 分卷规划 → 逐卷流式 (超限动态重规划) → 失败回滚。"""
+        """恢复已有计划或首次探测，按卷持久化、验证与发布。"""
         if capture_session is None:
             capture_session = E2ECaptureSession.inactive()
         if client is None:
@@ -457,13 +461,34 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             )
 
         get_fresh_url = _make_pikpak_url_provider(self._link_provider, item.item_id, strict=True)
-        url = await self._probe_and_precheck_stream_url(item)
-
-        ext, copy_audio, total_duration, keyframe_pts = await probe_fmp4_media(
-            url, item, context, probed_metadata=probed_metadata
-        )
-
-        thumb_bytes = await self._fetch_engine_thumb(item, lambda: url, log_label="fMP4")
+        saved = context.volume_plans.get(item.item_id)
+        queued = False
+        if context.task_id:
+            row = await self._store.get_by_id(context.task_id)
+            if row:
+                queued = True
+                params = row.get("params") or {}
+                if item.item_id in params.get("pikpak_part_checkpoints", {}):
+                    raise UnconfirmedPartError("旧分卷计划无法验证，请人工核对已发消息")
+                plans = params.get("volume_plans", {})
+                if item.item_id in params.get("volume_history", {}) or (
+                    (item.item_id in context.volume_plans or item.item_id in plans) and not plans.get(item.item_id)
+                ):
+                    raise UnconfirmedPartError("分卷已结算或恢复记录缺失，禁止重复发布，请人工核对")
+                saved = plans.get(item.item_id)
+            elif context.source_type == "pikpak" or saved:
+                raise UnconfirmedPartError("分卷任务不存在，已停止发送")
+        if saved is not None:
+            identity = restore(saved, item)
+            ext, copy_audio, total_duration = identity["ext"], identity["copy_audio"], identity["duration"]
+            url, keyframe_pts, thumb_bytes = "", None, None
+            use_paged_proxy = identity["paged"]
+        else:
+            url = await self._probe_and_precheck_stream_url(item)
+            ext, copy_audio, total_duration, keyframe_pts = await probe_fmp4_media(
+                url, item, context, probed_metadata=probed_metadata
+            )
+            thumb_bytes = await self._fetch_engine_thumb(item, lambda: url, log_label="fMP4")
 
         channel = Fmp4SplitChannel(
             item=item,
@@ -482,6 +507,10 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             estimated_output_bytes=estimated_output_bytes,
         )
         try:
+            if queued:
+                return await VolumePublisher(channel, self._store, client, capture_session).run(
+                    saved, self._source_metadata
+                )
             await channel.init_proxy()
             reporter = ProgressReporter(item, context, log_label="fMP4")
             return await execute_split_loop(

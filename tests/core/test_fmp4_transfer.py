@@ -38,6 +38,34 @@ def test_sustained_slow_flow(seconds):
     assert not history.at_risk(900)
 
 
+def test_periodic_premium_wait_preserves_evidence_and_wall_time():
+    budget = TransferBudget(900, True, None, None)
+    budget.started = budget.first_part = 0
+    # Recurrent waits interrupt both the sample window and the 90s risk period.
+    for t in range(0, 395, 5):
+        if t % 130 < 10:
+            budget.check(t, cooling=True)
+        else:
+            sample(budget, t, t / 5)
+    with pytest.raises(SlowVolumeError, match="persistent_slow_flow"):
+        sample(budget, 400, 80)
+
+
+def test_first_part_starts_ttl_but_not_media_processing():
+    history = TransferHistory()
+    history.record(5, slow=True)
+    budget = TransferBudget(900, True, None, history)
+    budget.started, budget.first_part = 100, 200
+    for now in range(200, 500, 5):
+        sample(budget, now, (now - 100) / 4)
+    assert budget.eta is None  # only 295 seconds since first RPC
+    sample(budget, 500, 100)
+    assert budget.eta == pytest.approx(800 * 4 + 512000 / (budget.confirmed / 300))
+    budget.assembled = 550
+    budget.finish(1, "ok")
+    assert history.seconds_per_media_second == 450 / 900
+
+
 def test_recovery_tail_stall_and_flood_wait():
     budget = TransferBudget(900, True, None, None)
     budget.check(10000)  # still waiting on the global semaphore

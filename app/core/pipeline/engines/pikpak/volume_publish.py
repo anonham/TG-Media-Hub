@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _REPLAN = (SlowVolumeError, pipe.PartOversizeError, pipe.PartDurationInflatedError, pipe.PartTtlExpiredError)
 _TRANSIENT = (TimeoutError, ConnectionError, aiohttp.ClientError, PikPakTransientError, PikPakCliTimeoutError)
+_LOCAL_FAILURES = {"transient", "link_expired", "fmp4_part_failed"}
 _META = ("width", "height", "audio_codec", "audio_codecs", "video_codec", "detected_ext")
 
 
@@ -194,19 +195,12 @@ class VolumePublisher:
             children = [v for v in volumes if v["parent"] == root["key"]]
             if not children and self.should_attempt(root):
                 try:
-                    if root.get("needs_cut") or (
-                        not any(root.get(k) for k in ("media", "card", "gap", "pending", "message"))
-                        and self.history.at_risk(root["spec"]["duration_sec"])
-                    ):
-                        if not root.get("needs_cut"):
-                            logger.info(
-                                "fMP4 part=%d precut=recent_slow_flow estimated_s=%.1f",
-                                i,
-                                self.history.seconds_per_media_second * root["spec"]["duration_sec"],
-                            )
+                    if root.get("needs_cut"):
                         children = await self.split(root)
                     else:
-                        await self.publish(root)
+                        children = await self.try_precut(root)
+                        if not children:
+                            await self.publish(root)
                 except _REPLAN:
                     children = await self.split(root)
                 except PikPakPublishError as exc:
@@ -276,10 +270,26 @@ class VolumePublisher:
         else:
             self.ch.stream_input_url = await self.ch.refresh_url()
 
-    async def split(self, root: Record) -> list[Record]:
+    async def try_precut(self, root: Record) -> list[Record]:
+        spec = root["spec"]
+        if any(root.get(k) for k in ("media", "card", "gap", "pending", "message")):
+            return []
+        if not self.history.at_risk(spec["duration_sec"]):
+            return []
+        logger.info(
+            "fMP4 part=%d precut=recent_slow_flow estimated_s=%.1f",
+            spec["part_index"],
+            self.history.seconds_per_media_second * spec["duration_sec"],
+        )
+        return await self.split(root, predictive=True)
+
+    async def split(self, root: Record, *, predictive: bool = False) -> list[Record]:
         spec = Fmp4PartPlan(**root["spec"])
-        root["needs_cut"] = True
-        await self.save()
+        # Predictions expire with this execution. Only a failed parent requires
+        # a durable cut before probing. Both paths persist children before use.
+        if not predictive:
+            root["needs_cut"] = True
+            await self.save()
         cue = root.get("cue")
         try:
             if not cue and not self.started:
@@ -302,11 +312,16 @@ class VolumePublisher:
                 if proxy:
                     await proxy.end_read()
         except PikPakPublishError as exc:
-            await self.mark_local_failure(root, exc)
+            if exc.category not in _LOCAL_FAILURES:
+                raise
+            if not predictive:
+                await self.mark_local_failure(root, exc)
             return []
         except UnsafeCut as exc:
-            await self.gap(root, str(exc))
+            if not predictive:
+                await self.gap(root, str(exc))
             return []
+        _raise_if_control_signal(self.ctx)
         children = []
         for idx, (a, b) in enumerate(((spec.start_sec, cut), (cut, spec.end_sec)), 1):
             child = replace(
@@ -437,7 +452,7 @@ class VolumePublisher:
                         await self.delivery.card(root, children)
 
     async def mark_local_failure(self, v: Record, exc: PikPakPublishError) -> None:
-        if exc.category not in {"transient", "link_expired", "fmp4_part_failed"}:
+        if exc.category not in _LOCAL_FAILURES:
             raise exc
         await self.gap(v, "分卷传输重试耗尽 · " + exc.category)
 

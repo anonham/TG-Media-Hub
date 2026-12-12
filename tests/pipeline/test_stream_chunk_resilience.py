@@ -343,7 +343,7 @@ class FakeCdn:
         end = min(end, len(self.payload) - 1)
         return web.Response(
             status=206,
-            body=self.payload[start : end + 1],
+            body=self.payload[start : end + 1] + (b"!" if self.mode == "oversize" else b""),
             headers={"Content-Range": f"bytes {start}-{end}/{len(self.payload)}"},
             content_type="application/octet-stream",
         )
@@ -386,6 +386,24 @@ async def cdn():
     await fake.start()
     yield fake
     await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_range_counters_include_refresh_and_rejected_payload(cdn):
+    provider = cdn.make_provider(initial_url=cdn.base_url)
+    try:
+        assert await provider.read_chunk(0, 100) == cdn.payload[:100]
+        assert (provider.range_requests, provider.range_bytes) == (1, 100)
+        cdn.generation = 0
+        assert await provider.read_chunk(100, 100) == cdn.payload[100:200]
+        assert cdn.url_provider_calls == 1
+        assert (provider.range_requests, provider.range_bytes) == (3, 200)
+        cdn.mode = "oversize"
+        with pytest.raises(ChunkFetchTransientError, match="超长"):
+            await provider.read_chunk(200, 100)
+        assert (provider.range_requests, provider.range_bytes) == (4, 301)
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.asyncio

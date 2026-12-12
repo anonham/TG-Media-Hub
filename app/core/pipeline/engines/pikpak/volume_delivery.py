@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import logging
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -110,9 +111,11 @@ class VolumeDelivery:
         _raise_if_control_signal(self.context)
         try:
             result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
-        except (TimeoutError, ConnectionError, errors.ServerError) as exc:
-            # uploadMedia has no random_id to reconcile. Never replay an entire
-            # stream automatically after an ambiguous assembly response.
+        except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
+            # Telethon 1.x wraps exhausted RPC retries in this ValueError by default.
+            # Keep retries of the same input handle, but never restart the stream.
+            if isinstance(exc, ValueError) and not re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
+                raise
             raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，请核对") from exc
         return reference(result.document)
 

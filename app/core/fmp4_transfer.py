@@ -102,14 +102,14 @@ class TransferBudget:
             self._last_progress = now
             self._previous = progress
         if cooling:
-            self._risk_since = None
-            self._samples.clear()
+            # Pause decisions, but retain evidence and count wall time across waits.
             return
         if now - max(self._last_progress, self.started) >= STALL_S:
             raise SlowVolumeError("stall")
         if self.first_part is None:
             return
-        age = now - self.first_part
+        part_age = now - self.first_part
+        stream_age = now - self.started
         if self._samples and now - self._samples[-1][0] < 5:
             return
         self._samples.append((now, self.media_s, self.confirmed))
@@ -119,14 +119,14 @@ class TransferBudget:
         window = now - start
         # Completed mdat durations, never the upload size cap. Use the faster
         # of recent and overall rates so a recovering source gets a chance.
-        if age < 300 or window < 120 or self.media_s <= 0 or self.confirmed <= 0:
+        if part_age < 300 or window < 120 or self.media_s <= 0 or self.confirmed <= 0:
             return
-        media_rate = max(self.media_s / age, (self.media_s - media) / window)
-        ack_rate = max(self.confirmed / age, (self.confirmed - ack) / window)
+        media_rate = max(self.media_s / stream_age, (self.media_s - media) / window)
+        ack_rate = max(self.confirmed / part_age, (self.confirmed - ack) / window)
         remaining = max(0.0, self.duration - self.media_s)
         backlog = max(0, self.emitted - self.confirmed)
         self.eta = remaining / media_rate + backlog / ack_rate
-        if age + self.eta + RESERVE_S <= RISK_S or self.eta < 120 or remaining <= self.duration * 0.05:
+        if part_age + self.eta + RESERVE_S <= RISK_S or self.eta < 120 or remaining <= self.duration * 0.05:
             self._risk_since = None
             return
         if self._risk_since is None:
@@ -174,7 +174,7 @@ class TransferBudget:
         elapsed = max(0.001, (self.assembled or now) - (self.started if self.started is not None else self.created))
         age = (self.assembled or now) - self.first_part if self.first_part is not None else 0
         if self.history and self.assembled is not None and self.duration > 0 and age > 0:
-            self.history.record(age / self.duration, slow=False)
+            self.history.record(elapsed / self.duration, slow=False)
         source, ranges, l0, l1, wasted, wait_ms = (
             x - y for x, y in zip(self.source_counts(), self._source, strict=True)
         )

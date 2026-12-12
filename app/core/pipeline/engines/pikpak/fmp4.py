@@ -652,6 +652,9 @@ async def stream_fmp4_volume(
             PikPakPublishError,
         ) as risk_or_fatal_exc:
             capture_session.discard_part_sink(plan.part_name)
+            if isinstance(risk_or_fatal_exc, PikPakPublishError):
+                # Re-raising an already classified error from itself loses its RPC cause.
+                raise
             raise wrap_pikpak_failure(risk_or_fatal_exc) from risk_or_fatal_exc
         except (UnsafeCut, RetryableTaskError):
             raise

@@ -457,6 +457,7 @@ async def test_source_change_and_unsafe_cut_block_cleanup(case, monkeypatch):
     )
     assert (await case.run()).missing_volumes == ["3"]
     assert params()["volume_gaps"][0]["reason"] == "无切点"
+    assert params()["volume_plans"]["f"]["volumes"][2]["needs_cut"] is True
     metadata["hash"] = "changed"
     with pytest.raises(UnconfirmedPartError):
         await case.run()
@@ -866,14 +867,22 @@ async def test_split_probes_url_refreshed_during_upload(case, monkeypatch):
     case.probe.return_value = (".mp4", True, 40.0, None)
     case.engine._link_provider = AsyncMock(return_value=["fresh"])
     original = vp.stream_fmp4_volume
+    upstream = None
 
     async def stream(*args, **kwargs):
+        nonlocal upstream
         if args[2].part_name == "movie.part001.mp4":
+            upstream = kwargs["proxy"].provider
+            assert upstream._current_url == "link"
             await kwargs["refresh_url"]()
             raise pipe.PartOversizeError(1, 101, 100)
         return await original(*args, **kwargs)
 
-    probe = AsyncMock(return_value=4)
+    async def inspect_probe(*args):
+        assert upstream._current_url == "fresh"
+        return 4
+
+    probe = AsyncMock(side_effect=inspect_probe)
     monkeypatch.setattr(vp, "stream_fmp4_volume", stream)
     monkeypatch.setattr(vp, "nearby_keyframe", probe)
     await case.run()
@@ -1066,3 +1075,84 @@ async def test_ambiguous_assembly_does_not_restart_stream(case, monkeypatch):
     assert len(case.client.uploads) == 1
     assert not case.client.requests
     assert params()["volume_plans"]["f"]["volumes"][0]["key"] == "1"
+
+
+@pytest.mark.parametrize("error", [errors.ServerError(None, "internal"), errors.RpcCallFailError(None)])
+async def test_telethon_exhausted_assembly_retries_do_not_restream(case, monkeypatch, error):
+    from telethon import TelegramClient
+    from telethon.client import users
+    from telethon.sessions import MemorySession
+
+    # Exercise the real Telethon retry loop, replacing only the sender and its sleep.
+    client = TelegramClient(MemorySession(), 1, "dummy", request_retries=1)
+    send = AsyncMock(side_effect=error)
+    monkeypatch.setattr(client, "_sender", Obj(send=send))
+    monkeypatch.setattr(users, "asyncio", Obj(sleep=AsyncMock()))
+
+    async def assemble(self, req):
+        assert isinstance(req, functions.messages.UploadMediaRequest)
+        return await client(req)
+
+    monkeypatch.setattr(Telegram, "__call__", assemble)
+    with pytest.raises(UnconfirmedPartError) as exc:
+        await case.run()
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert send.await_count == 2
+    assert send.await_args_list[0].args[0] is send.await_args_list[1].args[0]
+    assert case.reads == ["part001"]
+    assert not case.client.messages
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_optional_precut_keeps_original_on_unsafe_or_pause(case, monkeypatch, interrupted):
+    from app.core.fmp4_transfer import TransferHistory
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+    from app.core.scheduler import UploadPausedError
+
+    probe = AsyncMock(side_effect=UploadPausedError() if interrupted else UnsafeCut("no keyframe"))
+    with monkeypatch.context() as prediction:
+        prediction.setattr(TransferHistory, "at_risk", Mock(side_effect=[False, True, False, False, False]))
+        prediction.setattr(vp, "nearby_keyframe", probe)
+        if interrupted:
+            with pytest.raises(UploadPausedError):
+                await case.run()
+        else:
+            result = await case.run()
+    probe.assert_awaited_once()
+    saved = params()["volume_plans"]["f"]["volumes"]
+    assert len(saved) == 5
+    assert not any(saved[1].get(k) for k in ("needs_cut", "gap", "card"))
+    if interrupted:
+        assert case.reads == ["part001"]
+        result = await case.run()
+    assert result.message_ids == list(range(100, 105))
+    assert case.reads == [f"part{i:03}" for i in range(1, 6)]
+
+
+async def test_failed_parent_after_optional_probe_still_requires_durable_cut(case, monkeypatch):
+    from app.core.fmp4_transfer import TransferHistory
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+
+    monkeypatch.setattr(TransferHistory, "at_risk", Mock(side_effect=[True, False, False, False, False]))
+    probe = AsyncMock(side_effect=UnsafeCut("no keyframe"))
+    monkeypatch.setattr(vp, "nearby_keyframe", probe)
+    case.fail["part001"] = pipe.PartOversizeError(1, 101, 100)
+    result = await case.run()
+    assert result.missing_volumes == ["1"]
+    assert case.reads.count("part001") == 1
+    assert probe.await_count == 2
+    assert params()["volume_plans"]["f"]["volumes"][0]["needs_cut"] is True
+
+
+async def test_optional_precut_preserves_shared_throttle(case, monkeypatch):
+    from app.core.fmp4_transfer import TransferHistory
+    from app.core.pikpak.taxonomy import PikPakPublishThrottledError
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+
+    monkeypatch.setattr(TransferHistory, "at_risk", Mock(return_value=True))
+    monkeypatch.setattr(vp, "nearby_keyframe", AsyncMock(side_effect=PikPakPublishThrottledError(retry_after=60)))
+    with pytest.raises(PikPakPublishThrottledError):
+        await case.run()
+    assert not case.reads
+    assert not case.client.requests
+    assert not params()["volume_plans"]["f"]["volumes"][0].get("needs_cut")

@@ -30,7 +30,7 @@ flowchart LR
 
 - **自适应 Range 预取与 L1 内存缓存预算复用 (`SlidingWindowRingBuffer` / `LocalPagedRangeProxy`)**：
   - `SlidingWindowRingBuffer` 用于经 `upload_file_parallel` 传入 `BaseChunkProvider` 的上传路径（**PikPak 单文件直传、`raw` 分卷与 `VSSE` 虚拟分卷**），由 `app/core/fast_telethon/prefetch.py` 在每次分块上传调用时独立创建并在 `release_resources()` 中清空。PikPak fMP4 分卷复用同一配置，独立分配共享页池。
-  - 开关为 `PIKPAK_ENABLE_RING_BUFFER`（默认 `true`），容量预算环境变量为 `PIKPAK_RING_BUFFER_MB`（默认 `50`，按 MiB 计费即 `50 × 1024 × 1024` 字节），运行时可经设置中心动态项 `pikpak_ring_buffer_mb` 覆盖（允许范围 `10 ~ 1024` MiB）；容器环境下内存占用随 `PIKPAK_RING_BUFFER_MB × 活跃并发任务数` 叠加在 Python / FFmpeg 基础 RSS（约 `200 ~ 250 MiB`）之上，需与外部容器内存限额配套规划（代码不对外部 cgroup 限额做隐式假设）；
+  - 开关为 `PIKPAK_ENABLE_RING_BUFFER`（默认 `true`），容量预算环境变量为 `PIKPAK_RING_BUFFER_MB`（默认 `50`，按 MiB 计费即 `50 × 1024 × 1024` 字节），运行时可经设置中心动态项 `pikpak_ring_buffer_mb` 覆盖（允许范围 `10 ~ 1024` MiB）；开启时按生效预算 ×（活跃环形缓存数 + 活跃代理页池数）估算，关闭时按 8 MiB × 活跃代理页池数估算，缓存占用叠加在 Python / FFmpeg 基础 RSS（约 `200 ~ 250 MiB`）之上，需与外部容器内存限额配套规划（代码不对外部 cgroup 限额做隐式假设）；
   - 配合 `AdaptivePrefetchQueue`（Provider 路径 `24 ~ 48` 块 × 512 KiB = `12 ~ 24 MiB`，与环形窗口命中同一批 `bytes` 对象时共享引用；关闭环形缓存后仍保留预读队列与保序窗口 `min(16, max(8, prefetch_concurrency * 2))` × 512 KiB = `4 ~ 8 MiB`）实现自然反压，避免无界堆积；注：`PIKPAK_STREAM_PREFETCH_MB`（默认 `32`）当前为保留配置项，传输引擎尚未消费；
 - **单任务内存预算独立核算（PikPak 环形缓存 vs fMP4 有界队列）**：由于两条上传路径互不共享缓冲结构，描述单任务内存时必须分别核算，不可将 fMP4 队列预算误当作全局单任务上限：
 
@@ -38,7 +38,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **L1 容灾环形缓存** (`SlidingWindowRingBuffer`) | PikPak 单发 / `raw` 分卷 / **VSSE 分卷** | `PIKPAK_ENABLE_RING_BUFFER=true`；`PIKPAK_RING_BUFFER_MB=50`（动态项 `pikpak_ring_buffer_mb`，`10~1024`） | 默认上限 **`50 MiB`** / 活跃上传（设 `PIKPAK_ENABLE_RING_BUFFER=false` 时为 `0`）；与预读队列处于同一窗口内时共享 `bytes` 引用 |
 | **Provider 预读与保序缓冲** (`AdaptivePrefetchQueue` + `reorder_buffer`) | PikPak 单发 / `raw` 分卷 / **VSSE 分卷** | `PIKPAK_PREFETCH_CONCURRENCY=3`（> 2000 MiB 超大文件封顶 `2`） | `prefetch_queue` `24~48` 块（`12~24 MiB`）+ `reorder_buffer` `8~16` 块（`4~8 MiB`）；仅仍在 L1 窗口内的同一分块共享 `bytes` 引用；`10 MiB` 环形缓存最多容纳 20 个完整块（每块 `512 KiB`），淘汰后预读或保序缓冲仍可持有分块。环形缓存、预读及保序缓冲的预算之和只覆盖这三项，并非整次上传内存的保守估算。低内存部署还应计入在途上传任务及 `FloodWait` 后 `retry_queue` 保留的分块净荷（该队列未配置容量上限），同一 `bytes` 对象只计一次 |
-| **fMP4 有界上传队列** (`ZeroDiskFmp4StreamUploader.chunk_queue`) | **`fmp4_universal` 分卷** / MPEG-TS 重封装 | 类默认 `queue_size=12`；引擎按 `max(12, workers * in_flight * 2)` 计算（默认 `2 × 1` → `12`，上限 `8 × 4` → `64`） | **不分配 PikPak 环形缓存**；默认 `12 × 512 KiB = 6 MiB`（最高并发档 `64 × 512 KiB = 32 MiB`），另加 `part_0_buffer`（`512 KiB`）、`pending_chunk`（`512 KiB`）、在途分块与 `fragments_meta`（2 小时 @ 2s 分片约 `150 KiB`）；FFmpeg 子进程内存另计（全局并发信号量 `<= 2`） |
+| **fMP4 有界上传队列** (`ZeroDiskFmp4StreamUploader.chunk_queue`) | **`fmp4_universal` 分卷** / MPEG-TS 重封装 | 类默认 `queue_size=12`；引擎按 `max(12, workers * in_flight * 2)` 计算（默认 `2 × 1` → `12`，上限 `8 × 4` → `64`） | 上传器本身不分配 `SlidingWindowRingBuffer`，源端代理页池单独核算；默认 `12 × 512 KiB = 6 MiB`（最高并发档 `64 × 512 KiB = 32 MiB`），另加 `part_0_buffer`（`512 KiB`）、`pending_chunk`（`512 KiB`）、在途分块与 `fragments_meta`（2 小时 @ 2s 分片约 `150 KiB`）；FFmpeg 子进程内存另计（全局并发信号量 `<= 2`） |
 | **分页代理 / 侧车缓冲** (`LocalPagedRangeProxy` / `SidecarAudioBundle`) | PikPak 新 fMP4 分卷、VSSE Tier 2 旁路音频 | 无 `audio_spans` 时：`video`/`audio`/`main` 共享统一 `2 MiB` 分页池，容量复用 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB` = `常规 25 × 2 MiB` 页；`PIKPAK_ENABLE_RING_BUFFER=false` 时退回 `8 MiB`）及最多 4 页的顺序预读窗口；`moov` 抓取上限 `32 MiB`；Tier 2 音频 span 最多 `32` 条、单条最多 `2 MiB`（区间外紧凑块 `128 KiB`） | L0 钉死元数据（头 `128 KiB` + `moov` `<= 32 MiB`）+ 统一共享 L1 分页缓存（默认上限 **`50 MiB`**，跨通道共享不翻倍；关闭环形缓存时为 **`8 MiB`**），Tier 2 另计音频 span 缓存（最多 `32 × 2 MiB`）及常驻内存的 AAC 侧车净荷（2 小时非 AAC 音轨按 `128 kb/s` 转码约 `110 MiB`；直接复制 AAC 时取决于源音轨码率）。提取时整份临时 MP4 的 `file_bytes` 与切片复制出的 `aac_payload` 短暂共存，此例两份 Python 缓冲合计约 `220 MiB`；临时文件若在 `/dev/shm`，还须计入其内存占用，三者合计约 `330 MiB`（未计 MP4 容器、解析与其他运行开销，非硬上限）。临时文件在 `finally` 中尝试删除。随后合成分卷头时，`_synthesize_all_volume_headers` 同时持有原始 `aac_payload`、当前音频切片和已合成分卷头内的音频副本。此例若分成两个等大的音频切片，第二个分卷头生成时约为 `110 + 55 + 110 = 275 MiB`（仅计音频字节）。提取和合成是不同阶段，容量规划应按两阶段中较高的峰值并另计开销；即使临时文件在磁盘上，也不能用提取阶段的 `220 MiB` 作为整体预算 |
 
 - **CDN 直链 JIT 动态续约与双时钟 TTL**：在每个大文件或独立分卷开始前动态向 PikPak 索取最新直链；传输中若遇 403 / 410 / 网络瞬断，自动触发原地索链刷新（最多重试 3 次）并从断点字节继续 Range 请求；结合 `monotonic` 单调时钟与绝对时间防止系统时钟漂移误判过期。
@@ -207,9 +207,10 @@ flowchart TD
 新建的 `fmp4_universal`、非 MP4 直接降级、VSSE 熔断以及 TS 重封装超限分卷均走回环 Range 代理。头部缓存只提供已有字节。本地文件仍由 FFmpeg 读盘。已有 v1 计划按签名中的 `identity.paged` 恢复。首次探测、预检和缩略图请求单独执行。
 
 - TS/M2TS/MTS 从 `main` 单输入解复用，保留音轨映射。源不超过 32 MiB 时用 256 KiB 页，音频可直接复制时也用单输入。其他分卷由视频、音频游标共享页池和在途请求，常规页 2 MiB。连续读到第三页才预读一页，此后每连续两页增加一页，最多 2～4 页且保留前台空间。跳转时撤销该游标独占的预读，队列满或完成 95% 媒体时停止预读。结束一次 FFmpeg 读取时回收在途任务，完成的页可跨卷复用。
-- 队列从首次分块 RPC 发出计时，取得 `UploadMediaRequest` 返回的文档即结束。排队等全局信号量、后续发帖、编辑和回执对账均在窗口之外。组装中不强行取消，响应不明时保留计划等待核对。临时分块缺失原因可能有多种，2400 秒是本地风险预算，Telegram 没有承诺固定有效期。
-- 以完整视频片段的媒体时间和已确认字节测量进度。每 5 秒采样，取最近约 180 秒和全程两种速度中较快的值，估计剩余媒体处理时间与上传积压。首块发出至少 300 秒后，若已耗时间、预计剩余时间及 90 秒余量之和连续 90 秒超过预算，且预计还需至少 120 秒、剩余媒体超过 5%，则中止该卷。另有 240 秒无输出且无确认的停滞保护。暂停、取消与限流走各自控制路径。
-- 持续慢流触发父卷局部二分。仅本次同文件执行中，按后续卷时长和近期实测耗时比例预判风险，跳过已发送、暂存、待确认和已有缺口的卷。成功组装后刷新估计，证据超过 1800 秒失效。子卷仍失败或切点不安全时沿用缺口、占位及手动补传流程。非队列旧重规划只允许在首卷发出前使用。
+- 队列从首次分块 RPC 发出计时，取得 `UploadMediaRequest` 返回的文档即结束。排队等全局信号量、后续发帖、编辑和回执对账均在窗口之外。组装中不强行取消。Telethon 可以用同一上传句柄重试组装请求，重试耗尽且结果不明时保留计划等待核对，禁止自动重传整卷。临时分块缺失原因可能有多种，2400 秒是本地风险预算，Telegram 没有承诺固定有效期。
+- 全程媒体处理速度从获得 FFmpeg 信号量后开始计时，包含首块发出前处理的媒体。分块确认速度和临时分块风险从首块 RPC 发出开始计时。每 5 秒采样，取最近约 180 秒和全程两种速度中较快的值，估计剩余媒体处理时间与上传积压。首块发出至少 300 秒后，若已耗时间、预计剩余时间及 90 秒余量之和连续 90 秒超过预算，且预计还需至少 120 秒、剩余媒体超过 5%，则中止该卷。另有 240 秒无输出且无确认的停滞保护。限流冷却期间暂停判定并保留样本和风险持续时间，冷却耗时计入风险窗口。暂停和取消沿用原控制路径。
+- 持续慢流触发父卷局部二分。仅本次同文件执行中，按后续卷时长和近期实测耗时比例预判风险，跳过已发送、暂存、待确认和已有缺口的卷。成功组装后按本次流处理至组装成功的耗时刷新估计，证据超过 1800 秒失效。可选预切未找到可靠切点时尝试原卷，预测意图不跨重启保存。实际失败要求重切时先保存 `needs_cut`，找不到安全切点或子卷失败时沿用缺口、占位及手动补传流程。两种切分均先持久化子卷计划再上传，共享故障仍按原范围处理。
+- **缺块处理**。队列组装时收到 `FilePartMissingError`，默认进入卷级恢复。若启用实验性前缀补块且满足缓存和时间条件，可先补发一次。非队列兼容路径在发送时遇到缺块，若本次实际流式上传已达 45 分钟（不含等信号量），或同一卷连续两次缺块，则升级为 `PartTtlExpiredError`。仅首卷发出前可调整总卷数，最多重规划 3 次。已有送达消息时保留消息并停止整文件重规划。
 - 观察 `fMP4 part` 的源响应载荷、Range 次数、缓存命中、源等待、分块请求载荷（含重试）、成功确认载荷、并发 RPC 累计耗时、组装时间和估计余量。`source_Bps`、`ack_Bps` 为同次尝试的有效吞吐，排除协议开销。旧直连计划没有代理计数。按文件汇总用 `fMP4 proxy` 行，包含预读淘汰和结束时仍未被前台请求的整页字节，以及页池与在途抓取峰值。跨卷复用时不要累加各卷的待用页。
 - **断点规划签名防混拼 (`compute_fmp4_plan_signature`)**：将每个分卷的 `(part_index, start_sec, end_sec, is_blind)` 纳入 SHA-256 规划签名，避免断点恢复时因探测降级为时间盲切而与先前关键帧对齐的分卷检查点错位拼接。
 

@@ -228,6 +228,12 @@ async def test_fmp4_flood_wait_handling():
     fw_err = FloodWaitError(request=None)
     fw_err.seconds = 2
     mock_client.send_file.side_effect = [fw_err, MagicMock(id=301)]
+    backoff_after_attempt = []
+
+    async def observe_sleep(seconds):
+        if seconds == 3:
+            backoff_after_attempt.append(mock_client.send_file.await_count)
+
     ctx = _make_context(userbot_client=mock_client, split_strategy="fmp4_universal")
 
     plans = [
@@ -241,14 +247,15 @@ async def test_fmp4_flood_wait_handling():
             "app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram",
             return_value=(MagicMock(), 1800.0),
         ),
-        patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        patch("asyncio.sleep", side_effect=observe_sleep),
         patch("app.core.client_manager.client_manager.mark_flood_wait") as mock_mark,
     ):
         outcome = await engine.send_item(item, ctx)
 
         assert outcome.message_ids == [301]
         mock_mark.assert_called_once_with(mock_client, 2)
-        mock_sleep.assert_any_await(3)  # 2 + 1 seconds
+        assert mock_client.send_file.await_count == 2
+        assert backoff_after_attempt == [1]  # exactly once between failed send and retry
 
 
 @pytest.mark.asyncio

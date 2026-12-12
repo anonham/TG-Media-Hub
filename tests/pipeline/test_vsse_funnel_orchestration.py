@@ -525,8 +525,8 @@ async def test_publish_fmp4_split_item_wires_local_paged_range_proxy():
 # Test 6: Backward compatibility of _publish_fmp4_split_item without pinned_regions
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_publish_fmp4_split_item_without_pinned_regions_uses_direct_url():
-    """验证当 pinned_regions 为 None 时，_publish_fmp4_split_item 保持原有直连 URL 行为不变。"""
+async def test_publish_fmp4_split_item_without_pinned_regions_uses_shared_proxy():
+    """验证当 pinned_regions 为 None 时，_publish_fmp4_split_item 仍使用统一代理。"""
     mock_link_fn = AsyncMock(return_value=["https://cdn.example.com/direct.mp4"])
     engine = PikPakStreamTransportEngine(link_provider=mock_link_fn)
 
@@ -581,8 +581,9 @@ async def test_publish_fmp4_split_item_without_pinned_regions_uses_direct_url():
 
         assert outcome.message_ids == [992]
         assert len(called_urls) == 1
-        # 直连 URL 保持原样字符串
-        assert called_urls[0] == "https://cdn.example.com/direct.mp4"
+        video, audio = called_urls[0]
+        assert video.startswith("http://127.0.0.1:") and video.endswith("/video")
+        assert audio == video.removesuffix("video") + "audio"
 
 
 # -----------------------------------------------------------------------------

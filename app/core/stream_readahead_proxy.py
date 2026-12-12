@@ -31,6 +31,7 @@ import bisect
 import logging
 import re
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
@@ -127,6 +128,7 @@ class _ChannelState:
         self.pages = pool.pages
         self.in_flight = pool.in_flight
         self.last_accessed_page: int | None = None
+        self.sequential = 0
 
 
 def _resolve_shared_max_pages(
@@ -170,6 +172,7 @@ class LocalPagedRangeProxy:
         max_cached_spans: int = DEFAULT_MAX_CACHED_SPANS,
         session_token: str | None = None,
         enable_prefetch: bool = True,
+        adaptive: bool = False,
         zero_fill_unmapped: bool = False,
         allowed_channels: Sequence[str] | None = None,
     ) -> None:
@@ -190,6 +193,8 @@ class LocalPagedRangeProxy:
         self.max_cached_spans = max(self.max_pages_per_channel, max_cached_spans, self.span_prefetch_window + 4)
         self.session_token = session_token or secrets.token_urlsafe(16)
         self.enable_prefetch = enable_prefetch
+        self.adaptive = adaptive
+        self._init_read_window()
         self.zero_fill_unmapped = zero_fill_unmapped
         self._allowed_channels: frozenset[str] | None = (
             frozenset(ch.strip("/").lower() or "main" for ch in allowed_channels)
@@ -237,6 +242,56 @@ class LocalPagedRangeProxy:
         self.bytes_served: int = 0
         self.bytes_fetched: int = 0
         self._last_provider_error: ChunkProviderError | None = None
+
+    def _init_read_window(self) -> None:
+        self.suppress_prefetch = False
+        self._speculative: dict[int, set[str]] = {}
+        self._unused: dict[int, int] = {}
+        self.wasted_bytes = 0
+        self.wait_s = 0.0
+        self.read_error: Exception | None = None
+        self._generation = 0
+        # One extra slot for demand reads. Limit allocations before reading bodies.
+        self._slots = asyncio.Semaphore(self.page_prefetch_window + 1)
+        self.peak_pages = 0
+        self.peak_fetches = 0
+        self._active_fetches = 0
+
+    @property
+    def unused_bytes(self) -> int:
+        return sum(self._unused.values())
+
+    async def end_read(self) -> None:
+        """Drain the previous FFmpeg invocation, keeping completed pages for the next one."""
+        self._generation += 1
+        tasks = [*self._shared_page_pool.in_flight.values(), *self._background_tasks]
+        for task in tasks:
+            task.cancel()
+        self._shared_page_pool.in_flight.clear()
+        self._speculative.clear()
+        for state in self._channels.values():
+            state.last_accessed_page = None
+            state.sequential = 0
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _drop_speculation(self, channel: str | None = None) -> None:
+        for idx, owners in list(self._speculative.items()):
+            if channel is not None:
+                owners.discard(channel)
+                if owners:
+                    continue
+            del self._speculative[idx]
+            task = self._shared_page_pool.in_flight.pop(idx, None)
+            if task is not None and task is not asyncio.current_task():
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+                task.cancel()
+
+    def set_backpressure(self, active: bool) -> None:
+        self.suppress_prefetch = active
+        if active:
+            self._drop_speculation()
 
     @property
     def last_provider_error(self) -> ChunkProviderError | None:
@@ -299,10 +354,15 @@ class LocalPagedRangeProxy:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, host="127.0.0.1", port=0)
-        await site.start()
+        try:
+            await site.start()
+        except BaseException:
+            await runner.cleanup()
+            raise
 
         # runner.addresses 形如 [('127.0.0.1', port)]
         if not runner.addresses:
+            await runner.cleanup()
             raise RuntimeError("LocalPagedRangeProxy 未能成功绑定到 127.0.0.1")
         self._port = runner.addresses[0][1]
         self._app = app
@@ -463,6 +523,7 @@ class LocalPagedRangeProxy:
         try:
             offset = page_idx * state.page_size
             size = min(state.page_size, self.total_bytes - offset)
+            fetched = 0
             if size <= 0:
                 data = b""
             else:
@@ -481,24 +542,60 @@ class LocalPagedRangeProxy:
                         rem_size = offset + size - p_end
                         self.remote_fetches += 1
                         tail_part = await self._read_provider_chunk(rem_offset, rem_size)
-                        self.bytes_fetched += len(tail_part)
+                        fetched = len(tail_part)
+                        self.bytes_fetched += fetched
                         self.l0_hits += 1
                         data = head_part + tail_part
                 else:
                     self.remote_fetches += 1
                     data = await self._read_provider_chunk(offset, size)
-                    self.bytes_fetched += len(data)
+                    fetched = len(data)
+                    self.bytes_fetched += fetched
 
+            if self.adaptive and page_idx in self._speculative:
+                self._unused[page_idx] = fetched
             state.pages[page_idx] = data
             state.pages.move_to_end(page_idx)
             while len(state.pages) > state.max_pages:
-                state.pages.popitem(last=False)
+                evicted, _ = state.pages.popitem(last=False)
+                self.wasted_bytes += self._unused.pop(evicted, 0)
+            self.peak_pages = max(self.peak_pages, len(state.pages))
             return data
         finally:
-            state.in_flight.pop(page_idx, None)
+            if state.in_flight.get(page_idx) is asyncio.current_task():
+                state.in_flight.pop(page_idx, None)
+                self._speculative.pop(page_idx, None)
+
+    async def _bounded_page(self, state: _ChannelState, idx: int) -> bytes:
+        async with self._slots:
+            self._active_fetches += 1
+            self.peak_fetches = max(self.peak_fetches, self._active_fetches)
+            try:
+                return await self._fetch_page_data(state, idx)
+            except (PikPakThrottledError, PikPakRiskControlError, PikPakNotFoundError) as exc:
+                # Respect shared failures even when first seen by a speculative read.
+                self.read_error = exc
+                self.set_backpressure(True)
+                raise
+            finally:
+                self._active_fetches -= 1
+
+    def _start_page(self, state: _ChannelState, idx: int) -> asyncio.Task[bytes]:
+        task = asyncio.create_task(
+            self._bounded_page(state, idx) if self.adaptive else self._fetch_page_data(state, idx)
+        )
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        state.in_flight[idx] = task
+        return task
 
     async def _get_page_bytes(self, state: _ChannelState, page_idx: int, *, is_prefetch: bool = False) -> bytes:
         """获取 L1 分页缓存, 附带单飞去重 (Single-Flight Dedup)。"""
+        if self.adaptive and not is_prefetch:
+            if self.read_error:
+                raise self.read_error
+            # Promote a speculative read before either cursor can cancel it.
+            self._speculative.pop(page_idx, None)
+            self._unused.pop(page_idx, None)
         # 1. 命中 L1 内存缓存
         if page_idx in state.pages:
             state.pages.move_to_end(page_idx)
@@ -512,13 +609,20 @@ class LocalPagedRangeProxy:
         if task is None:
             if self._closed:
                 raise asyncio.CancelledError("LocalPagedRangeProxy is closed")
-            task = asyncio.create_task(self._fetch_page_data(state, page_idx))
-            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-            state.in_flight[page_idx] = task
+            task = self._start_page(state, page_idx)
 
         if not is_prefetch:
             self._maybe_trigger_prefetch(state, page_idx)
-        return await asyncio.shield(task)
+        start = time.monotonic()
+        try:
+            return await asyncio.shield(task)
+        except Exception as exc:
+            if self.adaptive and not is_prefetch and not self.read_error:
+                self.read_error = exc
+            raise
+        finally:
+            if not is_prefetch:
+                self.wait_s += time.monotonic() - start
 
     async def _fetch_span_data(self, span_start: int, span_end: int) -> bytes:
         """实际执行 Tier 2 音频 Span 数据拉取 (被单一 asyncio.Task 托管)。"""
@@ -595,11 +699,39 @@ class LocalPagedRangeProxy:
                 exc,
             )
 
+    def _adaptive_prefetch(self, state: _ChannelState, page_idx: int, prev_page: int | None) -> None:
+        if prev_page == page_idx:
+            return
+        if prev_page is None or page_idx != prev_page + 1:
+            state.sequential = 0
+            self._drop_speculation(state.name)
+            return
+        state.sequential += 1
+        if self.suppress_prefetch:
+            return
+        # Two pages can be a probe. Ramp up only on sustained sequential demand.
+        window = min(state.sequential // 2, self.page_prefetch_window, state.max_pages - 1)
+        for idx in range(page_idx + 1, page_idx + window + 1):
+            if idx * state.page_size >= self.total_bytes:
+                break
+            if idx in self._speculative:
+                self._speculative[idx].add(state.name)
+            elif (
+                idx not in state.pages
+                and idx not in state.in_flight
+                and len(self._speculative) < self.page_prefetch_window
+            ):
+                self._speculative[idx] = {state.name}
+                self._start_page(state, idx)
+
     def _maybe_trigger_prefetch(self, state: _ChannelState, page_idx: int) -> None:
         """检测到顺序读页 (page_idx == prev_page_idx + 1) 时自动触发后台滑动窗口预读。"""
         prev_page = state.last_accessed_page
         state.last_accessed_page = page_idx
         if self._closed or not self.enable_prefetch or self.page_prefetch_window <= 0:
+            return
+        if self.adaptive:
+            self._adaptive_prefetch(state, page_idx, prev_page)
             return
         if prev_page is not None and page_idx == prev_page + 1:
             effective_window = min(self.page_prefetch_window, max(0, state.max_pages - 1))
@@ -630,6 +762,7 @@ class LocalPagedRangeProxy:
         if token != self.session_token:
             return web.Response(status=403, text="Forbidden: Invalid Session Token")
 
+        generation = self._generation
         raw_ch = request.match_info.get("channel", "main")
         channel = raw_ch.strip("/").lower() or "main"
         if self._allowed_channels is not None and channel not in self._allowed_channels:
@@ -903,7 +1036,9 @@ class LocalPagedRangeProxy:
 
         cur_offset = req_start
         try:
-            while cur_offset <= req_end:
+            while cur_offset <= req_end and generation == self._generation:
+                if self.adaptive and (request.transport is None or request.transport.is_closing()):
+                    break
                 # 优先消耗 Pinned 内存
                 p = self._find_pinned_region(cur_offset)
                 if p is not None:

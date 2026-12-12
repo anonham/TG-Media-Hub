@@ -592,7 +592,6 @@ async def _publish_split_by_strategy(
             threshold,
             context,
             capture_session=capture_session,
-            use_paged_proxy=settings.E2E_FORCE_PAGED_PROXY,
         ),
     )
 

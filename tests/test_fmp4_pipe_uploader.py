@@ -3022,7 +3022,7 @@ def test_full_stream_progress_uses_estimate_independently_of_safety_limit(monkey
     progress = MagicMock()
     mib = 1024 * 1024
     session = _Fmp4StreamSession(
-        uploader=SimpleNamespace(last_speed=0.0, max_workers=1),
+        uploader=SimpleNamespace(last_speed=0.0, max_workers=1, transfer=None),
         proc=proc,
         proc_stdout=MagicMock(spec=asyncio.StreamReader),
         file_name="clip.mp4",

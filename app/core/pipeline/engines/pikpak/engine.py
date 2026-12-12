@@ -446,7 +446,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
         *,
         probed_metadata: Any | None = None,
         pinned_regions: list[tuple[int, bytes]] | None = None,
-        use_paged_proxy: bool = False,
+        use_paged_proxy: bool = True,
         estimated_output_bytes: int | None = None,
     ) -> TransportOutcome:
         """恢复已有计划或首次探测，按卷持久化、验证与发布。"""
@@ -483,6 +483,7 @@ class PikPakStreamTransportEngine(MediaTransportEngine):
             ext, copy_audio, total_duration = identity["ext"], identity["copy_audio"], identity["duration"]
             url, keyframe_pts, thumb_bytes = "", None, None
             use_paged_proxy = identity["paged"]
+            pinned_regions = None  # Keep the saved v1 identity and media bindings.
         else:
             url = await self._probe_and_precheck_stream_url(item)
             ext, copy_audio, total_duration, keyframe_pts = await probe_fmp4_media(

@@ -108,7 +108,12 @@ class VolumeDelivery:
         attributes = [*kwargs.get("attributes", []), types.DocumentAttributeFilename(name)]
         uploaded = types.InputMediaUploadedDocument(file, "video/mp4", attributes, thumb=thumb)
         _raise_if_control_signal(self.context)
-        result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
+        try:
+            result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
+        except (TimeoutError, ConnectionError, errors.ServerError) as exc:
+            # uploadMedia has no random_id to reconcile. Never replay an entire
+            # stream automatically after an ambiguous assembly response.
+            raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，请核对") from exc
         return reference(result.document)
 
     async def poster(self) -> Record:

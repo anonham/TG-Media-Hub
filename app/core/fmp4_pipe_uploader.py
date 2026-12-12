@@ -24,6 +24,7 @@ from typing import Any, NoReturn
 import aiohttp
 
 from app.core.cdn_transport import cdn_bulk_timeout
+from app.core.fmp4_transfer import TransferBudget
 from app.core.iso_bmff.fragmented import (
     RESERVED_SIDX_SPACE,
     build_sidx_and_free_box,
@@ -791,6 +792,8 @@ class _Fmp4StreamSession:
     def update_speed_and_progress(self, bytes_delta: int) -> None:
         self.total_emitted_bytes += bytes_delta
         self.uploader.total_emitted_bytes = self.total_emitted_bytes
+        if self.uploader.transfer is not None:
+            self.uploader.transfer.emitted = self.total_emitted_bytes
         if self.max_part_bytes and self.total_emitted_bytes > self.max_part_bytes:
             if self.proc.returncode is None:
                 try:
@@ -988,12 +991,16 @@ class _Fmp4StreamSession:
                 await self.flush_available_chunks()
             return True
 
+        ticks = 0
         if box_type == b"mdat" and self.cur_moof_size > 0:
+            ticks = self.cur_moof_dur
             self.fragments_meta.append((self.cur_moof_size + box_size, self.cur_moof_dur, self.cur_moof_sap))
             self.cur_moof_size = 0
             self.cur_moof_dur = 0
             self.cur_moof_sap = None
         await self._passthrough_box_body(header, body_len)
+        if self.uploader.transfer is not None and self.video_timescale > 0:
+            self.uploader.transfer.media_s += ticks / self.video_timescale
         return True
 
     async def read_box_stream(self) -> None:
@@ -1066,6 +1073,7 @@ class ZeroDiskFmp4StreamUploader:
         self.queue_size = queue_size
         self.chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
         self.file_id = secrets.randbits(63)
+        self.transfer: TransferBudget | None = None
         self.prefix_cache: dict[int, bytes] | None = None
         # E2E 捕获 (docs/testing/E2E_GUIDE.md §5.1 D3/E1): 伴随真实上传的产物取证,
         # (idx, total_flag, data) 同步可调用, 定位写 seek(idx*PART_SIZE); 与 inspect_sink
@@ -1207,6 +1215,21 @@ class ZeroDiskFmp4StreamUploader:
         return True
 
     async def _send_part_request(self, sender: Any, req: Any) -> None:
+        budget = self.transfer
+        if budget is None:
+            return await self._send_part_rpc(sender, req)
+        start = time.monotonic()
+        if budget.first_part is None:
+            budget.first_part = start
+        size = len(req.bytes)
+        budget.sent += size
+        try:
+            await self._send_part_rpc(sender, req)
+            budget.confirmed += size
+        finally:
+            budget.rpc_s += time.monotonic() - start
+
+    async def _send_part_rpc(self, sender: Any, req: Any) -> None:
         res: Any = True
         if sender is not None and hasattr(sender, "send"):
             fut = sender.send(req)
@@ -1485,6 +1508,8 @@ class ZeroDiskFmp4StreamUploader:
         sem = get_fmp4_global_semaphore()
         async with sem:
             self.stream_started_at = time.monotonic()
+            if self.transfer is not None:
+                self.transfer.started = self.stream_started_at
             return await self._stream_to_telegram_core(
                 pikpak_url=pikpak_url,
                 start_sec=start_sec,
@@ -1548,7 +1573,8 @@ class ZeroDiskFmp4StreamUploader:
         http_input_task: asyncio.Task[None] | None,
     ) -> None:
         stream_tasks = [task for task in (stderr_task, http_input_task) if task is not None]
-        for task in stream_tasks:
+        # Stop uploading buffered chunks immediately, before waiting for FFmpeg.
+        for task in (*workers, *stream_tasks):
             if not task.done():
                 task.cancel()
         if proc.returncode is None:
@@ -1558,9 +1584,6 @@ class ZeroDiskFmp4StreamUploader:
             except Exception as kill_err:
                 logger.debug("fMP4 终止 FFmpeg 子进程跳过: %s", kill_err)
 
-        for w in workers:
-            if not w.done():
-                w.cancel()
         await asyncio.gather(*workers, *stream_tasks, return_exceptions=True)
         await self._close_all_worker_senders()
 

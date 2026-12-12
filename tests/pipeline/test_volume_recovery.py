@@ -877,7 +877,9 @@ async def test_split_probes_url_refreshed_during_upload(case, monkeypatch):
     monkeypatch.setattr(vp, "stream_fmp4_volume", stream)
     monkeypatch.setattr(vp, "nearby_keyframe", probe)
     await case.run()
-    probe.assert_awaited_once_with("fresh", 0, 8, [])
+    url, *args = probe.await_args.args
+    assert url.startswith("http://127.0.0.1:") and args == [0, 8, []]
+    assert probe.await_count == 1
 
 
 async def test_keyframe_scan_uses_absolute_end_and_normalizes_pts(monkeypatch):
@@ -984,3 +986,83 @@ async def test_failed_poster_retried_on_resume_without_replaying_video(case, mon
     assert not case.reads
     assert len(case.client.requests) == 5 and case.client.messages[104].photo
     assert "card_due" not in params()["volume_plans"]["f"]["volumes"][0]
+
+
+async def test_slow_volume_precut_then_recover_speed(case, monkeypatch):
+    from app.core.fmp4_transfer import SlowVolumeError
+
+    original = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    async def replay(self, **kw):
+        name = kw["file_name"].split(".")[1]
+        if name == "part002":
+            self.transfer.history.record(500, slow=True)
+            raise SlowVolumeError("persistent_slow_flow")
+        if name == "part003-02":
+            self.transfer.history.record(1, slow=False)
+        return await original(self, **kw)
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", replay)
+    result = await case.run()
+    assert case.reads == ["part001", "part002-01", "part002-02", "part003-01", "part003-02", "part004", "part005"]
+    assert result.message_ids == list(range(100, 107))
+    assert not result.missing_volumes
+    assert (await case.run()).message_ids == result.message_ids
+    assert len(case.reads) == len(case.client.uploads) == 7
+
+
+async def test_slow_child_gap_reuses_other_staged_child(case):
+    from app.core.fmp4_transfer import SlowVolumeError
+
+    case.fail.update({"part002": SlowVolumeError("stall"), "part002-02": SlowVolumeError("stall")})
+    result = await case.run()
+    assert result.missing_volumes == ["2.1", "2.2"]
+    assert case.reads == ["part001", "part002", "part002-01", "part002-02", "part003", "part004", "part005"]
+    assert result.message_ids == [100, 102, 103, 104]
+    await repair()
+    case.fail.clear()
+    case.reads.clear()
+    final = await case.run()
+    assert not final.missing_volumes
+    assert case.reads == ["part002-02"]
+    assert final.message_ids == [100, 105, 106, 102, 103, 104]
+
+
+async def test_saved_direct_plan_keeps_identity_and_receipts(case, monkeypatch):
+    original = eng.Fmp4SplitChannel.__init__
+
+    def old_default(self, **kwargs):
+        kwargs["use_paged_proxy"] = False
+        original(self, **kwargs)
+
+    with monkeypatch.context() as old:
+        old.setattr(eng.Fmp4SplitChannel, "__init__", old_default)
+        case.fail["part002"] = UploadCancelledError()
+        with pytest.raises(UploadCancelledError):
+            await case.run()
+    saved = params()["volume_plans"]["f"]
+    assert saved["identity"]["paged"] is False
+    case.fail.clear()
+    case.reads.clear()
+    result = await case.run()
+    assert result.message_ids == list(range(100, 105))
+    assert case.reads == ["part002", "part003", "part004", "part005"]
+    assert params()["volume_plans"]["f"]["signature"] == saved["signature"]
+
+
+async def test_ambiguous_assembly_does_not_restart_stream(case, monkeypatch):
+    original = Telegram.__call__
+
+    async def uncertain(self, req):
+        result = await original(self, req)
+        if isinstance(req, functions.messages.UploadMediaRequest):
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(Telegram, "__call__", uncertain)
+    with pytest.raises(UnconfirmedPartError):
+        await case.run()
+    assert case.reads == ["part001"]
+    assert len(case.client.uploads) == 1
+    assert not case.client.requests
+    assert params()["volume_plans"]["f"]["volumes"][0]["key"] == "1"

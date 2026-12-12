@@ -260,7 +260,7 @@ async def _spawn_cli(argv: Sequence[str], env: dict[str, str]) -> asyncio.subpro
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-    except (FileNotFoundError, PermissionError) as exc:
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
         raise PikPakCliStartError("无法启动 PikPak CLI，请检查可执行文件和权限") from exc
 
 

@@ -151,7 +151,7 @@ def test_archive_intent_write_failure_prevents_move_and_fallback(monkeypatch, st
     assert resolve.await_count == 2
 
 
-@pytest.mark.parametrize("failure", ["slot timeout", "launch", "auth", "quota"])
+@pytest.mark.parametrize("failure", ["slot timeout", "launch", "not a directory", "auth", "quota"])
 def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
     create_task(["a"], dir_tree={"source": "Season"})
     monkeypatch.setattr(pikpak_service, "_run_cli", run_pikpak_cli)
@@ -167,6 +167,8 @@ def test_archive_can_retry_after_proven_non_submission(monkeypatch, failure):
     outcomes = []
     if failure == "launch":
         outcomes.append(FileNotFoundError("CLI missing"))
+    elif failure == "not a directory":
+        outcomes.append(NotADirectoryError("CLI path component is not a directory"))
     elif failure in ("auth", "quota"):
         code = b"UNAUTHORIZED" if failure == "auth" else b"CONNECTED_APPS_QUOTA_EXCEEDED"
         outcomes.append(SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(b"", b"Code: " + code))))

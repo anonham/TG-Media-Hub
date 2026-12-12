@@ -1375,6 +1375,45 @@
         "title": "CleanOrphansResponse",
         "type": "object"
       },
+      "CleanupRetryErrorResponse": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "CleanupRetryErrorResponse",
+        "type": "object"
+      },
+      "CleanupRetryResponse": {
+        "properties": {
+          "attempted": {
+            "title": "Attempted",
+            "type": "integer"
+          },
+          "pending_cleanup_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pending Cleanup Ids",
+            "type": "array"
+          },
+          "resolved": {
+            "title": "Resolved",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attempted",
+          "resolved",
+          "pending_cleanup_ids"
+        ],
+        "title": "CleanupRetryResponse",
+        "type": "object"
+      },
       "DownloadFailureItem": {
         "properties": {
           "chat_id": {
@@ -6000,6 +6039,14 @@
             ],
             "default": {},
             "title": "Params"
+          },
+          "pending_cleanup_ids": {
+            "description": "已发布但尚未确认归档或删除的 PikPak 文件 ID",
+            "items": {
+              "type": "string"
+            },
+            "title": "Pending Cleanup Ids",
+            "type": "array"
           },
           "priority": {
             "default": 10,
@@ -11133,6 +11180,75 @@
           }
         ],
         "summary": "Retry Task",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/retry-cleanup": {
+      "post": {
+        "description": "分批重试已完成 PikPak 任务的待清理文件，仅核验或执行归档、回收站操作。",
+        "operationId": "retry_task_cleanup_api_tasks__task_id__retry_cleanup_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "任务不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "任务不适用或正在重试清理"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Retry Task Cleanup",
         "tags": [
           "Tasks"
         ]

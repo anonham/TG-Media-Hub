@@ -6,7 +6,7 @@
 
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _cm_seed import seed_default_account
@@ -59,7 +59,9 @@ async def test_immediate_archive_single_item_structured():
     # 验证目录解析与归档调用
     resolve_folder.assert_any_call("")
     resolve_folder.assert_any_call("folder_root", "Season 1")
-    archive_to_folder.assert_called_once_with(["f1"], folder_id="folder_Season 1", source_parent_id="p1")
+    archive_to_folder.assert_called_once_with(
+        ["f1"], folder_id="folder_Season 1", source_parent_id="p1", record_move=ANY
+    )
 
     # 2. 终态对账清理：因为 f1 已经移动过，cleanup 不会再次调用 archive_to_folder
     archive_to_folder.reset_mock()
@@ -102,7 +104,9 @@ async def test_reconciliation_fallback_for_unarchived_items():
     summary = await strategy.cleanup([item1, item2], ctx)
     assert "即时归档 1" in summary
     assert "补移 1" in summary
-    archive_to_folder.assert_called_once_with(["f2"], folder_id="folder_Season 1", source_parent_id="p1")
+    archive_to_folder.assert_called_once_with(
+        ["f2"], folder_id="folder_Season 1", source_parent_id="p1", record_move=ANY
+    )
 
 
 @pytest.mark.asyncio
@@ -1643,6 +1647,14 @@ async def test_record_success_offloads_history_write_to_worker_thread(is_pikpak)
 # ==============================================================================
 
 
+async def _assert_archive_move_recorded(task_id, file_ids, folder_id, record_move):
+    assert not TaskQueueRepository.get_by_id(task_id)["params"].get("pending_archive_moves")
+    await record_move(folder_id, None)
+    assert TaskQueueRepository.get_by_id(task_id)["params"]["pending_archive_moves"] == [
+        {"file_id": fid, "folder_id": folder_id, "task_id": None} for fid in file_ids
+    ]
+
+
 @pytest.mark.asyncio
 async def test_immediate_archive_stale_folder_invalidates_rebuilds_and_succeeds():
     """Issue #54: 缓存的归档子目录被外部删除 → archive_single_item 清缓存、重建目录并重试成功。"""
@@ -1660,7 +1672,8 @@ async def test_immediate_archive_stale_folder_invalidates_rebuilds_and_succeeds(
             return "root_stale" if resolve_round["n"] == 1 else "root_fresh"
         return f"{parent}__{name}"
 
-    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id, record_move):
+        await _assert_archive_move_recorded("t_54_rebuild", file_ids, folder_id, record_move)
         if folder_id == "root_stale__Season 1":
             raise PikPakArchiveTargetNotFoundError("Operation failed, the target folder no longer exists.")
         return {"archive_folder_id": folder_id, "moved": len(file_ids)}
@@ -1685,7 +1698,9 @@ async def test_immediate_archive_stale_folder_invalidates_rebuilds_and_succeeds(
     assert ok is True
     assert "f1" in strategy._archived_item_ids
     assert "f1" not in ctx.pending_cleanup_ids
-    assert (TaskQueueRepository.get_by_id("t_54_rebuild")["params"] or {}).get("pending_cleanup_ids") is None
+    params = TaskQueueRepository.get_by_id("t_54_rebuild")["params"]
+    assert "pending_cleanup_ids" not in params
+    assert "pending_archive_moves" not in params
     assert invalidated == ["root_stale__Season 1"]
 
 
@@ -1731,7 +1746,10 @@ async def test_cleanup_reconciliation_rebuilds_stale_root_for_subsequent_groups(
     """Issue #54: 终态对账首组命中陈旧归档目录 → 自动清缓存重建根目录，且后续目录组直接复用新根 ID。"""
     from app.core.pikpak.taxonomy import PikPakArchiveTargetNotFoundError
 
-    TaskQueueRepository.create("t_54_recon", "pikpak_publish", {"target_channel": TARGET})
+    task_id = "t_54_recon"
+    TaskQueueRepository.create(
+        task_id, "pikpak_publish", {"target_channel": TARGET, "pending_cleanup_ids": ["f1", "f2"]}
+    )
     root_calls = {"n": 0}
     moved_targets: list[tuple[list[str], str]] = []
     invalidated: list[str | None] = []
@@ -1742,7 +1760,8 @@ async def test_cleanup_reconciliation_rebuilds_stale_root_for_subsequent_groups(
             return "root_stale" if root_calls["n"] == 1 else "root_rebuilt"
         return f"{parent}/{name}"
 
-    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id, record_move):
+        await _assert_archive_move_recorded(task_id, file_ids, folder_id, record_move)
         if folder_id.startswith("root_stale"):
             raise PikPakArchiveTargetNotFoundError("target folder no longer exists")
         moved_targets.append((list(file_ids), folder_id))
@@ -1755,7 +1774,7 @@ async def test_cleanup_reconciliation_rebuilds_stale_root_for_subsequent_groups(
         invalidate_archive_folder_cache=lambda fid=None: invalidated.append(fid),
     )
     ctx = PublishContext(
-        task_id="t_54_recon",
+        task_id=task_id,
         target_chat_id=-1009000000010,
         source_type="pikpak",
         auto_cleanup_mode="archive",
@@ -1772,6 +1791,9 @@ async def test_cleanup_reconciliation_rebuilds_stale_root_for_subsequent_groups(
     assert invalidated == ["root_stale/Show/S1"]
     assert moved_targets == [(["f1"], "root_rebuilt/Show/S1"), (["f2"], "root_rebuilt/Show/S2")]
     assert root_calls["n"] == 2
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert "pending_cleanup_ids" not in params
+    assert "pending_archive_moves" not in params
 
 
 @pytest.mark.asyncio
@@ -2233,7 +2255,10 @@ async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_f
     """回归: 首组重建归档根目录后即便二次重试仍失败，已重建的 root_id 仍传给后续组，避免重复撞陈旧根。"""
     from app.core.pikpak.taxonomy import PikPakArchiveMoveError, PikPakArchiveTargetNotFoundError
 
-    TaskQueueRepository.create("t_54_rebuilt_fail", "pikpak_publish", {"target_channel": TARGET})
+    task_id = "t_54_rebuilt_fail"
+    TaskQueueRepository.create(
+        task_id, "pikpak_publish", {"target_channel": TARGET, "pending_cleanup_ids": ["f1", "f2"]}
+    )
     root_calls = {"n": 0}
     attempted_targets: list[tuple[list[str], str]] = []
 
@@ -2243,7 +2268,8 @@ async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_f
             return "root_stale" if root_calls["n"] == 1 else "root_rebuilt"
         return f"{parent}/{name}"
 
-    async def fake_to_folder(file_ids, *, folder_id, source_parent_id=""):
+    async def fake_to_folder(file_ids, *, folder_id, source_parent_id, record_move):
+        await _assert_archive_move_recorded(task_id, file_ids, folder_id, record_move)
         attempted_targets.append((list(file_ids), folder_id))
         if folder_id.startswith("root_stale"):
             raise PikPakArchiveTargetNotFoundError("target folder no longer exists")
@@ -2251,14 +2277,18 @@ async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_f
             raise PikPakArchiveMoveError("PHASE_TYPE_ERROR: permission denied", suspect_stale_target=False)
         return {"archive_folder_id": folder_id, "moved": len(file_ids)}
 
+    async def fake_flat(file_ids, *, source_parent_id, record_move):
+        await _assert_archive_move_recorded(task_id, file_ids, "flat_root", record_move)
+        return {"archive_folder_id": "flat_root", "moved": len(file_ids)}
+
     strategy = PikPakStructuredArchiveStrategy(
         resolve_archive_folder=fake_resolve,
         archive_files_to_folder=fake_to_folder,
-        archive_files=AsyncMock(return_value={"archive_folder_id": "flat_root", "moved": 1}),
+        archive_files=fake_flat,
         invalidate_archive_folder_cache=lambda _fid=None: None,
     )
     ctx = PublishContext(
-        task_id="t_54_rebuilt_fail",
+        task_id=task_id,
         target_chat_id=-1009000000010,
         source_type="pikpak",
         auto_cleanup_mode="archive",
@@ -2277,6 +2307,9 @@ async def test_cleanup_reconciliation_propagates_rebuilt_root_even_after_retry_f
         (["f1"], "root_rebuilt/Show/S1"),
         (["f2"], "root_rebuilt/Show/S2"),
     ]
+    params = TaskQueueRepository.get_by_id(task_id)["params"]
+    assert "pending_cleanup_ids" not in params
+    assert "pending_archive_moves" not in params
 
 
 @pytest.mark.asyncio
@@ -2294,7 +2327,8 @@ async def test_cleanup_skips_flat_fallback_when_structured_move_is_unconfirmed()
     async def fake_resolve(parent, name=""):
         return "root_live" if parent == "" else f"{parent}/{name}"
 
-    async def unconfirmed_move(file_ids, *, folder_id, source_parent_id=""):
+    async def unconfirmed_move(file_ids, *, folder_id, source_parent_id="", record_move):
+        await record_move(folder_id, None)
         raise PikPakArchiveMoveError(
             "PikPak 归档移动未在核验窗口内生效 (文件仍滞留原目录)",
             suspect_stale_target=False,
@@ -2332,7 +2366,16 @@ async def test_cleanup_reconciles_immediate_move_before_resubmitting(state, mv_t
     from app.core.pikpak.taxonomy import PikPakArchiveMoveError
 
     move_error = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="original", task_id=mv_task_id)
-    move = AsyncMock(side_effect=[move_error, {"moved": 1}])
+
+    async def submit(file_ids, *, folder_id, source_parent_id, record_move):
+        await record_move(folder_id, None)
+        if folder_id == "original":
+            if mv_task_id:
+                await record_move(folder_id, mv_task_id)
+            raise move_error
+        return {"moved": 1}
+
+    move = AsyncMock(side_effect=submit)
     verification = AsyncMock(
         side_effect={"complete": None, "failed": PikPakArchiveMoveError("task failed"), "pending": move_error}[state]
     )
@@ -2379,7 +2422,15 @@ async def test_archive_resume_reconciles_original_move_with_fresh_strategy(pik_e
     task_id = "t_resume_unconfirmed_archive"
     TaskQueueRepository.create(task_id, "pikpak_publish", {"auto_cleanup_mode": "archive"})
     original_move = PikPakArchiveMoveError("pending", unconfirmed=True, folder_id="archive/Show", task_id="mv-42")
-    move = AsyncMock(side_effect=[original_move, {"moved": 1}])
+
+    async def submit(file_ids, *, folder_id, source_parent_id, record_move):
+        await record_move(folder_id, None)
+        if file_ids == ["F1"]:
+            await record_move(folder_id, "mv-42")
+            raise original_move
+        return {"moved": 1}
+
+    move = AsyncMock(side_effect=submit)
     verify = AsyncMock()
     flat = AsyncMock()
     monkeypatch.setattr(

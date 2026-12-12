@@ -19,6 +19,7 @@ import 时不得混用。
 
 import asyncio
 import collections
+import errno
 import json
 import logging
 import os
@@ -34,9 +35,14 @@ from app.config import settings
 from app.core.pikpak.expander import ParsedFileItem
 from app.core.pikpak.taxonomy import (
     PikPakArchiveMoveError,
+    PikPakArchiveMoveNotSubmittedError,
+    PikPakArchiveMoveStartCancelled,
     PikPakArchiveTargetNotFoundError,
     PikPakAuthError,
     PikPakCliError,
+    PikPakCliStartCancelled,
+    PikPakCliStartError,
+    PikPakCliStartTimeoutError,
     PikPakCliTimeoutError,
     PikPakError,
     PikPakNotFoundError,
@@ -49,6 +55,7 @@ from app.core.redact import redact_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLI_TIMEOUT_S = 60.0
+_RecordArchiveMove = Callable[[str, str | None], Awaitable[None]]
 THUMBNAIL_LOOKUP_TIMEOUT_S = 2.5
 # spawn 限流上限
 _CLI_SPAWN_LIMIT = 3
@@ -216,7 +223,7 @@ def _reject_batch_launcher_metachars(argv: list[str]) -> None:
         return
     for a in argv:
         if _BATCH_METACHAR_RE.search(a):
-            raise PikPakCliError(
+            raise PikPakCliStartError(
                 f"PIKPAK_CLI_BIN 为 Windows 批处理启动器, 参数含 shell 元字符已拒绝执行 "
                 f"(请改用直接可执行文件): {redact_text(a)}"
             )
@@ -245,6 +252,33 @@ async def _communicate_with_deadline(
         # 信号量槽, 否则孤儿 CLI 继续存活且 spawn 并发上限被绕过; 控制流异常原样上抛
         await _kill_process_tree(proc)
         raise
+
+
+async def _spawn_cli(argv: Sequence[str], env: dict[str, str]) -> asyncio.subprocess.Process:
+    try:
+        return await asyncio.create_subprocess_exec(
+            settings.PIKPAK_CLI_BIN,
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except OSError as exc:
+        if not isinstance(exc, (FileNotFoundError, NotADirectoryError, PermissionError)) and exc.errno != errno.ENOEXEC:
+            raise
+        raise PikPakCliStartError("无法启动 PikPak CLI，请检查可执行文件和权限") from exc
+
+
+async def _acquire_cli_slot(cmd_name: str, deadline: float, timeout_s: float) -> asyncio.Semaphore:
+    sem = _get_spawn_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=max(0.01, deadline - time.monotonic()))
+    except TimeoutError:
+        logger.warning("PikPak CLI 等待并发槽超时: %s", cmd_name)
+        raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
+    except asyncio.CancelledError as exc:
+        raise PikPakCliStartCancelled(*exc.args) from exc
+    return sem
 
 
 async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOUT_S, json_mode: bool = True) -> Any:
@@ -286,24 +320,13 @@ async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOU
 
     cmd_name = str(argv[0]) if argv else "<empty>"
     deadline = time.monotonic() + max(0.01, float(timeout_s))
-    sem = _get_spawn_semaphore()
-    try:
-        await asyncio.wait_for(sem.acquire(), timeout=max(0.01, deadline - time.monotonic()))
-    except TimeoutError:
-        logger.warning("PikPak CLI 等待并发槽超时: %s", cmd_name)
-        raise PikPakCliTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)") from None
+    sem = await _acquire_cli_slot(cmd_name, deadline, timeout_s)
 
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise PikPakCliTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)")
-        proc = await asyncio.create_subprocess_exec(
-            settings.PIKPAK_CLI_BIN,
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+            raise PikPakCliStartTimeoutError(f"PikPak CLI 调用超时 ({timeout_s}s)")
+        proc = await _spawn_cli(argv, env)
         stdout_b, stderr_b = await _communicate_with_deadline(proc, cmd_name, deadline, timeout_s)
     finally:
         sem.release()
@@ -1025,12 +1048,15 @@ async def _mv_and_verify(
     folder_id: str,
     *,
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> int:
     """执行 `pikpak mv <ids...> <folder_id> -F json` 并核验服务端异步移动终态，杜绝退出码 0 假阳性。"""
     if not file_ids:
         return 0
-    deadline = time.monotonic() + max(1.0, float(timeout_s))
     target_id = str(folder_id or "")
+    if record_move is not None:
+        await record_move(target_id, None)
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
     try:
         raw_output = await _with_auth_recovery(
             lambda: _run_cli(
@@ -1039,6 +1065,11 @@ async def _mv_and_verify(
                 timeout_s=max(1.0, deadline - time.monotonic()),
             )
         )
+    except (PikPakCliStartError, PikPakAuthError, PikPakQuotaError) as exc:
+        # Only errors from the submission call can prove that the move was not accepted.
+        raise PikPakArchiveMoveNotSubmittedError(str(exc)) from exc
+    except PikPakCliStartCancelled as exc:
+        raise PikPakArchiveMoveStartCancelled(*exc.args) from exc
     except PikPakNotFoundError as exc:
         if "INVALID_PARENT_ID" in str(exc).upper():
             raise PikPakArchiveTargetNotFoundError(str(exc)) from exc
@@ -1049,7 +1080,17 @@ async def _mv_and_verify(
     _raise_if_inline_mv_error(payload)
 
     task_id = _extract_mv_task_id(raw_output, payload)
-    return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
+    if task_id and record_move is not None:
+        await record_move(target_id, task_id)
+    try:
+        return await _verify_submitted_move(file_ids, target_id, task_id=task_id, deadline=deadline)
+    except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError):
+        raise
+    except PikPakError as exc:
+        # mv was accepted. A failed status/parent read cannot authorize a second move.
+        raise PikPakArchiveMoveError(
+            "PikPak 归档移动已提交，但读取核验结果失败", unconfirmed=True, folder_id=target_id, task_id=task_id
+        ) from exc
 
 
 async def _verify_submitted_move(
@@ -1129,6 +1170,7 @@ async def archive_files(
     *,
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> dict:
     """auto_cleanup 默认模式 = archive 归档: 建目录取 folder_id → `mv` + 异步终态核验
     → 命中陈旧目标目录时自动清缓存重建并重试一次 → 失效源目录与归档目录的 LRU。"""
@@ -1144,10 +1186,12 @@ async def archive_files(
             timeout_s=timeout_s,
         )
         try:
-            moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+            moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s, record_move=record_move)
             break
         except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
-            is_stale = isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target
+            is_stale = isinstance(exc, PikPakArchiveTargetNotFoundError) or (
+                exc.suspect_stale_target and not exc.unconfirmed
+            )
             if attempt == 0 and is_stale:
                 logger.warning(
                     "PikPak 平铺归档目标目录疑似失效，清除缓存重建并重试: target=%s err=%s",
@@ -1171,13 +1215,14 @@ async def archive_files_to_folder(
     folder_id: str,
     source_parent_id: str = "",
     timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    record_move: _RecordArchiveMove | None = None,
 ) -> dict:
     """结构化归档 (包D): mv file_ids 到调用方已解析的归档子目录并核验终态;
     若确认目标目录陈旧/不存在，立即失效归档目录缓存并上抛供调用方重建目录树后重试。"""
     if not file_ids:
         return {"archive_folder_id": folder_id, "moved": 0}
     try:
-        moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s)
+        moved = await _mv_and_verify(file_ids, folder_id, timeout_s=timeout_s, record_move=record_move)
     except (PikPakArchiveTargetNotFoundError, PikPakArchiveMoveError) as exc:
         if isinstance(exc, PikPakArchiveTargetNotFoundError) or exc.suspect_stale_target:
             invalidate_archive_folder_cache(folder_id)

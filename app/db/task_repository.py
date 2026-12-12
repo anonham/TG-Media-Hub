@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Literal
 
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
+from app.db.task_cleanup_claims import claim_idle_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ class DuplicateDownloadTaskError(Exception):
         self.task_id = task_id
         self.status = status
         self.retry_source_status: str | None = None
+
+
+class TaskDeletionBusyError(Exception):
+    """An active cleanup or deletion already holds the task claim."""
 
 
 class _ManualSkipHistoryConflict(Exception):
@@ -1050,6 +1055,7 @@ class TaskQueueRepository:
                 params["pending_cleanup_ids"] = remaining
             else:
                 params.pop("pending_cleanup_ids", None)
+                params.pop("cleanup_retry_after_id", None)
             cursor.execute(
                 "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(params, ensure_ascii=False), time.time(), task_id),
@@ -1379,10 +1385,14 @@ class TaskQueueRepository:
 
     @staticmethod
     def delete(task_id: str, allowed_statuses: tuple[str, ...] | None = None) -> bool:
-        """物理删除任务记录。若指定 allowed_statuses 则原子校验当前状态，防范 TOCTOU 竞态"""
+        """原子校验状态并删除任务。清理或删除已占用任务时抛出 TaskDeletionBusyError。"""
         if allowed_statuses is not None and not allowed_statuses:
             return False
-        with db_immediate_tx() as cursor:
+        with ExitStack() as stack:
+            claimed = stack.enter_context(claim_idle_tasks([task_id]))
+            if not claimed:
+                raise TaskDeletionBusyError(task_id)
+            cursor = stack.enter_context(db_immediate_tx())
             if allowed_statuses is None or "completed" in allowed_statuses:
                 _preserve_completed_download_history(cursor, [task_id])
             if allowed_statuses is not None:
@@ -1402,9 +1412,12 @@ class TaskQueueRepository:
     @staticmethod
     def clear_finished(exclude_ids: Collection[str] | None = None) -> list[str]:
         excluded = {str(tid) for tid in (exclude_ids or ()) if tid}
-        with db_immediate_tx() as cursor:
+        # Keep the claims until the SQL transaction has committed or rolled back.
+        with ExitStack() as claims, db_immediate_tx() as cursor:
             cursor.execute("SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed')")
-            finished_ids = [r[0] for r in cursor.fetchall() if r[0] not in excluded]
+            finished_ids = claims.enter_context(
+                claim_idle_tasks(r[0] for r in cursor.fetchall() if r[0] not in excluded)
+            )
             for i in range(0, len(finished_ids), 100):
                 batch = finished_ids[i : i + 100]
                 _preserve_completed_download_history(cursor, batch)

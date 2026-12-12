@@ -143,12 +143,27 @@ class PikPakSnapshotSource(ItemSource):
         self.remote_files = remote_files
         self.expander = expander
 
+    @staticmethod
+    def snapshot_rel_path(item: PublishItem, context: PublishContext) -> str:
+        tree = context.dir_tree
+        if item.parent_folder_id and item.parent_folder_id in tree:
+            parent = str(tree[item.parent_folder_id] or "").strip().replace("\\", "/").rstrip("/")
+            return f"{parent}/{item.name}" if parent else item.name
+        if item.item_id in tree:
+            return str(tree[item.item_id] or "").strip().replace("\\", "/")
+        if context.is_folder_publish and context.folder_name:
+            folder = context.folder_name.strip().replace("\\", "/").rstrip("/")
+            if item.parent_folder_id:
+                tree[item.parent_folder_id] = folder
+            return f"{folder}/{item.name}" if folder else item.name
+        return item.name
+
     async def get_batches(self, context: PublishContext) -> list[PublishBatch]:
         raw_files = self.remote_files
         if raw_files is None:
             raw_files = getattr(context, "remote_files", []) or []
 
-        dir_tree = dict(context.dir_tree or {})
+        dir_tree = context.dir_tree
 
         # 如果存在目录条目，进行递归展开
         has_dir = any((isinstance(r, dict) and r.get("is_dir")) or getattr(r, "is_dir", False) for r in raw_files)
@@ -205,7 +220,6 @@ class PikPakSnapshotSource(ItemSource):
                 context.expansion_truncated = True
                 context.expansion_limit = int(truncation_info.get("max_files") or 5000)
             dir_tree.update(new_tree)
-            context.dir_tree.update(new_tree)
             raw_files = expanded_items
 
         items: list[PublishItem] = []
@@ -252,22 +266,8 @@ class PikPakSnapshotSource(ItemSource):
                     video_codec=getattr(raw, "video_codec", None),
                 )
 
-            # 挂载相对目录路径 (rel_path)
             if not item.rel_path:
-                if item.parent_folder_id and item.parent_folder_id in dir_tree:
-                    parent_rel = str(dir_tree[item.parent_folder_id] or "").strip().replace("\\", "/").rstrip("/")
-                    item.rel_path = f"{parent_rel}/{item.name}" if parent_rel else item.name
-                elif item.item_id in dir_tree:
-                    item.rel_path = str(dir_tree[item.item_id] or "").strip().replace("\\", "/")
-                elif context.is_folder_publish and context.folder_name:
-                    folder_tag = context.folder_name.strip().replace("\\", "/").rstrip("/")
-                    if item.parent_folder_id:
-                        dir_tree[item.parent_folder_id] = folder_tag
-                        context.dir_tree[item.parent_folder_id] = folder_tag
-                    item.rel_path = f"{folder_tag}/{item.name}" if folder_tag else item.name
-                else:
-                    item.rel_path = item.name
-
+                item.rel_path = self.snapshot_rel_path(item, context)
             items.append(item)
 
         # (BUG-B 后端第二道防线): 载荷按 file_id 显式去重 —— 前端归因视图已结构性

@@ -320,6 +320,9 @@ class VolumePublisher:
 
     async def publish(self, v: Record, children: list[Record] | None = None) -> None:
         for attempt in range(2):
+            if children and any(other is not v and not other.get("ranges") for other in children):
+                await self.gap(v, "已暂存，等待相邻子卷验证")
+                return
             await self.stage(v)
             if children:
                 verify_join(children[0]["ranges"], children[1]["ranges"])

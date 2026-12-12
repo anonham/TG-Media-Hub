@@ -1501,7 +1501,11 @@ class TaskQueueRepository:
             cursor.execute(
                 "SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed') "
                 "AND CASE WHEN json_valid(params_json) THEN "
-                "NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.volume_plans')) ELSE 0 END"
+                "NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.volume_plans')) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.pikpak_part_checkpoints') cp "
+                "WHERE CASE WHEN cp.type = 'object' THEN "
+                "EXISTS (SELECT 1 FROM json_each(cp.value, '$.delivered') WHERE value != 0) "
+                "OR EXISTS (SELECT 1 FROM json_each(cp.value, '$.manual_delivered')) ELSE 1 END) ELSE 0 END"
             )
             finished_ids = claims.enter_context(
                 claim_idle_tasks(r[0] for r in cursor.fetchall() if r[0] not in excluded)

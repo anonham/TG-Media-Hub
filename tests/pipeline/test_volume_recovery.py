@@ -691,3 +691,87 @@ async def test_shared_channel_denial_stops_sends_without_creating_gaps(case):
     await case.run()
     assert len(case.reads) == 5
     assert case.client.requests[0].random_id == case.client.requests[1].random_id
+
+
+async def test_second_expiry_keeps_staged_sibling_and_continues(case, monkeypatch):
+    case.fail["part001"] = pipe.PartOversizeError(1, 101, 100)
+    original = Telegram.__call__
+    attempts = 0
+
+    async def expire_twice(self, req):
+        nonlocal attempts
+        if isinstance(req, functions.messages.SendMediaRequest) and attempts < 2:
+            attempts += 1
+            raise errors.FileReferenceExpiredError(req)
+        return await original(self, req)
+
+    monkeypatch.setattr(Telegram, "__call__", expire_twice)
+    outcome = await case.run()
+    assert outcome.missing_volumes == ["1.1", "1.2"]
+    assert len(outcome.message_ids) == 4
+    assert "0/2" in case.client.messages[100].message
+    assert case.reads.count("part001-02") == 1
+    case.reads.clear()
+    await repair()
+    assert not (await case.run()).missing_volumes
+    assert case.reads == ["part001-01"]
+    assert "2/2" in case.client.messages[100].message
+
+
+async def test_clear_finished_preserves_active_raw_and_vsse_receipts():
+    for name, delivered in (("raw", {"1": 52}), ("vsse", {"1": -1}), ("empty", {}), ("zero", {"1": 0})):
+        cp = {"strategy": name, "delivered": delivered}
+        Repo.create(name, "pikpak_publish", {"pikpak_part_checkpoints": {"f": cp}}, status="failed")
+    cleared = set(Repo.clear_finished())
+    assert {"empty", "zero"} <= cleared
+    assert not {"raw", "vsse"} & cleared
+    assert Repo.get_by_id("vsse")["params"]["pikpak_part_checkpoints"]["f"]["delivered"] == {"1": -1}
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "paused"])
+@pytest.mark.parametrize("mode", ["normal", "steady"])
+async def test_resume_scope_only_survives_pause(case, status, mode, monkeypatch):
+    from app.services import task_lifecycle_service as svc
+
+    Repo.merge_params("task", {"volume_repair": {"f": ["1"]}, "volume_repair_id": "run"})
+    Repo.update_status("task", status)
+    sched = Mock(is_running=False)
+    sched.is_task_running.return_value = False
+    sched.get_max_global_concurrency.return_value = 1
+    sched.get_running_task_count.return_value = sched.get_account_task_count.return_value = 0
+    monkeypatch.setattr(svc.client_manager, "get_account", lambda _: None)
+    result = await TaskLifecycleService.resume_task("task", mode, sched)
+    assert result["status"] == "queued"
+    assert params()["volume_repair"] == ({"f": ["1"]} if status == "paused" else {})
+    assert params()["volume_repair_id"] == ("run" if status == "paused" else "")
+
+
+@pytest.mark.parametrize("album", [True, False])
+async def test_cancellation_settles_confirmed_slots_before_cleanup(case, album):
+    from app.core.pipeline.models import TransportOutcome
+    from app.core.pipeline.pipeline import PublishPipeline
+    from app.core.pipeline.runtime import BatchState, Counters
+
+    cleanup = AsyncMock()
+    pipeline = PublishPipeline(Mock(), case.engine, cleanup=cleanup)
+    pipeline._slot_coordinator = AsyncMock()
+    case.ctx.auto_cleanup_mode = "delete"
+    case.ctx.is_cancelled = lambda: True
+    items = [PublishItem(fid, fid + ".jpg", 100, source_type="pikpak") for fid in ("a", "b")]
+    outcomes = [TransportOutcome(message_ids=[mid]) for mid in (55, 56)]
+    state = BatchState()
+    if album:
+        with pytest.raises(UploadCancelledError):
+            await pipeline._route_album_outcomes(items, outcomes, case.ctx, Counters(2), state, is_pikpak=True)
+        pipeline._slot_coordinator.flip_after_group_send.assert_awaited_once_with(
+            [(items[0], 55), (items[1], 56)], case.ctx
+        )
+        assert params()["pending_cleanup_ids"] == ["a", "b"]
+    else:
+        pipeline._try_backfill = AsyncMock(return_value=None)
+        case.engine.send_item = AsyncMock(return_value=outcomes[0])
+        with pytest.raises(UploadCancelledError):
+            await pipeline._transport_single(items[0], case.ctx, Counters(1), state, is_pikpak=True)
+        pipeline._slot_coordinator.reconcile_post_send.assert_awaited_once()
+        assert params()["pending_cleanup_ids"] == ["a"]
+    cleanup.archive_single_item.assert_not_awaited()

@@ -294,6 +294,7 @@ class PublishPipeline:
         is_pikpak: bool,
         dl_speed: float = 0.0,
         history_recorded: bool = False,
+        defer_cleanup: bool = False,
     ) -> None:
         needs_pending_cleanup = is_pikpak and context.auto_cleanup_mode in ("delete", "archive")
         if is_pikpak and context.task_id:
@@ -357,9 +358,8 @@ class PublishPipeline:
             concurrency_total=conc,
         )
 
-        if is_pikpak:
-            check_signals(context)
-        await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
+        if not defer_cleanup:
+            await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=is_pikpak)
 
     async def _track_and_run_post_publish_cleanup(
         self,
@@ -368,8 +368,10 @@ class PublishPipeline:
         *,
         is_pikpak: bool,
     ) -> None:
-        if is_pikpak and context.auto_cleanup_mode in ("delete", "archive"):
-            context.pending_cleanup_ids.add(item.item_id)
+        if is_pikpak:
+            check_signals(context)
+            if context.auto_cleanup_mode in ("delete", "archive"):
+                context.pending_cleanup_ids.add(item.item_id)
 
         if not self.cleanup:
             return
@@ -445,6 +447,7 @@ class PublishPipeline:
                     is_pikpak=is_pikpak,
                     dl_speed=outcome.speed_mb_s,
                     history_recorded=outcome.history_recorded,
+                    defer_cleanup=is_pikpak,
                 )
                 album_success += 1
                 success_members.append((sitm, outcome.message_ids[-1]))
@@ -474,6 +477,12 @@ class PublishPipeline:
                 await coordinator.flip_after_group_send(success_members, context)
             except Exception as flip_err:
                 logger.warning("组发成功翻转异常 (不阻塞主流程): %s", flip_err)
+
+        # All album members were already sent. Settle slots for the whole
+        # group before cancellation can interrupt source cleanup.
+        if is_pikpak:
+            for member, _ in success_members:
+                await self._track_and_run_post_publish_cleanup(member, context, is_pikpak=True)
 
         if retryable_detail is not None:
             raise RetryableTaskError(
@@ -778,9 +787,12 @@ class PublishPipeline:
             msg_id=msg_id,
             is_pikpak=is_pikpak,
             dl_speed=outcome.speed_mb_s,
+            defer_cleanup=is_pikpak,
         )
         if fallback_slot is None:
             await self._reconcile_post_send_slot(item, context, msg_id, fallback_slot)
+        if is_pikpak:
+            await self._track_and_run_post_publish_cleanup(item, context, is_pikpak=True)
 
     async def _transport_pikpak(
         self,

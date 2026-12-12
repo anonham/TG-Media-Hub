@@ -683,6 +683,10 @@ class TaskLifecycleService:
         raw_acc_id = task.get("account_id")
 
         params_patch = {**_pikpak_resume_patch(task_type, params, mode), **prep_res.get("patch", {})}
+        # A paused repair continues the same operation. A fresh resume after
+        # failure/cancellation also needs to admit files it never attempted.
+        if expected_status in ("failed", "cancelled"):
+            params_patch.update(_volume_retry_patch(task, False, expected_status))
         params = {**params, **params_patch}
 
         acc = client_manager.get_account(raw_acc_id)

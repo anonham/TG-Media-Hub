@@ -775,3 +775,69 @@ async def test_cancellation_settles_confirmed_slots_before_cleanup(case, album):
         pipeline._slot_coordinator.reconcile_post_send.assert_awaited_once()
         assert params()["pending_cleanup_ids"] == ["a"]
     cleanup.archive_single_item.assert_not_awaited()
+
+
+async def test_source_metadata_retries_before_sending(case):
+    from app.core.pikpak.taxonomy import PikPakCliTimeoutError, PikPakTransientError
+
+    metadata = {"id": "f", "size": 500}
+    source = AsyncMock(side_effect=[PikPakCliTimeoutError(), PikPakTransientError(), metadata])
+    case.engine._source_metadata = source
+    await case.run()
+    assert source.await_count == 3
+    before = params()["volume_plans"]
+    source.reset_mock()
+    source.side_effect = TimeoutError()
+    with pytest.raises(RetryableTaskError):
+        await case.run()
+    assert source.await_count == 3
+    assert params()["volume_plans"] == before
+    assert len(case.client.requests) == 5
+
+
+async def test_resume_interrupted_card_without_reupload(case, monkeypatch):
+    case.fail["part001"] = TimeoutError()
+    with monkeypatch.context() as patch:
+        patch.setattr(tg.VolumeDelivery, "card", AsyncMock(side_effect=tg.UploadPausedError()))
+        with pytest.raises(tg.UploadPausedError):
+            await case.run()
+    case.reads.clear()
+    for _ in range(2):
+        assert (await case.run()).missing_volumes == ["1"]
+    assert case.reads == ["part002", "part003", "part004", "part005"]
+    assert case.client.messages[100].photo
+    assert len(case.client.requests) == 5
+
+
+async def test_split_probes_url_refreshed_during_upload(case, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+
+    case.probe.return_value = (".mp4", True, 40.0, None)
+    case.engine._link_provider = AsyncMock(return_value=["fresh"])
+    original = vp.stream_fmp4_volume
+
+    async def stream(*args, **kwargs):
+        if args[2].part_name == "movie.part001.mp4":
+            await kwargs["refresh_url"]()
+            raise pipe.PartOversizeError(1, 101, 100)
+        return await original(*args, **kwargs)
+
+    probe = AsyncMock(return_value=4)
+    monkeypatch.setattr(vp, "stream_fmp4_volume", stream)
+    monkeypatch.setattr(vp, "nearby_keyframe", probe)
+    await case.run()
+    probe.assert_awaited_once_with("fresh", 0, 8, [])
+
+
+async def test_keyframe_scan_uses_absolute_end_and_normalizes_pts(monkeypatch):
+    probe = AsyncMock(
+        side_effect=[
+            {"format": {"start_time": "10"}},
+            {"packets": [{"pts_time": "74", "flags": "K"}]},
+        ]
+    )
+    monkeypatch.setattr("app.core.volume_timing._probe", probe)
+    assert await nearby_keyframe("link", 0, 120, []) == 64
+    assert "62.000000%80.000000" in probe.await_args.args
+    assert await nearby_keyframe("link", 0, 120, [60]) == 60
+    assert probe.await_count == 2

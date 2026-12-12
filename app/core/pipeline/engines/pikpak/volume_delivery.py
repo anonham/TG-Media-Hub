@@ -153,6 +153,7 @@ class VolumeDelivery:
             v.pop("gap", None)
             if msg.id == op["edit"]:
                 v.pop("card", None)
+        v.pop("card_due", None)
         v.pop("pending")
         v.pop("request", None)
         v.pop("append_only", None)

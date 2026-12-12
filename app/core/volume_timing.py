@@ -23,8 +23,41 @@ async def nearby_keyframe(url: str, start: float, end: float, cached: list[float
 
     if hit := choose(cached):
         return hit
-    # Bound both the packet interval and demuxer probing. No full index rebuild.
+    # ffprobe can seek back to a much earlier keyframe. A relative duration
+    # would then stop before the midpoint. Both endpoints use source PTS,
+    # including the non-zero transport-stream origin.
     low = max(start, midpoint - 8)
+    high = min(end, low + 18)
+    try:
+        async with asyncio.timeout(20):
+            header = await _probe(url, "-show_entries", "format=start_time")
+            offset = float(header["format"]["start_time"])
+            if not math.isfinite(offset):
+                raise UnsafeCut("无法验证视频起始时间")
+            parsed = await _probe(
+                url,
+                "-read_intervals",
+                f"{offset + low:.6f}%{offset + high:.6f}",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,flags",
+            )
+        pts = [
+            float(packet["pts_time"]) - offset
+            for packet in parsed["packets"]
+            if "K" in packet["flags"] and "pts_time" in packet
+        ]
+        if hit := choose(pts):
+            return hit
+    except UnsafeCut:
+        raise
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        raise UnsafeCut("无法验证局部关键帧") from exc
+    raise UnsafeCut("父卷内没有可靠的关键帧切点")
+
+
+async def _probe(url: str, *options: str) -> dict[str, Any]:
     proc = await asyncio.create_subprocess_exec(
         "ffprobe",
         "-v",
@@ -33,12 +66,7 @@ async def nearby_keyframe(url: str, start: float, end: float, cached: list[float
         "2097152",
         "-analyzeduration",
         "2000000",
-        "-read_intervals",
-        f"{low:.6f}%+{min(end - low, 18):.6f}",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "packet=pts_time,flags:format=start_time",
+        *options,
         "-of",
         "json",
         url,
@@ -46,25 +74,15 @@ async def nearby_keyframe(url: str, start: float, end: float, cached: list[float
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        data, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        data, _ = await proc.communicate()
         if proc.returncode:
             raise UnsafeCut("局部关键帧探测失败")
-        parsed = json.loads(data)
-        offset = float(parsed["format"]["start_time"])
-        pts = [
-            float(packet["pts_time"]) - offset
-            for packet in parsed["packets"]
-            if "K" in packet["flags"] and "pts_time" in packet
-        ]
-        if hit := choose(pts):
-            return hit
-    except (TimeoutError, ValueError, KeyError, TypeError) as exc:
-        raise UnsafeCut("无法验证局部关键帧") from exc
+        parsed: dict[str, Any] = json.loads(data)
+        return parsed
     finally:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
-    raise UnsafeCut("父卷内没有可靠的关键帧切点")
 
 
 # debug_ts reports packets actually submitted to the muxer before make_zero

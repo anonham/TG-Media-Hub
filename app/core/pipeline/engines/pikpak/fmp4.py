@@ -452,7 +452,7 @@ def _is_throttle_signature_error(pe: Exception) -> bool:
     return bool(_THROTTLE_SIG_RE.search(str(pe)))
 
 
-async def _sleep_backoff_with_control_watch(context: PublishContext, backoff: float, plan: Fmp4PartPlan) -> None:
+async def _sleep_backoff_with_control_watch(context: PublishContext, backoff: float) -> None:
     """重试退避睡眠, 保持 poll 粒度响应控制信号。"""
     end_time = time.monotonic() + backoff
     while time.monotonic() < end_time:
@@ -656,7 +656,7 @@ async def stream_fmp4_volume(
                     plan.total_parts,
                     backoff,
                 )
-                await _sleep_backoff_with_control_watch(context, backoff, plan)
+                await _sleep_backoff_with_control_watch(context, backoff)
 
     _raise_exhausted_fmp4_part_error(plan, last_part_exc)
     raise AssertionError("unreachable")

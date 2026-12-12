@@ -32,6 +32,7 @@ from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
 from app.volume_plan import Record, discard_media, media_binding, signature, validate
 
 _REPLAN = (pipe.PartOversizeError, pipe.PartDurationInflatedError, pipe.PartTtlExpiredError)
+_TRANSIENT = (TimeoutError, ConnectionError, aiohttp.ClientError, PikPakTransientError, PikPakCliTimeoutError)
 _META = ("width", "height", "audio_codec", "audio_codecs", "video_codec", "detected_ext")
 
 
@@ -103,13 +104,30 @@ class VolumePublisher:
                 is_flood_wait=not isinstance(exc, errors.FloodPremiumWaitError),
             ) from exc
 
+    async def read_source(self, source_metadata: Any) -> Record:
+        attempt = 0
+        while True:
+            _raise_if_control_signal(self.ctx)
+            try:
+                raw: Record = await source_metadata(self.item.item_id)
+                return raw
+            except _TRANSIENT as exc:
+                if attempt == 2:
+                    raise PikPakPublishRetryableError("transient", "PikPak 源文件信息读取失败") from exc
+                await self.backoff(attempt)
+                attempt += 1
+
+    async def backoff(self, attempt: int) -> None:
+        delays = self.ctx.breathing.retry_backoff_s
+        await _sleep_backoff_with_control_watch(self.ctx, delays[min(attempt, len(delays) - 1)])
+
     async def execute(self, saved: Record | None, source_metadata: Any) -> TransportOutcome:
         _raise_if_control_signal(self.ctx)
         peer = await self.client.get_input_entity(self.ctx.target_chat_id)
         sender = (await self.client.get_me()).id
         source = {}
         if source_metadata:
-            raw = await source_metadata(self.item.item_id)
+            raw = await self.read_source(source_metadata)
             if (
                 str(raw.get("id")) != self.item.item_id
                 or int(raw.get("size") or 0) != self.item.size_bytes
@@ -177,6 +195,8 @@ class VolumePublisher:
                     children = await self.split(root)
                 except PikPakPublishError as exc:
                     await self.mark_local_failure(root, exc)
+            elif not children and root.get("card_due") and root.get("gap") and not root.get("pending"):
+                await self.send_due_card(root)
             if children and not root.get("pending"):
                 await self.group(root, children)
             ordered.extend(children or [root])
@@ -212,7 +232,7 @@ class VolumePublisher:
         selected = self.ctx.volume_repair.get(self.item.item_id, [])
         return v["key"] in selected and v.get("attempt") != self.ctx.repair_id
 
-    async def url(self, spec: Fmp4PartPlan) -> None:
+    async def url(self) -> None:
         last_error: Exception | None = None
         for attempt in range(3):
             _raise_if_control_signal(self.ctx)
@@ -223,17 +243,10 @@ class VolumePublisher:
                 if exc.category not in {"link", "link_expired", "transient"}:
                     raise
                 last_error = exc
-            except (
-                TimeoutError,
-                ConnectionError,
-                aiohttp.ClientError,
-                PikPakTransientError,
-                PikPakCliTimeoutError,
-            ) as exc:
+            except _TRANSIENT as exc:
                 last_error = exc
             if attempt < 2:
-                backoff = self.ctx.breathing.retry_backoff_s
-                await _sleep_backoff_with_control_watch(self.ctx, backoff[min(attempt, len(backoff) - 1)], spec)
+                await self.backoff(attempt)
         raise PikPakPublishRetryableError("link_expired", "分卷索链失败") from last_error
 
     async def _prepare_input(self) -> None:
@@ -253,8 +266,8 @@ class VolumePublisher:
         cue = root.get("cue")
         try:
             if not cue and not self.started:
-                await self.url(spec)
-            url = self.ch.stream_input_url
+                await self.url()
+            url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
             _raise_if_control_signal(self.ctx)
             cut = await nearby_keyframe(
                 url if isinstance(url, str) else url[0], spec.start_sec, spec.end_sec, [cue] if cue else []
@@ -278,6 +291,7 @@ class VolumePublisher:
             children.append(dict(key=f"{root['key']}.{idx}", parent=root["key"], spec=asdict(child)))
         root["directory"] = bool(root.get("gap") or root.get("card"))
         root.pop("gap", None)
+        root.pop("card_due", None)
         root.pop("needs_cut", None)
         self.plan["volumes"].extend(children)
         self.plan["signature"] = signature(self.plan)
@@ -288,7 +302,7 @@ class VolumePublisher:
         if v.get("media"):
             return
         spec = Fmp4PartPlan(**v["spec"])
-        await self.url(spec)
+        await self.url()
         _raise_if_control_signal(self.ctx)
 
         async def store(file: Any, kwargs: Record, ranges: Record) -> None:
@@ -394,6 +408,14 @@ class VolumePublisher:
 
     async def gap(self, v: Record, reason: str) -> None:
         v.update(gap=reason, attempt=self.ctx.repair_id)
+        if not v["parent"] and not v.get("card"):
+            v["card_due"] = True
         await self.save()
-        if not v["parent"]:
-            await self.delivery.card(v, [])
+        if v.get("card_due"):
+            await self.send_due_card(v)
+
+    async def send_due_card(self, v: Record) -> None:
+        # Interruptions retain intent. Ambiguous sends are reconciled by random_id.
+        await self.delivery.card(v, [])
+        if not v.get("pending") and v.pop("card_due", None):
+            await self.save()

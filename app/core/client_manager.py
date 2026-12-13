@@ -1327,7 +1327,7 @@ class TelegramAccountClient:
             if committed_phone and write_phone:
                 self.phone = committed_phone
             self.client = activated_client
-            await observe_message_ids(activated_client).bind(me.id)
+            observe_message_ids(activated_client).start_drain(me.id)
             self._pending_login = None
             self.auth_state = "AUTHENTICATED"
             self._authenticated_before_flood = True

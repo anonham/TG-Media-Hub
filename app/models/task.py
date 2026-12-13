@@ -142,6 +142,7 @@ class VolumeGap(BaseModel):
     end: float
     reason: str
     pending: bool
+    assembly: bool = False
     card_id: int | None = None
 
 
@@ -289,8 +290,17 @@ class UnconfirmedPartsResponse(BaseModel):
     parts: list[UnconfirmedPart]
 
 
+_VOLUME_KEY_PATTERN = r"^[1-9][0-9]*(?:\.[12])?$"
+
+
+class ReleaseAssemblyRequest(BaseModel):
+    file_id: str = Field(min_length=1, pattern=r"\S")
+    volume_key: str = Field(pattern=_VOLUME_KEY_PATTERN)
+    expected_updated_at: float = Field(allow_inf_nan=False)
+
+
 class ReconcilePartRequest(BaseModel):
-    volume_key: str | None = Field(default=None, pattern=r"^[1-9][0-9]*(?:\.[12])?$")
+    volume_key: str | None = Field(default=None, pattern=_VOLUME_KEY_PATTERN)
     file_id: str = Field(min_length=1, pattern=r"\S")
     part_index: int = Field(gt=0, strict=True)
     expected_updated_at: float = Field(allow_inf_nan=False)

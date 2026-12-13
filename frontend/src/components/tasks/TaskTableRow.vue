@@ -82,7 +82,9 @@
               task.status === 'failed' && task.volume_gaps?.length
                 ? task.volume_gaps.some((g) => g.pending)
                   ? '回执待核对'
-                  : '部分完成，待补传'
+                  : task.volume_gaps.some((g) => g.assembly)
+                    ? '组装待处理'
+                    : '部分完成，待补传'
                 : task.status
             }}
           </n-tag>

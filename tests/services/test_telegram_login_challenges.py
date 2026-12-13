@@ -16,6 +16,7 @@ from telethon.errors import (
     PasswordHashInvalidError,
     SessionPasswordNeededError,
 )
+from telethon.tl.types import UpdateMessageID
 from telethon.tl.types.auth import (
     CodeTypeSms,
     SentCodeTypeApp,
@@ -37,6 +38,7 @@ from app.core.client_manager import (
     _swap_with_backup_sync,
     client_manager,
 )
+from app.core.volume_updates import observe_message_ids
 from app.db.account_repository import AccountRepository, SystemSettingsRepository
 from app.db.database import db_cursor
 from app.main import app
@@ -1116,6 +1118,31 @@ async def test_handover_db_refencing_blocks_inflight_mutations_and_allows_legacy
     await acc_blank.apply_verified_login_session(mock_blank, me_ok, target_phone="+12025550117")
     assert acc_blank.auth_state == "AUTHENTICATED"
     assert AccountRepository.get_by_id(acc_blank.account_id)["phone"] == "+12025550117"
+
+
+async def test_verified_login_handover_finishes_before_buffered_receipt_write(monkeypatch):
+    acc = _seed_db_account()
+    me = SimpleNamespace(id=41, phone="12025550117")
+    activated_client, _ = _make_mock_client(me=me)
+    activated_client.add_event_handler = MagicMock()
+    observer = observe_message_ids(activated_client)
+    await observer.receive(UpdateMessageID(random_id=42, id=100))
+    release_write = asyncio.Event()
+
+    async def persist(sender, random_id, message_id):
+        await release_write.wait()
+
+    write = AsyncMock(side_effect=persist)
+    monkeypatch.setattr(observer, "persist", write)
+    try:
+        await asyncio.wait_for(acc.apply_verified_login_session(activated_client, me), timeout=2)
+        assert acc.client is activated_client
+        assert acc.auth_state == "AUTHENTICATED"
+        assert acc.user_id == me.id
+    finally:
+        release_write.set()
+        await observer.bind(me.id)
+    write.assert_awaited_once_with(me.id, 42, 100)
 
 
 @pytest.mark.asyncio

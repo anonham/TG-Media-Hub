@@ -97,23 +97,41 @@
         >
           <details v-if="task.volume_gaps?.length" open>
             <summary>
-              {{ task.volume_gaps.some((g) => g.pending) ? '分卷回执待核对' : '部分完成，待补传' }} ·
-              {{ task.volume_gaps.length }} 卷
+              {{
+                task.volume_gaps.some((g) => g.pending)
+                  ? '分卷回执待核对'
+                  : task.volume_gaps.some((g) => g.assembly)
+                    ? '组装待处理'
+                    : '部分完成，待补传'
+              }}
+              · {{ task.volume_gaps.length }} 卷
             </summary>
             <p v-for="gap in task.volume_gaps" :key="gap.file_id + ':' + gap.volume" class="cleanup-ids">
               {{ gap.name }} · 第 {{ gap.volume }} 卷 · {{ gap.start.toFixed(3) }}–{{ gap.end.toFixed(3) }} 秒 ·
               {{ gap.reason }}
               <span v-if="gap.card_id"> · 占位消息 {{ gap.card_id }}</span>
+              <n-button
+                v-if="gap.assembly && ['failed', 'paused', 'cancelled'].includes(task.status)"
+                size="small"
+                @click="releaseAssembly(gap.file_id, gap.volume, gap.name)"
+                >转为缺卷</n-button
+              >
             </p>
           </details>
+          <p v-if="task.volume_gaps?.some((g) => g.assembly)">
+            组装待处理的卷尚未发帖，无需填写消息
+            ID。默认保留上传记录。要重新上传，请先将对应卷转为缺卷，再选「只补缺卷」。
+          </p>
           <p v-if="task.volume_gaps?.some((g) => g.pending) || receiptPanel?.hasPending">
             请核对频道消息，再重试任务以恢复回执。未确认前不会重复发送。
           </p>
           <p v-else-if="task.status === 'paused' || task.status === 'cancelled'">
-            任务已{{ task.status === 'paused' ? '暂停' : '取消' }}，请先恢复任务。结束后若仍有缺卷，再选择「只补缺卷」。
+            {{
+              task.status === 'paused' ? '任务已暂停，请先点「恢复」。' : '任务已取消，请先点「重试」。'
+            }}任务进入失败状态且仍有缺卷时，再选「只补缺卷」。
           </p>
           <n-button
-            v-else-if="task.status === 'failed'"
+            v-else-if="task.status === 'failed' && task.volume_gaps?.some((g) => !g.assembly && !g.pending)"
             type="warning"
             size="small"
             :loading="volumeRetries.has(task.id)"
@@ -477,6 +495,31 @@ async function handleReconciled(taskId: string) {
 
 const receiptPanel = ref<{ hasPending: boolean } | null>(null)
 const volumeRetries = ref(new Set<string>())
+function releaseAssembly(fileId: string, volume: string, name: string) {
+  if (!task.value) return
+  const { id, updated_at } = task.value
+  const session = drawerSession
+  dialog.warning({
+    title: '放弃此卷的临时上传记录？',
+    content: name + ' · 第 ' + volume + ' 卷将标为缺卷。之后补传需要重新读取并上传这一卷。',
+    positiveText: '转为缺卷',
+    negativeText: '保留记录',
+    onPositiveClick: async () => {
+      if (!isCurrentDrawer(id, session)) return
+      try {
+        await tasksApi.releaseAssembly(id, { file_id: fileId, volume_key: volume, expected_updated_at: updated_at })
+        if (isCurrentDrawer(id, session)) message.success('已标为缺卷，尚未重传')
+      } catch (err) {
+        if (isCurrentDrawer(id, session)) message.error(errDetail(err))
+      } finally {
+        // A lost response may have committed. Refresh the matching view without replaying the release.
+        await taskStore.loadTasks()
+        if (isShowingTask(id)) await refreshOffPageDetail(id, drawerSession)
+      }
+    },
+  })
+}
+
 async function handleVolumeRetry() {
   const id = task.value?.id
   const session = drawerSession

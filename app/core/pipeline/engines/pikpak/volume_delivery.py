@@ -5,11 +5,10 @@ import base64
 import logging
 import secrets
 import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
-from telethon import errors, events, utils
+from telethon import errors, utils
 from telethon.tl import functions, types
 
 from app.core.fmp4_transfer import TransferBudget
@@ -19,15 +18,15 @@ from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
 from app.core.telethon_errors import is_telethon_retry_exhausted
-from app.volume_plan import Record, card_binding, card_caption, discard_media
+from app.core.volume_updates import observe_message_ids
+from app.db import volume_receipts
+from app.volume_plan import Record, card_binding, card_caption, discard_media, operation_binding
 
 logger = logging.getLogger(__name__)
 _EDIT_REFUSED = (
     errors.MessageIdInvalidError,
     errors.MessageEditTimeExpiredError,
     errors.MessageAuthorRequiredError,
-    errors.ChatAdminRequiredError,
-    errors.ForbiddenError,
 )
 _EXPIRED = (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError, errors.FilerefUpgradeNeededError)
 _CONTROL = (
@@ -44,6 +43,10 @@ _CONTROL = (
 
 class PendingReceipt(UnconfirmedPartError):
     """The journal is intact, but the server response could not be verified."""
+
+
+class PendingAssembly(UnconfirmedPartError):
+    """No message was sent. Only the original upload can be assembled again."""
 
 
 class RefreshUpload(Exception):
@@ -65,28 +68,6 @@ def input_media(ref: Record, photo: bool) -> Any:
 
 def link(peer: int, msg: int) -> str:
     return f"https://t.me/c/{utils.resolve_id(peer)[0]}/{msg}" if str(peer).startswith("-100") else ""
-
-
-def _remember_update(cache: OrderedDict[int, int], update: types.UpdateMessageID) -> None:
-    cache[update.random_id] = update.id
-    cache.move_to_end(update.random_id)
-    if len(cache) > 2048:
-        cache.popitem(last=False)
-
-
-def observe_message_ids(client: Any) -> OrderedDict[int, int]:
-    # Keep a single handler for this authenticated client across reconnects.
-    cache = getattr(client, "_volume_message_ids", None)
-    if isinstance(cache, OrderedDict):
-        return cache
-    cache = OrderedDict()
-
-    async def record(update: Any) -> None:
-        _remember_update(cache, update)
-
-    client.add_event_handler(record, events.Raw(types.UpdateMessageID))
-    client._volume_message_ids = cache
-    return cache
 
 
 class VolumeDelivery:
@@ -115,12 +96,12 @@ class VolumeDelivery:
             # Telethon already retries the same request. No channel message exists to reconcile here.
             if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
                 raise
-            raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，未发帖") from exc
+            raise PendingAssembly("Telegram 媒体组装结果未知，已保留分卷计划，未发帖") from exc
         finally:
             if transfer:
                 transfer.assembly_finished = time.monotonic()
         if not getattr(result, "document", None):
-            raise UnconfirmedPartError("Telegram 媒体组装未返回文档，已保留分卷计划，未发帖")
+            raise PendingAssembly("Telegram 媒体组装未返回文档，已保留分卷计划，未发帖")
         media = reference(result.document)
         if transfer:
             transfer.assembled = transfer.assembly_finished
@@ -208,63 +189,82 @@ class VolumeDelivery:
                 if not oldest.id or (offset and oldest.id >= offset):
                     break
                 offset = oldest.id
-        # Reaching a scan limit is never evidence of absence.
-        if not any(self.matches(msg, op) for msg in candidates):
-            raise PendingReceipt("回执检索已达上限，请核对频道消息 ID")
-        return candidates
+        raise PendingReceipt("回执检索已达上限，请核对频道消息 ID")
+
+    async def receipt_id(self, op: Record, updates: list[Any]) -> int | None:
+        if op["edit"]:
+            return int(op["edit"])
+        for update in updates:
+            if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
+                await asyncio.to_thread(volume_receipts.record_update, op["sender"], update.random_id, update.id)
+        mapped = await asyncio.to_thread(volume_receipts.lookup, self.context.task_id, self.plan, op)
+        reviewed = op.get("reviewed_id")
+        if mapped == volume_receipts.UNTRUSTED:
+            raise PendingReceipt("分卷发送意图缺失或作用域冲突")
+        if type(reviewed) is int and reviewed > 0:
+            return reviewed
+        if mapped < 0:
+            raise PendingReceipt("分卷映射冲突，请人工核对消息 ID")
+        return mapped
 
     async def reconcile(self, v: Record, result: Any = None) -> None:
         op = v["pending"]
-        # The persisted request was checked against the volume, account and
-        # peer by validate(). Another volume may since have refreshed the poster.
         updates = getattr(result, "updates", [])
-        for update in updates:
-            if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
-                _remember_update(self.updates, update)
-        mid = op["edit"] or self.updates.get(op["random_id"]) or op.get("reviewed_id")
-        for update in updates:
-            message = getattr(update, "message", None)
-            if message is not None and self.matches(message, op) and (not mid or message.id == mid):
-                await self.confirm(v, message)
-                return
         try:
+            mid = await self.receipt_id(op, updates)
+            # A mapping has no peer. Read the exact ID on the original peer, even for RPC updates.
             if mid:
                 candidates = [await self.client.get_messages(self.peer, ids=mid)]
             else:
-                # An uploaded document id, or the unique token on a shared poster, binds the operation.
-                candidates = await self.recent_candidates(op)
+                candidates = [u.message for u in updates if self.matches(getattr(u, "message", None), op)]
+                if not candidates:
+                    candidates = await self.recent_candidates(op)
             found = [msg for msg in candidates if self.matches(msg, op) and (not mid or msg.id == mid)]
         except _CONTROL:
             raise
         except Exception as exc:
             raise PendingReceipt() from exc
-        if not found and "reviewed_id" in op and op["reviewed_id"] is None:
+        if not found and "reviewed_id" in op and op["reviewed_id"] is None and (op["edit"] or not mid):
+            if not op["edit"] and any(self.possible_manual_change(v, msg, op) for msg in candidates):
+                raise PendingReceipt("原消息内容可能已变化，请人工核对")
             await self.retry_reviewed(v, op, candidates)
             return
         if len(found) != 1:
             raise PendingReceipt(f"分卷 {v['key']} 回执待人工核对，已保留请求和媒体")
         await self.confirm(v, found[0])
 
+    def possible_manual_change(self, v: Record, msg: Any, op: Record) -> bool:
+        if v.get("card") and self.unchanged_card(v, msg):
+            return False
+        # A human edit may have removed the marker or replaced the document.
+        marker = f"#{self.plan['token']}_{op['key'].replace('.', '_')}"
+        text = getattr(msg, "message", "") or ""
+        return text.endswith(marker) or (
+            op["kind"] == "video" and getattr(getattr(msg, "document", None), "id", None) == op["media_id"]
+        )
+
+    def unchanged_card(self, v: Record, msg: Any) -> bool:
+        card = v["card"]
+        return bool(
+            msg
+            and getattr(msg, "id", None) == card["id"]
+            and getattr(getattr(msg, "photo", None), "id", None) == card["media_id"]
+            and msg.message == card["caption"]
+            and utils.get_peer_id(msg.peer_id) == self.identity["peer"]
+        )
+
     async def retry_reviewed(self, v: Record, op: Record, candidates: list[Any]) -> None:
-        # A retry needs both explicit manual confirmation of absence and a fresh read.
         if op["edit"]:
-            msg = candidates[0]
-            if (
-                msg
-                and not isinstance(msg, types.MessageEmpty)
-                and (
-                    getattr(getattr(msg, "photo", None), "id", None) != v["card"]["media_id"]
-                    or msg.message != v["card"]["caption"]
-                )
-            ):
-                raise UnconfirmedPartError("原占位消息内容已变化，请人工核对")
-        elif self.updates.get(op["random_id"]) or op["random_id"] != v.get("request", {}).get("id"):
-            raise UnconfirmedPartError("原请求已有回执或请求标识冲突，请人工核对")
+            if not self.unchanged_card(v, candidates[0]):
+                raise PendingReceipt("原占位消息内容已变化或无法读取，请人工核对")
+        elif op["random_id"] != v.get("request", {}).get("id"):
+            raise PendingReceipt("原请求标识冲突，请人工核对")
         if op["kind"] == "card":
             self.plan["poster"] = op["poster"]
+        _raise_if_control_signal(self.context)
         v.pop("pending")
         try:
-            await self.deliver(v, op["caption"], card=op["kind"] == "card")
+            await self.deliver(v, op["caption"], card=op["kind"] == "card", replay=True)
         except RefreshUpload:
             v.update(gap="媒体引用过期，需手动补传")
             await self.save()
@@ -280,26 +280,85 @@ class VolumeDelivery:
         await self.save()
         return True
 
-    async def prepare_request(self, v: Record, op: Record) -> None:
+    async def prepare_request(self, v: Record, op: Record, *, replay: bool) -> None:
         op["sent_at"] = time.time()
+        op["binding"] = operation_binding(self.plan, v, op)
         v["pending"] = op
         await self.save()
         try:
             _raise_if_control_signal(self.context)
         except (UploadCancelledError, UploadPausedError):
-            v.pop("pending")
-            await self.save()
+            if not replay:
+                v.pop("pending")
+                await self.save()
             raise
 
-    async def deliver(self, v: Record, caption: str, *, card: bool = False) -> None:
+    async def missing_card(self, edit: int) -> bool:
+        """Telethon also returns None for ambiguous reads. Require explicit absence on an accessible peer."""
+        _raise_if_control_signal(self.context)
+        entity = await self.client.get_entity(self.peer)
+        if (
+            not isinstance(entity, (types.Channel, types.Chat, types.User))
+            or utils.get_peer_id(entity) != self.identity["peer"]
+            or any(getattr(entity, flag, False) for flag in ("left", "min", "restricted", "deleted", "deactivated"))
+        ):
+            return False
+        ids: list[types.TypeInputMessage] = [types.InputMessageID(edit)]
+        request = (
+            functions.channels.GetMessagesRequest(self.peer, ids)
+            if isinstance(entity, types.Channel)
+            else functions.messages.GetMessagesRequest(ids)
+        )
+        result = await self.client(request)
+        messages = getattr(result, "messages", [])
+        if len(messages) != 1 or not isinstance(messages[0], types.MessageEmpty):
+            return False
+        empty = messages[0]
+        return bool(
+            empty.id == edit and (empty.peer_id is None or utils.get_peer_id(empty.peer_id) == self.identity["peer"])
+        )
+
+    async def editable_or_deleted(self, v: Record, current: Any) -> bool:
+        if current is None and await self.missing_card(v["card"]["id"]):
+            v.pop("card")
+            return True
+        return self.unchanged_card(v, current)
+
+    async def edit_target(self, v: Record, replay: bool) -> int:
+        edit = int(v.get("card", {}).get("id", 0))
+        if edit and not replay:
+            current = await self.client.get_messages(self.peer, ids=edit)
+            if not await self.editable_or_deleted(v, current):
+                raise UnconfirmedPartError("原占位消息内容已变化或无法读取，已停止编辑")
+        return 0 if v.get("append_only") or not v.get("card") else edit
+
+    async def check_replay(self, v: Record, replay: bool, rid: int | None) -> None:
+        if replay and rid:
+            if await asyncio.to_thread(volume_receipts.lookup, self.context.task_id, self.plan, v["pending"]):
+                raise PendingReceipt("原请求已有更新，请重新核对")
+            _raise_if_control_signal(self.context)
+
+    async def rejected(self, v: Record, edit: int, exc: Exception) -> bool:
+        refused = bool(edit and isinstance(exc, _EDIT_REFUSED))
+        if refused:
+            current = await self.client.get_messages(self.peer, ids=edit)
+            if self.matches(current, v["pending"]):
+                await self.confirm(v, current)
+                return True
+            if not await self.editable_or_deleted(v, current):
+                raise PendingReceipt("无法确认原编辑未生效，已停止追加") from exc
+            v["append_only"] = True
+        v.pop("pending")
+        await self.save()
+        return refused
+
+    async def deliver(self, v: Record, caption: str, *, card: bool = False, replay: bool = False) -> None:
         if v.get("pending"):
             await self.reconcile(v)
             return
         _raise_if_control_signal(self.context)
         ref = await self.poster() if card else v["media"]
-        edit = v.get("card", {}).get("id", 0)
-        if v.get("append_only"):
-            edit = 0
+        edit = await self.edit_target(v, replay)
         kind = "card" if card else "video"
         refreshed = False
         while True:
@@ -318,18 +377,18 @@ class VolumeDelivery:
                     random_id=rid,
                     **({"poster": dict(ref)} if card else {}),
                 ),
+                replay=replay,
             )
+            await self.check_replay(v, replay, rid)
             try:
                 result = await self.client(request)
             except (errors.RandomIdDuplicateError, errors.MessageNotModifiedError):
                 await self.reconcile(v)
                 return
             except (errors.BadRequestError, errors.ForbiddenError, errors.FloodError, errors.UnauthorizedError) as exc:
-                v.pop("pending")
-                if edit and isinstance(exc, _EDIT_REFUSED):
-                    v["append_only"] = True
-                await self.save()
-                if edit and isinstance(exc, _EDIT_REFUSED):
+                if await self.rejected(v, edit, exc):
+                    if not v.get("append_only"):
+                        return
                     edit = 0
                     continue
                 if not isinstance(exc, _EXPIRED):

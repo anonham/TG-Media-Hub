@@ -123,6 +123,8 @@ def _validate_and_normalize_settings(raw_settings: dict[str, Any]) -> dict[str, 
     """校验并规范化系统动态配置更新字典，返回可直接持久化的数据副本。"""
     normalized: dict[str, Any] = dict(raw_settings)
     for k, v in raw_settings.items():
+        if k.startswith("_internal."):
+            raise HTTPException(status_code=400, detail="不允许修改内部记录")
         if k in _INT_SETTING_SPECS:
             min_val, max_val, err_msg = _INT_SETTING_SPECS[k]
             try:

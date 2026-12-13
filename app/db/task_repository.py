@@ -22,7 +22,8 @@ from typing import Any, ClassVar, Literal
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
 from app.db.task_cleanup_claims import claim_idle_tasks
-from app.volume_plan import completed_mapping, gaps, validate
+from app.db.volume_receipts import PREFIX, sync_intents
+from app.volume_plan import check_transition, completed_mapping, gaps, validate
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +300,7 @@ class TaskQueueRepository:
         "record_part_checkpoint",
         "begin_part_rollback",
         "forget_missing_part",
+        "release_assembly",
         "reconcile_unconfirmed_part",
         "clear_part_checkpoint",
         "add_pending_cleanup_ids",
@@ -917,17 +919,22 @@ class TaskQueueRepository:
                 or file_id in params.get("volume_history", {})
                 or file_id in params.get("pending_cleanup_ids", [])
                 or plan["identity"]["file"] != file_id
+                or plan["revision"] != revision
                 or (previous["revision"] if previous else 0) != revision
             ):
                 raise ValueError("分卷账本冲突，请人工核对")
             if previous:
-                if previous["identity"] != plan["identity"]:
+                validate(previous)
+                if (
+                    previous["identity"] != plan["identity"]
+                    or previous["token"] != plan["token"]
+                    or previous.get("journal_version", 1) > plan.get("journal_version", 1)
+                ):
                     raise ValueError("分卷身份冲突")
                 updated = {v["key"]: v for v in plan["volumes"]}
                 for v in previous["volumes"]:
-                    current = updated[v["key"]]
-                    if v["spec"] != current["spec"] or (v.get("message") and current.get("message") != v["message"]):
-                        raise ValueError("禁止覆盖已有分卷或回执")
+                    check_transition(v, updated[v["key"]])
+            sync_intents(cursor, task_id, previous or {}, plan)
             plans[file_id] = {**plan, "revision": revision + 1}
             params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
             cursor.execute(
@@ -1189,6 +1196,40 @@ class TaskQueueRepository:
                         "UPDATE task_queue SET params_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(params, ensure_ascii=False), time.time(), task_id),
                     )
+
+    @staticmethod
+    def release_assembly(task_id: str, file_id: str, volume_key: str, expected_updated_at: float) -> bool:
+        """Explicitly relinquish exactly one temporary input. Never enqueue or send here."""
+        with db_immediate_tx() as cursor:
+            row = cursor.execute(
+                "SELECT params_json FROM task_queue WHERE id=? AND updated_at=? "
+                "AND task_type='pikpak_publish' AND status IN ('failed','paused','cancelled')",
+                (task_id, expected_updated_at),
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                params = json.loads(row[0])
+                plans = params["volume_plans"]
+                plan = plans[file_id]
+                validate(plan)
+                if plan["identity"]["file"] != file_id or file_id in params.get("pikpak_part_checkpoints", {}):
+                    return False
+                v = next((x for x in plan["volumes"] if x["key"] == volume_key), None)
+                if not v or not v.get("assembly"):
+                    return False
+                del v["assembly"], v["input_binding"]
+                v.update(gap="已放弃临时组装输入，等待手动补传", attempt=params.get("volume_repair_id", ""))
+                plan["revision"] += 1
+                validate(plan)
+                params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                return False
+            cursor.execute(
+                "UPDATE task_queue SET params_json=?, updated_at=? WHERE id=?",
+                (json.dumps(params, ensure_ascii=False), time.time(), task_id),
+            )
+            return True
 
     @staticmethod
     def reconcile_unconfirmed_part(
@@ -1501,6 +1542,10 @@ class TaskQueueRepository:
                 cursor.execute("DELETE FROM task_queue WHERE id = ?", (task_id,))
             deleted = cursor.rowcount > 0
             if deleted:
+                cursor.execute(
+                    "DELETE FROM system_settings WHERE key GLOB ? AND CASE WHEN json_valid(value) THEN json_extract(value,'$.task')=? END",
+                    (PREFIX + "*", task_id),
+                )
                 # 强所属物理级联 + 弱关联置空 + 占位槽排除式清理 (口径单点: _cascade_task_cleanup)
                 _cascade_task_cleanup(cursor, [task_id])
             return deleted
@@ -1745,6 +1790,7 @@ class TaskQueueRepository:
     save_volume_plan_async = _AsyncFace(save_volume_plan)
     record_part_checkpoint_async = _AsyncFace(record_part_checkpoint)
     begin_part_rollback_async = _AsyncFace(begin_part_rollback)
+    release_assembly_async = _AsyncFace(release_assembly)
     reconcile_unconfirmed_part_async = _AsyncFace(reconcile_unconfirmed_part)
     forget_missing_part_async = _AsyncFace(forget_missing_part)
     clear_part_checkpoint_async = _AsyncFace(clear_part_checkpoint)

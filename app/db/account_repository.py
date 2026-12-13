@@ -4,6 +4,7 @@ from typing import Any
 
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.task_repository import _AsyncFace
+from app.db.volume_receipts import PREFIX as _VOLUME_PREFIX
 
 _HANDOVER_KEY_PREFIX = "_internal.telegram_handover:"
 
@@ -424,6 +425,8 @@ class SystemSettingsRepository:
 
     @staticmethod
     def get(key: str, default: str | None = None) -> str | None:
+        if key.startswith(_VOLUME_PREFIX):
+            return default
         with db_cursor() as cursor:
             cursor.execute("SELECT value FROM system_settings WHERE key = ?", (key,))
             row = cursor.fetchone()
@@ -463,7 +466,7 @@ class SystemSettingsRepository:
 
     @staticmethod
     def set(key: str, value: Any, category: str = "general", description: str = ""):
-        if key.startswith(_HANDOVER_KEY_PREFIX):
+        if key.startswith((_HANDOVER_KEY_PREFIX, _VOLUME_PREFIX)):
             raise ValueError("不允许修改内部会话交接记录")
         now = time.time()
         with db_cursor(commit=True) as cursor:
@@ -478,7 +481,7 @@ class SystemSettingsRepository:
     @staticmethod
     def set_batch(settings_dict: dict[str, Any]):
         """批量更新配置项，保持既有 category 与 description (BEGIN IMMEDIATE 独占事务)"""
-        if any(k.startswith(_HANDOVER_KEY_PREFIX) for k in settings_dict):
+        if any(k.startswith((_HANDOVER_KEY_PREFIX, _VOLUME_PREFIX)) for k in settings_dict):
             raise ValueError("不允许修改内部会话交接记录")
         now = time.time()
         with db_immediate_tx() as cursor:
@@ -499,7 +502,11 @@ class SystemSettingsRepository:
     def get_all() -> dict[str, str]:
         with db_cursor() as cursor:
             cursor.execute("SELECT key, value FROM system_settings")
-            return {r["key"]: r["value"] for r in cursor.fetchall() if not r["key"].startswith(_HANDOVER_KEY_PREFIX)}
+            return {
+                r["key"]: r["value"]
+                for r in cursor.fetchall()
+                if not r["key"].startswith((_HANDOVER_KEY_PREFIX, _VOLUME_PREFIX))
+            }
 
     @staticmethod
     def get_all_grouped() -> dict[str, Any]:
@@ -512,7 +519,7 @@ class SystemSettingsRepository:
         categories: dict[str, list] = {}
         all_settings: dict[str, str] = {}
         for r in rows:
-            if r["key"].startswith(_HANDOVER_KEY_PREFIX):
+            if r["key"].startswith((_HANDOVER_KEY_PREFIX, _VOLUME_PREFIX)):
                 continue
             item = {
                 "key": r["key"],

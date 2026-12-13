@@ -44,6 +44,7 @@ import {
   steadyResumeTaskApiTasksTaskIdSteadyResumePost,
   getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet,
   reconcilePartApiTasksTaskIdUnconfirmedPartsPost,
+  releaseAssemblyApiTasksTaskIdReleaseAssemblyPost,
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
   retryMissingApiTasksTaskIdRetryMissingPost,
@@ -111,6 +112,7 @@ import type {
   SystemSettingUpdateRequest,
   BatchTaskActionRequest,
   ReconcilePartRequest,
+  ReleaseAssemblyRequest,
   SkipCurrentFileRequest,
   PrecheckAccessRequest,
   UpdateTaskConcurrencyRequest,
@@ -347,6 +349,9 @@ export const tasksApi = {
   },
   getUnconfirmedParts(taskId: string) {
     return getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet({ path: { task_id: taskId }, throwOnError: true })
+  },
+  releaseAssembly(taskId: string, body: ReleaseAssemblyRequest) {
+    return releaseAssemblyApiTasksTaskIdReleaseAssemblyPost({ path: { task_id: taskId }, body, throwOnError: true })
   },
   reconcilePart(taskId: string, body: ReconcilePartRequest) {
     return reconcilePartApiTasksTaskIdUnconfirmedPartsPost({ path: { task_id: taskId }, body, throwOnError: true })

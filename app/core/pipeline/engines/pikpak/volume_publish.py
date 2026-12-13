@@ -28,12 +28,27 @@ from app.core.pipeline.engines.pikpak.fmp4 import (
     _sleep_backoff_with_control_watch,
     stream_fmp4_volume,
 )
-from app.core.pipeline.engines.pikpak.volume_delivery import PendingReceipt, RefreshUpload, VolumeDelivery
+from app.core.pipeline.engines.pikpak.volume_delivery import (
+    PendingAssembly,
+    PendingReceipt,
+    RefreshUpload,
+    VolumeDelivery,
+)
+from app.core.pipeline.engines.pikpak.volume_input import checkpoint_input, drop_input, recover_input, reserve
 from app.core.pipeline.interfaces import TaskStorePort
 from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
 from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
-from app.volume_plan import Record, discard_media, media_binding, signature, unfinished_directories, validate
+from app.volume_plan import (
+    Record,
+    discard_media,
+    input_binding,
+    media_binding,
+    operation_binding,
+    signature,
+    unfinished_directories,
+    validate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +71,7 @@ def create_plan(channel: Fmp4SplitChannel, identity: Record) -> Record:
     for plan in plans:
         name = f"{stem}.part{plan.part_index:03}.mp4"
         volumes.append(dict(key=str(plan.part_index), parent="", spec=asdict(replace(plan, part_name=name))))
-    result: Record = dict(identity=identity, token=secrets.token_hex(6), volumes=volumes, revision=0)
+    result: Record = dict(journal_version=2, identity=identity, token=secrets.token_hex(6), volumes=volumes, revision=0)
     result["signature"] = signature(result)
     return result
 
@@ -195,7 +210,19 @@ class VolumePublisher:
             if identity != saved["identity"]:
                 raise UnconfirmedPartError("源文件、发送账号或频道与原计划不符，请人工核对")
         self.delivery = VolumeDelivery(self.client, peer, self.ctx, self.plan, self.save)
+        await self.delivery.updates.bind(sender)
         volumes = self.plan["volumes"]
+        await self.recover(volumes)
+        return await self.process_roots(volumes)
+
+    async def recover(self, volumes: list[Record]) -> None:
+        if self.plan.get("journal_version", 1) == 1:
+            # Preserve old captions, random IDs, plan signatures and media bindings.
+            for v in volumes:
+                if op := v.get("pending"):
+                    op["binding"] = operation_binding(self.plan, v, op)
+            self.plan["journal_version"] = 2
+            await self.save()
         for v in volumes:
             if v.get("pending"):
                 _raise_if_control_signal(self.ctx)
@@ -203,7 +230,13 @@ class VolumePublisher:
                     await self.delivery.reconcile(v)
                 except PendingReceipt:
                     continue
-        return await self.process_roots(volumes)
+                if v.get("message"):
+                    self.record_sent(v)
+        # Resume without opening a source URL, re-probing or requesting a new thumbnail.
+        for v in volumes:
+            if v.get("assembly") and not self.ctx.volume_repair:
+                _raise_if_control_signal(self.ctx)
+                await self.resume_assembly(v)
 
     async def process_roots(self, volumes: list[Record]) -> TransportOutcome:
         roots = [v for v in volumes if not v["parent"]]
@@ -243,8 +276,11 @@ class VolumePublisher:
             message_ids=[v["message"]["id"] for v in ordered if v.get("message")],
             missing_volumes=missing,
             pending_volumes=pending,
+            assembly_volumes=[v["key"] for v in volumes if v.get("assembly")],
             unfinished_volumes=[
-                v["key"] for v in ordered if not (v.get("message") or v.get("gap") or v.get("pending"))
+                v["key"]
+                for v in ordered
+                if not (v.get("message") or v.get("gap") or v.get("pending") or v.get("assembly"))
             ],
             unfinished_directories=unfinished_directories(self.plan),
             speed_mb_s=self.speed,
@@ -252,7 +288,7 @@ class VolumePublisher:
         )
 
     def should_attempt(self, v: Record) -> bool:
-        if v.get("message") or v.get("pending"):
+        if v.get("message") or v.get("pending") or v.get("assembly"):
             return False
         if not v.get("gap"):
             # A repair may create new children, but cannot pick up unrelated unsent roots.
@@ -306,6 +342,7 @@ class VolumePublisher:
         # Predictions expire with this execution. Only a failed parent requires
         # a durable cut before probing. Both paths persist children before use.
         if not predictive:
+            drop_input(root)
             root["needs_cut"] = True
             await self.save()
         cue = root.get("cue")
@@ -360,6 +397,44 @@ class VolumePublisher:
         await self.save()
         return children
 
+    async def assemble(self, v: Record, file: Any, kwargs: Record, transfer: TransferBudget | None) -> None:
+        _raise_if_control_signal(self.ctx)
+        binding = v["input_binding"]
+        if not reserve(self.plan, v, self.client, recovery=transfer is None):
+            if binding != v["input_binding"]:
+                await self.save()
+            return
+        await self.save()
+        try:
+            media = await self.delivery.upload(file, kwargs, v["spec"]["part_name"], transfer)
+        except (errors.FilePartMissingError, errors.FilePart0MissingError):
+            v["assembly"]["phase"] = "repair"
+            v["input_binding"] = input_binding(self.plan, v)
+            await self.save()
+            raise
+        v.update(media=media, ranges=v["assembly"]["ranges"])
+        drop_input(v)
+        v["binding"] = media_binding(self.plan, v)
+        await self.save()
+
+    async def resume_assembly(self, v: Record) -> None:
+        original = recover_input(v)
+        if not original:
+            return
+        try:
+            await self.assemble(v, *original, transfer=None)
+        except PendingAssembly:
+            return
+        except (
+            errors.FilePartMissingError,
+            errors.FilePart0MissingError,
+            errors.FilePartsInvalidError,
+            errors.FilePartLengthInvalidError,
+            errors.MediaInvalidError,
+        ):
+            # Explicit rejection of a recovered handle never authorizes a fresh stream.
+            await self.gap(v, "原组装输入已失效，请手动补传此卷")
+
     async def stage(self, v: Record) -> None:
         if v.get("media"):
             return
@@ -367,11 +442,16 @@ class VolumePublisher:
         await self.url()
         _raise_if_control_signal(self.ctx)
 
-        async def store(file: Any, kwargs: Record, ranges: Record, transfer: TransferBudget) -> None:
-            v["media"] = await self.delivery.upload(file, kwargs, spec.part_name, transfer)
-            v["ranges"] = ranges
-            v["binding"] = media_binding(self.plan, v)
+        async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
+            checkpoint_input(self.plan, v, file, kwargs, uploader, started, duration)
             await self.save()
+
+        async def store(file: Any, kwargs: Record, ranges: Record, transfer: TransferBudget) -> None:
+            try:
+                await self.assemble(v, file, kwargs, transfer)
+            except PendingAssembly:
+                # The pre-call CAS already records uncertainty. Continue unrelated volumes.
+                return
 
         _, size, self.speed, self.ch.stream_input_url = await stream_fmp4_volume(
             self.client,
@@ -392,6 +472,7 @@ class VolumePublisher:
             history=self.history,
             proxy=self.ch.proxy,
             stage=store,
+            checkpoint=checkpoint,
             strict=bool(v["parent"]),
         )
         self.prior += size
@@ -402,10 +483,18 @@ class VolumePublisher:
                 await self.gap(v, "已暂存，等待相邻子卷验证")
                 return
             await self.stage(v)
+            if v.get("assembly"):
+                return
             if children:
                 verify_join(children[0]["ranges"], children[1]["ranges"])
             try:
-                await self.delivery.deliver(v, caption(v, self.item.name))
+                text = caption(v, self.item.name)
+                # A repeated publication can have the same document and title.
+                if v.get("request", {}).get("scope", [None])[0] != "video":
+                    text += f"\n#{self.plan['token']}_{v['key'].replace('.', '_')}"
+                else:
+                    text = v["request"]["scope"][1]
+                await self.delivery.deliver(v, text)
             except PendingReceipt:
                 return
             except RefreshUpload:
@@ -413,11 +502,14 @@ class VolumePublisher:
                     await self.gap(v, "Telegram 媒体引用过期")
                     return
                 continue
-            spec = Fmp4PartPlan(**v["spec"])
-            self.capture.record_part_sent(
-                spec.part_name, msg_id=v["message"]["id"], channel="fmp4", plan=spec, sent_attributes=None
-            )
+            self.record_sent(v)
             return
+
+    def record_sent(self, v: Record) -> None:
+        spec = Fmp4PartPlan(**v["spec"])
+        self.capture.record_part_sent(
+            spec.part_name, msg_id=v["message"]["id"], channel="fmp4", plan=spec, sent_attributes=None
+        )
 
     async def group(self, root: Record, children: list[Record]) -> None:
         # No child is published until the actual packets of both outputs agree.
@@ -438,7 +530,7 @@ class VolumePublisher:
                     await self.gap(v, "已暂存，等待相邻子卷验证")
         else:
             await self.publish_verified(root, children)
-        if not all(v.get("message") for v in children):
+        if not root.get("directory") and not all(v.get("message") for v in children):
             root["directory"] = True
             await self.save()
         if root.get("directory") and not root.get("pending"):
@@ -476,6 +568,7 @@ class VolumePublisher:
         await self.gap(v, "分卷传输重试耗尽 · " + exc.category)
 
     async def gap(self, v: Record, reason: str) -> None:
+        drop_input(v)
         v.update(gap=reason, attempt=self.ctx.repair_id)
         if not v["parent"] and not v.get("card"):
             v["card_due"] = True

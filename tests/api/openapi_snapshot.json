@@ -5016,6 +5016,32 @@
         "title": "ReconcilePartRequest",
         "type": "object"
       },
+      "ReleaseAssemblyRequest": {
+        "properties": {
+          "expected_updated_at": {
+            "title": "Expected Updated At",
+            "type": "number"
+          },
+          "file_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "File Id",
+            "type": "string"
+          },
+          "volume_key": {
+            "pattern": "^[1-9][0-9]*(?:\\.[12])?$",
+            "title": "Volume Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "volume_key",
+          "expected_updated_at"
+        ],
+        "title": "ReleaseAssemblyRequest",
+        "type": "object"
+      },
       "SkipCurrentConflictResponse": {
         "properties": {
           "detail": {
@@ -6590,6 +6616,11 @@
       },
       "VolumeGap": {
         "properties": {
+          "assembly": {
+            "default": false,
+            "title": "Assembly",
+            "type": "boolean"
+          },
           "card_id": {
             "anyOf": [
               {
@@ -11146,6 +11177,75 @@
           }
         ],
         "summary": "Pause Task",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/release-assembly": {
+      "post": {
+        "description": "放弃此卷的临时组装输入并标为缺卷。不会自动重传。",
+        "operationId": "release_assembly_api_tasks__task_id__release_assembly_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseAssemblyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRetryConflictResponse"
+                }
+              }
+            },
+            "description": "任务状态冲突或已有活跃的相同下载任务"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Release Assembly",
         "tags": [
           "Tasks"
         ]

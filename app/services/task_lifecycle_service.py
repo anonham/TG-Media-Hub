@@ -41,6 +41,7 @@ from app.models.task import (
     PrecheckAccessResponse,
     QueueResumeConflict,
     ReconcilePartRequest,
+    ReleaseAssemblyRequest,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
     UnconfirmedPart,
@@ -225,7 +226,7 @@ def _volume_retry_patch(task: dict[str, Any], missing_only: bool, status: str) -
             raise HTTPException(status_code=409, detail="仅部分完成的 PikPak 任务可补缺卷")
         entries = [entry for plan in _validated_plans(params).values() for entry in gaps(plan)]
         for gap in entries:
-            if not gap["pending"]:
+            if not gap["pending"] and not gap["assembly"]:
                 repair.setdefault(gap["file_id"], []).append(gap["volume"])
         if not repair or any(gap["pending"] for gap in entries) or _unconfirmed_checkpoints(params):
             raise HTTPException(status_code=409, detail="缺卷为空或存在未核对回执，请先恢复对账")
@@ -806,6 +807,14 @@ class TaskLifecycleService:
             updated_at=task["updated_at"],
             parts=parts,
         )
+
+    @staticmethod
+    async def release_assembly(task_id: str, req: ReleaseAssemblyRequest) -> TaskActionResponse:
+        if task_scheduler.is_task_running(task_id) or not await TaskQueueRepository.release_assembly_async(
+            task_id, req.file_id, req.volume_key, req.expected_updated_at
+        ):
+            raise HTTPException(status_code=409, detail="任务正在运行、版本已变化或此卷无待处理组装，请刷新详情")
+        return TaskActionResponse(task_id=task_id)
 
     @staticmethod
     async def reconcile_part(task_id: str, req: ReconcilePartRequest) -> TaskActionResponse:

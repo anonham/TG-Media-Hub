@@ -15,6 +15,7 @@ from app.models.task import (
     QueuePauseResponse,
     QueueResumeResponse,
     ReconcilePartRequest,
+    ReleaseAssemblyRequest,
     SkipCurrentConflictResponse,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
@@ -135,6 +136,12 @@ async def resume_task(
 async def steady_resume_task(task_id: str):
     """[Milestone 4] 专属低速稳态恢复接口: 锁定最低安全档位 (单预取通道/单并发/20s发送延迟/金丝雀单块模式)"""
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
+
+
+@router.post("/{task_id}/release-assembly", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)
+async def release_assembly(task_id: str, req: ReleaseAssemblyRequest):
+    """放弃此卷的临时组装输入并标为缺卷。不会自动重传。"""
+    return await TaskLifecycleService.release_assembly(task_id, req)
 
 
 @router.get("/{task_id}/unconfirmed-parts", response_model=UnconfirmedPartsResponse, response_model_exclude_none=True)

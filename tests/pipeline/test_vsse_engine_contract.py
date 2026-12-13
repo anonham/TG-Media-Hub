@@ -618,7 +618,6 @@ async def test_vsse_one_second_killswitch(monkeypatch):
             ctx.video_split_threshold_bytes,
             ctx,
             capture_session=ANY,
-            use_paged_proxy=False,
         )
 
 

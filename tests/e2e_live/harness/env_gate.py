@@ -49,12 +49,6 @@ def capture_mode() -> bool:
     return os.environ.get("E2E_LIVE_CAPTURE", "").strip().lower() in _TRUTHY
 
 
-def force_paged_proxy() -> bool:
-    """E2E_LIVE_FORCE_PAGED_PROXY: 启动套件时向服务器子进程注入 E2E_FORCE_PAGED_PROXY=true
-    (Tier 3 分页代理真链路验证前置; 生产下代理仅由 VSSE 熔断降级透传触发)。"""
-    return os.environ.get("E2E_LIVE_FORCE_PAGED_PROXY", "").strip().lower() in _TRUTHY
-
-
 def source_data_dir() -> Path:
     """克隆源 (真实 data/), 可经 E2E_LIVE_SOURCE_DATA_DIR 覆盖。"""
     return Path(os.environ.get("E2E_LIVE_SOURCE_DATA_DIR", "").strip() or (REPO_ROOT / "data"))

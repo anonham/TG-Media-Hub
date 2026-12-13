@@ -257,10 +257,6 @@ class Settings:
     E2E_CAPTURE_MODE: bool = os.getenv("E2E_CAPTURE_MODE", "false").lower() in ("true", "1", "yes")
     # 捕获证据落盘根目录 (本地默认随 DATA_DIR 派生; 容器可经 env 覆盖), 惰性创建
     E2E_CAPTURE_DIR: str = os.getenv("E2E_CAPTURE_DIR", os.path.join(DATA_DIR, "e2e_capture"))
-    # E2E 强制分页代理 (默认关闭): fmp4_universal 直连通道经 use_paged_proxy 改由
-    # LocalPagedRangeProxy 供流 (生产下代理仅由 VSSE 熔断降级透传触发), 仅供 E2E
-    # 真链路验证代理路径, 生产语义不变。改开关需重启服务。
-    E2E_FORCE_PAGED_PROXY: bool = os.getenv("E2E_FORCE_PAGED_PROXY", "false").lower() in ("true", "1", "yes")
     # MPEG-TS (.ts/.m2ts/.mts) 发布前自动零落盘重封装为 MP4 (Telegram 服务端剥离 mpegts 视频属性)
     AUTO_REMUX_MPEGTS_TO_MP4: bool = os.getenv("AUTO_REMUX_MPEGTS_TO_MP4", "true").lower() in ("true", "1", "yes")
 

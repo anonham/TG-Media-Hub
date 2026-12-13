@@ -38,7 +38,8 @@
 | `E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB` | 切片族低阈值注入·Premium 门限（§9.0 裁决） | 128 |
 | `E2E_LIVE_PIKPAK_REMOTE_DIR` | PikPak 远端测试目录路径（切片族 E2E-LIVE-06~17 前置，未设逐项 skip） | 未设 |
 | `E2E_LIVE_CAPTURE` | 启动套件时向服务器注入 `E2E_CAPTURE_MODE=true`（E2E-LIVE-17 前置） | 未设 |
-| `E2E_LIVE_FORCE_PAGED_PROXY` | 启动套件时向服务器注入 `E2E_FORCE_PAGED_PROXY=true`（Tier 3 分页代理真链路验证，E2E-LIVE-23 前置） | 未设 |
+
+新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块实验独立验证，默认关闭。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 

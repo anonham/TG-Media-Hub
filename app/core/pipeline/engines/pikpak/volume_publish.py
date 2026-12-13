@@ -1,7 +1,9 @@
 """PikPak fMP4 journal executor. Read the saved plan before any CDN work."""
 
+import logging
 import os
 import secrets
+import time
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -10,12 +12,14 @@ from telethon import errors, utils
 
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.pikpak.taxonomy import (
     PikPakCliTimeoutError,
     PikPakPublishError,
     PikPakPublishRetryableError,
     PikPakTransientError,
+    wrap_pikpak_failure,
 )
 from app.core.pipeline.engines._common import _inter_part_breathing_delay, _raise_if_control_signal
 from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
@@ -31,8 +35,11 @@ from app.core.scheduler import RetryableTaskError
 from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
 from app.volume_plan import Record, discard_media, media_binding, signature, unfinished_directories, validate
 
-_REPLAN = (pipe.PartOversizeError, pipe.PartDurationInflatedError, pipe.PartTtlExpiredError)
+logger = logging.getLogger(__name__)
+
+_REPLAN = (SlowVolumeError, pipe.PartOversizeError, pipe.PartDurationInflatedError, pipe.PartTtlExpiredError)
 _TRANSIENT = (TimeoutError, ConnectionError, aiohttp.ClientError, PikPakTransientError, PikPakCliTimeoutError)
+_LOCAL_FAILURES = {"transient", "link_expired", "fmp4_part_failed"}
 _META = ("width", "height", "audio_codec", "audio_codecs", "video_codec", "detected_ext")
 
 
@@ -79,6 +86,7 @@ class VolumePublisher:
         self.client = client
         self.store = store
         self.capture = capture
+        self.history = TransferHistory()
         self.speed = 0.0
         self.prior = 0
         self.started = False
@@ -151,7 +159,7 @@ class VolumePublisher:
             copy_audio=self.ch.copy_audio,
             duration=self.ch.total_duration,
             metadata=metadata,
-            paged=self.ch.use_paged_proxy or self.ch.pinned_regions is not None,
+            paged=self.ch.use_paged_proxy,
         )
         if saved is None:
             self.plan = create_plan(self.ch, identity)
@@ -190,7 +198,9 @@ class VolumePublisher:
                     if root.get("needs_cut"):
                         children = await self.split(root)
                     else:
-                        await self.publish(root)
+                        children = await self.try_precut(root)
+                        if not children:
+                            await self.publish(root)
                 except _REPLAN:
                     children = await self.split(root)
                 except PikPakPublishError as exc:
@@ -260,25 +270,58 @@ class VolumePublisher:
         else:
             self.ch.stream_input_url = await self.ch.refresh_url()
 
-    async def split(self, root: Record) -> list[Record]:
+    async def try_precut(self, root: Record) -> list[Record]:
+        spec = root["spec"]
+        if any(root.get(k) for k in ("media", "card", "gap", "pending", "message")):
+            return []
+        if not self.history.at_risk(spec["duration_sec"]):
+            return []
+        logger.info(
+            "fMP4 part=%d precut=recent_slow_flow estimated_s=%.1f",
+            spec["part_index"],
+            self.history.seconds_per_media_second * spec["duration_sec"],
+        )
+        return await self.split(root, predictive=True)
+
+    async def split(self, root: Record, *, predictive: bool = False) -> list[Record]:
         spec = Fmp4PartPlan(**root["spec"])
-        root["needs_cut"] = True
-        await self.save()
+        # Predictions expire with this execution. Only a failed parent requires
+        # a durable cut before probing. Both paths persist children before use.
+        if not predictive:
+            root["needs_cut"] = True
+            await self.save()
         cue = root.get("cue")
         try:
             if not cue and not self.started:
                 await self.url()
             url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
             _raise_if_control_signal(self.ctx)
-            cut = await nearby_keyframe(
-                url if isinstance(url, str) else url[0], spec.start_sec, spec.end_sec, [cue] if cue else []
-            )
+            proxy = self.ch.proxy if not cue else None
+            if proxy:
+                proxy.read_error = None
+                proxy.set_backpressure(True)
+            try:
+                cut = await nearby_keyframe(
+                    url if isinstance(url, str) else url[0], spec.start_sec, spec.end_sec, [cue] if cue else []
+                )
+            except UnsafeCut as exc:
+                if proxy and proxy.read_error:
+                    raise wrap_pikpak_failure(proxy.read_error) from exc
+                raise
+            finally:
+                if proxy:
+                    await proxy.end_read()
         except PikPakPublishError as exc:
-            await self.mark_local_failure(root, exc)
+            if exc.category not in _LOCAL_FAILURES:
+                raise
+            if not predictive:
+                await self.mark_local_failure(root, exc)
             return []
         except UnsafeCut as exc:
-            await self.gap(root, str(exc))
+            if not predictive:
+                await self.gap(root, str(exc))
             return []
+        _raise_if_control_signal(self.ctx)
         children = []
         for idx, (a, b) in enumerate(((spec.start_sec, cut), (cut, spec.end_sec)), 1):
             child = replace(
@@ -306,8 +349,10 @@ class VolumePublisher:
         await self.url()
         _raise_if_control_signal(self.ctx)
 
-        async def store(file: Any, kwargs: Record, ranges: Record) -> None:
+        async def store(file: Any, kwargs: Record, ranges: Record, transfer: TransferBudget) -> None:
+            transfer.assembling = time.monotonic()
             v["media"] = await self.delivery.upload(file, kwargs, spec.part_name)
+            transfer.assembled = time.monotonic()
             v["ranges"] = ranges
             v["binding"] = media_binding(self.plan, v)
             await self.save()
@@ -328,6 +373,8 @@ class VolumePublisher:
             workers_count=self.ch.workers_count,
             in_flight_count=self.ch.in_flight_count,
             refresh_url=self.ch.refresh_url,
+            history=self.history,
+            proxy=self.ch.proxy,
             stage=store,
             strict=bool(v["parent"]),
         )
@@ -363,6 +410,8 @@ class VolumePublisher:
                 _raise_if_control_signal(self.ctx)
                 try:
                     await self.stage(v)
+                except SlowVolumeError:
+                    await self.gap(v, "子卷持续慢流或传输停滞")
                 except (*_REPLAN, UnsafeCut) as exc:
                     await self.gap(v, str(exc) if isinstance(exc, UnsafeCut) else "子卷仍超限或分块过期")
                 except PikPakPublishError as exc:
@@ -403,7 +452,7 @@ class VolumePublisher:
                         await self.delivery.card(root, children)
 
     async def mark_local_failure(self, v: Record, exc: PikPakPublishError) -> None:
-        if exc.category not in {"transient", "link_expired", "fmp4_part_failed"}:
+        if exc.category not in _LOCAL_FAILURES:
             raise exc
         await self.gap(v, "分卷传输重试耗尽 · " + exc.category)
 

@@ -10,6 +10,7 @@ Contract and Resilience Tests for PikPakStreamTransportEngine fMP4 Dispatch Path
 """
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -201,10 +202,10 @@ async def test_fmp4_jit_relink_retry_on_failure():
 
         assert outcome.message_ids == [201]
         assert len(call_urls) == 3
-        # First call used initial link; subsequent retry calls refreshed URL
-        assert call_urls[0] == link_urls[0]
-        assert call_urls[1] == link_urls[1]
-        assert call_urls[2] == link_urls[2]
+        # The CDN link changes underneath stable shared proxy cursors.
+        assert mock_link_fn.await_count == len(link_urls)
+        assert len(set(call_urls)) == 1
+        assert all(url.startswith("http://127.0.0.1:") for url in call_urls[0])
 
 
 @pytest.mark.asyncio
@@ -227,6 +228,12 @@ async def test_fmp4_flood_wait_handling():
     fw_err = FloodWaitError(request=None)
     fw_err.seconds = 2
     mock_client.send_file.side_effect = [fw_err, MagicMock(id=301)]
+    backoff_after_attempt = []
+
+    async def observe_sleep(seconds):
+        if seconds == 3:
+            backoff_after_attempt.append(mock_client.send_file.await_count)
+
     ctx = _make_context(userbot_client=mock_client, split_strategy="fmp4_universal")
 
     plans = [
@@ -240,14 +247,15 @@ async def test_fmp4_flood_wait_handling():
             "app.core.fmp4_pipe_uploader.ZeroDiskFmp4StreamUploader.stream_to_telegram",
             return_value=(MagicMock(), 1800.0),
         ),
-        patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        patch("asyncio.sleep", side_effect=observe_sleep),
         patch("app.core.client_manager.client_manager.mark_flood_wait") as mock_mark,
     ):
         outcome = await engine.send_item(item, ctx)
 
         assert outcome.message_ids == [301]
         mock_mark.assert_called_once_with(mock_client, 2)
-        mock_sleep.assert_awaited_with(3)  # 2 + 1 seconds
+        assert mock_client.send_file.await_count == 2
+        assert backoff_after_attempt == [1]  # exactly once between failed send and retry
 
 
 @pytest.mark.asyncio
@@ -568,9 +576,10 @@ async def test_fmp4_jit_relink_per_part_freshness():
 
         assert outcome.message_ids == [501, 502]
         assert len(call_urls) == 2
-        # Part 1 uses link_urls[0], Part 2 JIT fetches link_urls[1]
-        assert call_urls[0] == link_urls[0]
-        assert call_urls[1] == link_urls[1]
+        # The CDN link changes underneath stable shared proxy cursors.
+        assert mock_link_fn.await_count == len(link_urls)
+        assert len(set(call_urls)) == 1
+        assert all(url.startswith("http://127.0.0.1:") for url in call_urls[0])
 
 
 @pytest.mark.asyncio
@@ -1696,7 +1705,7 @@ async def test_fmp4_long_upload_missing_after_delivery_preserves_sent_volume(mon
         return initial_plans
 
     sim_mono = [1000.0]
-    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(pik_fmp4, "time", MagicMock(monotonic=lambda: sim_mono[0], time=time.time))
 
     stream_calls: list[tuple[int, int]] = []
 
@@ -1736,7 +1745,7 @@ async def test_fmp4_short_vs_repeated_file_part_missing_adaptive_escalation(monk
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     sim_mono = [500.0]
-    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(pik_fmp4, "time", MagicMock(monotonic=lambda: sim_mono[0], time=time.time))
 
     item = PublishItem(item_id="fid_short_missing", name="short.mp4", size_bytes=2500 * 1024 * 1024)
     plan = Fmp4PartPlan(2, 2, 900.0, 1800.0, 900.0, "short.part002.mp4")
@@ -1873,7 +1882,7 @@ async def test_fmp4_file_part_missing_503_not_misclassified_as_cdn_throttle(monk
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     sim_mono = [100.0]
-    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(pik_fmp4, "time", MagicMock(monotonic=lambda: sim_mono[0], time=time.time))
 
     item = PublishItem(item_id="fid_part_503", name="part503.mp4", size_bytes=2500 * 1024 * 1024)
     plan = Fmp4PartPlan(1, 2, 0.0, 900.0, 900.0, "part503.part001.mp4")
@@ -1922,8 +1931,8 @@ async def test_fmp4_ttl_timer_excludes_global_semaphore_wait(monkeypatch):
     from app.core.pipeline.engines.pikpak import fmp4 as pik_fmp4
 
     sim_mono = [1000.0]
-    monkeypatch.setattr(pik_fmp4.time, "monotonic", lambda: sim_mono[0])
-    monkeypatch.setattr(fmp4_mod.time, "monotonic", lambda: sim_mono[0])
+    monkeypatch.setattr(pik_fmp4, "time", MagicMock(monotonic=lambda: sim_mono[0], time=time.time))
+    monkeypatch.setattr(fmp4_mod, "time", pik_fmp4.time)
 
     sem_entries = 0
 

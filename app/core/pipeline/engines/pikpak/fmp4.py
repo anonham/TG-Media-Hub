@@ -21,6 +21,7 @@ from app.core import stream_chunk_provider as scp_mod
 from app.core import stream_readahead_proxy as srp_mod
 from app.core import stream_splitter as ss_mod
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff import fragmented as frag_mod
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.media_metadata import apply_probed_metadata, probe_remote_video_metadata
@@ -330,6 +331,7 @@ async def _attempt_fmp4_part_upload(
     workers_count: int,
     in_flight_count: int,
     registry: ClientRegistryPort | None,
+    transfer: TransferBudget,
     stream_started_ref: list[float] | None = None,
     stage: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
@@ -350,7 +352,8 @@ async def _attempt_fmp4_part_upload(
     if strict:
         uploader.verify_audio_tracks = len(item.audio_codecs or ()) if is_mpegts else int(bool(item.audio_codec))
     attempt_started_at = time.monotonic()
-    res_file, actual_dur = await uploader.stream_to_telegram(
+    uploader.transfer = transfer
+    stream = uploader.stream_to_telegram(
         pikpak_url=url,
         start_sec=plan.start_sec,
         end_sec=plan.end_sec,
@@ -370,9 +373,17 @@ async def _attempt_fmp4_part_upload(
         # Only tag Annex B MPEG-TS HEVC as hvc1; length-prefixed MP4/MOV hev1 inputs may carry in-band parameter sets.
         video_codec=item.video_codec if is_mpegts else None,
     )
+    res_file, actual_dur = await transfer.watch(
+        stream,
+        lambda: _raise_if_control_signal(context),
+        lambda: uploader._flood_wait_until > time.time() or uploader._error_event.is_set(),
+        uploader.chunk_queue.full,
+    )
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes
     effective_started_at = uploader.stream_started_at if uploader.stream_started_at is not None else attempt_started_at
+    if stage is not None and transfer.first_part is not None:
+        effective_started_at = transfer.first_part
     if stream_started_ref is not None:
         stream_started_ref[0] = effective_started_at
 
@@ -387,8 +398,13 @@ async def _attempt_fmp4_part_upload(
     try:
         if stage is not None:
             _raise_if_control_signal(context)
+
+            async def assemble(file: Any, kwargs: SendFileKwargs, ranges: Any) -> None:
+                assert stage is not None
+                await stage(file, kwargs, ranges, transfer)
+
             await _stage_with_prefix_repair(
-                stage, uploader, res_file, send_kwargs, context, plan, effective_started_at, strict
+                assemble, uploader, res_file, send_kwargs, context, plan, effective_started_at, strict
             )
             return 0, raw_emitted, last_speed, url
         sent, last_sf_err = await _send_file_with_floodwait_retry(
@@ -516,7 +532,7 @@ def _handle_fmp4_attempt_exception(
             ) from pe
         return consecutive_part_missing
 
-    if _is_throttle_signature_error(pe):
+    if not isinstance(pe, scp_mod.ChunkProviderError) and _is_throttle_signature_error(pe):
         capture_session.discard_part_sink(plan.part_name)
         raise wrap_pikpak_failure(
             scp_mod.PikPakThrottledError(f"fMP4 传输检测到节点频控/过载: {pe}", status=503)
@@ -541,6 +557,8 @@ async def stream_fmp4_volume(
     workers_count: int,
     in_flight_count: int,
     refresh_url: Callable[[], Awaitable[str | tuple[str, str]]],
+    proxy: srp_mod.LocalPagedRangeProxy | None = None,
+    history: TransferHistory | None = None,
     registry: ClientRegistryPort | None = None,
     stage: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
@@ -581,27 +599,30 @@ async def stream_fmp4_volume(
                 logger.warning("重新获取直链异常: %s", type(link_err).__name__)
 
         stream_started_ref = [time.monotonic()]
+        transfer = TransferBudget(plan.duration_sec, stage is not None, proxy, history, plan.part_index)
         try:
-            return await _attempt_fmp4_part_upload(
-                client,
-                item,
-                plan,
-                url,
-                context,
-                capture_session,
-                threshold=threshold,
-                ext=ext,
-                copy_audio=copy_audio,
-                thumb_bytes=thumb_bytes,
-                prior_bytes=prior_bytes,
-                total_planned=total_planned,
-                workers_count=workers_count,
-                in_flight_count=in_flight_count,
-                registry=registry,
-                stream_started_ref=stream_started_ref,
-                stage=stage,
-                strict=strict,
-            )
+            with transfer:
+                return await _attempt_fmp4_part_upload(
+                    client,
+                    item,
+                    plan,
+                    url,
+                    context,
+                    capture_session,
+                    threshold=threshold,
+                    ext=ext,
+                    copy_audio=copy_audio,
+                    thumb_bytes=thumb_bytes,
+                    prior_bytes=prior_bytes,
+                    total_planned=total_planned,
+                    workers_count=workers_count,
+                    in_flight_count=in_flight_count,
+                    registry=registry,
+                    transfer=transfer,
+                    stream_started_ref=stream_started_ref,
+                    stage=stage,
+                    strict=strict,
+                )
         except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
             raise
         except (FloodWaitError, FloodError) as exc:
@@ -612,7 +633,12 @@ async def stream_fmp4_volume(
                 retry_after=wait_sec,
                 is_flood_wait=not is_premium_flood,
             ) from exc
-        except (fmp4_mod.PartOversizeError, fmp4_mod.PartDurationInflatedError, fmp4_mod.PartTtlExpiredError):
+        except (
+            SlowVolumeError,
+            fmp4_mod.PartOversizeError,
+            fmp4_mod.PartDurationInflatedError,
+            fmp4_mod.PartTtlExpiredError,
+        ):
             capture_session.discard_part_sink(plan.part_name)
             raise
         except (
@@ -626,6 +652,9 @@ async def stream_fmp4_volume(
             PikPakPublishError,
         ) as risk_or_fatal_exc:
             capture_session.discard_part_sink(plan.part_name)
+            if isinstance(risk_or_fatal_exc, PikPakPublishError):
+                # Re-raising an already classified error from itself loses its RPC cause.
+                raise
             raise wrap_pikpak_failure(risk_or_fatal_exc) from risk_or_fatal_exc
         except (UnsafeCut, RetryableTaskError):
             raise
@@ -645,7 +674,7 @@ async def stream_fmp4_volume(
                 plan.part_index,
                 plan.total_parts,
                 part_attempt + 1,
-                pe,
+                type(pe).__name__,
             )
             capture_session.discard_part_sink(plan.part_name)
             if part_attempt < 2:
@@ -762,7 +791,7 @@ class Fmp4SplitChannel(SplitChannel):
         keyframe_pts: list[float] | None,
         thumb_bytes: bytes | None,
         pinned_regions: list[tuple[int, bytes]] | None = None,
-        use_paged_proxy: bool = False,
+        use_paged_proxy: bool = True,
         registry: ClientRegistryPort | None = None,
         estimated_output_bytes: int | None = None,
     ) -> None:
@@ -778,6 +807,8 @@ class Fmp4SplitChannel(SplitChannel):
         self.thumb_bytes = thumb_bytes
         self.pinned_regions = pinned_regions
         self.use_paged_proxy = use_paged_proxy
+        # Two default pages can cover a large fraction of a small remux.
+        self.small_source = 0 < item.size_bytes <= 32 * 1024**2
         self.estimated_output_bytes = estimated_output_bytes
         # 账号池端口 (FloodWait 冷却标记), 默认 = 现状单例适配器
         self._registry = registry if registry is not None else DEFAULT_CLIENT_REGISTRY
@@ -791,7 +822,7 @@ class Fmp4SplitChannel(SplitChannel):
 
     async def init_proxy(self) -> None:
         """按需初始化本地回环代理 (共享 2 MiB 分页缓存 + 复用环形缓冲预算与顺序预读窗口)。"""
-        if self.pinned_regions is not None or self.use_paged_proxy:
+        if self.use_paged_proxy:
             is_huge = _is_huge_file_size(self.item.size_bytes)
             effective_prefetch = (
                 min(2, max(1, self.context.get_current_prefetch_concurrency()))
@@ -799,6 +830,8 @@ class Fmp4SplitChannel(SplitChannel):
                 else (self.context.prefetch_concurrency or 3)
             )
             cache_budget_bytes = await _resolve_fmp4_proxy_cache_budget_bytes()
+            if self.small_source and cache_budget_bytes is None:
+                cache_budget_bytes = 8 * 1024**2
             page_prefetch_window = min(4, max(2, int(effective_prefetch)))
             self.inner_provider = scp_mod.PikPakStreamChunkProvider(
                 file_id=self.item.item_id,
@@ -811,19 +844,31 @@ class Fmp4SplitChannel(SplitChannel):
             self.proxy = srp_mod.LocalPagedRangeProxy(
                 provider=self.inner_provider,
                 pinned_regions=self.pinned_regions,
+                page_size=256 * 1024 if self.small_source else srp_mod.LocalPagedRangeProxy.DEFAULT_PAGE_SIZE,
                 cache_budget_bytes=cache_budget_bytes,
                 page_prefetch_window=page_prefetch_window,
+                adaptive=True,
             )
-            await self.proxy.start()
-            self.stream_input_url = (self.proxy.video_url, self.proxy.audio_url)
+            try:
+                await self.proxy.start()
+            except BaseException:
+                await self.aclose()
+                raise
+            self.stream_input_url = self.proxy_input()
+
+    def proxy_input(self) -> str | tuple[str, str]:
+        assert self.proxy is not None
+        if self.ext in REMUX_TARGET_EXTENSIONS or (self.small_source and self.copy_audio):
+            return str(self.proxy.main_url)
+        return (self.proxy.video_url, self.proxy.audio_url)
 
     async def refresh_url(self, prefetched_url: str | None = None) -> str | tuple[str, str]:
-        """获取或应用新直链: 代理模式下热更 inner_provider 并返回稳定的回环 URL 对。"""
+        """获取或应用新直链: 代理模式下热更 inner_provider 并返回稳定的回环输入。"""
         fresh = prefetched_url if prefetched_url is not None else await self.get_fresh_url()
         self.current_url = fresh
         if self.proxy is not None and self.inner_provider is not None:
             self.inner_provider.update_url(fresh)
-            return (self.proxy.video_url, self.proxy.audio_url)
+            return self.proxy_input()
         return fresh
 
     def plan_volumes(self, force_parts: int | None = None) -> list[Fmp4PartPlan]:
@@ -878,6 +923,7 @@ class Fmp4SplitChannel(SplitChannel):
             workers_count=self.workers_count,
             in_flight_count=self.in_flight_count,
             refresh_url=self.refresh_url,
+            proxy=self.proxy,
             registry=self._registry,
         )
         self.stream_input_url = new_url
@@ -917,6 +963,15 @@ class Fmp4SplitChannel(SplitChannel):
         if self.proxy is not None:
             try:
                 await self.proxy.close()
+                logger.info(
+                    "fMP4 proxy source_B=%d ranges=%d served_B=%d unused_B=%d peak_pages=%d peak_fetches=%d",
+                    self.proxy.provider.range_bytes,
+                    self.proxy.provider.range_requests,
+                    self.proxy.bytes_served,
+                    self.proxy.wasted_bytes + self.proxy.unused_bytes,
+                    self.proxy.peak_pages,
+                    self.proxy.peak_fetches,
+                )
             except Exception as p_stop_err:
                 logger.debug("关闭 LocalPagedRangeProxy 异常 (非致命): %s", p_stop_err)
         if self.inner_provider is not None:

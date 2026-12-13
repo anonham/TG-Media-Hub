@@ -17,6 +17,7 @@ from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.core.telethon_errors import is_telethon_retry_exhausted
 from app.volume_plan import Record, card_binding, card_caption, discard_media
 
 logger = logging.getLogger(__name__)
@@ -108,7 +109,13 @@ class VolumeDelivery:
         attributes = [*kwargs.get("attributes", []), types.DocumentAttributeFilename(name)]
         uploaded = types.InputMediaUploadedDocument(file, "video/mp4", attributes, thumb=thumb)
         _raise_if_control_signal(self.context)
-        result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
+        try:
+            result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
+        except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
+            # Keep retries of the same input handle, but never restart the stream.
+            if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
+                raise
+            raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，请核对") from exc
         return reference(result.document)
 
     async def poster(self) -> Record:

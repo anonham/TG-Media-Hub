@@ -77,7 +77,8 @@ Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构�
 容器内运行的应用进程不掌握宿主机或编排层注入的外部 cgroup 内存限额，代码层**不对外部容器内存配额做隐式硬编码假设**。运维人员在调整缓存参数、任务并发数或容器 `mem_limit` 时，必须按以下构成联合核算：
 
 - **基础常驻内存（Baseline RSS）**：Python 运行时、SQLite 连接、Telethon 会话池与 FFmpeg 管道子进程（全局并发信号量封顶 $\le 2$）的基础 RSS 合计约 **`200 ~ 250 MiB`**；
-- **逐任务 L1 内存缓存（按活跃任务数线性叠加）**：当 `PIKPAK_ENABLE_RING_BUFFER=true`（默认）时，Provider 流式上传（PikPak 单发 / `raw` 分卷 / VSSE 的 `SlidingWindowRingBuffer`）与 fMP4 分页代理回退路径（VSSE 熔断降级或 `E2E_FORCE_PAGED_PROXY=true` 时的 `LocalPagedRangeProxy` 统一共享 `2 MiB` 分页池）均按单活跃任务最高 `PIKPAK_RING_BUFFER_MB`（默认 `50 MiB`，设置中心动态项 `pikpak_ring_buffer_mb` 范围 `10 ~ 1024`）分配内存，缓存增量按 **`PIKPAK_RING_BUFFER_MB × 活跃并发任务数`** 线性放大；
+- **L1 缓存预算**。Provider 上传（PikPak 单发、`raw` 分卷、VSSE）使用 `SlidingWindowRingBuffer`。PikPak 新 fMP4 分卷（含 VSSE 熔断降级）使用 `LocalPagedRangeProxy`，同一代理的音视频游标共享页池。两类缓存独立分配。开启 `PIKPAK_ENABLE_RING_BUFFER` 时，按 **生效预算 ×（活跃环形缓存数 + 活跃代理页池数）** 估算。生效预算优先取数据库 `pikpak_ring_buffer_mb`（设置范围 10～1024 MiB），环境变量 `PIKPAK_RING_BUFFER_MB` 提供初始值和回退值（默认 50 MiB）。
+- **分卷在途内存**。关闭环形缓存后，L1 预算按 8 MiB × 活跃代理页池数估算。每个分页代理最多同时抓取预读窗口加一页（窗口上限 4，常规页 2 MiB，源不超过 32 MiB 时每页 256 KiB）。按每页一份组装缓冲和一份返回值估算，常规页另留约 20 MiB，再考虑 HTTP 缓冲、FFmpeg 进程和上传在途块。以两个活跃任务、每任务 50 MiB 页池、6 MiB 队列、2 个 512 KiB 在途块为例，仅上述几项加上抓取缓冲约需 154 MiB，尚未计入 L0 和进程开销。用容器峰值复核余量。
 - **通道固定开销**：另需计入 Provider 预读/保序缓冲（约 `16 ~ 32 MiB`）或 fMP4 有界上传队列（默认 `6 MiB`，最高并发档 `32 MiB`）及 L0 钉死 `moov` 元数据（$\le 32\text{ MiB}$）；若触发 VSSE Tier 2 旁路非 AAC 音轨提取，还存在短时音频缓冲峰值（详见 [STREAMING_AND_SPLITTING.md](../architecture/STREAMING_AND_SPLITTING.md) §1.1）。
 
 | 部署规格与容器内存配额 | 推荐参数组合 | 运维说明 |

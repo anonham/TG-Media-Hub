@@ -62,9 +62,6 @@ def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
     if env_gate.capture_mode():
         # E2E-LIVE-17 前置: capture 取证三件套的服务器侧开关 (getenv 类配置, env 注入有效)
         env["E2E_CAPTURE_MODE"] = "true"
-    if env_gate.force_paged_proxy():
-        # Tier 3 分页代理真链路验证的服务器侧开关 (getenv 类配置, env 注入有效)
-        env["E2E_FORCE_PAGED_PROXY"] = "true"
     return env
 
 

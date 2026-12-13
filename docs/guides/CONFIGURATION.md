@@ -83,8 +83,8 @@
 | `PIKPAK_NO_LOG` | `int` | 否 | `1` | `app/services/pikpak_service.py` | 禁用 PikPak CLI 冗余调试日志文件输出 |
 | `PIKPAK_CLI_BIN` | `str` | 否 | `pikpak` | `app/services/pikpak_service.py` | PikPak CLI 可执行二进制文件路径或命令名 |
 | `PIKPAK_STREAM_PREFETCH_MB` | `int` | 否 | `32` | `app/config.py` | 保留配置。当前传输引擎尚未读取此值，调整它不会改变预读窗口。 |
-| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | L1 内存缓存总开关：同时控制 Provider 上传的 `SlidingWindowRingBuffer`（PikPak 单发/`raw`/VSSE）与 fMP4 分页代理 `LocalPagedRangeProxy` 的统一共享分页池预算扩展（低内存环境置 `false` 时关闭环形缓存，分页代理退回 `4 × 2 MiB = 8 MiB` 最小共享页池） |
-| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 单活跃任务 L1 内存缓存字节预算（按 MiB 计费即 `* 1024 * 1024`，默认 `50` MiB；运行时可经设置中心 `pikpak_ring_buffer_mb` 在 `10~1024` 间覆盖）。同时供 Provider 上传路径（`SlidingWindowRingBuffer`）与 fMP4 分页代理路径（`LocalPagedRangeProxy` 统一共享 `2 MiB` 页池）复用，内存占用按 `PIKPAK_RING_BUFFER_MB × 活跃并发任务数` 叠加在约 `200~250 MiB` 基础 RSS 之上；不启用代理的直连 `fmp4_universal` 仍仅使用其有界上传队列 |
+| `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 开启时，Provider 上传（PikPak 单发/`raw`/VSSE）的环形缓存和 fMP4 代理页池分别采用下方的生效预算。关闭时，Provider 停用环形缓存，每个分页代理仍保留 `8 MiB` 页池 |
+| `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 每个 L1 缓存实例的预算（MiB）。启用环形缓存后，创建实例时优先读取设置中心的 `pikpak_ring_buffer_mb`（`10~1024` MiB），环境变量提供默认值。修改设置只影响新建实例，已创建实例的容量保持不变。Provider 上传路径（`SlidingWindowRingBuffer`）与 fMP4 分页代理路径（`LocalPagedRangeProxy` 共享页池，常规页 `2 MiB`，不超过 `32 MiB` 的源使用 `256 KiB` 页）各自分配。并发时将活跃实例的预算逐项相加。各实例预算相同时，按生效预算 ×（活跃环形缓存数 + 活跃代理页池数）估算，并另计约 `200~250 MiB` 基础 RSS；PikPak 新分卷默认使用代理，旧任务按原计划恢复。上传队列与在途数据另外计入峰值 |
 | `PIKPAK_FMP4_PREFIX_REPAIR` | `bool` | 否 | `false` | `app/core/pipeline/engines/pikpak/fmp4.py` | 实验性功能。队列 fMP4 上传最多缓存前 8 块（每个活动上传最多 4 MiB），仅在缺块命中缓存且未临近过期时补发一次。未开启时不缓存。 |
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
@@ -92,7 +92,6 @@
 | `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。启用代理时跳过远程封面图片下载，发布可继续。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
 | `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/core/e2e_capture.py` | E2E 捕获/取证模式：开启后为超限流式切片发布逐条目留存三份证据（源快照 / 切分产物 / TG 镜像）到 `E2E_CAPTURE_DIR`，供离线对比（`scripts/e2e_tg_mirror.py` + `scripts/e2e_compare.py`）。生产模式语义与零盘承诺完全不变；改开关需重启服务；磁盘成本约 3 倍源体积/条目，手动清理 |
 | `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/core/e2e_capture.py` | 捕获证据根目录，布局 `<task_id>/<item_id>/`（manifest.json + source/ + parts/ + tg_mirror/） |
-| `E2E_FORCE_PAGED_PROXY` | `bool` | 否 | `false` | `app/core/pipeline/engines.py` | E2E 强制分页代理：开启后 `fmp4_universal` 直连切片通道改由 `LocalPagedRangeProxy` 供流，用于真链路验证代理路径 |
 | `TEST_CHANNEL_LINK` | `str` | 否 | `None` | `tests/e2e_live/` / `tests/e2e_ui/` | E2E 测试专用目标频道链接（运行时不参与业务） |
 | `TEST_SAMPLE_FOLDER` | `str` | 否 | `None` | `tests/` | 本地测试专用样本目录路径（运行时不参与业务） |
 
@@ -117,4 +116,4 @@
 3. **`SECRET_KEY` 与 2FA 会话失效**：
    若未配置 `SECRET_KEY`，系统使用 `DATA_DIR/.web_2fa_secret` 中的持久化密钥。轮换 `API_KEY` 后，已签发的 Web 2FA JWT 仍在原 24 小时有效期内有效。轮换显式签名密钥，或更换或删除持久化密钥文件使服务改用新密钥后，旧 JWT 将无法通过验签，需重新完成 2FA。
 4. **`PIKPAK_RING_BUFFER_MB` 与容器内存限额（`mem_limit`）联合规划**：
-   应用在容器内不对宿主机或 cgroup 内存配额做隐式硬编码假设。VSSE / Provider 上传（`SlidingWindowRingBuffer`）与 fMP4 分页代理回退（`LocalPagedRangeProxy` 统一共享 `2 MiB` 页池）都会按活跃任务分配最高 `PIKPAK_RING_BUFFER_MB` 的 L1 缓存（叠加在 Python / FFmpeg 约 `200~250 MiB` 基础 RSS 之上）。在 `1024 MiB`（`1 GiB`）等紧凑容器限额且并发任务数 $\ge 2$ 的场景下，请优先在控制台「系统设置」将 `pikpak_ring_buffer_mb` 下调至 `16~32`（按第 2 条优先级规则，`.env` 中的 `PIKPAK_RING_BUFFER_MB` 仅在首次建库时作为种子生效，已有部署改 `.env` 不会覆盖库内值；而在 `.env` 中设 `PIKPAK_ENABLE_RING_BUFFER=false` 可在重建容器后直接生效）并控制并发，避免触发 OOM Kill（详见 [生产部署指南](DEPLOYMENT.md) §1.3）。
+   应用在容器内不对宿主机或 cgroup 内存配额做隐式硬编码假设。VSSE / Provider 上传（`SlidingWindowRingBuffer`）与 PikPak fMP4 分卷代理（`LocalPagedRangeProxy` 共享页池，常规页 `2 MiB`，不超过 `32 MiB` 的源使用 `256 KiB` 页）均按生效的 `pikpak_ring_buffer_mb` 逐实例独立分配 L1 缓存（叠加在 Python / FFmpeg 约 `200~250 MiB` 基础 RSS 之上）。在 `1024 MiB`（`1 GiB`）等紧凑容器限额且并发任务数 $\ge 2$ 的场景下，请优先在控制台「系统设置」将 `pikpak_ring_buffer_mb` 下调至 `16~32`（按第 2 条优先级规则，`.env` 中的 `PIKPAK_RING_BUFFER_MB` 仅在首次建库时作为种子生效，已有部署改 `.env` 不会覆盖库内值；而在 `.env` 中设 `PIKPAK_ENABLE_RING_BUFFER=false` 可在重建容器后直接生效）并控制并发，避免触发 OOM Kill（详见 [生产部署指南](DEPLOYMENT.md) §1.3）。

@@ -285,6 +285,9 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
         self._url_generation = 1 if initial_url else 0
         self._refresh_lock = asyncio.Lock()
         self._pool_limit_per_host = pool_limit_per_host
+        # Lifetime payload counters include partial responses and link refresh retries.
+        self.range_requests = 0
+        self.range_bytes = 0
 
         from app.config import settings
 
@@ -461,6 +464,7 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
         headers = {"Range": f"bytes={offset}-{end}"}
         self._session_in_flight[session] = self._session_in_flight.get(session, 0) + 1
         try:
+            self.range_requests += 1
             async with session.get(url, headers=headers) as resp:
                 if resp.status in (403, 410):
                     raise PikPakLinkExpiredError(f"直链过期 (file_id={self.file_id}, status={resp.status})")
@@ -502,19 +506,7 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
                         f"Range 响应 Content-Range 不匹配 "
                         f"(file_id={self.file_id}, 请求={offset}-{expected_end}/{self.total_bytes}, 实际={cr_header!r})"
                     )
-                buf = bytearray()
-                async for chunk in resp.content.iter_chunked(_RANGE_READ_CHUNK_BYTES):
-                    if len(buf) + len(chunk) > expected:
-                        raise ChunkFetchTransientError(
-                            f"Range 响应超长 (file_id={self.file_id}, offset={offset}): "
-                            f"预期 {expected} 字节, 已收到超过 {len(buf) + len(chunk)} 字节"
-                        )
-                    buf.extend(chunk)
-                if len(buf) < expected:
-                    raise ChunkFetchTransientError(
-                        f"Range 响应短读 (file_id={self.file_id}, offset={offset}): 预期 {expected} 字节, 实际 {len(buf)} 字节"
-                    )
-                return bytes(buf)
+                return await self._read_range_body(resp, expected, offset)
         # Provider 专属异常 (ChunkProviderError 及其子类: LinkExpired/RiskControl/Transient)
         # 天然穿透至调用方 (引擎 L1/L2 容灾处置), 仅传输层异常在下方包装为 Transient
         except (TimeoutError, aiohttp.ClientError) as e:
@@ -531,6 +523,22 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
                     drained.set()
             else:
                 self._session_in_flight[session] = remaining
+
+    async def _read_range_body(self, resp: aiohttp.ClientResponse, expected: int, offset: int) -> bytes:
+        buf = bytearray()
+        async for chunk in resp.content.iter_chunked(_RANGE_READ_CHUNK_BYTES):
+            self.range_bytes += len(chunk)
+            if len(buf) + len(chunk) > expected:
+                raise ChunkFetchTransientError(
+                    f"Range 响应超长 (file_id={self.file_id}, offset={offset}): "
+                    f"预期 {expected} 字节, 已收到超过 {len(buf) + len(chunk)} 字节"
+                )
+            buf.extend(chunk)
+        if len(buf) < expected:
+            raise ChunkFetchTransientError(
+                f"Range 响应短读 (file_id={self.file_id}, offset={offset}): 预期 {expected} 字节, 实际 {len(buf)} 字节"
+            )
+        return bytes(buf)
 
     async def aclose(self) -> None:
         """幂等关闭: 释放持有的 ClientSession; 关闭后再读不复活会话"""

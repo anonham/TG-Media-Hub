@@ -3079,6 +3079,7 @@ async def test_auto_small_file_mode_switches_between_save_file_part_and_big(num_
             return True
 
     uploader = ZeroDiskFmp4StreamUploader(client=_DummyClient(), max_workers=1, queue_size=32)
+    uploader.prefix_cache = {}
     reader = asyncio.StreamReader()
     proc = SimpleNamespace(returncode=0, kill=lambda: None)
     session = _Fmp4StreamSession(
@@ -3112,6 +3113,12 @@ async def test_auto_small_file_mode_switches_between_save_file_part_and_big(num_
                 w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
 
+    if expect_small:
+        assert uploader.prefix_cache == {}
+        assert not await uploader.repair_prefix_part(0, num_parts)
+    else:
+        assert uploader.prefix_cache == {r.file_part: r.bytes for r in sent_reqs if r.file_part < 8}
+        assert set(uploader.prefix_cache) == set(range(8))
     assert uploader._use_small_file_parts is expect_small
     assert len(sent_reqs) == num_parts
     if expect_small:

@@ -1,5 +1,6 @@
 """PikPak fMP4 journal executor. Read the saved plan before any CDN work."""
 
+import asyncio
 import logging
 import os
 import secrets
@@ -95,8 +96,15 @@ class VolumePublisher:
 
     async def save(self) -> None:
         revision = self.plan["revision"]
+        write = asyncio.create_task(
+            self.store.save_volume_plan(self.ctx.task_id, self.item.item_id, self.plan, revision)
+        )
         try:
-            await self.store.save_volume_plan(self.ctx.task_id, self.item.item_id, self.plan, revision)
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A receipt may already be committing. Drain the CAS before releasing the task.
+            await asyncio.shield(write)
+            raise
         except Exception as exc:
             # A failed post-send write leaves the prior pending operation on disk.
             raise UnconfirmedPartError("分卷账本写入失败，已保留消息，请恢复对账") from exc
@@ -350,8 +358,7 @@ class VolumePublisher:
         _raise_if_control_signal(self.ctx)
 
         async def store(file: Any, kwargs: Record, ranges: Record, transfer: TransferBudget) -> None:
-            transfer.assembling = time.monotonic()
-            v["media"] = await self.delivery.upload(file, kwargs, spec.part_name)
+            v["media"] = await self.delivery.upload(file, kwargs, spec.part_name, transfer)
             transfer.assembled = time.monotonic()
             v["ranges"] = ranges
             v["binding"] = media_binding(self.plan, v)
@@ -452,6 +459,9 @@ class VolumePublisher:
                         await self.delivery.card(root, children)
 
     async def mark_local_failure(self, v: Record, exc: PikPakPublishError) -> None:
+        if exc.category == "volume_rejected":
+            await self.gap(v, exc.user_detail)
+            return
         if exc.category not in _LOCAL_FAILURES:
             raise exc
         await self.gap(v, "分卷传输重试耗尽 · " + exc.category)

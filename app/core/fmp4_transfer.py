@@ -63,6 +63,14 @@ class TransferBudget:
         self.sent = 0
         self.confirmed = 0
         self.rpc_s = 0.0
+        self.stream_attempt = 1
+        self.thumb_attempts = 0
+        self.thumb_sent = 0
+        self.repair_attempts = 0
+        self.repair_sent = 0
+        self.repair_confirmed = 0
+        self.assembly_attempts = 0
+        self.retry_reason: str | None = None
         self.assembling: float | None = None
         self.assembled: float | None = None
         self.eta: float | None = None
@@ -79,7 +87,7 @@ class TransferBudget:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
         result = str(exc) if isinstance(exc, SlowVolumeError) else exc_type.__name__ if exc_type else "ok"
-        self.finish(self.part, result)
+        self.finish(self.part, self.retry_reason or result)
 
     def source_counts(self) -> tuple[int, ...]:
         p = self.proxy
@@ -181,7 +189,9 @@ class TransferBudget:
         logger.info(
             "fMP4 part=%d result=%s elapsed_s=%.2f temp_s=%.2f risk_margin_s=%.1f eta_s=%s "
             "assembly_s=%.2f source_B=%d ranges=%d l0=%d l1=%d evicted_unused_B=%d prefetched_pending_B=%d "
-            "source_wait_ms=%d source_Bps=%.0f sent_B=%d ack_B=%d ack_Bps=%.0f rpc_worker_s=%.2f",
+            "source_wait_ms=%d source_Bps=%.0f sent_B=%d ack_B=%d ack_Bps=%.0f rpc_worker_s=%.2f "
+            "stream_attempt=%d thumb_attempts=%d thumb_B=%d repair_attempts=%d repair_B=%d repair_ack_B=%d "
+            "assembly_attempts=%d",
             part,
             outcome,
             elapsed,
@@ -201,4 +211,11 @@ class TransferBudget:
             self.confirmed,
             self.confirmed / elapsed,
             self.rpc_s,
+            self.stream_attempt,
+            self.thumb_attempts,
+            self.thumb_sent,
+            self.repair_attempts,
+            self.repair_sent,
+            self.repair_confirmed,
+            self.assembly_attempts,
         )

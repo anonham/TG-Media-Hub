@@ -275,3 +275,29 @@ async def test_seek_drops_unused_work_and_retains_completed_pages():
         assert proxy.wasted_bytes == 4096 and proxy.unused_bytes == 0
     finally:
         await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("received", [True, False])
+async def test_repair_counts_payload_without_advancing_unique_progress(received, caplog):
+    client = AsyncMock(side_effect=[True, True if received else TimeoutError()])
+    uploader = pipe.ZeroDiskFmp4StreamUploader(client=client)
+    budget = uploader.transfer = TransferBudget(30, True, None, None)
+    data = bytes(pipe.PART_SIZE)
+    uploader.prefix_cache = {1: data}
+    with caplog.at_level("INFO", logger="app.core.fmp4_transfer"), budget:
+        await uploader._send_part_request(None, SimpleNamespace(bytes=data))
+        first = budget.first_part
+        if received:
+            assert await uploader.repair_prefix_part(1, 24)
+        else:
+            with pytest.raises(TimeoutError):
+                await uploader.repair_prefix_part(1, 24)
+        assert not await uploader.repair_prefix_part(1, 24)
+    assert budget.first_part == first
+    assert budget.sent == len(data) * 2
+    assert budget.confirmed == len(data)
+    assert budget.repair_attempts == 1 and budget.repair_sent == len(data)
+    assert budget.repair_confirmed == (len(data) if received else 0)
+    assert f"repair_ack_B={budget.repair_confirmed}" in caplog.text
+    assert f"ack_B={len(data)} " in caplog.text

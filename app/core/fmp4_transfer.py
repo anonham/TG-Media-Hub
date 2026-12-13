@@ -72,6 +72,7 @@ class TransferBudget:
         self.assembly_attempts = 0
         self.retry_reason: str | None = None
         self.assembling: float | None = None
+        self.assembly_finished: float | None = None
         self.assembled: float | None = None
         self.eta: float | None = None
         self._last_progress = self.created
@@ -181,6 +182,9 @@ class TransferBudget:
         now = time.monotonic()
         elapsed = max(0.001, (self.assembled or now) - (self.started if self.started is not None else self.created))
         age = (self.assembled or now) - self.first_part if self.first_part is not None else 0
+        assembly_s = 0.0
+        if self.assembly_finished is not None and self.assembling is not None:
+            assembly_s = self.assembly_finished - self.assembling
         if self.history and self.assembled is not None and self.duration > 0 and age > 0:
             self.history.record(elapsed / self.duration, slow=False)
         source, ranges, l0, l1, wasted, wait_ms = (
@@ -198,7 +202,7 @@ class TransferBudget:
             age,
             RISK_S - age,
             round(self.eta) if self.eta is not None else None,
-            (self.assembled or now) - self.assembling if self.assembling is not None else 0,
+            assembly_s,
             source,
             ranges,
             l0,

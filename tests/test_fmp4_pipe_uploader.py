@@ -2427,9 +2427,11 @@ async def test_fmp4_send_part_request_rejects_false_return():
     """#15: fMP4 _send_part_request 遇到 Telegram 显式返回 False 时应抛出异常重试。"""
     from unittest.mock import AsyncMock, MagicMock
 
+    from app.core.fmp4_pipe_uploader import UploadPartRejectedError
+
     uploader = ZeroDiskFmp4StreamUploader(client=AsyncMock(return_value=False), max_workers=1)
     req = MagicMock(file_part=3)
-    with pytest.raises(RuntimeError, match="False"):
+    with pytest.raises(UploadPartRejectedError, match="False"):
         await uploader._send_part_request(None, req)
 
 

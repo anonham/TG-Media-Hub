@@ -173,6 +173,10 @@ class PartOversizeError(Exception):
         )
 
 
+class UploadPartRejectedError(RuntimeError):
+    """Telegram returned False for the upload of a part."""
+
+
 class PartTtlExpiredError(Exception):
     """长耗时 fMP4 分卷在 SendMediaRequest 阶段遭遇临时分块过期 (如 FILE_PART_1_MISSING)，须触发缩容重规划"""
 
@@ -1258,7 +1262,7 @@ class ZeroDiskFmp4StreamUploader:
         else:
             res = await asyncio.wait_for(self.client(req), timeout=30.0)
         if res is False:
-            raise RuntimeError(
+            raise UploadPartRejectedError(
                 f"Telegram returned False for upload part request (part={getattr(req, 'file_part', '?')})"
             )
 

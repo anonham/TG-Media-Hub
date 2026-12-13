@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 import secrets
-import time
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -99,16 +98,27 @@ class VolumePublisher:
         write = asyncio.create_task(
             self.store.save_volume_plan(self.ctx.task_id, self.item.item_id, self.plan, revision)
         )
+        cancellation: asyncio.CancelledError | None = None
         try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            # A receipt may already be committing. Drain the CAS before releasing the task.
-            await asyncio.shield(write)
-            raise
+            while True:
+                try:
+                    await asyncio.shield(write)
+                    break
+                except asyncio.CancelledError as exc:
+                    if write.cancelled():
+                        raise
+                    # The caller may be cancelled again while the same CAS is committing.
+                    if cancellation is None:
+                        cancellation = exc
         except Exception as exc:
-            # A failed post-send write leaves the prior pending operation on disk.
-            raise UnconfirmedPartError("分卷账本写入失败，已保留消息，请恢复对账") from exc
-        self.plan["revision"] += 1
+            if cancellation is None:
+                # A failed post-send write leaves the prior pending operation on disk.
+                raise UnconfirmedPartError("分卷账本写入失败，已保留消息，请恢复对账") from exc
+            logger.exception("取消期间分卷账本写入失败，保留已持久化的账本供恢复核对")
+        else:
+            self.plan["revision"] += 1
+        if cancellation is not None:
+            raise cancellation
 
     async def run(self, saved: Record | None, source_metadata: Any) -> TransportOutcome:
         try:
@@ -359,7 +369,6 @@ class VolumePublisher:
 
         async def store(file: Any, kwargs: Record, ranges: Record, transfer: TransferBudget) -> None:
             v["media"] = await self.delivery.upload(file, kwargs, spec.part_name, transfer)
-            transfer.assembled = time.monotonic()
             v["ranges"] = ranges
             v["binding"] = media_binding(self.plan, v)
             await self.save()

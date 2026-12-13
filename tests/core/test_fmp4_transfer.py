@@ -300,4 +300,4 @@ async def test_repair_counts_payload_without_advancing_unique_progress(received,
     assert budget.repair_attempts == 1 and budget.repair_sent == len(data)
     assert budget.repair_confirmed == (len(data) if received else 0)
     assert f"repair_ack_B={budget.repair_confirmed}" in caplog.text
-    assert f"ack_B={len(data)} " in caplog.text
+    assert f" ack_B={len(data)} " in caplog.text

@@ -1190,6 +1190,7 @@ def fault(case, monkeypatch):
     monkeypatch.setattr(eng.Fmp4SplitChannel, "refresh_url", refresh)
     state = Obj(
         streams=[],
+        stream_inputs=[],
         covers=[],
         repairs=[],
         assemblies=[],
@@ -1199,11 +1200,13 @@ def fault(case, monkeypatch):
         thumb_errors=[],
         assembly_errors=[],
         repair_error=None,
+        repair_result=True,
         stream_errors=[],
     )
 
     async def stream(uploader, **kw):
         state.streams.append(uploader)
+        state.stream_inputs.append(kw["pikpak_url"])
         if state.stream_errors:
             raise state.stream_errors.pop(0)
         assert uploader.prefix_cache == {}
@@ -1229,7 +1232,7 @@ def fault(case, monkeypatch):
             state.repairs.append(req)
             if state.repair_error:
                 raise state.repair_error
-            return True
+            return state.repair_result
         if isinstance(req, functions.messages.UploadMediaRequest) and isinstance(
             req.media, types.InputMediaUploadedDocument
         ):
@@ -1266,6 +1269,7 @@ def assert_calls(case, fault, *, streams=1, refreshes=0, covers=1, repairs=0, as
     ("failures", "covers", "expected"),
     [
         ([TimeoutError()], 2, "uploaded-thumb"),
+        ([errors.TimedOutError(None, "TIMEOUT")], 2, "uploaded-thumb"),
         ([TimeoutError(), ConnectionError()], 2, None),
         ([errors.FilePartMissingError(None, capture=1)], 1, None),
         ([ValueError("Request was unsuccessful 6 time(s)")], 1, None),
@@ -1277,6 +1281,36 @@ async def test_optional_thumbnail_has_its_own_budget(case, fault, failures, cove
     assert_calls(case, fault, covers=covers)
     assert fault.assemblies[0].thumb == expected
     fault.cut.assert_not_awaited()
+
+
+async def test_telethon_negative_thumbnail_part_allows_assembly(case, fault, monkeypatch):
+    import logging
+
+    from telethon.client.uploads import UploadMethods
+
+    rpc = Telegram.__call__
+
+    async def reject_thumbnail(client, req):
+        if isinstance(req, functions.upload.SaveFilePartRequest):
+            fault.covers.append(req.bytes)
+            return False
+        return await rpc(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", reject_thumbnail)
+    monkeypatch.setattr(case.client, "_log", {"telethon.client.uploads": logging.getLogger(__name__)}, raising=False)
+    monkeypatch.setattr(case.client, "upload_file", UploadMethods.upload_file.__get__(case.client))
+    assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault)
+    assert fault.assemblies[0].thumb is None
+
+
+async def test_unrelated_thumbnail_runtime_error_surfaces(case, fault):
+    error = RuntimeError("unrelated client failure")
+    fault.thumb_errors.append(error)
+    with pytest.raises(UnconfirmedPartError) as caught:
+        await case.run()
+    assert caught.value.__cause__ is error
+    assert_calls(case, fault, assemblies=0, posts=0)
 
 
 @pytest.mark.parametrize(
@@ -1322,10 +1356,50 @@ async def test_lost_repair_response_confirms_only_original_input(case, fault, re
         assert_calls(case, fault, repairs=1, assemblies=2)
 
 
+async def test_rejected_prefix_repair_returns_to_local_recovery(case, fault, monkeypatch, caplog):
+    import time
+
+    base = time.monotonic()
+    clock = Mock(side_effect=[base + 11, base + 13, base + 35, base + 38])
+    monkeypatch.setattr(tg, "time", Obj(time=time.time, monotonic=clock))
+    plans = [Fmp4PartPlan(i, 2, (i - 1) * 20, i * 20, 20, "old.mp4") for i in (1, 2)]
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda _: plans)
+    fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+    fault.repair_result = False
+    with caplog.at_level("INFO", logger="app.core.fmp4_transfer"):
+        result = await case.run()
+    assert result.missing_volumes == ["1"] and result.message_ids == [101]
+    fault.cut.assert_awaited_once()
+    assert "reason=repair_rejected" in caplog.text
+    failed = next(record.message for record in caplog.records if "result=PartTtlExpiredError" in record.message)
+    assert " assembly_s=2.00 " in failed
+    assert len(fault.streams) == len(fault.assemblies) == len(case.client.requests) == 2
+    assert len(fault.repairs) == fault.refresh.await_count == 1
+    rejected, delivered = fault.assemblies
+    assert fault.repairs[0].file_id == rejected.file.id != delivered.file.id
+    assert case.client.messages[100].photo and case.client.messages[101].document
+    assert not params().get("pending_cleanup_ids")
+
+
+async def test_assembly_timing_measures_last_rpc_without_thumbnail_or_repair(case, fault, monkeypatch, caplog):
+    import time
+
+    base = time.monotonic()
+    clock = Mock(side_effect=[base + 11, base + 13, base + 35, base + 37])
+    monkeypatch.setattr(tg, "time", Obj(time=time.time, monotonic=clock))
+    fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+    with caplog.at_level("INFO", logger="app.core.fmp4_transfer"):
+        assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault, repairs=1, assemblies=2)
+    assert " assembly_s=2.00 " in caplog.text
+
+
 async def test_transport_disconnect_still_refreshes_before_confirming(case, fault):
     fault.stream_errors.append(ConnectionError())
     assert (await case.run()).message_ids == [100]
     assert_calls(case, fault, streams=2, refreshes=1)
+    original, retried = fault.stream_inputs
+    assert original != retried == "new-link"
 
 
 @pytest.mark.parametrize("phase", ["thumb", "repair", "assembly"])
@@ -1383,6 +1457,40 @@ async def test_rejected_volume_keeps_receipts_continues_and_repairs_in_place(cas
     assert before[:2] + before[3:] == after[:2] + after[3:]
 
 
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (errors.PeerIdInvalidError, "permission"),
+        (errors.UserBannedInChannelError, "permission"),
+        (errors.ChannelInvalidError, "permission"),
+        (errors.ChannelPrivateError, "permission"),
+        (errors.ChatWriteForbiddenError, "permission"),
+        (errors.MsgIdInvalidError, "telegram_send_failed"),
+    ],
+)
+async def test_destination_or_unclassified_rejection_stops_remaining_volumes(case, monkeypatch, error, category):
+    from app.core.pikpak.taxonomy import PikPakPublishFatalError
+
+    original = Telegram.__call__
+
+    async def reject(client, req):
+        if isinstance(req, functions.messages.UploadMediaRequest) and req.media.file == "part002":
+            raise error(req)
+        return await original(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", reject)
+    with pytest.raises(PikPakPublishFatalError) as caught:
+        await case.run()
+    assert caught.value.category == category
+    assert isinstance(caught.value.__cause__, error)
+    assert case.reads == ["part001", "part002"]
+    assert len(case.client.requests) == 1
+    saved = params()["volume_plans"]["f"]["volumes"]
+    assert saved[0]["message"]["id"] == 100
+    assert all("gap" not in volume and "pending" not in volume for volume in saved)
+    assert not params().get("pending_cleanup_ids")
+
+
 @pytest.mark.parametrize(("age", "expected"), [(2670, "repair_window_closed"), (2669, "confirmation_window_closed")])
 async def test_prefix_repair_deadlines_use_first_part_age(case, monkeypatch, age, expected):
     from app.config import settings
@@ -1424,7 +1532,8 @@ async def test_prefix_repair_requires_same_big_upload_and_exact_cached_part(case
 
 
 @pytest.mark.parametrize("field", ["media", "message"])
-async def test_cancel_during_receipt_write_drains_cas_before_exit(case, monkeypatch, field):
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancel_during_receipt_write_drains_cas_before_exit(case, monkeypatch, field, cancel_count):
     started, release = asyncio.Event(), asyncio.Event()
     original = case.engine._store.save_volume_plan
 
@@ -1438,14 +1547,46 @@ async def test_cancel_during_receipt_write_drains_cas_before_exit(case, monkeypa
     task = asyncio.create_task(case.run())
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
+        for attempt in range(cancel_count):
+            task.cancel(f"cancel {attempt + 1}")
+            await asyncio.sleep(0)
+            assert not task.done()
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError, match="cancel 1"):
         await task
     assert params()["volume_plans"]["f"]["volumes"][0][field]
     assert len(case.client.requests) == int(field == "message")
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.reads) == len(case.client.requests) == 5
+
+
+async def test_failed_receipt_write_preserves_cancellation_and_pending_request(case, monkeypatch, caplog):
+    started, release = asyncio.Event(), asyncio.Event()
+    original = case.engine._store.save_volume_plan
+
+    async def fail_confirmation(task_id, item_id, plan, revision):
+        if plan["volumes"][0].get("message"):
+            started.set()
+            await release.wait()
+            raise ValueError("injected receipt CAS failure")
+        await original(task_id, item_id, plan, revision)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.engine._store, "save_volume_plan", fail_confirmation)
+        task = asyncio.create_task(case.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel("stop publisher")
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError, match="stop publisher"):
+            await task
+    assert "injected receipt CAS failure" in caplog.text
+    first = params()["volume_plans"]["f"]["volumes"][0]
+    assert first["pending"]["random_id"] == case.client.requests[0].random_id
+    assert "message" not in first
     assert (await case.run()).message_ids == list(range(100, 105))
     assert len(case.reads) == len(case.client.requests) == 5

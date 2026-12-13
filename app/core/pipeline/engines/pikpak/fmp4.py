@@ -57,7 +57,7 @@ from app.core.pipeline.interfaces import DEFAULT_CLIENT_REGISTRY, ClientRegistry
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.pipeline.utils import _media_ext, build_media_attributes
 from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
-from app.core.telethon_errors import is_telethon_retry_exhausted
+from app.core.telethon_errors import is_telethon_retry_exhausted, is_telethon_upload_part_rejected
 from app.core.volume_timing import UnsafeCut
 from app.db.account_repository import SystemSettingsRepository
 
@@ -293,13 +293,22 @@ class _UploadedVolume:
     started: float
 
 
-_SHARED_RPC_ERRORS = (
-    errors.ForbiddenError,
-    errors.UnauthorizedError,
-    errors.ChatAdminRequiredError,
+_DESTINATION_REJECTION_ERRORS = (
+    errors.PeerIdInvalidError,
+    errors.ChannelInvalidError,
     errors.ChannelPrivateError,
+    errors.ChatAdminRequiredError,
+    errors.ChatIdInvalidError,
+    errors.ChatRestrictedError,
+    errors.ChatSendMediaForbiddenError,
+    errors.ChatWriteForbiddenError,
+    errors.InputUserDeactivatedError,
+    errors.UserBannedInChannelError,
 )
-_AMBIGUOUS_RPC_ERRORS = (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError)
+_SHARED_RPC_ERRORS = (errors.ForbiddenError, errors.UnauthorizedError)
+_VOLUME_REJECTION_ERRORS = (errors.MediaInvalidError, errors.FilePartsInvalidError, errors.FilePartLengthInvalidError)
+_THUMB_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, errors.TimedOutError)
+_AMBIGUOUS_RPC_ERRORS = (*_THUMB_TRANSPORT_ERRORS, errors.ServerError)
 
 
 async def _upload_optional_thumb(
@@ -313,12 +322,17 @@ async def _upload_optional_thumb(
         transfer.thumb_sent += stream.getbuffer().nbytes
         try:
             return await client.upload_file(stream)
-        except _SHARED_RPC_ERRORS:
+        except (*_DESTINATION_REJECTION_ERRORS, *_SHARED_RPC_ERRORS):
             raise
+        except RuntimeError as exc:
+            if not is_telethon_upload_part_rejected(exc):
+                raise
+            logger.warning("fMP4 optional thumbnail part rejected by Telegram")
+            return None
         except (*_AMBIGUOUS_RPC_ERRORS, errors.BadRequestError, ValueError) as exc:
             if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
                 raise
-            if not attempt and isinstance(exc, (TimeoutError, ConnectionError)):
+            if not attempt and isinstance(exc, _THUMB_TRANSPORT_ERRORS):
                 await _sleep_backoff_with_control_watch(context, context.breathing.retry_backoff_s[0])
                 continue
             logger.warning("fMP4 optional thumbnail unavailable (%s)", type(exc).__name__)
@@ -356,6 +370,9 @@ async def _stage_with_prefix_repair(
             try:
                 if not await uploader.repair_prefix_part(index, file.parts):
                     raise pipe_expiry(plan, started, "uncached_part") from exc
+            except fmp4_mod.UploadPartRejectedError as repair_error:
+                _raise_if_control_signal(context)
+                raise pipe_expiry(plan, started, "repair_rejected") from repair_error
             except (*_AMBIGUOUS_RPC_ERRORS, ValueError) as repair_error:
                 if isinstance(repair_error, ValueError) and not is_telethon_retry_exhausted(repair_error):
                     raise
@@ -390,21 +407,26 @@ async def _finish_volume(
 
     try:
         _raise_if_control_signal(context)
-        transfer.assembling = time.monotonic()
         kwargs = build_fmp4_send_kwargs(item, uploaded.uploader, plan, uploaded.actual_dur, thumb_bytes)
         if stream := kwargs.get("thumb"):
             kwargs["thumb"] = await _upload_optional_thumb(client, stream, context, transfer)
         await _stage_with_prefix_repair(
             assemble, uploaded.uploader, uploaded.file, kwargs, context, plan, uploaded.started, strict
         )
+    except _DESTINATION_REJECTION_ERRORS as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise PikPakPublishFatalError("permission", f"Telegram 目标不可用 · {type(exc).__name__}") from exc
     except (UploadCancelledError, UploadPausedError, FloodError, *_SHARED_RPC_ERRORS):
         raise
     except (fmp4_mod.PartTtlExpiredError, PikPakPublishError):
         capture_session.discard_part_sink(plan.part_name)
         raise
-    except errors.BadRequestError as exc:
+    except _VOLUME_REJECTION_ERRORS as exc:
         capture_session.discard_part_sink(plan.part_name)
         raise PikPakPublishFatalError("volume_rejected", f"Telegram 拒绝分卷请求 · {type(exc).__name__}") from exc
+    except errors.BadRequestError as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise PikPakPublishFatalError("telegram_send_failed", f"Telegram 拒绝发布请求 · {type(exc).__name__}") from exc
     except Exception as exc:
         capture_session.discard_part_sink(plan.part_name)
         raise UnconfirmedPartError("Telegram 分卷后处理未确认，已保留分卷计划，未发帖") from exc

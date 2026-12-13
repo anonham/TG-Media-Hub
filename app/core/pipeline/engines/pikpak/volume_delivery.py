@@ -108,6 +108,7 @@ class VolumeDelivery:
         _raise_if_control_signal(self.context)
         if transfer:
             transfer.assembly_attempts += 1
+            transfer.assembling = time.monotonic()
         try:
             result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
         except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
@@ -115,9 +116,15 @@ class VolumeDelivery:
             if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
                 raise
             raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，未发帖") from exc
+        finally:
+            if transfer:
+                transfer.assembly_finished = time.monotonic()
         if not getattr(result, "document", None):
             raise UnconfirmedPartError("Telegram 媒体组装未返回文档，已保留分卷计划，未发帖")
-        return reference(result.document)
+        media = reference(result.document)
+        if transfer:
+            transfer.assembled = transfer.assembly_finished
+        return media
 
     async def poster(self) -> Record:
         if self.plan.get("poster"):

@@ -158,7 +158,7 @@ async def test_restart_between_split_and_first_child(case):
     result = await case.run()
     assert case.reads == ["part003-01", "part003-02", "part004", "part005"]
     assert result.message_ids == list(range(100, 106))
-    assert case.client.messages[102].message == "[03/05 · 1/2] movie.mp4"
+    assert case.client.messages[102].message == f"[03/05 · 1/2] movie.mp4\n#{saved['token']}_3_1"
     assert case.probe.await_count == 1
     assert not result.missing_volumes
     assert (await case.run()).message_ids == result.message_ids
@@ -918,20 +918,26 @@ async def test_history_recovery_pages_without_duplicate_send(case):
     assert len(case.client.requests) == 5
 
 
-async def test_rpc_and_raw_updates_share_cache_bound(case):
+async def test_rpc_and_raw_updates_share_only_registered_intents(case):
+    from app.db.database import db_cursor
+    from app.db.volume_receipts import PREFIX, lookup
+
     case.client.action = "lost"
     case.client.hidden = True
     await case.run()
-    cache = tg.observe_message_ids(case.client)
-    for i in range(2049):
+    for i in range(8):
         await case.client.observe(types.UpdateMessageID(random_id=-i, id=1))
-    assert len(cache) == 2048 and 0 not in cache
+    with db_cursor() as cursor:
+        assert (
+            cursor.execute("SELECT count(*) FROM system_settings WHERE key GLOB ?", (PREFIX + "*",)).fetchone()[0] == 1
+        )
     plan = params()["volume_plans"]["f"]
     v = plan["volumes"][0]
     update = types.UpdateMessageID(random_id=v["pending"]["random_id"], id=100)
     delivery = tg.VolumeDelivery(case.client, types.InputPeerChannel(123, 0), case.ctx, plan, AsyncMock())
     await delivery.reconcile(v, Obj(updates=[update]))
-    assert len(cache) == 2048 and -1 not in cache
+    persisted = params()["volume_plans"]["f"]
+    assert lookup("task", persisted, persisted["volumes"][0]["pending"]) == 100
     assert v["message"]["id"] == 100
 
 
@@ -1066,18 +1072,19 @@ async def test_ambiguous_assembly_does_not_restart_stream(case, monkeypatch, err
 
     async def uncertain(self, req):
         result = await original(self, req)
-        if isinstance(req, functions.messages.UploadMediaRequest):
+        if isinstance(req, functions.messages.UploadMediaRequest) and req.media.file == "part001":
             raise error
         return result
 
     monkeypatch.setattr(Telegram, "__call__", uncertain)
-    with pytest.raises(UnconfirmedPartError) as exc:
-        await case.run()
-    assert exc.value.__cause__ is error
-    assert case.reads == ["part001"]
-    assert len(case.client.uploads) == 1
-    assert not case.client.requests
-    assert params()["volume_plans"]["f"]["volumes"][0]["key"] == "1"
+    for _ in range(2):
+        outcome = await case.run()
+        assert outcome.assembly_volumes == ["1"] and not outcome.pending_volumes
+        assert outcome.message_ids == [100, 101, 102, 103]
+        assert case.reads == [f"part{i:03}" for i in range(1, 6)]
+        assert len(case.client.uploads) == 5
+        assert len(case.client.requests) == 4
+        assert params()["volume_plans"]["f"]["volumes"][0]["assembly"]["phase"] == "requested"
 
 
 async def test_assembly_preserves_unrelated_value_error(case, monkeypatch):
@@ -1108,9 +1115,9 @@ async def test_telethon_exhausted_assembly_retries_do_not_restream(case, monkeyp
         return await client(req)
 
     monkeypatch.setattr(Telegram, "__call__", assemble)
-    with pytest.raises(UnconfirmedPartError) as exc:
-        await case.run()
-    assert isinstance(exc.value.__cause__, ValueError)
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda _: [Fmp4PartPlan(1, 1, 0, 40, 40, "old.mp4")])
+    assert (await case.run()).assembly_volumes == ["1"]
+    assert (await case.run()).assembly_volumes == ["1"]
     assert send.await_count == 2
     assert send.await_args_list[0].args[0] is send.await_args_list[1].args[0]
     assert case.reads == ["part001"]
@@ -1320,10 +1327,14 @@ async def test_assembly_unknown_is_not_scheduler_retryable(case, fault, error):
     from app.core.scheduler import FatalTaskError
 
     fault.assembly_errors.append(error)
-    with pytest.raises(UnconfirmedPartError) as caught:
-        await case.run()
-    assert isinstance(caught.value, FatalTaskError)
-    assert caught.value.__cause__ is error
+    if isinstance(error, RuntimeError):
+        with pytest.raises(UnconfirmedPartError) as caught:
+            await case.run()
+        assert isinstance(caught.value, FatalTaskError)
+        assert caught.value.__cause__ is error
+    else:
+        assert (await case.run()).assembly_volumes == ["1"]
+    assert (await case.run()).assembly_volumes == ["1"]
     assert_calls(case, fault, posts=0)
     assert "gap" not in params()["volume_plans"]["f"]["volumes"][0]
     assert not params().get("pending_cleanup_ids")
@@ -1590,3 +1601,340 @@ async def test_failed_receipt_write_preserves_cancellation_and_pending_request(c
     assert "message" not in first
     assert (await case.run()).message_ids == list(range(100, 105))
     assert len(case.reads) == len(case.client.requests) == 5
+
+
+def first_volume():
+    return params()["volume_plans"]["f"]["volumes"][0]
+
+
+@pytest.mark.parametrize("point", ["uploaded", "requested", "media", "pending", "message"])
+@pytest.mark.parametrize("committed", [True, False])
+async def test_crash_at_journal_boundary(case, fault, monkeypatch, point, committed):
+    """Simulate process death on either side of the SQLite COMMIT, including a lost write response."""
+    original = case.engine._store.save_volume_plan
+
+    async def crash(task_id, item_id, plan, revision):
+        v = plan["volumes"][0]
+        phase = v.get("assembly", {}).get("phase") or next((k for k in ("message", "pending", "media") if k in v), None)
+        if phase != point or committed:
+            await original(task_id, item_id, plan, revision)
+        if phase == point:
+            raise asyncio.CancelledError("process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.engine._store, "save_volume_plan", crash)
+        with pytest.raises(asyncio.CancelledError):
+            await case.run()
+    if point == "uploaded":
+        assert not fault.covers
+    if point in ("uploaded", "requested"):
+        assert not fault.assemblies
+    if point != "message":
+        assert not case.client.requests
+    # Use a fresh handler. Only the durable request and the simulated channel survive.
+    del case.client._volume_updates
+    result = await case.run()
+    if point == "uploaded" and not committed:
+        # Nothing after the stream was ever committed or sent.
+        assert len(fault.streams) == 2 and result.message_ids == [100]
+        return
+    assert len(fault.streams) == 1
+    if point in ("uploaded", "requested") or (point == "media" and not committed):
+        assert result.assembly_volumes == ["1"]
+        assert not case.client.requests
+        assert not (await TaskLifecycleService.get_unconfirmed_parts("task")).parts
+        assert not params().get("pending_cleanup_ids")
+    elif point == "pending" and committed:
+        assert result.pending_volumes == ["1"] and not case.client.requests
+    else:
+        assert result.message_ids == [100]
+        assert len(case.client.requests) == len(fault.assemblies) == 1
+        history = Mock()
+        for _ in range(2):
+            assert Repo.commit_pikpak_item_published(
+                "task", clear_checkpoint_fid="f", record_history_fn=history, add_pending_cleanup_ids=["f"]
+            )
+        history.assert_called_once()
+        assert params()["pending_cleanup_ids"] == ["f"]
+
+
+@pytest.mark.parametrize(
+    "mode", ["off", "enabled", "backward", "expired", "timeout", "invalid", "unbounded", "more_retries"]
+)
+async def test_original_input_recovery_is_bounded(case, fault, monkeypatch, mode):
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import volume_input
+
+    fault.assembly_errors.append(TimeoutError())
+    assert (await case.run()).assembly_volumes == ["1"]
+    state = first_volume()["assembly"]
+    assert state["file_id"] == fault.file.id and state["parts"] == 24 and state["size"] == 24 * pipe.PART_SIZE
+    assert state["reserved"] == 6 and state["generation"] == 1
+    assert state["attributes"][0]["duration"] == 39
+    assert "thumb" not in state
+    assert not (await TaskLifecycleService.get_unconfirmed_parts("task")).parts
+    dto = TaskResponse.model_validate(Repo.get_by_id("task"))
+    assert dto.volume_gaps[0].assembly and not dto.volume_gaps[0].pending
+    assert str(fault.file.id) not in dto.model_dump_json()
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", mode != "off")
+    if mode in ("backward", "expired"):
+        now = state["confirmed_at"] + (-1 if mode == "backward" else 2400)
+        monkeypatch.setattr(volume_input, "time", Obj(time=lambda: now))
+    if mode == "timeout":
+        fault.assembly_errors.append(TimeoutError())
+    if mode == "invalid":
+        fault.assembly_errors.append(errors.FilePartMissingError(None, capture=3))
+    if mode in ("unbounded", "more_retries"):
+        case.client._request_retries = -1 if mode == "unbounded" else 6
+    for _ in range(2):
+        result = await case.run()
+        if mode == "enabled":
+            assert result.message_ids == [100]
+            assert "assembly" not in first_volume()
+        elif mode == "invalid":
+            assert result.missing_volumes == ["1"] and not result.message_ids
+        else:
+            assert result.assembly_volumes == ["1"] and not case.client.requests
+    assert len(fault.streams) == len(fault.covers) == 1
+    assert len(fault.assemblies) == (2 if mode in ("enabled", "timeout", "invalid") else 1)
+    assert all(x.file == fault.file and x.attributes == fault.assemblies[0].attributes for x in fault.assemblies)
+    fault.refresh.assert_not_awaited()
+
+
+async def test_explicit_release_is_single_volume_and_versioned(case, fault):
+    from fastapi import HTTPException
+
+    from app.api.tasks import release_assembly
+    from app.models.task import ReleaseAssemblyRequest
+    from app.services.task_lifecycle_service import _volume_retry_patch
+
+    fault.assembly_errors.append(TimeoutError())
+    await case.run()
+    Repo.update_status("task", "failed")
+    row = Repo.get_by_id("task")
+    with pytest.raises(HTTPException):
+        _volume_retry_patch(row, True, "failed")
+    with pytest.raises(ValueError, match="尚未全部确认"):
+        Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+    assert "task" not in Repo.clear_finished()
+    request = ReleaseAssemblyRequest(file_id="f", volume_key="1", expected_updated_at=row["updated_at"])
+    assert not Repo.release_assembly("task", "f", "2", row["updated_at"])
+    assert (await release_assembly("task", request)).task_id == "task"
+    with pytest.raises(HTTPException) as stale:
+        await release_assembly("task", request)
+    assert stale.value.status_code == 409
+    assert (await case.run()).missing_volumes == ["1"] and len(fault.streams) == 1
+    await repair()
+    assert (await case.run()).message_ids == [100]
+    assert len(fault.streams) == first_volume()["generation"] == 2
+
+
+async def test_early_update_survives_reconnect_only_for_registered_sender(case):
+    from app.db.account_repository import SystemSettingsRepository
+    from app.db.volume_receipts import PREFIX, lookup, record_update
+
+    case.client.action = "lost"
+    case.client.hidden = True
+    await case.run()
+    plan = params()["volume_plans"]["f"]
+    op = plan["volumes"][0]["pending"]
+    rid = op["random_id"]
+    before = Repo.get_by_id("task")["updated_at"]
+    record_update(42, rid, 111)
+    early = tg.observe_message_ids(Telegram())
+    await early.receive(types.UpdateMessageID(random_id=rid, id=100))
+    assert not lookup("task", plan, op)
+    await early.bind(41)
+    await early.receive(types.UpdateMessageID(random_id=rid, id=100))
+    assert lookup("task", plan, op) == 100
+    assert Repo.get_by_id("task")["updated_at"] == before
+    assert not any(key.startswith(PREFIX) for key in SystemSettingsRepository.get_all_grouped()["all_settings"])
+    del case.client._volume_updates
+    case.reads.clear()
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert not case.reads and len(case.client.requests) == 5
+    record_update(41, rid, 100)
+    assert lookup("task", plan, op) == -1
+
+
+@pytest.mark.parametrize("conflict", ["mapping", "peer", "caption", "duplicate", "limit"])
+async def test_conflicting_evidence_never_posts_again(case, conflict):
+    case.client.action = "lost"
+    case.client.hidden = True
+    assert (await case.run()).pending_volumes == ["1"]
+    op = first_volume()["pending"]
+    msg = case.client.messages[100]
+    if conflict in ("mapping", "peer", "caption"):
+        for mid in [100, 105, 100] if conflict == "mapping" else [100]:
+            await case.client.observe(types.UpdateMessageID(random_id=op["random_id"], id=mid))
+        if conflict == "peer":
+            msg.peer_id = types.PeerChannel(456)
+        elif conflict == "caption":
+            msg.message = "modified"
+    elif conflict == "duplicate":
+        case.client.hidden = False
+        case.client.messages[105] = Obj(**{**vars(msg), "id": 105})
+    else:
+        pages = [[Obj(id=i, document=None) for i in range(n, n - 100, -1)] for n in range(1100, 100, -100)]
+        pages[-1][0] = msg
+        case.client.get_messages = AsyncMock(side_effect=pages)
+    assert (await case.run()).pending_volumes == ["1"]
+    assert first_volume()["pending"] == op
+    assert len(case.reads) == len(case.client.requests) == 5
+
+
+async def test_stale_recovery_cannot_commit_or_send(case, fault, monkeypatch):
+    from app.config import settings
+
+    fault.assembly_errors.append(TimeoutError())
+    await case.run()
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", True)
+    original = case.engine._store.save_volume_plan
+
+    async def competing_write(task_id, fid, plan, revision):
+        other = params()["volume_plans"][fid]
+        await original(task_id, fid, other, revision)
+        await original(task_id, fid, plan, revision)
+
+    monkeypatch.setattr(case.engine._store, "save_volume_plan", competing_write)
+    with pytest.raises(UnconfirmedPartError):
+        await case.run()
+    assert first_volume()["assembly"]["attempts"] == len(fault.assemblies) == 1
+    assert not case.client.requests
+
+
+async def test_edit_unknown_never_overwrites_a_manual_change(case):
+    case.fail["part001"] = TimeoutError()
+    await case.run()
+    await repair()
+    case.fail.clear()
+    case.client.action = errors.MessageNotModifiedError(None)
+    assert (await case.run()).pending_volumes == ["1"]
+    op = first_volume()["pending"]
+    assert op["random_id"] is None and op["edit"] == 100
+    case.client.messages[100].message = "manual"
+    Repo.update_status("task", "failed")
+    assert Repo.reconcile_unconfirmed_part("task", "f", 1, Repo.get_by_id("task")["updated_at"], None, "1")
+    assert (await case.run()).pending_volumes == ["1"]
+    assert len(case.client.requests) == 6 and case.client.messages[100].message == "manual"
+
+
+async def test_unversioned_request_keeps_identity_on_upgrade(case):
+    from app.db.database import db_immediate_tx
+    from app.db.volume_receipts import PREFIX
+
+    case.client.hidden = True
+    case.client.action = "lost"
+    await case.run()
+    state = params()
+    plan = state["volume_plans"]["f"]
+    del plan["journal_version"]
+    v = plan["volumes"][0]
+    op = v["pending"]
+    del op["binding"]
+    op["caption"] = v["request"]["scope"][1] = case.client.messages[100].message = "[01/05] movie.mp4"
+    with db_immediate_tx() as cursor:
+        cursor.execute("DELETE FROM system_settings WHERE key GLOB ?", (PREFIX + "*",))
+    Repo.merge_params("task", state)
+    assert (await case.run()).pending_volumes == ["1"]
+    assert first_volume()["pending"]["random_id"] == op["random_id"]
+    await case.client.observe(types.UpdateMessageID(random_id=op["random_id"], id=100))
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.client.requests) == len(case.reads) == 5
+    assert params()["volume_plans"]["f"]["signature"] == plan["signature"]
+
+
+async def test_two_concurrent_tasks_cannot_share_an_intent(case):
+    import copy
+
+    from app.db.volume_receipts import lookup, record_update
+
+    case.client.hidden = True
+    case.client.action = "lost"
+    await case.run()
+    plan = params()["volume_plans"]["f"]
+    op = plan["volumes"][0]["pending"]
+    Repo.create("other", "pikpak_publish", {}, status="running")
+    copy_plan = copy.deepcopy(plan)
+    copy_plan["revision"] = 0
+    with pytest.raises(ValueError, match="已被占用"):
+        Repo.save_volume_plan("other", "f", copy_plan, 0)
+    assert not Repo.get_by_id("other")["params"].get("volume_plans")
+    record_update(41, op["random_id"], 100)
+    assert lookup("task", plan, op) == 100
+    assert lookup("other", copy_plan, op) == -1
+    Repo.update_status("task", "cancelled")
+    assert "task" not in Repo.clear_finished()
+    assert lookup("task", plan, op) == 100
+    assert Repo.delete("task")
+    assert lookup("task", plan, op) == -1
+
+
+async def test_child_assembly_preserves_verified_ranges_and_directory(case, monkeypatch):
+    original = Telegram.__call__
+    case.fail["part002"] = pipe.PartOversizeError(2, 101, 100)
+
+    async def timeout(client, req):
+        if isinstance(req, functions.messages.UploadMediaRequest) and req.media.file == "part002-01":
+            raise TimeoutError
+        return await original(client, req)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Telegram, "__call__", timeout)
+        result = await case.run()
+    children = params()["volume_plans"]["f"]["volumes"][-2:]
+    assert children[0]["assembly"]["ranges"] == {"v0": [8, 12]}
+    assert result.assembly_volumes == ["2.1"] and children[1]["media"]
+    assert "组装待处理" in case.client.messages[101].message
+    case.reads.clear()
+    await repair()
+    assert (await case.run()).assembly_volumes == ["2.1"]
+    assert not case.reads
+    Repo.update_status("task", "failed")
+    assert Repo.release_assembly("task", "f", "2.1", Repo.get_by_id("task")["updated_at"])
+    await repair()
+    result = await case.run()
+    assert not (result.assembly_volumes or result.missing_volumes or result.unfinished_directories)
+    assert case.reads == ["part002-01"]
+    assert "2/2" in case.client.messages[101].message
+
+
+async def test_recovery_rejects_input_substitution_and_budget_reset(case, fault):
+    from app.volume_plan import input_binding
+
+    fault.assembly_errors.append(TimeoutError())
+    await case.run()
+    for key in ("file_id", "reserved"):
+        plan = params()["volume_plans"]["f"]
+        v = plan["volumes"][0]
+        v["assembly"][key] = 0
+        v["input_binding"] = input_binding(plan, v)
+        with pytest.raises(ValueError, match="组装输入"):
+            Repo.save_volume_plan("task", "f", plan, plan["revision"])
+    assert first_volume()["assembly"]["file_id"] == fault.file.id
+
+
+async def test_same_document_in_another_publication_is_not_a_receipt(case):
+    case.client.action = "lost"
+    case.client.hidden = True
+    await case.run()
+    msg = case.client.messages.pop(100)
+    other = Obj(**{**vars(msg), "id": 333, "message": msg.message.splitlines()[0] + "\\n#other_1"})
+    case.client.messages[333] = other
+    case.client.hidden = False
+    assert (await case.run()).pending_volumes == ["1"]
+    case.client.messages[100] = msg
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.client.requests) == 5
+
+
+async def test_first_edit_does_not_overwrite_changed_poster(case):
+    case.fail["part001"] = TimeoutError()
+    await case.run()
+    await repair()
+    case.fail.clear()
+    case.client.messages[100].message = "manually edited"
+    with pytest.raises(UnconfirmedPartError, match="已停止编辑"):
+        await case.run()
+    assert first_volume()["media"] and not first_volume().get("pending")
+    assert len(case.client.requests) == 5

@@ -138,6 +138,7 @@ flowchart TB
 - 单任务/批量暂停、恢复、重试、取消、删除与清空已完成；整队暂停/恢复（`/api/tasks/queue/pause|resume`）（`app/api/tasks.py`）。
 - PikPak 队列中的 fMP4 发布会保留已发分卷。超限或临时分块过期时仅尝试拆分受影响的卷。子卷沿用主卷号，例如第 3 卷拆成 3.1 和 3.2。找不到安全切点或无法验证音视频衔接时，该卷会留待补传。
 - 暂停或取消的任务请先恢复。任务处于失败状态、仍有缺卷且所有分卷回执已核对时，点「只补缺卷」可复用已上传媒体，优先替换原占位卡。一个缺口需要多个子卷时，原卡会改成带播放链接的目录。其他完整文件按原策略清理，缺卷文件保留源文件和检查点。
+- 「组装待处理」表示本卷尚未发帖，无需查频道。普通恢复不会自动重传这一卷。需要重传时，在任务详情按卷选择「转为缺卷」，再使用「只补缺卷」。转为缺卷会放弃该卷的临时上传输入。新视频文案末尾包含计划和卷号标记，用于区分同一媒体的多次发布。
 - 遇到「回执待核对」，先核对频道、文件及卷号。确认已送达就填写消息 ID，确认未送达才选择重发。恢复时会回读消息，无法确认时保留记录。取消任务只停止后续传输。普通重试继续尚未发送的卷，已耗尽尝试的缺卷需要手动补传。清空已结束任务会跳过仍有 fMP4 计划或 Raw/VSSE 分卷回执的任务，单独删除任务会丢弃它的恢复记录。
 - 全景抽屉：实时速度 SVG 折线（25 点滚动窗口）、ETA、DC 线程分布、执行 Worker、重试计数、断点文件反查（.part/.meta）、任务级流式日志终端（级别过滤 + 关键字搜索 + 一键导出）与转发覆盖账本视图（`frontend/src/components/tasks/TaskDetailDrawer.vue`）。
 - 调度器全景：全局并发上限（默认 3，1~20 可热调）、单账号配额、全局 32 线程下载水门（`MAX_GLOBAL_DOWNLOAD_THREADS = 32`）、游标滚动扫描（批次 50/预算 500）与错峰启动抖动（`app/core/scheduler.py`）。
@@ -242,7 +243,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `/api/pikpak` | PikPak 云端鉴权、目录浏览与流式发布 | `GET /auth/status`、`POST /auth/device/start`、`POST /auth/device/poll`、`GET /files/list`、`POST /inspect`、`POST /publish` |
 | `/api/forward` | 云端转发引擎 | `POST /inspect`、`POST /channel`、`GET /history`、`POST /estimate`、`GET /receipt/{task_id}`、`GET /coverage`、`GET /coverage/gaps` |
 | `/api/presets` | 频道预设管理 | `GET ""`、`POST /inspect`、`POST ""`、`DELETE /{id}` |
-| `/api/tasks` | 任务队列、并发热调与预检 | `POST /precheck-access`、`GET ""`、`GET /{id}`、`GET /{id}/logs`、`GET /{id}/unconfirmed-parts`、`POST /{id}/unconfirmed-parts`、`POST /{id}/retry-missing`、`PATCH /{id}/concurrency`、`POST /queue/pause`、`POST /queue/resume`、`POST /{id}/pause\|resume\|retry\|cancel`、`DELETE /{id}`、`POST /batch`、`DELETE ""` |
+| `/api/tasks` | 任务队列、并发热调与预检 | `POST /precheck-access`、`GET ""`、`GET /{id}`、`GET /{id}/logs`、`GET /{id}/unconfirmed-parts`、`POST /{id}/unconfirmed-parts`、`POST /{id}/release-assembly`、`POST /{id}/retry-missing`、`PATCH /{id}/concurrency`、`POST /queue/pause`、`POST /queue/resume`、`POST /{id}/pause\|resume\|retry\|cancel`、`DELETE /{id}`、`POST /batch`、`DELETE ""` |
 | `/api/storage` | 存储治理与媒体流播放 | `GET /overview`、`POST /scan`、`GET /files`、`GET /preview/{path}` (206)、`GET /download/{path}`、`GET /breakpoints`、`POST /clean-orphans`、`GET /metrics`、`POST /quota`、`PUT /quota`、`DELETE /files`、`POST /delete` |
 | `/api/logs` | 任务日志与系统日志 | `GET /tasks/{task_id}`、`GET /system` |
 | `/api/audit` | 转发清洗账本与发布/下载失败审计 | `GET /forward-skips`、`GET /publish-failures`、`GET /download-failures` |
@@ -292,6 +293,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `PREMIUM_MAX_FILE_SIZE_MB` | ❌ | `4000` | Premium 账号单文件上传上限（MB）；协议绝对硬顶 4096 MiB (4.00 GiB) 不可逾越（`app/config.py`） |
 | `USERBOT_UPLOAD_THRESHOLD` | ❌ | `30` | 发布分流阈值，**按 MB 解析**：超过阈值的文件自动切 Userbot 上传，否则走 Bot 轮询。设置中心动态项 `userbot_upload_threshold_mb` 优先生效，本变量仅在该动态项缺失时兜底（`app/config.py`） |
 | `DEFAULT_TARGET_CHANNEL` | ❌ | `-1009000000010` | 默认转存目标频道 ID（占位值，请改为自己的频道） |
+| `PIKPAK_FMP4_REUSE_INPUT` | ❌ | `false` | 实验性开关，允许普通恢复在预算内再尝试一次原大文件输入组装，真实环境验证留待 #85 |
 | `AUTO_RESUME_TASKS_ON_STARTUP` | ❌ | `false` | 启动时自动恢复遗留任务为 queued（默认 false = 安全暂停保护）；设置中心同名动态项可覆盖环境变量（`app/core/scheduler.py`） |
 
 ### 多 Userbot 与中转加速

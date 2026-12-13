@@ -3304,6 +3304,24 @@ export type ReconcilePartRequest = {
 };
 
 /**
+ * ReleaseAssemblyRequest
+ */
+export type ReleaseAssemblyRequest = {
+    /**
+     * Expected Updated At
+     */
+    expected_updated_at: number;
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Volume Key
+     */
+    volume_key: string;
+};
+
+/**
  * SkipCurrentConflictResponse
  */
 export type SkipCurrentConflictResponse = {
@@ -4394,6 +4412,10 @@ export type ValidationError = {
  * VolumeGap
  */
 export type VolumeGap = {
+    /**
+     * Assembly
+     */
+    assembly?: boolean;
     /**
      * Card Id
      */
@@ -6783,6 +6805,40 @@ export type PauseTaskApiTasksTaskIdPausePostResponses = {
 };
 
 export type PauseTaskApiTasksTaskIdPausePostResponse = PauseTaskApiTasksTaskIdPausePostResponses[keyof PauseTaskApiTasksTaskIdPausePostResponses];
+
+export type ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostData = {
+    body: ReleaseAssemblyRequest;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/release-assembly';
+};
+
+export type ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostErrors = {
+    /**
+     * 任务状态冲突或已有活跃的相同下载任务
+     */
+    409: TaskRetryConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostError = ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostErrors[keyof ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostErrors];
+
+export type ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskActionResponse;
+};
+
+export type ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostResponse = ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostResponses[keyof ReleaseAssemblyApiTasksTaskIdReleaseAssemblyPostResponses];
 
 export type ResumeTaskApiTasksTaskIdResumePostData = {
     body?: never;

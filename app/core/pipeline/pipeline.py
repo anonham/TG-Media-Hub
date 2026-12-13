@@ -749,6 +749,7 @@ class PublishPipeline:
             return
         if (
             outcome.missing_volumes
+            or outcome.assembly_volumes
             or outcome.pending_volumes
             or outcome.unfinished_volumes
             or outcome.unfinished_directories
@@ -756,6 +757,7 @@ class PublishPipeline:
             reason = " · ".join(
                 f"{label} 第 {'、'.join(keys)} 卷"
                 for label, keys in (
+                    ("组装待处理，尚未发帖", outcome.assembly_volumes),
                     ("回执待核对", outcome.pending_volumes),
                     ("部分完成，待补传", outcome.missing_volumes),
                     ("未发送，请普通重试", outcome.unfinished_volumes),
@@ -770,6 +772,7 @@ class PublishPipeline:
                     reason=reason,
                     client_label=context.account_display,
                     missing_volumes=outcome.missing_volumes,
+                    assembly_volumes=outcome.assembly_volumes,
                     pending_volumes=outcome.pending_volumes,
                     unfinished_volumes=outcome.unfinished_volumes,
                     unfinished_directories=outcome.unfinished_directories,

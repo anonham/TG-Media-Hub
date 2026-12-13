@@ -57,6 +57,7 @@
 | `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，保留有未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
 | `GET` | `/api/tasks/{task_id}` | 获取指定任务的详细元数据与嵌套 `progress`。`pending_cleanup_ids` 列出已发布、仍待归档或移入回收站的 PikPak 文件 ID | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/retry-missing` | 对有缺卷的 PikPak 发布任务执行「只补缺卷」 | 无请求体。仅允许已停止的 `failed` 任务。存在 fMP4、Raw 或 VSSE 待核对回执，或没有缺卷时返回 409。暂停或取消的任务请用普通恢复。恢复排队期间不能补传，只有任务再次进入 `failed` 且仍有缺卷时才能调用 |
+| `POST` | `/api/tasks/{task_id}/release-assembly` | 放弃单卷临时输入，标记为缺卷 | 提交 `file_id`、`volume_key` 和详情中的 `expected_updated_at`（取 `updated_at`）。仅支持已停止的失败、暂停或取消任务。版本冲突、卷不匹配或仍在运行时返回 409。不会排队或发送 |
 | `GET` | `/api/tasks/{task_id}/unconfirmed-parts` | 查询待核对的分卷操作 | fMP4 记录包含稳定卷号 `volume_key` 和操作 `operation`，任务版本由 `updated_at` 给出 |
 | `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
@@ -261,6 +262,6 @@
 
 ### PikPak 分卷恢复
 
-任务列表和详情的 `volume_gaps` 返回源文件、主卷或子卷号、起止秒数、失败原因、待核对标记和占位消息 ID。为兼容队列和筛选器，部分完成的任务使用 `failed` 状态。普通恢复继续未完成操作，补传已耗尽重试的卷需使用 `retry-missing`。已确认卷不会被其他卷的失败、取消或重启撤回。完成后的 `params.volume_history` 保存卷号、计划签名和目标消息映射。临时媒体引用只保存在服务端。
+任务列表和详情的 `volume_gaps` 返回源文件、主卷或子卷号、起止秒数、失败原因、待核对标记和占位消息 ID。`assembly=true` 代表尚未发帖，`pending=true` 代表消息待核对，两者均为假才是可补传的缺卷。`unconfirmed-parts` 只列消息操作。`retry-missing` 跳过组装待处理的卷。为兼容队列和筛选器，部分完成的任务使用 `failed` 状态。普通恢复继续未完成操作，补传已耗尽重试的卷需使用 `retry-missing`。已确认卷不会被其他卷的失败、取消或重启撤回。完成后的 `params.volume_history` 保存卷号、计划签名和目标消息映射。临时媒体引用只保存在服务端。
 
 子卷先上传到 Telegram 暂存。发布前会校验关键帧、输出时长、音视频包时间戳和相邻采样范围。FFmpeg 不提供可识别的时间戳或切点不安全时，任务保留缺口。消息回执不明时保留该操作，其他卷继续发布。核对后普通重试会先回读 Telegram。手动补传不会发送上次中断时尚未开始的其他卷，这些卷可用普通重试继续。子卷均已送达但目录更新失败时，普通重试只更新目录，确认后才会结算；源文件是否清理由 `auto_cleanup_mode`（`none` / `archive` / `delete`）决定。如果检查点与当前分卷计划冲突，请先人工核对频道消息和源文件，普通重试不会自动迁移回执。清空已结束任务时会保留仍有分卷计划或有效分卷回执的任务。首版仅支持一次二分，不做递归切分或定时补传。

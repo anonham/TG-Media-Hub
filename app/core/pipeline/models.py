@@ -104,6 +104,7 @@ class TransportOutcome:
     flood_marked: bool = False
     history_recorded: bool = False
     missing_volumes: list[str] = field(default_factory=list)
+    assembly_volumes: list[str] = field(default_factory=list)
     pending_volumes: list[str] = field(default_factory=list)
     unfinished_volumes: list[str] = field(default_factory=list)
     unfinished_directories: list[str] = field(default_factory=list)

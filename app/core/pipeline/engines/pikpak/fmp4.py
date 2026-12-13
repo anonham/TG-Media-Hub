@@ -399,6 +399,7 @@ async def _finish_volume(
     thumb_bytes: bytes | None,
     transfer: TransferBudget,
     stage: Callable[..., Awaitable[None]],
+    checkpoint: Callable[..., Awaitable[None]] | None,
     strict: bool,
     capture_session: E2ECaptureSession,
 ) -> None:
@@ -406,8 +407,10 @@ async def _finish_volume(
         await stage(file, kwargs, ranges, transfer)
 
     try:
-        _raise_if_control_signal(context)
         kwargs = build_fmp4_send_kwargs(item, uploaded.uploader, plan, uploaded.actual_dur, thumb_bytes)
+        if checkpoint:
+            await checkpoint(uploaded.file, kwargs, uploaded.uploader, uploaded.started, uploaded.actual_dur)
+        _raise_if_control_signal(context)
         if stream := kwargs.get("thumb"):
             kwargs["thumb"] = await _upload_optional_thumb(client, stream, context, transfer)
         await _stage_with_prefix_repair(
@@ -687,6 +690,7 @@ async def stream_fmp4_volume(
     history: TransferHistory | None = None,
     registry: ClientRegistryPort | None = None,
     stage: Callable[..., Awaitable[None]] | None = None,
+    checkpoint: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
 ) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """Retry the data stream at most twice. Only the legacy channel sends inside that retry boundary."""
@@ -792,7 +796,17 @@ async def stream_fmp4_volume(
                 # Exceptions in this else block cannot enter the stream retry handlers.
                 assert stage is not None
                 await _finish_volume(
-                    result, client, item, plan, context, thumb_bytes, transfer, stage, strict, capture_session
+                    result,
+                    client,
+                    item,
+                    plan,
+                    context,
+                    thumb_bytes,
+                    transfer,
+                    stage,
+                    checkpoint,
+                    strict,
+                    capture_session,
                 )
                 return 0, result.uploader.total_emitted_bytes, result.uploader.last_speed, url
         if part_attempt < 2:

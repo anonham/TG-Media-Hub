@@ -123,17 +123,21 @@ def _is_manual_skip_row(row: Any) -> bool:
 def _volume_summary(
     published_count: int, total_count: int, failed_files: list, failed_details: list, item_desc: str, summary_log: str
 ) -> tuple[str, str]:
+    assembly = sum(len(d.get("assembly_volumes", [])) for d in failed_details)
     missing = sum(len(d.get("missing_volumes", [])) for d in failed_details)
     pending = sum(len(d.get("pending_volumes", [])) for d in failed_details)
     if pending:
         item_desc = f"[{published_count}/{total_count}] 分卷回执待核对 {pending} 卷"
         summary_log = f"⏳ {item_desc}，请先核对目标频道消息，再重试任务"
+    elif assembly:
+        item_desc = f"[{published_count}/{total_count}] 组装待处理 {assembly} 卷"
+        summary_log = f"⏳ {item_desc}，这些卷尚未发帖，请在任务详情处理"
     elif missing:
         item_desc = f"[{published_count}/{total_count}] 部分完成，待补传 {missing} 卷"
         summary_log = f"⏳ {item_desc}，请在任务详情选择「只补缺卷」"
     deferred = sum(1 for d in failed_details if d.get("deferred"))
     if deferred:
-        if not missing and not pending and deferred == len(failed_files):
+        if not assembly and not missing and not pending and deferred == len(failed_files):
             item_desc = f"[{published_count}/{total_count}] 补传完成，尚有 {deferred} 个文件未处理"
             summary_log = f"⏳ {item_desc}，请用普通重试继续"
         else:

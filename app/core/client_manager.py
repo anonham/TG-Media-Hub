@@ -20,6 +20,7 @@ from app.core.account_selection import preferred_channel_account, probe_account_
 from app.core.connection_manager import connection_manager
 from app.core.entity_resolver import is_private_channel_identifier, parse_chat_identifier, resolve_entity
 from app.core.session_errors import is_session_invalid_error
+from app.core.volume_updates import observe_message_ids
 from app.db.account_repository import AccountRepository, BotRepository
 
 logger = logging.getLogger(__name__)
@@ -636,6 +637,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
+        await observe_message_ids(client).bind(me.id)
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium
@@ -696,6 +698,7 @@ class TelegramAccountClient:
             active_client = self.client
             if active_client is None:
                 return
+            observe_message_ids(active_client).sender = None
             try:
                 async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if require_session_file else None):
                     if not active_client.is_connected():
@@ -961,6 +964,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
+        await observe_message_ids(client).bind(me.id)
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium
@@ -1063,6 +1067,7 @@ class TelegramAccountClient:
             system_lang_code=lc,
         )
         try:
+            observe_message_ids(new_client)
             await new_client.connect()
             replacement_identity = await new_client.get_me() if await new_client.is_user_authorized() else None
             ok, _, reason = self.validate_remote_identity(
@@ -1322,6 +1327,7 @@ class TelegramAccountClient:
             if committed_phone and write_phone:
                 self.phone = committed_phone
             self.client = activated_client
+            await observe_message_ids(activated_client).bind(me.id)
             self._pending_login = None
             self.auth_state = "AUTHENTICATED"
             self._authenticated_before_flood = True
@@ -1813,7 +1819,7 @@ class ClientManager:
             AccountRepository.update_device_fingerprint(
                 acc.account_id, acc.device_model, acc.system_version, acc.app_version, acc.lang_code
             )
-        return TelegramClient(
+        client = TelegramClient(
             MemorySession(),
             acc.api_id,
             acc.api_hash,
@@ -1823,6 +1829,8 @@ class ClientManager:
             lang_code=acc.lang_code,
             system_lang_code=acc.lang_code,
         )
+        observe_message_ids(client)
+        return client
 
     async def get_available_account(
         self,

@@ -32,6 +32,7 @@ vi.mock('@/api', () => ({
     updateConcurrency: vi.fn(),
     retryCleanup: vi.fn(),
     retryMissing: vi.fn(),
+    releaseAssembly: vi.fn(),
     list: vi.fn(),
   },
 }))
@@ -142,6 +143,46 @@ describe('Task components drawer and batch regressions', () => {
     expect(failedTable?.text()).toContain('网络超时')
     expect(failedTable?.text()).not.toContain('notes')
     expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
+    wrapper.unmount()
+  })
+
+  it('requires explicit release of one assembly without a message ID or automatic repair', async () => {
+    const store = useTaskStore()
+    const row = {
+      ...makeTask('input', 'pikpak_publish'),
+      status: 'failed',
+      volume_gaps: [
+        {
+          file_id: 'f',
+          volume: '2.1',
+          name: 'demo.mp4',
+          start: 10,
+          end: 12,
+          reason: '组装结果未知',
+          assembly: true,
+          pending: false,
+        },
+      ],
+    }
+    store.tasks = [row]
+    vi.spyOn(store, 'loadTasks').mockResolvedValue()
+    const wrapper = mountDrawer(row.id)
+    expect(wrapper.text()).toContain('组装待处理')
+    expect(wrapper.text()).not.toContain('请核对频道消息')
+    expect(wrapper.findAll('button').some((b) => b.text() === '只补缺卷')).toBe(false)
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text() === '转为缺卷')!
+      .trigger('click')
+    expect(tasksApi.releaseAssembly).not.toHaveBeenCalled()
+    const confirm = vi.mocked(dialog.warning).mock.calls.at(-1)![0].onPositiveClick!
+    await confirm(new MouseEvent('click'))
+    expect(tasksApi.releaseAssembly).toHaveBeenCalledExactlyOnceWith(row.id, {
+      file_id: 'f',
+      volume_key: '2.1',
+      expected_updated_at: 1000,
+    })
+    expect(tasksApi.retryMissing).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

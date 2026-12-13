@@ -13,6 +13,7 @@ from app.volume_plan import Record, digest
 
 PREFIX = "_internal.volume_send:"
 CONFLICT = -1
+UNTRUSTED = -2
 
 
 def _key(sender: int, rid: int) -> str:
@@ -64,7 +65,17 @@ def sync_intents(cursor: sqlite3.Cursor, task_id: str, previous: Record, plan: R
                 continue
             raise ValueError("分卷发送意图缺失")
         saved = json.loads(row[0])
-        if {**saved, "mid": 0} != before[key] or saved["mid"] not in (0, receipt.get("id")):
+        # Only the selection persisted before readback may retire conflicting evidence.
+        selected = op.get("reviewed_id")
+        reviewed = (
+            type(selected) is int
+            and selected > 0
+            and receipt.get("id") == selected
+            and receipt.get("random_id") == op["random_id"]
+            and receipt.get("media_id") == op["media_id"]
+            and receipt.get("caption") == op["caption"]
+        )
+        if {**saved, "mid": 0} != before[key] or (saved["mid"] not in (0, receipt.get("id")) and not reviewed):
             raise ValueError("分卷回执冲突，请人工核对")
         cursor.execute("DELETE FROM system_settings WHERE key=?", (key,))
 
@@ -87,8 +98,8 @@ def lookup(task_id: str, plan: Record, op: Record) -> int:
     with db_cursor() as cursor:
         row = cursor.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
     if not row:
-        return 0 if plan.get("journal_version", 1) == 1 else CONFLICT
+        return 0 if plan.get("journal_version", 1) == 1 else UNTRUSTED
     saved = json.loads(row[0])
     if {**saved, "mid": 0} != _intents(task_id, plan)[key]:
-        return CONFLICT
+        return UNTRUSTED
     return int(saved["mid"])

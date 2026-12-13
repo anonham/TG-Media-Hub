@@ -71,6 +71,25 @@ function makeTask(id: string, taskType = 'download_link', concurrency = 8): Norm
   } as unknown as NormalizedTask
 }
 
+function assemblyTask(): NormalizedTask {
+  return {
+    ...makeTask('input', 'pikpak_publish'),
+    status: 'failed',
+    volume_gaps: [
+      {
+        file_id: 'f',
+        volume: '2.1',
+        name: 'demo.mp4',
+        start: 10,
+        end: 12,
+        reason: '组装结果未知',
+        assembly: true,
+        pending: false,
+      },
+    ],
+  }
+}
+
 function mountDrawer(taskId: string, pendingReceipt = false) {
   return mount(TaskDetailDrawer, {
     props: { show: true, taskId },
@@ -148,22 +167,7 @@ describe('Task components drawer and batch regressions', () => {
 
   it('requires explicit release of one assembly without a message ID or automatic repair', async () => {
     const store = useTaskStore()
-    const row = {
-      ...makeTask('input', 'pikpak_publish'),
-      status: 'failed',
-      volume_gaps: [
-        {
-          file_id: 'f',
-          volume: '2.1',
-          name: 'demo.mp4',
-          start: 10,
-          end: 12,
-          reason: '组装结果未知',
-          assembly: true,
-          pending: false,
-        },
-      ],
-    }
+    const row = assemblyTask()
     store.tasks = [row]
     vi.spyOn(store, 'loadTasks').mockResolvedValue()
     const wrapper = mountDrawer(row.id)
@@ -185,6 +189,60 @@ describe('Task components drawer and batch regressions', () => {
     expect(tasksApi.retryMissing).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it.each(['conflict', 'network', 'reopened', 'switched'])(
+    'refreshes off-page assembly evidence after %s',
+    async (mode) => {
+      const store = useTaskStore()
+      const row = assemblyTask()
+      const fresh = { ...row, updated_at: 2000 }
+      const fetchDetail = vi.spyOn(store, 'fetchTaskById').mockResolvedValueOnce(row)
+      const reload = vi.spyOn(store, 'loadTasks').mockResolvedValue()
+      const pending = deferred<Awaited<ReturnType<typeof tasksApi.releaseAssembly>>>()
+      vi.mocked(tasksApi.releaseAssembly).mockReturnValueOnce(pending.promise)
+      const wrapper = mountDrawer(row.id)
+      await flushPromises()
+      const open = async () => {
+        await wrapper
+          .findAll('button')
+          .find((b) => b.text() === '转为缺卷')!
+          .trigger('click')
+        return vi.mocked(dialog.warning).mock.calls.at(-1)![0].onPositiveClick!
+      }
+      const confirm = await open()
+      const result = confirm(new MouseEvent('click'))
+      const switched = mode === 'switched'
+      const reopened = switched || mode === 'reopened'
+      if (reopened) {
+        const next = switched ? { ...row, id: 'other' } : row
+        fetchDetail.mockResolvedValueOnce(next)
+        await wrapper.setProps({ show: false })
+        await wrapper.setProps({ show: true, taskId: next.id })
+        await flushPromises()
+      }
+      fetchDetail.mockResolvedValue(fresh)
+      if (reopened) pending.resolve({} as Awaited<ReturnType<typeof tasksApi.releaseAssembly>>)
+      else pending.reject(mode === 'conflict' ? { response: { status: 409 } } : new Error('timeout'))
+      await result
+      await flushPromises()
+      expect(reload).toHaveBeenCalledOnce()
+      expect(tasksApi.releaseAssembly).toHaveBeenCalledOnce()
+      expect(message.success).not.toHaveBeenCalled()
+      expect(fetchDetail).toHaveBeenCalledTimes(mode === 'reopened' ? 3 : 2)
+      if (!switched) {
+        const again = await open()
+        expect(tasksApi.releaseAssembly).toHaveBeenCalledOnce()
+        await again(new MouseEvent('click'))
+        expect(tasksApi.releaseAssembly).toHaveBeenLastCalledWith(
+          row.id,
+          expect.objectContaining({ expected_updated_at: 2000 }),
+        )
+      } else {
+        expect(fetchDetail).toHaveBeenLastCalledWith('other')
+      }
+      wrapper.unmount()
+    },
+  )
 
   it('repairs only missing volumes and blocks uncertain sends', async () => {
     const store = useTaskStore()
@@ -238,7 +296,7 @@ describe('Task components drawer and batch regressions', () => {
       },
     ]
     const wrapper = mountDrawer('gap')
-    expect(wrapper.text()).toContain('请先恢复任务')
+    expect(wrapper.text()).toContain(status === 'paused' ? '请先点「恢复」' : '请先点「重试」')
     expect(wrapper.findAll('button').some((button) => button.text() === '只补缺卷')).toBe(false)
     wrapper.unmount()
   })

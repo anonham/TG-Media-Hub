@@ -399,7 +399,10 @@ class VolumePublisher:
 
     async def assemble(self, v: Record, file: Any, kwargs: Record, transfer: TransferBudget | None) -> None:
         _raise_if_control_signal(self.ctx)
+        binding = v["input_binding"]
         if not reserve(self.plan, v, self.client, recovery=transfer is None):
+            if binding != v["input_binding"]:
+                await self.save()
             return
         await self.save()
         try:

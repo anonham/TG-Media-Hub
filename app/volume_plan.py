@@ -222,6 +222,8 @@ def _reason(v: Record) -> str:
     if v.get("pending"):
         return "回执待核对"
     if state := v.get("assembly"):
+        if state.get("clock_rollback"):
+            return "检测到时钟回拨，原输入不可复用，尚未发帖"
         return {
             "uploaded": "视频块已确认，组装待处理，尚未发帖",
             "requested": "组装结果未知，尚未发帖",

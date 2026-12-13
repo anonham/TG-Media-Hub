@@ -126,7 +126,9 @@
             请核对频道消息，再重试任务以恢复回执。未确认前不会重复发送。
           </p>
           <p v-else-if="task.status === 'paused' || task.status === 'cancelled'">
-            任务已{{ task.status === 'paused' ? '暂停' : '取消' }}，请先恢复任务。结束后若仍有缺卷，再选择「只补缺卷」。
+            {{
+              task.status === 'paused' ? '任务已暂停，请先点「恢复」。' : '任务已取消，请先点「重试」。'
+            }}任务进入失败状态且仍有缺卷时，再选「只补缺卷」。
           </p>
           <n-button
             v-else-if="task.status === 'failed' && task.volume_gaps?.some((g) => !g.assembly && !g.pending)"
@@ -507,10 +509,12 @@ function releaseAssembly(fileId: string, volume: string, name: string) {
       try {
         await tasksApi.releaseAssembly(id, { file_id: fileId, volume_key: volume, expected_updated_at: updated_at })
         if (isCurrentDrawer(id, session)) message.success('已标为缺卷，尚未重传')
-        await taskStore.loadTasks()
-        await refreshOffPageDetail(id, session)
       } catch (err) {
         if (isCurrentDrawer(id, session)) message.error(errDetail(err))
+      } finally {
+        // A lost response may have committed. Refresh the matching view without replaying the release.
+        await taskStore.loadTasks()
+        if (isShowingTask(id)) await refreshOffPageDetail(id, drawerSession)
       }
     },
   })

@@ -59,6 +59,12 @@ def _cost(client: Any) -> int:
 def reserve(plan: Record, v: Record, client: Any, *, recovery: bool) -> bool:
     state = v["assembly"]
     now = time.time()
+    if state.get("clock_rollback"):
+        return False
+    if not state["confirmed_at"] <= state["updated_at"] <= now:
+        state["clock_rollback"] = True
+        v["input_binding"] = input_binding(plan, v)
+        return False
     cost = _cost(client)
     if state["reserved"] + cost > MAX_ATTEMPTS or state["attempts"] >= 2:
         return False
@@ -66,7 +72,6 @@ def reserve(plan: Record, v: Record, client: Any, *, recovery: bool) -> bool:
     if recovery and (
         not settings.PIKPAK_FMP4_REUSE_INPUT
         or state["recovered"]
-        or not state["confirmed_at"] <= state["updated_at"] <= now
         or state["age_s"] < 0
         or state["age_s"] + elapsed >= min(state["budget_s"], RISK_S) - RESERVE_S
     ):

@@ -637,7 +637,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
-        await observe_message_ids(client).bind(me.id)
+        observe_message_ids(client).start_drain(me.id)
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium
@@ -964,7 +964,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
-        await observe_message_ids(client).bind(me.id)
+        observe_message_ids(client).start_drain(me.id)
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium

@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 class VolumeUpdates:
     def __init__(self) -> None:
         self.sender: int | None = None
+        self.drains: set[asyncio.Task[None]] = set()
         self.early: deque[tuple[int, int]] = deque(maxlen=2048)
 
     async def receive(self, update: types.UpdateMessageID) -> None:
@@ -32,10 +33,24 @@ class VolumeUpdates:
         except Exception as exc:
             logger.warning("分卷映射写入失败，保留发送意图供回读 (%s)", type(exc).__name__)
 
-    async def bind(self, sender: int) -> None:
+    def start_drain(self, sender: int) -> None:
         self.sender = sender
-        while self.early:
-            await self.persist(sender, *self.early.popleft())
+        if self.early:
+            batch = tuple(self.early)
+            self.early.clear()
+            task = asyncio.create_task(self._drain(sender, batch))
+            self.drains.add(task)
+            task.add_done_callback(self.drains.discard)
+
+    async def _drain(self, sender: int, batch: tuple[tuple[int, int], ...]) -> None:
+        for rid, mid in batch:
+            await self.persist(sender, rid, mid)
+
+    async def bind(self, sender: int) -> None:
+        """Publishing must observe buffered updates even if an earlier waiter was cancelled."""
+        self.start_drain(sender)
+        if self.drains:
+            await asyncio.shield(asyncio.gather(*self.drains))
 
 
 def observe_message_ids(client: Any) -> VolumeUpdates:

@@ -62,7 +62,7 @@ class Telegram:
         self.action = None
         if isinstance(action, Exception):
             raise action
-        mid = getattr(req, "id", 100 + len(self.messages))
+        mid = getattr(req, "id", max(self.messages, default=99) + 1)
         obj = Obj(id=req.media.id.id, access_hash=12, file_reference=b"valid")
         msg = Obj(
             id=mid,
@@ -86,6 +86,9 @@ def params():
 
 @pytest.fixture
 def case(monkeypatch, fast_breathing):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", False)
     Repo.create(
         "task",
         "pikpak_publish",
@@ -1688,6 +1691,9 @@ async def test_original_input_recovery_is_bounded(case, fault, monkeypatch, mode
         case.client._request_retries = -1 if mode == "unbounded" else 6
     for _ in range(2):
         result = await case.run()
+        if mode == "backward":
+            assert first_volume()["assembly"]["clock_rollback"] is True
+            now = state["updated_at"] + 1
         if mode == "enabled":
             assert result.message_ids == [100]
             assert "assembly" not in first_volume()
@@ -1705,6 +1711,7 @@ async def test_explicit_release_is_single_volume_and_versioned(case, fault):
     from fastapi import HTTPException
 
     from app.api.tasks import release_assembly
+    from app.db.database import db_immediate_tx
     from app.models.task import ReleaseAssemblyRequest
     from app.services.task_lifecycle_service import _volume_retry_patch
 
@@ -1719,10 +1726,14 @@ async def test_explicit_release_is_single_volume_and_versioned(case, fault):
     assert "task" not in Repo.clear_finished()
     request = ReleaseAssemblyRequest(file_id="f", volume_key="1", expected_updated_at=row["updated_at"])
     assert not Repo.release_assembly("task", "f", "2", row["updated_at"])
-    assert (await release_assembly("task", request)).task_id == "task"
+    original = first_volume()["assembly"]
+    with db_immediate_tx() as cursor:
+        cursor.execute("UPDATE task_queue SET updated_at=updated_at+1 WHERE id='task'")
     with pytest.raises(HTTPException) as stale:
         await release_assembly("task", request)
-    assert stale.value.status_code == 409
+    assert stale.value.status_code == 409 and first_volume()["assembly"] == original
+    request.expected_updated_at = Repo.get_by_id("task")["updated_at"]
+    assert (await release_assembly("task", request)).task_id == "task"
     assert (await case.run()).missing_volumes == ["1"] and len(fault.streams) == 1
     await repair()
     assert (await case.run()).message_ids == [100]
@@ -1731,7 +1742,7 @@ async def test_explicit_release_is_single_volume_and_versioned(case, fault):
 
 async def test_early_update_survives_reconnect_only_for_registered_sender(case):
     from app.db.account_repository import SystemSettingsRepository
-    from app.db.volume_receipts import PREFIX, lookup, record_update
+    from app.db.volume_receipts import PREFIX, UNTRUSTED, lookup, record_update
 
     case.client.action = "lost"
     case.client.hidden = True
@@ -1745,6 +1756,7 @@ async def test_early_update_survives_reconnect_only_for_registered_sender(case):
     await early.receive(types.UpdateMessageID(random_id=rid, id=100))
     assert not lookup("task", plan, op)
     await early.bind(41)
+    assert lookup("task", plan, op) == 100
     await early.receive(types.UpdateMessageID(random_id=rid, id=100))
     assert lookup("task", plan, op) == 100
     assert Repo.get_by_id("task")["updated_at"] == before
@@ -1754,7 +1766,7 @@ async def test_early_update_survives_reconnect_only_for_registered_sender(case):
     assert (await case.run()).message_ids == list(range(100, 105))
     assert not case.reads and len(case.client.requests) == 5
     record_update(41, rid, 100)
-    assert lookup("task", plan, op) == -1
+    assert lookup("task", plan, op) == UNTRUSTED
 
 
 @pytest.mark.parametrize("conflict", ["mapping", "peer", "caption", "duplicate", "limit"])
@@ -1847,7 +1859,7 @@ async def test_unversioned_request_keeps_identity_on_upgrade(case):
 async def test_two_concurrent_tasks_cannot_share_an_intent(case):
     import copy
 
-    from app.db.volume_receipts import lookup, record_update
+    from app.db.volume_receipts import UNTRUSTED, lookup, record_update
 
     case.client.hidden = True
     case.client.action = "lost"
@@ -1862,12 +1874,12 @@ async def test_two_concurrent_tasks_cannot_share_an_intent(case):
     assert not Repo.get_by_id("other")["params"].get("volume_plans")
     record_update(41, op["random_id"], 100)
     assert lookup("task", plan, op) == 100
-    assert lookup("other", copy_plan, op) == -1
+    assert lookup("other", copy_plan, op) == UNTRUSTED
     Repo.update_status("task", "cancelled")
     assert "task" not in Repo.clear_finished()
     assert lookup("task", plan, op) == 100
     assert Repo.delete("task")
-    assert lookup("task", plan, op) == -1
+    assert lookup("task", plan, op) == UNTRUSTED
 
 
 async def test_child_assembly_preserves_verified_ranges_and_directory(case, monkeypatch):
@@ -1919,7 +1931,10 @@ async def test_same_document_in_another_publication_is_not_a_receipt(case):
     case.client.hidden = True
     await case.run()
     msg = case.client.messages.pop(100)
-    other = Obj(**{**vars(msg), "id": 333, "message": msg.message.splitlines()[0] + "\\n#other_1"})
+    token = params()["volume_plans"]["f"]["token"]
+    other_token = f"{int(token, 16) ^ 1:012x}"
+    assert msg.message.endswith(f"\n#{token}_1")
+    other = Obj(**{**vars(msg), "id": 333, "message": msg.message.replace(token, other_token)})
     case.client.messages[333] = other
     case.client.hidden = False
     assert (await case.run()).pending_volumes == ["1"]
@@ -1938,3 +1953,164 @@ async def test_first_edit_does_not_overwrite_changed_poster(case):
         await case.run()
     assert first_volume()["media"] and not first_volume().get("pending")
     assert len(case.client.requests) == 5
+
+
+async def test_conflicting_receipt_requires_verified_selection_and_atomic_commit(case, monkeypatch):
+    from app.db import task_repository, volume_receipts
+
+    case.client.action = "lost"
+    case.client.hidden = True
+    await case.run()
+    plan = params()["volume_plans"]["f"]
+    op = first_volume()["pending"]
+    for mid in (100, 199):
+        volume_receipts.record_update(41, op["random_id"], mid)
+    Repo.update_status("task", "failed")
+    msg = case.client.messages[100]
+    for selected in (None, 199, 100):
+        assert Repo.reconcile_unconfirmed_part("task", "f", 1, Repo.get_by_id("task")["updated_at"], selected, "1")
+        if selected == 100:
+            case.client.messages[100] = Obj(**{**vars(msg), "peer_id": types.PeerChannel(456)})
+        assert (await case.run()).pending_volumes == ["1"]
+        assert volume_receipts.lookup("task", plan, op) == volume_receipts.CONFLICT
+
+    case.client.messages[100] = msg
+
+    def interrupted(*args):
+        volume_receipts.sync_intents(*args)
+        raise ValueError("abort after intent retirement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_repository, "sync_intents", interrupted)
+        with pytest.raises(UnconfirmedPartError):
+            await case.run()
+    assert volume_receipts.lookup("task", plan, op) == volume_receipts.CONFLICT
+    assert first_volume()["pending"]["reviewed_id"] == 100
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert volume_receipts.lookup("task", plan, op) == volume_receipts.UNTRUSTED
+    assert len(case.reads) == len(case.client.requests) == 5
+
+
+@pytest.mark.parametrize("evidence", ["deleted", "ambiguous", "other_id", "other_peer", "left", "pending", "refused"])
+async def test_deleted_card_requires_positive_evidence_before_appending(case, monkeypatch, evidence):
+    case.fail["part001"] = TimeoutError()
+    await case.run()
+    await repair()
+    case.fail.clear()
+    if evidence == "pending":
+        case.client.action = TimeoutError()
+        assert (await case.run()).pending_volumes == ["1"]
+        Repo.update_status("task", "failed")
+        assert Repo.reconcile_unconfirmed_part("task", "f", 1, Repo.get_by_id("task")["updated_at"], None, "1")
+    if evidence != "refused":
+        del case.client.messages[100]
+    case.client.get_entity = AsyncMock(
+        return_value=types.Channel(123, "target", types.ChatPhotoEmpty(), None, left=evidence == "left")
+    )
+    original = Telegram.__call__
+
+    async def rpc(client, req):
+        if isinstance(req, functions.channels.GetMessagesRequest):
+            assert req.channel.channel_id == 123 and req.id == [types.InputMessageID(100)]
+            empty = types.MessageEmpty(
+                199 if evidence == "other_id" else 100, types.PeerChannel(456 if evidence == "other_peer" else 123)
+            )
+            return Obj(messages=[] if evidence == "ambiguous" else [empty])
+        if isinstance(req, functions.messages.EditMessageRequest):
+            assert evidence == "refused"
+            del client.messages[100]
+            raise errors.MessageIdInvalidError(req)
+        if isinstance(req, functions.messages.SendMediaRequest):
+            assert "card" not in first_volume()
+            assert first_volume()["pending"]["random_id"] == req.random_id
+        return await original(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", rpc)
+    if evidence in ("deleted", "refused"):
+        result = await case.run()
+        assert set(result.message_ids) == set(range(101, 106))
+        assert first_volume()["message"]["id"] == 105 and "card" not in first_volume()
+        assert isinstance(case.client.requests[-1], functions.messages.SendMediaRequest)
+        assert len(case.client.requests) == 6
+    elif evidence == "pending":
+        assert (await case.run()).pending_volumes == ["1"]
+        assert first_volume()["pending"]["edit"] == 100
+        case.client.get_entity.assert_not_awaited()
+        assert len(case.client.requests) == 6
+    else:
+        with pytest.raises(UnconfirmedPartError, match="已停止编辑"):
+            await case.run()
+        assert first_volume()["card"]["id"] == 100
+        assert len(case.client.requests) == 5
+    assert case.client.uploads.count("part001") == 1
+
+
+async def test_deleted_card_can_be_replaced_by_one_directory(case, monkeypatch):
+    case.fail["part001"] = TimeoutError()
+    await case.run()
+    del case.client.messages[100]
+    case.client.get_entity = AsyncMock(return_value=types.Channel(123, "target", types.ChatPhotoEmpty(), None))
+    original = Telegram.__call__
+
+    async def rpc(client, req):
+        if isinstance(req, functions.channels.GetMessagesRequest):
+            return Obj(messages=[types.MessageEmpty(100, None)])
+        return await original(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", rpc)
+    await repair()
+    case.fail["part001"] = pipe.PartOversizeError(1, 101, 100)
+    result = await case.run()
+    assert len(result.message_ids) == 6 and not result.unfinished_directories
+    directory = first_volume()["card"]["id"]
+    assert directory != 100 and "2/2" in case.client.messages[directory].message
+    assert sum(bool(msg.photo) for msg in case.client.messages.values()) == 1
+    assert all(getattr(req, "id", None) != 100 for req in case.client.requests)
+
+
+async def test_startup_drain_is_independent_but_reconciliation_waits(monkeypatch):
+    import app.core.client_manager as cm
+    from tests._cm_seed import build_default_account
+
+    client = Telegram()
+    client.session = Obj(dc_id=1)
+    client.is_connected = Mock(return_value=True)
+    client.is_user_authorized = AsyncMock(return_value=True)
+    account = build_default_account(client, auth_state="UNAUTHENTICATED")
+    client.get_me = AsyncMock(return_value=Obj(id=41))
+    account.user_id = 41
+    monkeypatch.setattr(cm, "AccountRepository", Mock())
+    monkeypatch.setattr(cm, "_resolve_session_target_sync", lambda _: "test")
+    observer = tg.observe_message_ids(client)
+    await observer.receive(types.UpdateMessageID(random_id=42, id=100))
+    release = asyncio.Event()
+
+    async def slow_write(sender, rid, mid):
+        assert (sender, rid, mid) == (41, 42, 100)
+        await release.wait()
+
+    observer.persist = AsyncMock(side_effect=slow_write)
+    await asyncio.wait_for(account.connect(require_session_file=True), timeout=2)
+    assert account.auth_state == "AUTHENTICATED" and account.client is client
+    waiter = asyncio.create_task(observer.bind(41))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    release.set()
+    await observer.bind(41)
+    observer.persist.assert_awaited_once_with(41, 42, 100)
+
+
+async def test_release_and_review_accept_only_canonical_volume_keys():
+    from pydantic import ValidationError
+
+    from app.models.task import ReconcilePartRequest, ReleaseAssemblyRequest
+
+    for model, extra in ((ReleaseAssemblyRequest, {}), (ReconcilePartRequest, {"part_index": 1, "msg_id": None})):
+        for key in ("1", "10.1", "23.2"):
+            assert model(file_id="f", volume_key=key, expected_updated_at=1, **extra).volume_key == key
+        for key in ("", "0", "01", "-1", "1.0", "1.3", "1.1.2", " 1", "1 "):
+            with pytest.raises(ValidationError):
+                model(file_id="f", volume_key=key, expected_updated_at=1, **extra)

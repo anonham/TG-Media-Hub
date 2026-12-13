@@ -191,22 +191,27 @@ class VolumeDelivery:
                 offset = oldest.id
         raise PendingReceipt("回执检索已达上限，请核对频道消息 ID")
 
+    async def receipt_id(self, op: Record, updates: list[Any]) -> int | None:
+        if op["edit"]:
+            return int(op["edit"])
+        for update in updates:
+            if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
+                await asyncio.to_thread(volume_receipts.record_update, op["sender"], update.random_id, update.id)
+        mapped = await asyncio.to_thread(volume_receipts.lookup, self.context.task_id, self.plan, op)
+        reviewed = op.get("reviewed_id")
+        if mapped == volume_receipts.UNTRUSTED:
+            raise PendingReceipt("分卷发送意图缺失或作用域冲突")
+        if type(reviewed) is int and reviewed > 0:
+            return reviewed
+        if mapped < 0:
+            raise PendingReceipt("分卷映射冲突，请人工核对消息 ID")
+        return mapped
+
     async def reconcile(self, v: Record, result: Any = None) -> None:
         op = v["pending"]
         updates = getattr(result, "updates", [])
         try:
-            mid = op["edit"]
-            if not mid:
-                for update in updates:
-                    if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
-                        await asyncio.to_thread(
-                            volume_receipts.record_update, op["sender"], update.random_id, update.id
-                        )
-                mapped = await asyncio.to_thread(volume_receipts.lookup, self.context.task_id, self.plan, op)
-                reviewed = op.get("reviewed_id")
-                if mapped < 0 or (mapped and reviewed and reviewed != mapped):
-                    raise PendingReceipt("分卷映射冲突，请人工核对")
-                mid = mapped or reviewed
+            mid = await self.receipt_id(op, updates)
             # A mapping has no peer. Read the exact ID on the original peer, even for RPC updates.
             if mid:
                 candidates = [await self.client.get_messages(self.peer, ids=mid)]
@@ -288,13 +293,44 @@ class VolumeDelivery:
                 await self.save()
             raise
 
+    async def missing_card(self, edit: int) -> bool:
+        """Telethon also returns None for ambiguous reads. Require explicit absence on an accessible peer."""
+        _raise_if_control_signal(self.context)
+        entity = await self.client.get_entity(self.peer)
+        if (
+            not isinstance(entity, (types.Channel, types.Chat, types.User))
+            or utils.get_peer_id(entity) != self.identity["peer"]
+            or any(getattr(entity, flag, False) for flag in ("left", "min", "restricted", "deleted", "deactivated"))
+        ):
+            return False
+        ids: list[types.TypeInputMessage] = [types.InputMessageID(edit)]
+        request = (
+            functions.channels.GetMessagesRequest(self.peer, ids)
+            if isinstance(entity, types.Channel)
+            else functions.messages.GetMessagesRequest(ids)
+        )
+        result = await self.client(request)
+        messages = getattr(result, "messages", [])
+        if len(messages) != 1 or not isinstance(messages[0], types.MessageEmpty):
+            return False
+        empty = messages[0]
+        return bool(
+            empty.id == edit and (empty.peer_id is None or utils.get_peer_id(empty.peer_id) == self.identity["peer"])
+        )
+
+    async def editable_or_deleted(self, v: Record, current: Any) -> bool:
+        if current is None and await self.missing_card(v["card"]["id"]):
+            v.pop("card")
+            return True
+        return self.unchanged_card(v, current)
+
     async def edit_target(self, v: Record, replay: bool) -> int:
         edit = int(v.get("card", {}).get("id", 0))
         if edit and not replay:
             current = await self.client.get_messages(self.peer, ids=edit)
-            if not self.unchanged_card(v, current):
+            if not await self.editable_or_deleted(v, current):
                 raise UnconfirmedPartError("原占位消息内容已变化或无法读取，已停止编辑")
-        return 0 if v.get("append_only") else edit
+        return 0 if v.get("append_only") or not v.get("card") else edit
 
     async def check_replay(self, v: Record, replay: bool, rid: int | None) -> None:
         if replay and rid:
@@ -309,7 +345,7 @@ class VolumeDelivery:
             if self.matches(current, v["pending"]):
                 await self.confirm(v, current)
                 return True
-            if not self.unchanged_card(v, current):
+            if not await self.editable_or_deleted(v, current):
                 raise PendingReceipt("无法确认原编辑未生效，已停止追加") from exc
             v["append_only"] = True
         v.pop("pending")

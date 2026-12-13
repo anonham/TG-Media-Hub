@@ -244,6 +244,40 @@ describe('Task components drawer and batch regressions', () => {
     },
   )
 
+  it('separates staged siblings and directory work from missing uploads', async () => {
+    const store = useTaskStore()
+    const row = assemblyTask()
+    const gap = {
+      ...row.volume_gaps![0]!,
+      assembly: false,
+      volume: '3.2.1',
+      waiting: true,
+      confirmed: 1,
+      total: 4,
+      reason: '已有媒体，等待验证',
+    }
+    store.tasks = [{ ...row, volume_gaps: [gap] }]
+    const wrapper = mountDrawer(row.id)
+    expect(wrapper.text()).toContain('第 3.2.1 卷')
+    expect(wrapper.text()).toContain('已有媒体，等待验证')
+    expect(wrapper.text()).toContain('已确认 1/4')
+    expect(wrapper.text()).not.toContain('只补缺卷')
+    store.tasks = [{ ...row, volume_gaps: [gap, { ...gap, volume: '3.3', waiting: false, reason: '超限' }] }]
+    await nextTick()
+    expect(wrapper.text()).toContain('只补缺卷')
+    expect(wrapper.text()).toContain('等待验证 1 卷')
+    store.tasks = [
+      {
+        ...row,
+        volume_gaps: [{ ...gap, volume: '3', waiting: false, directory: true, reason: '目录待更新，请普通重试' }],
+      },
+    ]
+    await nextTick()
+    expect(wrapper.text()).toContain('目录待更新')
+    expect(wrapper.text()).not.toContain('只补缺卷')
+    wrapper.unmount()
+  })
+
   it('repairs only missing volumes and blocks uncertain sends', async () => {
     const store = useTaskStore()
     const row = {

@@ -97,18 +97,16 @@
         >
           <details v-if="task.volume_gaps?.length" open>
             <summary>
-              {{
-                task.volume_gaps.some((g) => g.pending)
-                  ? '分卷回执待核对'
-                  : task.volume_gaps.some((g) => g.assembly)
-                    ? '组装待处理'
-                    : '部分完成，待补传'
-              }}
-              · {{ task.volume_gaps.length }} 卷
+              {{ volumeStatus(task.volume_gaps, true) }}
+              · {{ task.volume_gaps.length }} 项
+              <span v-if="task.volume_gaps.some((gap) => gap.waiting)">
+                · 等待验证 {{ task.volume_gaps.filter((gap) => gap.waiting).length }} 卷</span
+              >
             </summary>
             <p v-for="gap in task.volume_gaps" :key="gap.file_id + ':' + gap.volume" class="cleanup-ids">
               {{ gap.name }} · 第 {{ gap.volume }} 卷 · {{ gap.start.toFixed(3) }}–{{ gap.end.toFixed(3) }} 秒 ·
               {{ gap.reason }}
+              <span v-if="gap.total"> · 已确认 {{ gap.confirmed }}/{{ gap.total }}</span>
               <span v-if="gap.card_id"> · 占位消息 {{ gap.card_id }}</span>
               <n-button
                 v-if="gap.assembly && ['failed', 'paused', 'cancelled'].includes(task.status)"
@@ -131,7 +129,7 @@
             }}任务进入失败状态且仍有缺卷时，再选「只补缺卷」。
           </p>
           <n-button
-            v-else-if="task.status === 'failed' && task.volume_gaps?.some((g) => !g.assembly && !g.pending)"
+            v-else-if="task.status === 'failed' && task.volume_gaps?.some(needsUpload)"
             type="warning"
             size="small"
             :loading="volumeRetries.has(task.id)"
@@ -230,6 +228,7 @@
 </template>
 
 <script setup lang="ts">
+import { needsUpload, volumeStatus } from './volumeStatus'
 // 任务详情抽屉主文件: 抽屉壳 + 头部任务操作 + 并发调节写入单点;
 // 四个 Tab 展示与数据内聚于 drawer/ 三子组件与 console/TaskLogTerminal。
 import { ref, computed, watch, h, onScopeDispose } from 'vue'

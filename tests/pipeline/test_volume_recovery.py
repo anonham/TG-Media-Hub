@@ -125,6 +125,8 @@ def case(monkeypatch, fast_breathing):
         if name in fail:
             raise fail[name]
         self.output_ranges = {"v0": [kw["start_sec"], kw["end_sec"]]}
+        if settings.PIKPAK_FMP4_SPLIT_FANOUT or params().get("volume_plans", {}).get("f", {}).get("fanout"):
+            self.output_ranges["v0"].extend([1000, 40])
         return name, kw["end_sec"] - kw["start_sec"]
 
     monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
@@ -251,7 +253,7 @@ async def test_directory_and_only_remaining_child(case, monkeypatch, reject_fina
     case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
     case.fail["part003-02"] = TimeoutError()
     result = await case.run()
-    assert result.missing_volumes == ["3.1", "3.2"]
+    assert result.missing_volumes == ["3.2"] and result.waiting_volumes == ["3.1"]
     assert "0/2" in case.client.messages[102].message
     case.fail.clear()
     case.reads.clear()
@@ -303,8 +305,13 @@ async def test_directory_and_only_remaining_child(case, monkeypatch, reject_fina
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires ffmpeg")
-@pytest.mark.parametrize(("ext", "b_frames"), [("mp4", 0), ("ts", 0), ("mp4", 3)])
-async def test_actual_output_packet_join(tmp_path, ext, b_frames):
+@pytest.mark.parametrize(
+    ("ext", "b_frames", "count"), [("mp4", 0, 2), ("ts", 0, 2), ("mp4", 3, 2), ("mp4", 3, 3), ("ts", 0, 4)]
+)
+async def test_actual_output_packet_join(tmp_path, ext, b_frames, count):
+    from app.volume_ranges import verify_range
+
+    tracks = 2 if count == 4 else 1
     source = tmp_path / ("sample." + ext)
     await asyncio.to_thread(
         subprocess.run,
@@ -315,13 +322,20 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=160x96:r=10:d=16",
+            "testsrc2=s=160x96:r=10:d=24",
             "-f",
             "lavfi",
             "-i",
-            "sine=d=16:r=48000",
+            "sine=d=24:r=48000",
+            *(
+                ["-f", "lavfi", "-i", "sine=d=24:r=48000:f=700", "-map", "0:v", "-map", "1:a", "-map", "2:a"]
+                if tracks == 2
+                else []
+            ),
             "-c:v",
             "libx264",
+            "-crf",
+            "22",
             "-sc_threshold",
             "0",
             "-g",
@@ -343,7 +357,7 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
             chunks[idx] = data
 
         uploader = pipe.ZeroDiskFmp4StreamUploader(client=None, max_workers=2, queue_size=8)
-        uploader.verify_audio_tracks = 1
+        uploader.verify_audio_tracks = tracks
         await uploader.stream_to_telegram(
             pikpak_url=str(source),
             start_sec=a,
@@ -351,16 +365,25 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
             file_name="sample.mp4",
             copy_audio=True,
             inspect_sink=sink,
-            audio_copy_tracks=(0,) if ext == "ts" else None,
+            audio_copy_tracks=tuple(range(tracks)) if ext == "ts" else None,
             force_single_input=ext == "ts",
         )
         output = tmp_path / f"{a}.mp4"
         output.write_bytes(b"".join(chunks[i] for i in sorted(chunks)))
         return uploader.output_ranges, output
 
-    left, one = await produce(cut - 4, cut)
-    right, two = await produce(cut, cut + 4)
-    verify_join(left, right)
+    parts = []
+    previous = None
+    for i in range(count):
+        a = cut - 4 + i * 4
+        ranges, path = await produce(a, a + 4)
+        assert len(ranges) == 1 + tracks
+        verify_range(ranges, a, a + 4, legacy=False)
+        if previous:
+            verify_join(previous, ranges)
+        previous = ranges
+        parts.append(path)
+    assert len({p.stat().st_size for p in parts}) > 1
 
     def frames(file):
         raw = subprocess.check_output(
@@ -368,9 +391,9 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
         )
         return [line.split(b",")[5] for line in raw.splitlines() if not line.startswith(b"#")]
 
-    assert frames(one) + frames(two) == frames(source)[40:120]
+    assert [frame for part in parts for frame in frames(part)] == frames(source)[40 : 40 * (count + 1)]
 
-    def audio_packets(file):
+    def audio_packets(file, index):
         raw = subprocess.check_output(
             [
                 "ffmpeg",
@@ -380,7 +403,7 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
                 "-i",
                 str(file),
                 "-map",
-                "0:a:0",
+                f"0:a:{index}",
                 "-c:a",
                 "copy",
                 *(["-bsf:a", "aac_adtstoasc"] if file.suffix == ".ts" else []),
@@ -393,12 +416,12 @@ async def test_actual_output_packet_join(tmp_path, ext, b_frames):
             assert b"#extradata" in raw
         return [line.split(b",")[5] for line in raw.splitlines() if not line.startswith(b"#")]
 
-    original = audio_packets(source)
-    joined = audio_packets(one) + audio_packets(two)
-    assert len(joined) == 8 * 48000 // 1024
-    # AAC priming and TS start time can shift the first packet. The entire
-    # recovered sequence must still be contiguous in the original audio.
-    assert any(original[i : i + len(joined)] == joined for i in range(186, 191))
+    for index in range(tracks):
+        original = audio_packets(source, index)
+        joined = [packet for part in parts for packet in audio_packets(part, index)]
+        assert abs(len(joined) - 4 * count * 48000 / 1024) <= 0.5
+        # AAC priming and TS start time can shift the first packet.
+        assert any(original[i : i + len(joined)] == joined for i in range(186, 191))
     with pytest.raises(UnsafeCut):
         await produce(cut - 2, cut + 2)
 
@@ -679,11 +702,11 @@ async def test_conflicting_plan_or_request_stops_before_media_read(case, conflic
 
 
 async def test_fresh_upload_after_unsafe_join_only_replaces_failed_children(case, monkeypatch):
-    from app.core.pipeline.engines.pikpak import volume_publish
+    from app import volume_plan
 
     case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
     with monkeypatch.context() as context:
-        context.setattr(volume_publish, "verify_join", Mock(side_effect=UnsafeCut("bad join")))
+        context.setattr(volume_plan, "verify_join", Mock(side_effect=UnsafeCut("bad join")))
         assert (await case.run()).missing_volumes == ["3.1", "3.2"]
     assert len([msg for msg in case.client.messages.values() if msg.document]) == 4
     case.reads.clear()
@@ -763,7 +786,7 @@ async def test_second_expiry_keeps_staged_sibling_and_continues(case, monkeypatc
 
     monkeypatch.setattr(Telegram, "__call__", expire_twice)
     outcome = await case.run()
-    assert outcome.missing_volumes == ["1.1", "1.2"]
+    assert outcome.missing_volumes == ["1.1"] and outcome.waiting_volumes == ["1.2"]
     assert len(outcome.message_ids) == 4
     assert "0/2" in case.client.messages[100].message
     assert case.reads.count("part001-02") == 1
@@ -1035,7 +1058,7 @@ async def test_slow_child_gap_reuses_other_staged_child(case):
 
     case.fail.update({"part002": SlowVolumeError("stall"), "part002-02": SlowVolumeError("stall")})
     result = await case.run()
-    assert result.missing_volumes == ["2.1", "2.2"]
+    assert result.missing_volumes == ["2.2"] and result.waiting_volumes == ["2.1"]
     assert case.reads == ["part001", "part002", "part002-01", "part002-02", "part003", "part004", "part005"]
     assert result.message_ids == [100, 102, 103, 104]
     await repair()
@@ -1899,7 +1922,12 @@ async def test_child_assembly_preserves_verified_ranges_and_directory(case, monk
     assert result.assembly_volumes == ["2.1"] and children[1]["media"]
     assert "组装待处理" in case.client.messages[101].message
     case.reads.clear()
-    await repair()
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as conflict:
+        await repair()
+    assert conflict.value.status_code == 409
+    assert result.waiting_volumes == ["2.2"]
     assert (await case.run()).assembly_volumes == ["2.1"]
     assert not case.reads
     Repo.update_status("task", "failed")
@@ -2109,8 +2137,370 @@ async def test_release_and_review_accept_only_canonical_volume_keys():
     from app.models.task import ReconcilePartRequest, ReleaseAssemblyRequest
 
     for model, extra in ((ReleaseAssemblyRequest, {}), (ReconcilePartRequest, {"part_index": 1, "msg_id": None})):
-        for key in ("1", "10.1", "23.2"):
+        for key in ("1", "10.1", "23.2", "1.3", "1.4", "1.1.2"):
             assert model(file_id="f", volume_key=key, expected_updated_at=1, **extra).volume_key == key
-        for key in ("", "0", "01", "-1", "1.0", "1.3", "1.1.2", " 1", "1 "):
+        for key in ("", "0", "01", "-1", "1.0", "1.5", "1.1.2.1", " 1", "1 "):
             with pytest.raises(ValidationError):
                 model(file_id="f", volume_key=key, expected_updated_at=1, **extra)
+
+
+@pytest.fixture
+def multi(case, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 3)
+    case.probe.return_value = (".mp4", True, 40.0, list(range(1, 40)))
+    case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    return case
+
+
+def nodes():
+    return {v["key"]: v for v in params()["volume_plans"]["f"]["volumes"]}
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("staged", [0, 1])
+async def test_n_way_restart_preserves_order_and_scope(multi, monkeypatch, count, staged):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", count)
+    multi.fail[f"part003-{staged + 1:02}"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await multi.run()
+    saved = nodes()
+    assert len(saved) == 5 + count
+    assert saved["3"]["directory"]
+    assert len(multi.client.messages) == 2
+    assert [k for k, v in saved.items() if v.get("media") and v["parent"]] == (["3.1"] if staged else [])
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 0)
+    multi.fail.clear()
+    multi.reads.clear()
+    result = await multi.run()
+    assert multi.reads == [*(f"part003-{i:02}" for i in range(staged + 1, count + 1)), "part004", "part005"]
+    assert len(result.message_ids) == count + 4
+    current = nodes()
+    for k in ("1", "2", "4", "5"):
+        assert current[k]["spec"] == saved[k]["spec"]
+    assert current["1"] == saved["1"]
+    card = current["3"]["card"]
+    assert f"已补齐 {count}/{count}" in card["caption"]
+    for i in range(1, count + 1):
+        msg = current[f"3.{i}"]["message"]
+        assert f"{i}/{count}]" in msg["caption"]
+        assert msg["link"] in card["caption"]
+    assert (await multi.run()).message_ids == result.message_ids
+    history = Mock()
+    for _ in range(2):
+        assert Repo.commit_pikpak_item_published(
+            "task", clear_checkpoint_fid="f", record_history_fn=history, add_pending_cleanup_ids=["f"]
+        )
+    history.assert_called_once()
+    assert not params()["volume_plans"] and params()["pending_cleanup_ids"] == ["f"]
+    mapping = params()["volume_history"]["f"]["messages"]
+    assert mapping["3"]["card"]["id"] == card["id"] and "access_hash" not in str(mapping)
+
+
+@pytest.mark.parametrize("again", [False, True])
+async def test_middle_gap_reuses_both_neighbors_and_only_replaces_selected_leaf(multi, again):
+    multi.fail["part003-02"] = TimeoutError()
+    result = await multi.run()
+    assert result.missing_volumes == ["3.2"]
+    assert result.waiting_volumes == ["3.1", "3.3"]
+    original = nodes()
+    assert original["5"]["message"]
+    assert "已有媒体，等待验证" in original["3"]["card"]["caption"]
+    assert [v.volume for v in TaskResponse.model_validate(Repo.get_by_id("task")).volume_gaps if v.waiting] == [
+        "3.1",
+        "3.3",
+    ]
+    multi.reads.clear()
+    multi.fail.clear()
+    if again:
+        multi.fail["part003-02"] = pipe.PartOversizeError(3, 101, 100)
+    await repair()
+    assert params()["volume_repair"] == {"f": ["3.2"]}
+    result = await multi.run()
+    assert not (result.missing_volumes or result.waiting_volumes or result.unfinished_directories)
+    assert multi.reads == (["part003-02", "part003-02-01", "part003-02-02"] if again else ["part003-02"])
+    current = nodes()
+    assert current["3"]["card"]["id"] == original["3"]["card"]["id"]
+    assert current["5"] == original["5"]
+    for k in ("3.1", "3.3"):
+        assert current[k]["binding"] == original[k]["binding"]
+        assert current[k]["message"]["link"] in current["3"]["card"]["caption"]
+    if again:
+        assert "第 3.2.2 卷" in current["3"]["card"]["caption"]
+        assert current["3.2.1"]["spec"]["end_sec"] == current["3.2.2"]["spec"]["start_sec"]
+        assert current["3.3"]["message"]["id"] > current["3.2.2"]["message"]["id"]
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+
+
+async def test_middle_gap_repair_does_not_send_unstarted_siblings(multi):
+    multi.fail["part003-02"] = TimeoutError()
+    multi.fail["part003-03"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await multi.run()
+    await repair()
+    multi.fail.clear()
+    multi.reads.clear()
+    result = await multi.run()
+    assert multi.reads == ["part003-02"]
+    assert "3.3" in result.unfinished_volumes and result.message_ids == [100, 101]
+    assert not nodes()["3.3"].get("media")
+    with pytest.raises(ValueError, match="尚未全部确认"):
+        Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+
+
+async def test_last_boundary_mismatch_keeps_independent_staged_output(multi, monkeypatch):
+    stream = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    async def mismatch(uploader, **kw):
+        result = await stream(uploader, **kw)
+        if "part003-03" in kw["file_name"]:
+            uploader.output_ranges["v0"][0] -= 0.04
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", mismatch)
+        result = await multi.run()
+    assert result.missing_volumes == ["3.3"]
+    assert result.waiting_volumes == ["3.1", "3.2"]
+    assert len(result.message_ids) == 4
+    await repair()
+    multi.reads.clear()
+    assert len((await multi.run()).message_ids) == 7
+    assert multi.reads == ["part003-03"]
+
+
+async def test_nested_depth_stop_and_manual_retry(multi):
+    multi.fail["part003-02"] = multi.fail["part003"]
+    multi.fail["part003-02-01"] = multi.fail["part003"]
+    assert (await multi.run()).missing_volumes == ["3.2.1"]
+    assert "层数" in nodes()["3.2.1"]["gap"]
+    await repair()
+    multi.fail.clear()
+    multi.reads.clear()
+    assert len((await multi.run()).message_ids) == 8
+    assert multi.reads == ["part003-02-01"]
+
+
+async def test_directory_edit_unknown_restart_reconciles_without_duplicate(multi, monkeypatch):
+    original = Telegram.__call__
+
+    async def interrupt(client, request):
+        if isinstance(request, functions.messages.EditMessageRequest) and "已补齐 2/3" in request.message:
+            await original(client, request)
+            raise asyncio.CancelledError
+        return await original(client, request)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Telegram, "__call__", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await multi.run()
+    mid = nodes()["3"]["pending"]["edit"]
+    assert "已补齐 2/3" in multi.client.messages[mid].message
+    multi.reads.clear()
+    result = await multi.run()
+    assert multi.reads == ["part004", "part005"]
+    assert not result.pending_volumes
+    assert nodes()["3"]["card"]["id"] == mid
+    assert "已补齐 3/3" in multi.client.messages[mid].message
+    assert len(multi.client.messages) == 8
+
+
+async def test_maximum_directory_and_compact_links(multi, monkeypatch):
+    from app.config import settings
+    from app.volume_plan import card_caption, children_by_parent, leaves
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 4)
+    for i in range(1, 5):
+        multi.fail[f"part003-{i:02}"] = multi.fail["part003"]
+    assert len((await multi.run()).message_ids) == 12
+    plan = params()["volume_plans"]["f"]
+    root = plan["volumes"][2]
+    plan["identity"]["name"] = "🎬" * 300
+    group = leaves(children_by_parent(plan), root)
+    for child in group:
+        child["message"]["link"] = "https://t.me/c/1234567890123456789/2147483647"
+        child["spec"].update(start_sec=100000000.1, end_sec=100000000.2)
+    text = card_caption(plan, root, group)
+    assert "8/8" in text and len(text.encode("utf-16-le")) <= 2048
+    assert all(c["key"] in text for c in group) and text.count("https://") == 8
+
+
+@pytest.mark.parametrize("damage", ["hole", "overlap", "orphan", "cycle", "duplicate", "short", "version", "order"])
+async def test_malformed_tree_fails_before_recovery(multi, damage):
+    from app.volume_plan import signature
+
+    multi.fail["part003-01"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await multi.run()
+    plan = params()["volume_plans"]["f"]
+    first, middle, last = plan["volumes"][-3:]
+    if damage in ("hole", "overlap"):
+        middle["spec"]["start_sec"] += 1 if damage == "hole" else -1
+        middle["spec"]["duration_sec"] = middle["spec"]["end_sec"] - middle["spec"]["start_sec"]
+    elif damage == "orphan":
+        last["parent"] = "6"
+    elif damage == "cycle":
+        middle["parent"] = last["key"]
+        last["parent"] = middle["key"]
+    elif damage == "duplicate":
+        middle["key"] = first["key"]
+    elif damage == "short":
+        first["spec"].update(end_sec=16.5, duration_sec=0.5)
+        middle["spec"].update(start_sec=16.5, duration_sec=middle["spec"]["end_sec"] - 16.5)
+    elif damage == "version":
+        plan["layout_version"] = 3
+    else:
+        plan["volumes"][-2:] = [last, middle]
+    plan["signature"] = signature(plan)
+    Repo.merge_params("task", {"volume_plans": {"f": plan}})
+    multi.reads.clear()
+    with pytest.raises(UnconfirmedPartError):
+        await multi.run()
+    assert not multi.reads and params()["volume_plans"]["f"] == plan
+
+
+async def test_replacement_bounds_and_protected_nodes(multi, monkeypatch):
+    from app import volume_plan
+
+    multi.fail["part003-01"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await multi.run()
+    plan = params()["volume_plans"]["f"]
+    root = plan["volumes"][3]
+    for cuts in ([], [25, 26, 27, 28], [25, 25], [28, 27], [24.5], [float("nan")]):
+        with pytest.raises(ValueError, match="子卷"):
+            volume_plan.replacement(plan, root, cuts)
+    for field in ("media", "message", "pending", "assembly"):
+        with pytest.raises(ValueError, match="已有成果"):
+            volume_plan.replacement(plan, {**root, field: {"id": 1}}, [28])
+    monkeypatch.setattr(volume_plan, "MAX_VOLUMES", len(plan["volumes"]) + 2)
+    assert len(volume_plan.replacement(plan, root, [28])) == 2
+    with pytest.raises(ValueError, match="卷数"):
+        volume_plan.replacement(plan, root, [26, 29])
+
+
+@pytest.mark.parametrize("boundary", ["head", "tail", "missing", "clock", "overlap", "duplicate"])
+async def test_audio_evidence_at_last_join(boundary):
+    from app.volume_plan import coverage_errors
+
+    group = [
+        dict(
+            key=str(i),
+            spec=dict(start_sec=i, end_sec=i + 1),
+            ranges={"v0": [i, i + 1, 1000, 40], "a1": [i, i + 1, 48000, 1024], "a2": [i, i + 1, 44100, 1024]},
+        )
+        for i in range(4)
+    ]
+    last = group[-1]["ranges"]
+    if boundary == "head":
+        last["a2"][0] += 1024 / 44100
+    elif boundary == "tail":
+        last["a2"][1] -= 1 / 44100
+    elif boundary == "missing":
+        last.pop("a2")
+    elif boundary == "clock":
+        last["a2"][2] = 48000
+    elif boundary == "overlap":
+        group[2]["ranges"]["a2"][1] += 1 / 44100
+    else:
+        last["a2"] = group[2]["ranges"]["a2"]
+    faults = coverage_errors({"fanout": 4}, group)
+    assert "3" in faults and "0" not in faults and "1" not in faults
+
+
+async def test_partial_prediction_is_not_committed_on_long_gop(multi, monkeypatch):
+    from app.core.fmp4_transfer import TransferHistory
+    from app.core.pipeline.engines.pikpak import volume_publish
+
+    monkeypatch.setattr(TransferHistory, "at_risk", Mock(side_effect=[False, False, True, False, False]))
+    monkeypatch.setattr(volume_publish, "nearby_keyframe", AsyncMock(side_effect=[19, UnsafeCut("长 GOP")]))
+    multi.fail.clear()
+    assert len((await multi.run()).message_ids) == 5
+    assert len(nodes()) == 5 and "needs_cut" not in nodes()["3"]
+
+
+async def test_conflicting_layout_rereads_winner_and_stops_before_first_child(multi, monkeypatch):
+    store = multi.engine._store
+    save = store.save_volume_plan
+    fetch = AsyncMock(wraps=store.get_by_id)
+    monkeypatch.setattr(store, "get_by_id", fetch)
+
+    async def race(tid, fid, plan, revision):
+        if len(plan["volumes"]) > 5:
+            await save(tid, fid, params()["volume_plans"][fid], revision)
+        await save(tid, fid, plan, revision)
+
+    monkeypatch.setattr(store, "save_volume_plan", race)
+    with pytest.raises(UnconfirmedPartError):
+        await multi.run()
+    assert fetch.await_count >= 2
+    assert multi.ctx.volume_plans["f"] == params()["volume_plans"]["f"]
+    assert multi.reads == ["part001", "part002", "part003"]
+    assert nodes()["3"]["needs_cut"] and len(nodes()) == 5
+
+
+async def test_cancel_on_last_n_way_receipt_then_resume_without_media_io(multi):
+    multi.ctx.is_cancelled = lambda: len(multi.client.messages) == 8
+    with pytest.raises(UploadCancelledError):
+        await multi.run()
+    assert nodes()["5"]["message"] and not params().get("pending_cleanup_ids")
+    Repo.update_status("task", "cancelled")
+    assert "task" not in Repo.clear_finished()
+    multi.ctx.is_cancelled = lambda: False
+    multi.reads.clear()
+    Repo.update_status("task", "running")
+    assert len((await multi.run()).message_ids) == 7
+    assert not multi.reads and len(multi.client.messages) == 8
+
+
+async def test_n_way_manual_receipt_recovery_and_skip_guard(multi, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.models.task import ReconcilePartRequest
+
+    original = Telegram.__call__
+
+    async def lose_response(client, request):
+        if isinstance(request, functions.messages.SendMediaRequest) and " · 3/3]" in request.message:
+            client.action = "lost"
+            client.hidden = True
+        return await original(client, request)
+
+    monkeypatch.setattr(Telegram, "__call__", lose_response)
+    assert (await multi.run()).pending_volumes == ["3.3"]
+    Repo.update_status("task", "failed")
+    with pytest.raises(HTTPException) as blocked:
+        await TaskLifecycleService.get_skip_candidate("task")
+    assert blocked.value.status_code == 409
+    preview = await TaskLifecycleService.get_unconfirmed_parts("task")
+    assert [p.volume_key for p in preview.parts] == ["3.3"]
+    mid = next(m.id for m in multi.client.messages.values() if " · 3/3]" in m.message)
+    await TaskLifecycleService.reconcile_part(
+        "task",
+        ReconcilePartRequest(
+            file_id="f", part_index=3, volume_key="3.3", msg_id=mid, expected_updated_at=preview.updated_at
+        ),
+    )
+    multi.reads.clear()
+    assert not (await multi.run()).pending_volumes
+    assert not multi.reads and len(multi.client.messages) == 8
+    assert nodes()["3.3"]["message"]["link"] in nodes()["3"]["card"]["caption"]
+
+
+async def test_directory_edit_refused_reuses_children_and_tracks_new_card(multi):
+    multi.fail["part003"] = TimeoutError()
+    assert (await multi.run()).missing_volumes == ["3"]
+    original = nodes()["3"]["card"]
+    await repair()
+    multi.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    multi.client.action = errors.MessageEditTimeExpiredError(None)
+    multi.reads.clear()
+    assert len((await multi.run()).message_ids) == 7
+    updated = nodes()["3"]["card"]
+    assert updated["id"] != original["id"] and updated["media_id"] == original["media_id"]
+    assert "已补齐 3/3" in updated["caption"]
+    assert multi.reads == ["part003", "part003-01", "part003-02", "part003-03"]
+    assert multi.client.messages[original["id"]].message == original["caption"]

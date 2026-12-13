@@ -3,9 +3,76 @@
 import hashlib
 import json
 import math
+from itertools import pairwise
 from typing import Any
 
+from app.volume_ranges import UnsafeCut, verify_join, verify_range
+
 Record = dict[str, Any]
+
+MAX_FANOUT = 4
+MAX_DEPTH = 2
+MAX_LEAVES = 8
+MAX_VOLUMES = 1024  # includes retired nodes
+MIN_SECONDS = 1.0
+
+
+def children_by_parent(plan: Record) -> dict[str, list[Record]]:
+    groups: dict[str, list[Record]] = {}
+    for v in plan["volumes"]:
+        groups.setdefault(v["parent"], []).append(v)
+    return groups
+
+
+def leaves(groups: dict[str, list[Record]], v: Record) -> list[Record]:
+    if v["key"] not in groups:
+        return [v]
+    return [leaf for child in groups[v["key"]] for leaf in leaves(groups, child)]
+
+
+def check_capacity(plan: Record, v: Record, count: int) -> None:
+    if type(count) is not int or not 2 <= count <= MAX_FANOUT:
+        raise ValueError("子卷数量越界")
+    groups = children_by_parent(plan)
+    if v["key"] in groups or any(v.get(k) for k in ("media", "assembly", "pending", "message")):
+        raise ValueError("禁止重新切分已有成果")
+    if not plan.get("fanout"):
+        if count != 2 or v["parent"]:
+            raise ValueError("旧计划仅允许主卷二分")
+        return
+    root = groups[""][v["spec"]["part_index"] - 1]
+    if (
+        v["key"].count(".") >= MAX_DEPTH
+        or len(plan["volumes"]) + count > MAX_VOLUMES
+        or len(leaves(groups, root)) + count - 1 > MAX_LEAVES
+        or v["spec"]["duration_sec"] < count * MIN_SECONDS
+    ):
+        raise ValueError("已达切分层数、卷数或最小时长限制")
+
+
+def replacement(plan: Record, v: Record, cuts: list[float]) -> list[Record]:
+    """Build a local replacement without touching sibling identities or the journal."""
+    check_capacity(plan, v, len(cuts) + 1)
+    spec = v["spec"]
+    points = [spec["start_sec"], *cuts, spec["end_sec"]]
+    result = []
+    for index, (a, b) in enumerate(pairwise(points), 1):
+        if not math.isfinite(b) or b - a < MIN_SECONDS:
+            raise ValueError("子卷切点不安全")
+        child = dict(
+            spec,
+            start_sec=a,
+            end_sec=b,
+            duration_sec=b - a,
+            is_blind=False,
+            part_name=f"{spec['part_name'][:-4]}-{index:02}.mp4",
+        )
+        result.append(dict(key=f"{v['key']}.{index}", parent=v["key"], spec=child))
+    return result
+
+
+class RevisionConflict(ValueError):
+    """Another writer advanced this file's journal."""
 
 
 def digest(value: Any) -> str:
@@ -15,7 +82,10 @@ def digest(value: Any) -> str:
 
 
 def signature(plan: Record) -> str:
-    return digest([plan["identity"], [(v["key"], v["parent"], v["spec"]) for v in plan["volumes"]]])
+    structure = [(v["key"], v["parent"], v["spec"]) for v in plan["volumes"]]
+    if "fanout" in plan:
+        return digest([plan["layout_version"], plan["fanout"], plan["identity"], structure])
+    return digest([plan["identity"], structure])
 
 
 def input_binding(plan: Record, v: Record) -> str:
@@ -45,6 +115,8 @@ def card_caption(plan: Record, v: Record, children: list[Record]) -> str:
         for x in children:
             receipt = x.get("message")
             status = "回执待核对" if x.get("pending") else "⏳ 待补传"
+            if x.get("media") and not x.get("pending"):
+                status = "已有媒体，等待验证" if x.get("waiting") else "已有媒体，待发送"
             if x.get("assembly"):
                 status = "组装待处理"
             if receipt:
@@ -52,28 +124,36 @@ def card_caption(plan: Record, v: Record, children: list[Record]) -> str:
             lines.append(f"第 {x['key']} 卷 · {x['spec']['start_sec']:.3f}–{x['spec']['end_sec']:.3f} 秒 · {status}")
     else:
         lines = ["⏳ 分卷待补传", header, "后续将优先在此处补齐。"]
-    return "\n".join(lines) + f"\n#{plan['token']}_{v['key'].replace('.', '_')}"
+    marker = f"\n#{plan['token']}_{v['key'].replace('.', '_')}"
+    text = "\n".join(lines) + marker
+    if children and len(text.encode("utf-16-le")) > 2048:
+        # Keep every stable key and target even with a long non-BMP filename.
+        lines = [
+            lines[0],
+            *(f"{x['key']} · {line.rsplit(' · ', 1)[1]}" for x, line in zip(children, lines[2:], strict=True)),
+        ]
+        text = "\n".join(lines) + marker
+    if len(text.encode("utf-16-le")) > 2048:
+        raise ValueError("分卷目录超过说明长度限制")
+    return text
 
 
 def unfinished_directories(plan: Record) -> list[str]:
     """Derive outstanding final updates from confirmed child and card receipts."""
-    children_by_parent: dict[str, list[Record]] = {}
-    for v in plan["volumes"]:
-        if v["parent"]:
-            children_by_parent.setdefault(v["parent"], []).append(v)
+    groups = children_by_parent(plan)
     return [
         root["key"]
         for root in plan["volumes"]
         if root.get("directory")
         and not root.get("pending")
-        and (children := children_by_parent.get(root["key"]))
+        and (children := leaves(groups, root))
         and all(v.get("message") for v in children)
         and root.get("card", {}).get("caption") != card_caption(plan, root, children)
     ]
 
 
 def discard_media(volume: Record) -> None:
-    for key in ("media", "binding", "ranges"):
+    for key in ("media", "binding", "ranges", "waiting"):
         volume.pop(key, None)
 
 
@@ -106,6 +186,10 @@ def check_transition(previous: Record, current: Record) -> None:
 
 
 def _check_operation(plan: Record, volume: Record) -> None:
+    if volume.get("waiting") and (
+        not volume.get("media") or not volume["parent"] or volume.get("message") or volume.get("gap")
+    ):
+        raise ValueError("等待验证的子卷缺少媒体或状态冲突")
     if "assembly" in volume:
         state = volume["assembly"]
         if (
@@ -162,51 +246,99 @@ def validate(plan: Record) -> None:
     if (
         plan.get("journal_version", 1) not in (1, 2)
         or plan["identity"]["version"] != 1
+        or type(plan["identity"].get("paged")) is not bool
         or signature(plan) != plan["signature"]
     ):
         raise ValueError("分卷计划签名冲突，请人工核对")
     volumes = plan["volumes"]
-    roots = [v for v in volumes if not v["parent"]]
+    groups = children_by_parent(plan)
+    roots = groups.get("", [])
+    modern = plan.get("layout_version", 1) == 2
+    if (
+        plan.get("layout_version", 1) not in (1, 2)
+        or modern != ("fanout" in plan)
+        or (
+            modern
+            and (
+                type(plan["fanout"]) is not int
+                or not 2 <= plan["fanout"] <= MAX_FANOUT
+                or len(volumes) > MAX_VOLUMES
+                or plan.get("journal_version") != 2
+            )
+        )
+    ):
+        raise ValueError("分卷布局版本或数量冲突")
     if not roots or len({v["key"] for v in volumes}) != len(volumes):
         raise ValueError("分卷计划不完整")
-    expected = 0.0
-    keys = set()
     messages = _check_operations(plan, volumes)
+    visited: set[str] = set()
+    expected = 0.0
     for i, root in enumerate(roots, 1):
-        spec = root["spec"]
-        if root["key"] != str(i) or spec["start_sec"] != expected:
+        if root["key"] != str(i) or root["spec"]["start_sec"] != expected:
             raise ValueError("主卷边界冲突")
-        keys.add(root["key"])
-        children = [v for v in volumes if v["parent"] == root["key"]]
-        if children:
-            if (
-                len(children) != 2
-                or root.get("assembly")
-                or root.get("message")
-                or root.get("pending", {}).get("kind") == "video"
-            ):
-                raise ValueError("父卷替换关系冲突")
-            if [v["key"] for v in children] != [f"{i}.1", f"{i}.2"]:
-                raise ValueError("子卷身份冲突")
-        for leaf in children or [root]:
-            keys.add(leaf["key"])
-            part = leaf["spec"]
-            end = part["end_sec"]
-            if (
-                part["start_sec"] != expected
-                or not math.isfinite(end)
-                or end <= expected
-                or part["part_index"] != i
-                or part["total_parts"] != len(roots)
-                or abs(part["duration_sec"] - (end - expected)) > 1e-6
-            ):
-                raise ValueError("子卷覆盖范围冲突")
-            expected = end
-            _check_receipt(leaf, messages)
-        if expected != spec["end_sec"]:
-            raise ValueError("子卷未覆盖父卷")
-    if len(keys) != len(volumes) or expected != plan["identity"]["duration"]:
+        _check_tree(root, groups, visited, messages, modern, i, len(roots))
+        expected = root["spec"]["end_sec"]
+        if modern and len(leaves(groups, root)) > MAX_LEAVES:
+            raise ValueError("子卷过多")
+    if len(visited) != len(volumes) or expected != plan["identity"]["duration"]:
         raise ValueError("分卷计划有缺失或孤立子卷")
+
+
+def _check_tree(
+    v: Record,
+    groups: dict[str, list[Record]],
+    visited: set[str],
+    messages: set[int],
+    modern: bool,
+    index: int,
+    total: int,
+) -> None:
+    key = v["key"]
+    visited.add(key)
+    spec = v["spec"]
+    expected, end = spec["start_sec"], spec["end_sec"]
+    if (
+        not math.isfinite(end)
+        or end <= expected
+        or spec["part_index"] != index
+        or spec["total_parts"] != total
+        or not math.isfinite(spec["duration_sec"])
+        or abs(spec["duration_sec"] - (end - expected)) > 1e-6
+        or (modern and v["parent"] and end - expected < MIN_SECONDS)
+    ):
+        raise ValueError("子卷覆盖范围冲突")
+    children = groups.get(key, [])
+    if not children:
+        if v.get("directory"):
+            raise ValueError("孤立分卷目录")
+        _check_receipt(v, messages)
+        return
+    if (
+        not 2 <= len(children) <= (MAX_FANOUT if modern else 2)
+        or key.count(".") >= (MAX_DEPTH if modern else 1)
+        or any(v.get(k) for k in ("assembly", "message", "media", "gap", "needs_cut"))
+        or v.get("pending", {}).get("kind") == "video"
+        or (modern and not v["parent"] and not v.get("directory"))
+        or (v["parent"] and (v.get("directory") or v.get("card") or v.get("pending")))
+    ):
+        raise ValueError("父卷替换关系冲突")
+    for number, child in enumerate(children, 1):
+        if (
+            child["key"] != f"{key}.{number}"
+            or child["spec"]["start_sec"] != expected
+            or (
+                modern
+                and (
+                    child["spec"]["is_blind"]
+                    or child["spec"]["part_name"] != f"{spec['part_name'][:-4]}-{number:02}.mp4"
+                )
+            )
+        ):
+            raise ValueError("子卷身份或边界冲突")
+        _check_tree(child, groups, visited, messages, modern, index, total)
+        expected = child["spec"]["end_sec"]
+    if expected != end:
+        raise ValueError("子卷未覆盖父卷")
 
 
 def _check_receipt(leaf: Record, messages: set[int]) -> None:
@@ -229,10 +361,21 @@ def _reason(v: Record) -> str:
             "requested": "组装结果未知，尚未发帖",
             "repair": "分块缺失，组装待处理，尚未发帖",
         }[state["phase"]]
+    if v.get("waiting"):
+        return "已有媒体，等待验证"
+    if v.get("directory"):
+        return "目录待更新，请普通重试"
     return str(v["gap"])
 
 
 def gaps(plan: Record) -> list[Record]:
+    directories = unfinished_directories(plan)
+    groups = children_by_parent(plan)
+    progress = {}
+    for root in groups[""]:
+        if root["key"] in groups:
+            group = leaves(groups, root)
+            progress[root["key"]] = (sum(bool(c.get("message")) for c in group), len(group))
     return [
         dict(
             file_id=plan["identity"]["file"],
@@ -241,20 +384,51 @@ def gaps(plan: Record) -> list[Record]:
             start=v["spec"]["start_sec"],
             end=v["spec"]["end_sec"],
             reason=_reason(v),
+            waiting=bool(v.get("waiting") and not v.get("pending")),
+            confirmed=progress.get(v["key"].split(".")[0], (0, 0))[0],
+            total=progress.get(v["key"].split(".")[0], (0, 0))[1],
+            directory=v["key"] in directories,
             assembly=bool(v.get("assembly")),
             pending=bool(v.get("pending")),
             card_id=v.get("card", {}).get("id"),
         )
         for v in plan["volumes"]
-        if v.get("gap") or v.get("pending") or v.get("assembly")
+        if v.get("gap") or v.get("pending") or v.get("assembly") or v.get("waiting") or v["key"] in directories
     ]
+
+
+def coverage_errors(plan: Record, group: list[Record]) -> dict[str, str]:
+    """Attribute invalid spans first, so a single bad leaf cannot invalidate its neighbors."""
+    errors: dict[str, str] = {}
+    for v in group:
+        spec = v["spec"]
+        try:
+            verify_range(v.get("ranges", {}), spec["start_sec"], spec["end_sec"], legacy="fanout" not in plan)
+        except UnsafeCut as exc:
+            errors[v["key"]] = str(exc)
+    invalid = set(errors)
+    for left, right in pairwise(group):
+        if left["key"] in invalid or right["key"] in invalid:
+            continue
+        try:
+            verify_join(left["ranges"], right["ranges"])
+        except UnsafeCut as exc:
+            # Neither endpoint can be trusted without independent evidence.
+            errors[left["key"]] = errors[right["key"]] = str(exc)
+    return errors
 
 
 def completed_mapping(plan: Record) -> Record:
     validate(plan)
     parents = {v["parent"] for v in plan["volumes"]}
-    if gaps(plan) or any(v["key"] not in parents and not v.get("message") for v in plan["volumes"]):
+    if any(not g["directory"] for g in gaps(plan)) or any(
+        v["key"] not in parents and not v.get("message") for v in plan["volumes"]
+    ):
         raise ValueError("分卷尚未全部确认，禁止入账或清理")
+    groups = children_by_parent(plan)
+    for root in groups[""]:
+        if root["key"] in groups and (errors := coverage_errors(plan, leaves(groups, root))):
+            raise UnsafeCut(next(iter(errors.values())))
     if unfinished_directories(plan):
         raise ValueError("分卷目录尚未更新，禁止入账或清理")
     return dict(

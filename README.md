@@ -136,10 +136,11 @@ flowchart TB
 ### 任务中心全景抽屉
 - 任务矩阵支持按状态（pending/queued/running/paused/completed/failed/cancelled）、类型（download_link/download_range/forward_channel/publish_folder/publish_pikpak）、账号与关键词筛选，服务端分页并返回全库级 `status_counts` 统计（`app/api/tasks.py`）。
 - 单任务/批量暂停、恢复、重试、取消、删除与清空已完成；整队暂停/恢复（`/api/tasks/queue/pause|resume`）（`app/api/tasks.py`）。
-- PikPak 队列中的 fMP4 发布会保留已发分卷。超限或临时分块过期时仅尝试拆分受影响的卷。子卷沿用主卷号，例如第 3 卷拆成 3.1 和 3.2。找不到安全切点或无法验证音视频衔接时，该卷会留待补传。
+- PikPak 队列中的 fMP4 发布会保留已发分卷。超限或临时分块过期时仅尝试拆分受影响的卷。默认局部二分。实验性多分卷可把第 3 卷替换为 3.1、3.2、3.3，其他主卷的文件名、边界和链接保持不变。找不到安全切点或无法验证音视频衔接时，该卷会留待补传。
 - 暂停的任务先点「恢复」，已取消的任务先点「重试」。任务处于失败状态、仍有缺卷且所有分卷回执已核对时，点「只补缺卷」可复用已上传媒体，优先替换原占位卡。一个缺口需要多个子卷时，原卡会改成带播放链接的目录。其他完整文件按原策略清理，缺卷文件保留源文件和检查点。
+- 「已有媒体，等待验证」表示相邻卷尚未齐备。只缺 3.2 时，「只补缺卷」会复用 3.1 和 3.3，等整组音视频衔接通过校验后再发布。如果仅剩「目录待更新」，用普通重试续写目录。
 - 「组装待处理」表示本卷尚未发帖，无需查频道。普通恢复不会自动重传这一卷。需要重传时，在任务详情按卷选择「转为缺卷」，再使用「只补缺卷」。转为缺卷会放弃该卷的临时上传输入。新视频文案末尾包含计划和卷号标记，用于区分同一媒体的多次发布。
-- 遇到「回执待核对」，先核对频道、文件及卷号。确认已送达就填写消息 ID，确认未送达才选择重发。恢复时会回读消息，无法确认时保留记录。取消任务只停止后续传输。普通重试继续尚未发送的卷，已耗尽尝试的缺卷需要手动补传。清空已结束任务会跳过仍有 fMP4 计划或 Raw/VSSE 分卷回执的任务，单独删除任务会丢弃它的恢复记录。
+- 遇到「回执待核对」，先核对频道、文件及卷号。确认已送达就填写消息 ID，确认未送达才选择重发。恢复时会回读消息，无法确认时保留记录。取消任务只停止后续传输。普通重试继续尚未发送的卷，已耗尽尝试的缺卷需要手动补传。清空已结束任务会跳过仍有 fMP4 计划、已结算分卷的待清理记录或 Raw/VSSE 分卷回执的任务，单独删除任务会丢弃它的恢复记录。
 - 全景抽屉：实时速度 SVG 折线（25 点滚动窗口）、ETA、DC 线程分布、执行 Worker、重试计数、断点文件反查（.part/.meta）、任务级流式日志终端（级别过滤 + 关键字搜索 + 一键导出）与转发覆盖账本视图（`frontend/src/components/tasks/TaskDetailDrawer.vue`）。
 - 调度器全景：全局并发上限（默认 3，1~20 可热调）、单账号配额、全局 32 线程下载水门（`MAX_GLOBAL_DOWNLOAD_THREADS = 32`）、游标滚动扫描（批次 50/预算 500）与错峰启动抖动（`app/core/scheduler.py`）。
 
@@ -228,6 +229,8 @@ uv run python run.py
 
 ## 📖 API 接口索引
 
+任务列表和详情的 `volume_gaps` 用 `waiting` 区分已有媒体、等待验证的卷，用 `directory` 标记待更新的目录，`confirmed/total` 表示同一主卷下已确认和计划交付的子卷数。对账和释放组装输入时请传回原始 `volume_key`，例如 `3.2.1`。
+
 Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 仅在本机直连模式开放。公网部署可凭 `X-API-Key` 程序化拉取 `/openapi.json`。通过前置门禁后，匿名公网文档请求返回 `404`。
 
 `GET /api/auth/status` 公开。默认 Userbot 准入前，`GET /api/telegram/status` 提供受限引导状态。准入后若配置了 `API_KEY`，该接口需要 `X-API-Key`。Key 校验与 Web 2FA 登录也使用 `X-API-Key`，受限期原生登录使用部署者引导认证。正常业务路由在配置 `API_KEY` 后均要求 `X-API-Key` + `X-2FA-Token` 双凭据（挂载关系见 `app/api/__init__.py`）：
@@ -293,6 +296,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `PREMIUM_MAX_FILE_SIZE_MB` | ❌ | `4000` | Premium 账号单文件上传上限（MB）；协议绝对硬顶 4096 MiB (4.00 GiB) 不可逾越（`app/config.py`） |
 | `USERBOT_UPLOAD_THRESHOLD` | ❌ | `30` | 发布分流阈值，**按 MB 解析**：超过阈值的文件自动切 Userbot 上传，否则走 Bot 轮询。设置中心动态项 `userbot_upload_threshold_mb` 优先生效，本变量仅在该动态项缺失时兜底（`app/config.py`） |
 | `DEFAULT_TARGET_CHANNEL` | ❌ | `-1009000000010` | 默认转存目标频道 ID（占位值，请改为自己的频道） |
+| `PIKPAK_FMP4_SPLIT_FANOUT` | ❌ | `0` | `0` 保持原二分。实验值 `2`、`3`、`4` 指定新计划首次局部替换的子卷数，生产启用留待 #85 |
 | `PIKPAK_FMP4_REUSE_INPUT` | ❌ | `false` | 实验性开关，允许普通恢复在预算内再尝试一次原大文件输入组装，真实环境验证留待 #85 |
 | `AUTO_RESUME_TASKS_ON_STARTUP` | ❌ | `false` | 启动时自动恢复遗留任务为 queued（默认 false = 安全暂停保护）；设置中心同名动态项可覆盖环境变量（`app/core/scheduler.py`） |
 

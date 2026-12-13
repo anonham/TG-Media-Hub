@@ -173,6 +173,10 @@ class PartOversizeError(Exception):
         )
 
 
+class UploadPartRejectedError(RuntimeError):
+    """Telegram returned False for the upload of a part."""
+
+
 class PartTtlExpiredError(Exception):
     """长耗时 fMP4 分卷在 SendMediaRequest 阶段遭遇临时分块过期 (如 FILE_PART_1_MISSING)，须触发缩容重规划"""
 
@@ -837,7 +841,12 @@ class _Fmp4StreamSession:
             await self.inspect_sink(part_idx, total_flag, data)
         else:
             cache = self.uploader.prefix_cache
-            if cache is not None and 0 <= part_idx < 8 and len(data) <= PART_SIZE:
+            if (
+                cache is not None
+                and not self.uploader._use_small_file_parts
+                and 0 <= part_idx < 8
+                and len(data) <= PART_SIZE
+            ):
                 cache[part_idx] = data
             await self.uploader._enqueue_chunk(
                 (part_idx, total_flag, data),
@@ -1208,13 +1217,18 @@ class ZeroDiskFmp4StreamUploader:
         from telethon.tl.functions.upload import SaveBigFilePartRequest
 
         cache, self.prefix_cache = self.prefix_cache, None
-        if not cache or index not in cache or self._use_small_file_parts or index >= parts:
+        if (
+            not cache
+            or self._use_small_file_parts
+            or not 0 <= index < min(8, parts)
+            or not 0 < len(cache.get(index, b"")) <= PART_SIZE
+        ):
             return False
         req = SaveBigFilePartRequest(file_id=self.file_id, file_part=index, file_total_parts=parts, bytes=cache[index])
-        await self._send_part_request(None, req)
+        await self._send_part_request(None, req, repair=True)
         return True
 
-    async def _send_part_request(self, sender: Any, req: Any) -> None:
+    async def _send_part_request(self, sender: Any, req: Any, *, repair: bool = False) -> None:
         budget = self.transfer
         if budget is None:
             return await self._send_part_rpc(sender, req)
@@ -1223,9 +1237,15 @@ class ZeroDiskFmp4StreamUploader:
             budget.first_part = start
         size = len(req.bytes)
         budget.sent += size
+        if repair:
+            budget.repair_attempts += 1
+            budget.repair_sent += size
         try:
             await self._send_part_rpc(sender, req)
-            budget.confirmed += size
+            if repair:
+                budget.repair_confirmed += size
+            else:
+                budget.confirmed += size
         finally:
             budget.rpc_s += time.monotonic() - start
 
@@ -1242,7 +1262,7 @@ class ZeroDiskFmp4StreamUploader:
         else:
             res = await asyncio.wait_for(self.client(req), timeout=30.0)
         if res is False:
-            raise RuntimeError(
+            raise UploadPartRejectedError(
                 f"Telegram returned False for upload part request (part={getattr(req, 'file_part', '?')})"
             )
 

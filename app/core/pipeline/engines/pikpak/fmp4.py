@@ -9,9 +9,11 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from telethon import errors, types
 from telethon.errors import BadMessageError, FilePartMissingError, FloodError, FloodWaitError, RPCError, ServerError
 
 from app.config import settings
@@ -50,10 +52,12 @@ from app.core.pipeline.engines._common import (
 )
 from app.core.pipeline.engines._remux import REMUX_TARGET_EXTENSIONS, mpegts_audio_copy_tracks
 from app.core.pipeline.engines._types import SendFileKwargs, SplitChannel, SplitVolumePlan, VolumeJob
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.interfaces import DEFAULT_CLIENT_REGISTRY, ClientRegistryPort, TaskStorePort
 from app.core.pipeline.models import PublishContext, PublishItem
 from app.core.pipeline.utils import _media_ext, build_media_attributes
 from app.core.scheduler import RetryableTaskError, UploadCancelledError, UploadPausedError
+from app.core.telethon_errors import is_telethon_retry_exhausted, is_telethon_upload_part_rejected
 from app.core.volume_timing import UnsafeCut
 from app.db.account_repository import SystemSettingsRepository
 
@@ -281,6 +285,61 @@ def build_fmp4_send_kwargs(
     return send_kwargs
 
 
+@dataclass(frozen=True)
+class _UploadedVolume:
+    uploader: fmp4_mod.ZeroDiskFmp4StreamUploader
+    file: Any
+    actual_dur: float
+    started: float
+
+
+_DESTINATION_REJECTION_ERRORS = (
+    errors.PeerIdInvalidError,
+    errors.ChannelInvalidError,
+    errors.ChannelPrivateError,
+    errors.ChatAdminRequiredError,
+    errors.ChatIdInvalidError,
+    errors.ChatRestrictedError,
+    errors.ChatSendMediaForbiddenError,
+    errors.ChatWriteForbiddenError,
+    errors.InputUserDeactivatedError,
+    errors.UserBannedInChannelError,
+)
+_SHARED_RPC_ERRORS = (errors.ForbiddenError, errors.UnauthorizedError)
+_VOLUME_REJECTION_ERRORS = (errors.MediaInvalidError, errors.FilePartsInvalidError, errors.FilePartLengthInvalidError)
+_THUMB_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, errors.TimedOutError)
+_AMBIGUOUS_RPC_ERRORS = (*_THUMB_TRANSPORT_ERRORS, errors.ServerError)
+
+
+async def _upload_optional_thumb(
+    client: Any, stream: io.BytesIO, context: PublishContext, transfer: TransferBudget
+) -> Any:
+    """The queued fMP4 path permits a missing video thumbnail. Posters are separate."""
+    for attempt in range(2):
+        _raise_if_control_signal(context)
+        stream.seek(0)
+        transfer.thumb_attempts += 1
+        transfer.thumb_sent += stream.getbuffer().nbytes
+        try:
+            return await client.upload_file(stream)
+        except (*_DESTINATION_REJECTION_ERRORS, *_SHARED_RPC_ERRORS):
+            raise
+        except RuntimeError as exc:
+            if not is_telethon_upload_part_rejected(exc):
+                raise
+            logger.warning("fMP4 optional thumbnail part rejected by Telegram")
+            return None
+        except (*_AMBIGUOUS_RPC_ERRORS, errors.BadRequestError, ValueError) as exc:
+            if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
+                raise
+            if not attempt and isinstance(exc, _THUMB_TRANSPORT_ERRORS):
+                await _sleep_backoff_with_control_watch(context, context.breathing.retry_backoff_s[0])
+                continue
+            logger.warning("fMP4 optional thumbnail unavailable (%s)", type(exc).__name__)
+            break
+    return None
+
+
 async def _stage_with_prefix_repair(
     stage: Callable[..., Awaitable[None]],
     uploader: Any,
@@ -292,26 +351,85 @@ async def _stage_with_prefix_repair(
     strict: bool,
 ) -> None:
     ranges = uploader.output_ranges if strict else {}
-    try:
-        await stage(file, kwargs, ranges)
-    except FilePartMissingError as exc:
-        _raise_if_control_signal(context)
-        if not settings.PIKPAK_FMP4_PREFIX_REPAIR:
-            raise pipe_expiry(plan, started) from exc
-        # Reserve the request timeout before the conservative TTL threshold.
-        if time.monotonic() - started >= FMP4_PART_TTL_REPLAN_THRESHOLD_S - 30:
-            raise pipe_expiry(plan, started) from exc
-        if not await uploader.repair_prefix_part(exc.which, file.parts):
-            raise pipe_expiry(plan, started) from exc
+    for attempt in range(2):
         _raise_if_control_signal(context)
         try:
             await stage(file, kwargs, ranges)
-        except FilePartMissingError as repeated:
-            raise pipe_expiry(plan, started) from repeated
+            return
+        except (FilePartMissingError, errors.FilePart0MissingError) as exc:
+            _raise_if_control_signal(context)
+            if attempt:
+                raise pipe_expiry(plan, started, "repeated_missing") from exc
+            if not settings.PIKPAK_FMP4_PREFIX_REPAIR:
+                raise pipe_expiry(plan, started, "repair_disabled") from exc
+            if not isinstance(file, types.InputFileBig) or file.id != uploader.file_id:
+                raise pipe_expiry(plan, started, "ineligible_input") from exc
+            if time.monotonic() - started >= FMP4_PART_TTL_REPLAN_THRESHOLD_S - 30:
+                raise pipe_expiry(plan, started, "repair_window_closed") from exc
+            index = exc.which if isinstance(exc, FilePartMissingError) else 0
+            try:
+                if not await uploader.repair_prefix_part(index, file.parts):
+                    raise pipe_expiry(plan, started, "uncached_part") from exc
+            except fmp4_mod.UploadPartRejectedError as repair_error:
+                _raise_if_control_signal(context)
+                raise pipe_expiry(plan, started, "repair_rejected") from repair_error
+            except (*_AMBIGUOUS_RPC_ERRORS, ValueError) as repair_error:
+                if isinstance(repair_error, ValueError) and not is_telethon_retry_exhausted(repair_error):
+                    raise
+                # SaveBigFilePart may have succeeded. Only the same assembly can confirm it.
+                _raise_if_control_signal(context)
+                if time.monotonic() - started >= FMP4_PART_TTL_REPLAN_THRESHOLD_S:
+                    raise pipe_expiry(plan, started, "confirmation_window_closed") from repair_error
+                logger.info("fMP4 part=%d repair unconfirmed, checking original input", plan.part_index)
 
 
-def pipe_expiry(plan: Fmp4PartPlan, started: float) -> fmp4_mod.PartTtlExpiredError:
-    return fmp4_mod.PartTtlExpiredError(plan.part_index, time.monotonic() - started, FMP4_PART_TTL_REPLAN_THRESHOLD_S)
+def pipe_expiry(plan: Fmp4PartPlan, started: float, reason: str) -> fmp4_mod.PartTtlExpiredError:
+    logger.warning("fMP4 part=%d local recovery reason=%s", plan.part_index, reason)
+    return fmp4_mod.PartTtlExpiredError(
+        plan.part_index, time.monotonic() - started, FMP4_PART_TTL_REPLAN_THRESHOLD_S, message=reason
+    )
+
+
+async def _finish_volume(
+    uploaded: _UploadedVolume,
+    client: Any,
+    item: PublishItem,
+    plan: Fmp4PartPlan,
+    context: PublishContext,
+    thumb_bytes: bytes | None,
+    transfer: TransferBudget,
+    stage: Callable[..., Awaitable[None]],
+    strict: bool,
+    capture_session: E2ECaptureSession,
+) -> None:
+    async def assemble(file: Any, kwargs: SendFileKwargs, ranges: Any) -> None:
+        await stage(file, kwargs, ranges, transfer)
+
+    try:
+        _raise_if_control_signal(context)
+        kwargs = build_fmp4_send_kwargs(item, uploaded.uploader, plan, uploaded.actual_dur, thumb_bytes)
+        if stream := kwargs.get("thumb"):
+            kwargs["thumb"] = await _upload_optional_thumb(client, stream, context, transfer)
+        await _stage_with_prefix_repair(
+            assemble, uploaded.uploader, uploaded.file, kwargs, context, plan, uploaded.started, strict
+        )
+    except _DESTINATION_REJECTION_ERRORS as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise PikPakPublishFatalError("permission", f"Telegram 目标不可用 · {type(exc).__name__}") from exc
+    except (UploadCancelledError, UploadPausedError, FloodError, *_SHARED_RPC_ERRORS):
+        raise
+    except (fmp4_mod.PartTtlExpiredError, PikPakPublishError):
+        capture_session.discard_part_sink(plan.part_name)
+        raise
+    except _VOLUME_REJECTION_ERRORS as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise PikPakPublishFatalError("volume_rejected", f"Telegram 拒绝分卷请求 · {type(exc).__name__}") from exc
+    except errors.BadRequestError as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise PikPakPublishFatalError("telegram_send_failed", f"Telegram 拒绝发布请求 · {type(exc).__name__}") from exc
+    except Exception as exc:
+        capture_session.discard_part_sink(plan.part_name)
+        raise UnconfirmedPartError("Telegram 分卷后处理未确认，已保留分卷计划，未发帖") from exc
 
 
 async def _attempt_fmp4_part_upload(
@@ -333,11 +451,9 @@ async def _attempt_fmp4_part_upload(
     registry: ClientRegistryPort | None,
     transfer: TransferBudget,
     stream_started_ref: list[float] | None = None,
-    stage: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
-) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
-    """fMP4 单次分卷尝试体:
-    流式上传 → 发送 → 捕获记账; 成功返回 (msg_id, emitted_bytes, speed, url)。"""
+) -> _UploadedVolume | tuple[int, int, float, str | tuple[str, str] | list[str]]:
+    """Queue uploads stop at confirmed video parts. The compatibility channel still sends inline."""
     uploader = fmp4_mod.ZeroDiskFmp4StreamUploader(
         client=client,
         max_workers=workers_count,
@@ -347,7 +463,7 @@ async def _attempt_fmp4_part_upload(
     )
 
     is_mpegts = ext in REMUX_TARGET_EXTENSIONS
-    if stage is not None and settings.PIKPAK_FMP4_PREFIX_REPAIR:
+    if transfer.queued and settings.PIKPAK_FMP4_PREFIX_REPAIR:
         uploader.prefix_cache = {}
     if strict:
         uploader.verify_audio_tracks = len(item.audio_codecs or ()) if is_mpegts else int(bool(item.audio_codec))
@@ -382,31 +498,16 @@ async def _attempt_fmp4_part_upload(
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes
     effective_started_at = uploader.stream_started_at if uploader.stream_started_at is not None else attempt_started_at
-    if stage is not None and transfer.first_part is not None:
+    if transfer.queued and transfer.first_part is not None:
         effective_started_at = transfer.first_part
     if stream_started_ref is not None:
         stream_started_ref[0] = effective_started_at
 
-    send_kwargs = build_fmp4_send_kwargs(
-        item,
-        uploader,
-        plan,
-        actual_dur,
-        thumb_bytes,
-    )
+    if transfer.queued:
+        return _UploadedVolume(uploader, res_file, actual_dur, effective_started_at)
 
+    send_kwargs = build_fmp4_send_kwargs(item, uploader, plan, actual_dur, thumb_bytes)
     try:
-        if stage is not None:
-            _raise_if_control_signal(context)
-
-            async def assemble(file: Any, kwargs: SendFileKwargs, ranges: Any) -> None:
-                assert stage is not None
-                await stage(file, kwargs, ranges, transfer)
-
-            await _stage_with_prefix_repair(
-                assemble, uploader, res_file, send_kwargs, context, plan, effective_started_at, strict
-            )
-            return 0, raw_emitted, last_speed, url
         sent, last_sf_err = await _send_file_with_floodwait_retry(
             client,
             context.target_chat_id,
@@ -540,6 +641,31 @@ def _handle_fmp4_attempt_exception(
     return 0
 
 
+async def _refresh_stream_url(
+    refresh_url: Callable[[], Awaitable[str | tuple[str, str]]],
+    previous: str | tuple[str, str] | list[str],
+) -> str | tuple[str, str] | list[str]:
+    try:
+        return await refresh_url()
+    except (
+        PikPakAuthError,
+        PikPakQuotaError,
+        CliPikPakRiskControlError,
+        PikPakPublishError,
+        PikPakNotFoundError,
+        scp_mod.PikPakThrottledError,
+        scp_mod.PikPakRiskControlError,
+        scp_mod.PikPakNotFoundError,
+        RetryableTaskError,
+        UploadCancelledError,
+        UploadPausedError,
+    ):
+        raise
+    except Exception as link_err:
+        logger.warning("重新获取直链异常: %s", type(link_err).__name__)
+        return previous
+
+
 async def stream_fmp4_volume(
     client: Any,
     item: PublishItem,
@@ -563,8 +689,7 @@ async def stream_fmp4_volume(
     stage: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
 ) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
-    """单分卷 fMP4 流式上传 + 发送 (3 次重试; 超限/时长膨胀/长流 TTL 分块缺失原样上抛由编排层重规划)。
-    单次尝试体拆至 _attempt_fmp4_part_upload, 本函数仅保留重试退避编排。"""
+    """Retry the data stream at most twice. Only the legacy channel sends inside that retry boundary."""
     last_part_exc: Exception | None = None
     consecutive_part_missing = 0
 
@@ -579,30 +704,14 @@ async def stream_fmp4_volume(
                 part_attempt + 1,
                 item.item_id,
             )
-            try:
-                url = await refresh_url()
-            except (
-                PikPakAuthError,
-                PikPakQuotaError,
-                CliPikPakRiskControlError,
-                PikPakPublishError,
-                PikPakNotFoundError,
-                scp_mod.PikPakThrottledError,
-                scp_mod.PikPakRiskControlError,
-                scp_mod.PikPakNotFoundError,
-                RetryableTaskError,
-                UploadCancelledError,
-                UploadPausedError,
-            ):
-                raise
-            except Exception as link_err:
-                logger.warning("重新获取直链异常: %s", type(link_err).__name__)
+            url = await _refresh_stream_url(refresh_url, url)
 
         stream_started_ref = [time.monotonic()]
         transfer = TransferBudget(plan.duration_sec, stage is not None, proxy, history, plan.part_index)
-        try:
-            with transfer:
-                return await _attempt_fmp4_part_upload(
+        transfer.stream_attempt = part_attempt + 1
+        with transfer:
+            try:
+                result = await _attempt_fmp4_part_upload(
                     client,
                     item,
                     plan,
@@ -620,74 +729,83 @@ async def stream_fmp4_volume(
                     registry=registry,
                     transfer=transfer,
                     stream_started_ref=stream_started_ref,
-                    stage=stage,
                     strict=strict,
                 )
-        except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
-            raise
-        except (FloodWaitError, FloodError) as exc:
-            wait_sec = float(getattr(exc, "seconds", 60) or 60)
-            is_premium_flood = type(exc).__name__ == "FloodPremiumWaitError"
-            raise RetryableTaskError(
-                f"分卷发送遇 {type(exc).__name__} ({int(wait_sec)}s)",
-                retry_after=wait_sec,
-                is_flood_wait=not is_premium_flood,
-            ) from exc
-        except (
-            SlowVolumeError,
-            fmp4_mod.PartOversizeError,
-            fmp4_mod.PartDurationInflatedError,
-            fmp4_mod.PartTtlExpiredError,
-        ):
-            capture_session.discard_part_sink(plan.part_name)
-            raise
-        except (
-            scp_mod.PikPakThrottledError,
-            scp_mod.PikPakRiskControlError,
-            CliPikPakRiskControlError,
-            PikPakAuthError,
-            PikPakQuotaError,
-            PikPakNotFoundError,
-            scp_mod.PikPakNotFoundError,
-            PikPakPublishError,
-        ) as risk_or_fatal_exc:
-            capture_session.discard_part_sink(plan.part_name)
-            if isinstance(risk_or_fatal_exc, PikPakPublishError):
-                # Re-raising an already classified error from itself loses its RPC cause.
+            except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
                 raise
-            raise wrap_pikpak_failure(risk_or_fatal_exc) from risk_or_fatal_exc
-        except (UnsafeCut, RetryableTaskError):
-            raise
-        except Exception as pe:
-            if stage is not None and isinstance(pe, RPCError) and not is_file_part_missing_error(pe):
+            except (FloodWaitError, FloodError) as exc:
+                wait_sec = float(getattr(exc, "seconds", 60) or 60)
+                is_premium_flood = type(exc).__name__ == "FloodPremiumWaitError"
+                raise RetryableTaskError(
+                    f"分卷发送遇 {type(exc).__name__} ({int(wait_sec)}s)",
+                    retry_after=wait_sec,
+                    is_flood_wait=not is_premium_flood,
+                ) from exc
+            except (
+                SlowVolumeError,
+                fmp4_mod.PartOversizeError,
+                fmp4_mod.PartDurationInflatedError,
+                fmp4_mod.PartTtlExpiredError,
+            ):
+                capture_session.discard_part_sink(plan.part_name)
                 raise
-            last_part_exc = pe
-            consecutive_part_missing = _handle_fmp4_attempt_exception(
-                pe,
-                plan=plan,
-                capture_session=capture_session,
-                consecutive_part_missing=consecutive_part_missing,
-                attempt_elapsed_s=max(0.0, time.monotonic() - stream_started_ref[0]),
-            )
-            logger.warning(
-                "⚠️ fMP4 Part %d/%d 传输异常 (尝试 %d/3): %s",
-                plan.part_index,
-                plan.total_parts,
-                part_attempt + 1,
-                type(pe).__name__,
-            )
-            capture_session.discard_part_sink(plan.part_name)
-            if part_attempt < 2:
-                # 退避阶梯入 BreathingPolicy (生产代码不再感知测试环境/幽灵属性)
-                backoff_ladder = context.breathing.retry_backoff_s
-                backoff = backoff_ladder[min(part_attempt, len(backoff_ladder) - 1)]
-                logger.info(
-                    "⏳ fMP4 Part %d/%d 网络抖动退避 %.1fs 后重试...",
+            except (
+                scp_mod.PikPakThrottledError,
+                scp_mod.PikPakRiskControlError,
+                CliPikPakRiskControlError,
+                PikPakAuthError,
+                PikPakQuotaError,
+                PikPakNotFoundError,
+                scp_mod.PikPakNotFoundError,
+                PikPakPublishError,
+            ) as risk_or_fatal_exc:
+                capture_session.discard_part_sink(plan.part_name)
+                if isinstance(risk_or_fatal_exc, PikPakPublishError):
+                    # Re-raising an already classified error from itself loses its RPC cause.
+                    raise
+                raise wrap_pikpak_failure(risk_or_fatal_exc) from risk_or_fatal_exc
+            except (UnsafeCut, RetryableTaskError):
+                raise
+            except Exception as pe:
+                if stage is not None and isinstance(pe, RPCError) and not is_file_part_missing_error(pe):
+                    raise
+                last_part_exc = pe
+                consecutive_part_missing = _handle_fmp4_attempt_exception(
+                    pe,
+                    plan=plan,
+                    capture_session=capture_session,
+                    consecutive_part_missing=consecutive_part_missing,
+                    attempt_elapsed_s=max(0.0, time.monotonic() - stream_started_ref[0]),
+                )
+                logger.warning(
+                    "⚠️ fMP4 Part %d/%d 传输异常 (尝试 %d/3): %s",
                     plan.part_index,
                     plan.total_parts,
-                    backoff,
+                    part_attempt + 1,
+                    type(pe).__name__,
                 )
-                await _sleep_backoff_with_control_watch(context, backoff)
+                capture_session.discard_part_sink(plan.part_name)
+                transfer.retry_reason = type(pe).__name__
+            else:
+                if not isinstance(result, _UploadedVolume):
+                    return result
+                # Exceptions in this else block cannot enter the stream retry handlers.
+                assert stage is not None
+                await _finish_volume(
+                    result, client, item, plan, context, thumb_bytes, transfer, stage, strict, capture_session
+                )
+                return 0, result.uploader.total_emitted_bytes, result.uploader.last_speed, url
+        if part_attempt < 2:
+            # 退避阶梯入 BreathingPolicy (生产代码不再感知测试环境/幽灵属性)
+            backoff_ladder = context.breathing.retry_backoff_s
+            backoff = backoff_ladder[min(part_attempt, len(backoff_ladder) - 1)]
+            logger.info(
+                "⏳ fMP4 Part %d/%d 网络抖动退避 %.1fs 后重试...",
+                plan.part_index,
+                plan.total_parts,
+                backoff,
+            )
+            await _sleep_backoff_with_control_watch(context, backoff)
 
     _raise_exhausted_fmp4_part_error(plan, last_part_exc)
     raise AssertionError("unreachable")

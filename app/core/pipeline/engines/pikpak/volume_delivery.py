@@ -12,6 +12,7 @@ from typing import Any, cast
 from telethon import errors, events, utils
 from telethon.tl import functions, types
 
+from app.core.fmp4_transfer import TransferBudget
 from app.core.pipeline.engines._common import _raise_if_control_signal
 from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.models import PublishContext
@@ -100,23 +101,30 @@ class VolumeDelivery:
         self.identity = plan["identity"]
         self.updates = observe_message_ids(client)
 
-    async def upload(self, file: Any, kwargs: Record, name: str) -> Record:
-        _raise_if_control_signal(self.context)
-        thumb = None
-        if stream := kwargs.get("thumb"):
-            stream.seek(0)
-            thumb = await self.client.upload_file(stream)
+    async def upload(self, file: Any, kwargs: Record, name: str, transfer: TransferBudget | None = None) -> Record:
+        """Assemble one confirmed input, including its already uploaded optional thumbnail."""
         attributes = [*kwargs.get("attributes", []), types.DocumentAttributeFilename(name)]
-        uploaded = types.InputMediaUploadedDocument(file, "video/mp4", attributes, thumb=thumb)
+        uploaded = types.InputMediaUploadedDocument(file, "video/mp4", attributes, thumb=kwargs.get("thumb"))
         _raise_if_control_signal(self.context)
+        if transfer:
+            transfer.assembly_attempts += 1
+            transfer.assembling = time.monotonic()
         try:
             result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
         except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
-            # Keep retries of the same input handle, but never restart the stream.
+            # Telethon already retries the same request. No channel message exists to reconcile here.
             if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
                 raise
-            raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，请核对") from exc
-        return reference(result.document)
+            raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，未发帖") from exc
+        finally:
+            if transfer:
+                transfer.assembly_finished = time.monotonic()
+        if not getattr(result, "document", None):
+            raise UnconfirmedPartError("Telegram 媒体组装未返回文档，已保留分卷计划，未发帖")
+        media = reference(result.document)
+        if transfer:
+            transfer.assembled = transfer.assembly_finished
+        return media
 
     async def poster(self) -> Record:
         if self.plan.get("poster"):

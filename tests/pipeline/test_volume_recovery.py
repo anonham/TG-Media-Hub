@@ -479,9 +479,10 @@ async def test_cache_repairs_one_exact_block_only(case, monkeypatch):
     client = AsyncMock(return_value=True)
     uploader = pipe.ZeroDiskFmp4StreamUploader(client=client, max_workers=2, queue_size=8)
     uploader.prefix_cache = {1: b"bytes"}
+    file = types.InputFileBig(uploader.file_id, 100, "1.mp4")
     stage = AsyncMock(side_effect=[errors.FilePartMissingError(None, capture=1), None])
     plan = Fmp4PartPlan(1, 2, 0, 4, 4, "1.mp4")
-    await _stage_with_prefix_repair(stage, uploader, Obj(parts=100), {}, case.ctx, plan, time.monotonic(), False)
+    await _stage_with_prefix_repair(stage, uploader, file, {}, case.ctx, plan, time.monotonic(), False)
     req = client.await_args.args[0]
     assert (req.file_id, req.file_part, req.bytes) == (uploader.file_id, 1, b"bytes")
     assert stage.await_count == 2
@@ -491,7 +492,7 @@ async def test_cache_repairs_one_exact_block_only(case, monkeypatch):
         await _stage_with_prefix_repair(
             AsyncMock(side_effect=errors.FilePartMissingError(None, capture=1)),
             uploader,
-            Obj(parts=100),
+            file,
             {},
             case.ctx,
             plan,
@@ -1169,3 +1170,423 @@ async def test_optional_precut_preserves_shared_throttle(case, monkeypatch):
     assert not case.reads
     assert not case.client.requests
     assert not params()["volume_plans"]["f"]["volumes"][0].get("needs_cut")
+
+
+@pytest.fixture
+def fault(case, monkeypatch):
+    """One logical volume. Keep real queue routing, input preparation, repair, CAS and delivery."""
+    import time
+
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import volume_publish
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", True)
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda _: [Fmp4PartPlan(1, 1, 0, 40, 40, "old.mp4")])
+    # Repeated missing parts enter explicit local recovery. No safe child cut in this fixture.
+    cut = AsyncMock(side_effect=UnsafeCut("unsafe"))
+    monkeypatch.setattr(volume_publish, "nearby_keyframe", cut)
+    case.engine._fetch_engine_thumb.return_value = b"cover"
+    refresh = AsyncMock(return_value="new-link")
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "refresh_url", refresh)
+    state = Obj(
+        streams=[],
+        stream_inputs=[],
+        covers=[],
+        repairs=[],
+        assemblies=[],
+        refresh=refresh,
+        cut=cut,
+        block=bytes(range(256)) * (pipe.PART_SIZE // 256),
+        thumb_errors=[],
+        assembly_errors=[],
+        repair_error=None,
+        repair_result=True,
+        stream_errors=[],
+    )
+
+    async def stream(uploader, **kw):
+        state.streams.append(uploader)
+        state.stream_inputs.append(kw["pikpak_url"])
+        if state.stream_errors:
+            raise state.stream_errors.pop(0)
+        assert uploader.prefix_cache == {}
+        uploader.prefix_cache[1] = state.block
+        uploader.transfer.first_part = time.monotonic()
+        uploader.video_width, uploader.video_height = 1280, 720
+        uploader.total_emitted_bytes = 24 * pipe.PART_SIZE
+        state.file = types.InputFileBig(uploader.file_id, 24, kw["file_name"])
+        return state.file, 39
+
+    async def thumb(stream, **kwargs):
+        if kwargs.get("file_name") == "placeholder.jpg":
+            return "poster"
+        state.covers.append(stream.read())
+        if state.thumb_errors:
+            raise state.thumb_errors.pop(0)
+        return "uploaded-thumb"
+
+    original = Telegram.__call__
+
+    async def rpc(self, req):
+        if isinstance(req, functions.upload.SaveBigFilePartRequest):
+            state.repairs.append(req)
+            if state.repair_error:
+                raise state.repair_error
+            return state.repair_result
+        if isinstance(req, functions.messages.UploadMediaRequest) and isinstance(
+            req.media, types.InputMediaUploadedDocument
+        ):
+            state.assemblies.append(req.media)
+            if state.assembly_errors:
+                raise state.assembly_errors.pop(0)
+        return await original(self, req)
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+    monkeypatch.setattr(case.client, "upload_file", thumb)
+    monkeypatch.setattr(Telegram, "__call__", rpc)
+    return state
+
+
+def assert_calls(case, fault, *, streams=1, refreshes=0, covers=1, repairs=0, assemblies=1, posts=1, edits=0):
+    assert len(fault.streams) == streams
+    assert fault.refresh.await_count == refreshes
+    assert fault.covers == [b"cover"] * covers
+    assert len(fault.repairs) == repairs
+    assert len(fault.assemblies) == assemblies
+    assert sum(isinstance(r, functions.messages.SendMediaRequest) for r in case.client.requests) == posts
+    assert sum(isinstance(r, functions.messages.EditMessageRequest) for r in case.client.requests) == edits
+    budget = fault.streams[-1].transfer
+    assert (budget.stream_attempt, budget.thumb_attempts, budget.repair_attempts, budget.assembly_attempts) == (
+        streams,
+        covers,
+        repairs,
+        assemblies,
+    )
+    assert budget.thumb_sent == covers * len(b"cover")
+
+
+@pytest.mark.parametrize(
+    ("failures", "covers", "expected"),
+    [
+        ([TimeoutError()], 2, "uploaded-thumb"),
+        ([errors.TimedOutError(None, "TIMEOUT")], 2, "uploaded-thumb"),
+        ([TimeoutError(), ConnectionError()], 2, None),
+        ([errors.FilePartMissingError(None, capture=1)], 1, None),
+        ([ValueError("Request was unsuccessful 6 time(s)")], 1, None),
+    ],
+)
+async def test_optional_thumbnail_has_its_own_budget(case, fault, failures, covers, expected):
+    fault.thumb_errors = list(failures)
+    assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault, covers=covers)
+    assert fault.assemblies[0].thumb == expected
+    fault.cut.assert_not_awaited()
+
+
+async def test_telethon_negative_thumbnail_part_allows_assembly(case, fault, monkeypatch):
+    import logging
+
+    from telethon.client.uploads import UploadMethods
+
+    rpc = Telegram.__call__
+
+    async def reject_thumbnail(client, req):
+        if isinstance(req, functions.upload.SaveFilePartRequest):
+            fault.covers.append(req.bytes)
+            return False
+        return await rpc(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", reject_thumbnail)
+    monkeypatch.setattr(case.client, "_log", {"telethon.client.uploads": logging.getLogger(__name__)}, raising=False)
+    monkeypatch.setattr(case.client, "upload_file", UploadMethods.upload_file.__get__(case.client))
+    assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault)
+    assert fault.assemblies[0].thumb is None
+
+
+async def test_unrelated_thumbnail_runtime_error_surfaces(case, fault):
+    error = RuntimeError("unrelated client failure")
+    fault.thumb_errors.append(error)
+    with pytest.raises(UnconfirmedPartError) as caught:
+        await case.run()
+    assert caught.value.__cause__ is error
+    assert_calls(case, fault, assemblies=0, posts=0)
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError(), ValueError("Request was unsuccessful 6 time(s)"), RuntimeError("503")]
+)
+async def test_assembly_unknown_is_not_scheduler_retryable(case, fault, error):
+    from app.core.scheduler import FatalTaskError
+
+    fault.assembly_errors.append(error)
+    with pytest.raises(UnconfirmedPartError) as caught:
+        await case.run()
+    assert isinstance(caught.value, FatalTaskError)
+    assert caught.value.__cause__ is error
+    assert_calls(case, fault, posts=0)
+    assert "gap" not in params()["volume_plans"]["f"]["volumes"][0]
+    assert not params().get("pending_cleanup_ids")
+
+
+@pytest.mark.parametrize("received", [True, False])
+async def test_lost_repair_response_confirms_only_original_input(case, fault, received):
+    fault.assembly_errors = [errors.FilePartMissingError(None, capture=1) for _ in range(1 if received else 2)]
+    fault.repair_error = TimeoutError()
+    result = await case.run()
+    assert_calls(case, fault, repairs=1, assemblies=2)
+    req = fault.repairs[0]
+    assert (req.file_id, req.file_part, req.file_total_parts, req.bytes) == (fault.file.id, 1, 24, fault.block)
+    first, second = fault.assemblies
+    assert first.file is second.file is fault.file
+    assert first.thumb == second.thumb == "uploaded-thumb"
+    assert first.attributes == second.attributes
+    video, filename = first.attributes
+    assert (video.duration, video.w, video.h) == (39, 1280, 720)
+    assert filename.file_name == fault.file.name == "movie.part001.mp4"
+    assert fault.streams[0].prefix_cache is None
+    if received:
+        fault.cut.assert_not_awaited()
+        assert result.message_ids == [100] and case.client.messages[100].document
+    else:
+        fault.cut.assert_awaited_once()
+        assert result.missing_volumes == ["1"] and case.client.messages[100].photo
+        assert not params().get("pending_cleanup_ids")
+        assert (await case.run()).missing_volumes == ["1"]
+        assert_calls(case, fault, repairs=1, assemblies=2)
+
+
+async def test_rejected_prefix_repair_returns_to_local_recovery(case, fault, monkeypatch, caplog):
+    import time
+
+    base = time.monotonic()
+    clock = Mock(side_effect=[base + 11, base + 13, base + 35, base + 38])
+    monkeypatch.setattr(tg, "time", Obj(time=time.time, monotonic=clock))
+    plans = [Fmp4PartPlan(i, 2, (i - 1) * 20, i * 20, 20, "old.mp4") for i in (1, 2)]
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda _: plans)
+    fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+    fault.repair_result = False
+    with caplog.at_level("INFO", logger="app.core.fmp4_transfer"):
+        result = await case.run()
+    assert result.missing_volumes == ["1"] and result.message_ids == [101]
+    fault.cut.assert_awaited_once()
+    assert "reason=repair_rejected" in caplog.text
+    failed = next(record.message for record in caplog.records if "result=PartTtlExpiredError" in record.message)
+    assert " assembly_s=2.00 " in failed
+    assert len(fault.streams) == len(fault.assemblies) == len(case.client.requests) == 2
+    assert len(fault.repairs) == fault.refresh.await_count == 1
+    rejected, delivered = fault.assemblies
+    assert fault.repairs[0].file_id == rejected.file.id != delivered.file.id
+    assert case.client.messages[100].photo and case.client.messages[101].document
+    assert not params().get("pending_cleanup_ids")
+
+
+async def test_assembly_timing_measures_last_rpc_without_thumbnail_or_repair(case, fault, monkeypatch, caplog):
+    import time
+
+    base = time.monotonic()
+    clock = Mock(side_effect=[base + 11, base + 13, base + 35, base + 37])
+    monkeypatch.setattr(tg, "time", Obj(time=time.time, monotonic=clock))
+    fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+    with caplog.at_level("INFO", logger="app.core.fmp4_transfer"):
+        assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault, repairs=1, assemblies=2)
+    assert " assembly_s=2.00 " in caplog.text
+
+
+async def test_transport_disconnect_still_refreshes_before_confirming(case, fault):
+    fault.stream_errors.append(ConnectionError())
+    assert (await case.run()).message_ids == [100]
+    assert_calls(case, fault, streams=2, refreshes=1)
+    original, retried = fault.stream_inputs
+    assert original != retried == "new-link"
+
+
+@pytest.mark.parametrize("phase", ["thumb", "repair", "assembly"])
+async def test_post_stream_flood_uses_existing_cooldown(case, fault, phase):
+    error = errors.FloodWaitError(None, capture=42)
+    if phase == "thumb":
+        fault.thumb_errors.append(error)
+    elif phase == "repair":
+        fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+        fault.repair_error = error
+    else:
+        fault.assembly_errors.append(error)
+    with pytest.raises(RetryableTaskError) as caught:
+        await case.run()
+    assert caught.value.retry_after == 42 and caught.value.is_flood_wait
+    assert_calls(case, fault, repairs=int(phase == "repair"), assemblies=int(phase != "thumb"), posts=0)
+
+
+@pytest.mark.parametrize("pause", [False, True])
+async def test_stop_after_ambiguous_repair_does_not_reassemble(case, fault, pause):
+    from app.core.scheduler import UploadPausedError
+
+    fault.assembly_errors.append(errors.FilePartMissingError(None, capture=1))
+    fault.repair_error = TimeoutError()
+    setattr(case.ctx, "is_paused" if pause else "is_cancelled", lambda: bool(fault.repairs))
+    with pytest.raises(UploadPausedError if pause else UploadCancelledError):
+        await case.run()
+    assert_calls(case, fault, repairs=1, posts=0)
+    fault.cut.assert_not_awaited()
+
+
+async def test_rejected_volume_keeps_receipts_continues_and_repairs_in_place(case, monkeypatch):
+    original = Telegram.__call__
+
+    async def reject(self, req):
+        if isinstance(req, functions.messages.UploadMediaRequest) and req.media.file == "part003":
+            raise errors.MediaInvalidError(req)
+        return await original(self, req)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Telegram, "__call__", reject)
+        result = await case.run()
+    assert case.reads == [f"part{i:03}" for i in range(1, 6)]
+    assert result.missing_volumes == ["3"] and result.message_ids == [100, 101, 103, 104]
+    before = params()["volume_plans"]["f"]["volumes"]
+    assert "MediaInvalidError" in before[2]["gap"]
+    assert not params().get("pending_cleanup_ids")
+    await repair()
+    case.reads.clear()
+    assert (await case.run()).message_ids == [100, 101, 102, 103, 104]
+    assert case.reads == ["part003"]
+    assert len(case.client.requests) == 6
+    assert isinstance(case.client.requests[-1], functions.messages.EditMessageRequest)
+    after = params()["volume_plans"]["f"]["volumes"]
+    assert before[:2] + before[3:] == after[:2] + after[3:]
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (errors.PeerIdInvalidError, "permission"),
+        (errors.UserBannedInChannelError, "permission"),
+        (errors.ChannelInvalidError, "permission"),
+        (errors.ChannelPrivateError, "permission"),
+        (errors.ChatWriteForbiddenError, "permission"),
+        (errors.MsgIdInvalidError, "telegram_send_failed"),
+    ],
+)
+async def test_destination_or_unclassified_rejection_stops_remaining_volumes(case, monkeypatch, error, category):
+    from app.core.pikpak.taxonomy import PikPakPublishFatalError
+
+    original = Telegram.__call__
+
+    async def reject(client, req):
+        if isinstance(req, functions.messages.UploadMediaRequest) and req.media.file == "part002":
+            raise error(req)
+        return await original(client, req)
+
+    monkeypatch.setattr(Telegram, "__call__", reject)
+    with pytest.raises(PikPakPublishFatalError) as caught:
+        await case.run()
+    assert caught.value.category == category
+    assert isinstance(caught.value.__cause__, error)
+    assert case.reads == ["part001", "part002"]
+    assert len(case.client.requests) == 1
+    saved = params()["volume_plans"]["f"]["volumes"]
+    assert saved[0]["message"]["id"] == 100
+    assert all("gap" not in volume and "pending" not in volume for volume in saved)
+    assert not params().get("pending_cleanup_ids")
+
+
+@pytest.mark.parametrize(("age", "expected"), [(2670, "repair_window_closed"), (2669, "confirmation_window_closed")])
+async def test_prefix_repair_deadlines_use_first_part_age(case, monkeypatch, age, expected):
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import fmp4
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", True)
+    monkeypatch.setattr(fmp4, "time", Obj(monotonic=Mock(side_effect=[age, 2700, 2700])))
+    uploader = pipe.ZeroDiskFmp4StreamUploader(client=AsyncMock(side_effect=TimeoutError()))
+    uploader.prefix_cache = {1: b"original"}
+    file = types.InputFileBig(uploader.file_id, 24, "clip.mp4")
+    plan = Fmp4PartPlan(1, 1, 0, 40, 40, file.name)
+    stage = AsyncMock(side_effect=errors.FilePartMissingError(None, capture=1))
+    with pytest.raises(pipe.PartTtlExpiredError, match=expected):
+        await fmp4._stage_with_prefix_repair(stage, uploader, file, {}, case.ctx, plan, 0, False)
+    assert stage.await_count == 1
+    assert uploader.client.await_count == int(age < 2670)
+
+
+@pytest.mark.parametrize("invalid", ["small", "foreign", "miss"])
+async def test_prefix_repair_requires_same_big_upload_and_exact_cached_part(case, monkeypatch, invalid):
+    import time
+
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import fmp4
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", True)
+    uploader = pipe.ZeroDiskFmp4StreamUploader(client=AsyncMock())
+    uploader.prefix_cache = {1: b"original"}
+    if invalid == "small":
+        file = types.InputFile(uploader.file_id, 3, "clip.mp4", "")
+    else:
+        file = types.InputFileBig(uploader.file_id + int(invalid == "foreign"), 24, "clip.mp4")
+    stage = AsyncMock(side_effect=errors.FilePartMissingError(None, capture=2 if invalid == "miss" else 1))
+    plan = Fmp4PartPlan(1, 1, 0, 40, 40, file.name)
+    with pytest.raises(pipe.PartTtlExpiredError, match="uncached_part" if invalid == "miss" else "ineligible_input"):
+        await fmp4._stage_with_prefix_repair(stage, uploader, file, {}, case.ctx, plan, time.monotonic(), False)
+    stage.assert_awaited_once()
+    uploader.client.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["media", "message"])
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancel_during_receipt_write_drains_cas_before_exit(case, monkeypatch, field, cancel_count):
+    started, release = asyncio.Event(), asyncio.Event()
+    original = case.engine._store.save_volume_plan
+
+    async def delay(task_id, item_id, plan, revision):
+        if field in plan["volumes"][0]:
+            started.set()
+            await release.wait()
+        await original(task_id, item_id, plan, revision)
+
+    monkeypatch.setattr(case.engine._store, "save_volume_plan", delay)
+    task = asyncio.create_task(case.run())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for attempt in range(cancel_count):
+            task.cancel(f"cancel {attempt + 1}")
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="cancel 1"):
+        await task
+    assert params()["volume_plans"]["f"]["volumes"][0][field]
+    assert len(case.client.requests) == int(field == "message")
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.reads) == len(case.client.requests) == 5
+
+
+async def test_failed_receipt_write_preserves_cancellation_and_pending_request(case, monkeypatch, caplog):
+    started, release = asyncio.Event(), asyncio.Event()
+    original = case.engine._store.save_volume_plan
+
+    async def fail_confirmation(task_id, item_id, plan, revision):
+        if plan["volumes"][0].get("message"):
+            started.set()
+            await release.wait()
+            raise ValueError("injected receipt CAS failure")
+        await original(task_id, item_id, plan, revision)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.engine._store, "save_volume_plan", fail_confirmation)
+        task = asyncio.create_task(case.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel("stop publisher")
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError, match="stop publisher"):
+            await task
+    assert "injected receipt CAS failure" in caplog.text
+    first = params()["volume_plans"]["f"]["volumes"][0]
+    assert first["pending"]["random_id"] == case.client.requests[0].random_id
+    assert "message" not in first
+    assert (await case.run()).message_ids == list(range(100, 105))
+    assert len(case.reads) == len(case.client.requests) == 5

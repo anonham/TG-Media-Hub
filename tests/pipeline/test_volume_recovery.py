@@ -1059,22 +1059,35 @@ async def test_saved_direct_plan_keeps_identity_and_receipts(case, monkeypatch):
     assert params()["volume_plans"]["f"]["signature"] == saved["signature"]
 
 
-async def test_ambiguous_assembly_does_not_restart_stream(case, monkeypatch):
+@pytest.mark.parametrize("error", [TimeoutError(), errors.TimedOutError(None, "TIMEOUT")])
+async def test_ambiguous_assembly_does_not_restart_stream(case, monkeypatch, error):
     original = Telegram.__call__
 
     async def uncertain(self, req):
         result = await original(self, req)
         if isinstance(req, functions.messages.UploadMediaRequest):
-            raise TimeoutError
+            raise error
         return result
 
     monkeypatch.setattr(Telegram, "__call__", uncertain)
-    with pytest.raises(UnconfirmedPartError):
+    with pytest.raises(UnconfirmedPartError) as exc:
         await case.run()
+    assert exc.value.__cause__ is error
     assert case.reads == ["part001"]
     assert len(case.client.uploads) == 1
     assert not case.client.requests
     assert params()["volume_plans"]["f"]["volumes"][0]["key"] == "1"
+
+
+async def test_assembly_preserves_unrelated_value_error(case, monkeypatch):
+    error = ValueError("Request was unsuccessful for another reason")
+    assemble = AsyncMock(side_effect=error)
+    monkeypatch.setattr(Telegram, "__call__", assemble)
+    delivery = tg.VolumeDelivery(case.client, types.InputPeerChannel(123, 0), case.ctx, {"identity": {}}, AsyncMock())
+    with pytest.raises(ValueError, match="for another reason") as exc:
+        await delivery.upload("part001", {}, "movie.part001.mp4")
+    assert exc.value is error
+    assemble.assert_awaited_once()
 
 
 @pytest.mark.parametrize("error", [errors.ServerError(None, "internal"), errors.RpcCallFailError(None)])

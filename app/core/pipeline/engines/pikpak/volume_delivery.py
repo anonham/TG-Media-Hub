@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import logging
-import re
 import secrets
 import time
 from collections import OrderedDict
@@ -18,6 +17,7 @@ from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.core.telethon_errors import is_telethon_retry_exhausted
 from app.volume_plan import Record, card_binding, card_caption, discard_media
 
 logger = logging.getLogger(__name__)
@@ -112,9 +112,8 @@ class VolumeDelivery:
         try:
             result = await self.client(functions.messages.UploadMediaRequest(self.peer, uploaded))
         except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
-            # Telethon 1.x wraps exhausted RPC retries in this ValueError by default.
             # Keep retries of the same input handle, but never restart the stream.
-            if isinstance(exc, ValueError) and not re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", str(exc)):
+            if isinstance(exc, ValueError) and not is_telethon_retry_exhausted(exc):
                 raise
             raise UnconfirmedPartError("Telegram 媒体组装结果未知，已保留分卷计划，请核对") from exc
         return reference(result.document)

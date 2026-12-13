@@ -36,6 +36,7 @@ from app.core.runtime import (
 )
 from app.core.scheduler import FatalTaskError, TaskCancelledError, TaskPausedError
 from app.core.session_errors import is_session_invalid_error, report_session_invalid
+from app.core.telethon_errors import is_telethon_retry_exhausted
 from app.db.forward_repository import ForwardLedgerRepository
 from app.db.task_repository import TaskQueueRepository
 
@@ -695,7 +696,7 @@ async def _handle_forward_send_failure(state: "_ForwardRunState", e: Exception) 
     if (
         isinstance(e, (ConnectionError, TimeoutError, OSError))
         or (isinstance(e, RPCError) and "timeout" in err_msg.lower())
-        or (isinstance(e, ValueError) and re.fullmatch(r"Request was unsuccessful \d+ time\(s\)", err_msg))
+        or is_telethon_retry_exhausted(e)
     ):
         raise FatalTaskError(f"转发结果未知，已停止自动重发，请核对目标频道: {e}") from e
     if any(term in err_msg.lower() for term in ("workerbusy", "too busy")):

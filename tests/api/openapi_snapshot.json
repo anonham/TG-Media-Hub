@@ -4997,7 +4997,7 @@
           "volume_key": {
             "anyOf": [
               {
-                "pattern": "^[1-9][0-9]*(?:\\.[12])?$",
+                "pattern": "^[1-9][0-9]*(?:\\.[1-4]){0,2}$",
                 "type": "string"
               },
               {
@@ -5029,7 +5029,7 @@
             "type": "string"
           },
           "volume_key": {
-            "pattern": "^[1-9][0-9]*(?:\\.[12])?$",
+            "pattern": "^[1-9][0-9]*(?:\\.[1-4]){0,2}$",
             "title": "Volume Key",
             "type": "string"
           }
@@ -6632,6 +6632,16 @@
             ],
             "title": "Card Id"
           },
+          "confirmed": {
+            "default": 0,
+            "title": "Confirmed",
+            "type": "integer"
+          },
+          "directory": {
+            "default": false,
+            "title": "Directory",
+            "type": "boolean"
+          },
           "end": {
             "title": "End",
             "type": "number"
@@ -6656,9 +6666,19 @@
             "title": "Start",
             "type": "number"
           },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
           "volume": {
             "title": "Volume",
             "type": "string"
+          },
+          "waiting": {
+            "default": false,
+            "title": "Waiting",
+            "type": "boolean"
           }
         },
         "required": [

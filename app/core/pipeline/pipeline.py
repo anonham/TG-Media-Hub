@@ -749,6 +749,7 @@ class PublishPipeline:
             return
         if (
             outcome.missing_volumes
+            or outcome.waiting_volumes
             or outcome.assembly_volumes
             or outcome.pending_volumes
             or outcome.unfinished_volumes
@@ -760,6 +761,7 @@ class PublishPipeline:
                     ("组装待处理，尚未发帖", outcome.assembly_volumes),
                     ("回执待核对", outcome.pending_volumes),
                     ("部分完成，待补传", outcome.missing_volumes),
+                    ("已有媒体，等待验证", outcome.waiting_volumes),
                     ("未发送，请普通重试", outcome.unfinished_volumes),
                     ("目录待更新，请普通重试", outcome.unfinished_directories),
                 )
@@ -772,6 +774,7 @@ class PublishPipeline:
                     reason=reason,
                     client_label=context.account_display,
                     missing_volumes=outcome.missing_volumes,
+                    waiting_volumes=outcome.waiting_volumes,
                     assembly_volumes=outcome.assembly_volumes,
                     pending_volumes=outcome.pending_volumes,
                     unfinished_volumes=outcome.unfinished_volumes,

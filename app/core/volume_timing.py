@@ -7,22 +7,32 @@ import math
 import re
 from typing import Any
 
+from app.volume_ranges import UnsafeCut, verify_join, verify_offset, verify_range
 
-class UnsafeCut(ValueError):
-    pass
+__all__ = ["OutputTiming", "UnsafeCut", "nearby_keyframe", "verify_join"]
 
 
 async def nearby_keyframe(url: str, start: float, end: float, cached: list[float]) -> float:
     midpoint = (start + end) / 2
+    points = cut_candidates(start, end, cached)
+    if not points:
+        points = await probe_cut_candidates(url, start, end)
+    return min(points, key=lambda x: abs(x - midpoint))
+
+
+def cut_candidates(start: float, end: float, points: list[float]) -> list[float]:
+    """Keep bounded alternatives on both sides of a window's target."""
+    midpoint = (start + end) / 2
     margin = max(1.0, (end - start) / 4)
+    eligible = sorted({p for p in points if start + margin <= p <= end - margin})
+    before = [p for p in eligible if p < midpoint]
+    after = [p for p in eligible if p >= midpoint]
+    # Preserve the feasible extremes even when dense keyframes fill the nearest slots.
+    return sorted(set(before[:1] + before[-8:] + after[:8] + after[-1:]))
 
-    def choose(points: list[float]) -> float | None:
-        return min(
-            (x for x in points if start + margin <= x <= end - margin), key=lambda x: abs(x - midpoint), default=None
-        )
 
-    if hit := choose(cached):
-        return hit
+async def probe_cut_candidates(url: str, start: float, end: float) -> list[float]:
+    midpoint = (start + end) / 2
     # ffprobe can seek back to a much earlier keyframe. A relative duration
     # would then stop before the midpoint. Both endpoints use source PTS,
     # including the non-zero transport-stream origin.
@@ -48,8 +58,8 @@ async def nearby_keyframe(url: str, start: float, end: float, cached: list[float
             for packet in parsed["packets"]
             if "K" in packet["flags"] and "pts_time" in packet
         ]
-        if hit := choose(pts):
-            return hit
+        if points := cut_candidates(start, end, pts):
+            return points
     except UnsafeCut:
         raise
     except (OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
@@ -113,7 +123,7 @@ class OutputTiming:
             return
         kind, index, p, d, n, seconds = match.groups()
         pts, dts, ticks = int(p), int(d), int(n)
-        if not ticks or float(seconds) <= 0:
+        if not ticks or not math.isfinite(float(seconds)) or float(seconds) <= 0:
             self.invalid = True
             return
         scale = round(ticks / float(seconds))
@@ -139,7 +149,7 @@ class OutputTiming:
             or fragments[0][2] is not True
             or timescale <= 0
             or abs(sum(f[1] for f in fragments) / timescale - (end - start)) > 0.001
-            or len(self.tracks) - 1 < audio_count
+            or not {"v0", *(f"a{i + 1}" for i in range(audio_count))}.issubset(self.tracks)
         ):
             raise UnsafeCut("输出分卷关键帧、轨道或时间戳无法验证")
         result = {}
@@ -152,14 +162,12 @@ class OutputTiming:
             tolerance = 0.001 if key == "v0" else min(0.05, t["packet"] / t["scale"] + 0.001)
             if not -0.001 <= first <= tolerance or not -0.001 <= last - (end - start) <= tolerance:
                 raise UnsafeCut("输出分卷的音视频范围偏离父卷")
-            result[key] = [start + first, start + last]
+            # The original packet ticks are still exact here. Adding a large
+            # source offset first can make a missing AAC packet appear in range.
+            verify_offset(key, t["first"], t["packet"], t["scale"], 0.0)
+            verify_offset(key, t["end"] - (end - start) * t["scale"], t["packet"], t["scale"], end)
+            # Store the clock alongside the absolute endpoints. A rounded
+            # duration in seconds alone cannot distinguish one audio tick.
+            result[key] = [start + first, start + last, t["scale"], t["packet"]]
+        verify_range(result, start, end, legacy=False)
         return result
-
-
-def verify_join(left: dict[str, list[float]], right: dict[str, list[float]]) -> None:
-    if (
-        "v0" not in left
-        or left.keys() != right.keys()
-        or any(not math.isclose(t[1], right[k][0], abs_tol=0.0001) for k, t in left.items())
-    ):
-        raise UnsafeCut("子卷音视频采样存在重叠或缺失")

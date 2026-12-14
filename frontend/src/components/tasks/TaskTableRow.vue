@@ -78,15 +78,7 @@
             :class="{ 'status-tag-running': task.status === 'running' }"
           >
             <span v-if="task.status === 'running'" class="pulse-dot-inline"></span>
-            {{
-              task.status === 'failed' && task.volume_gaps?.length
-                ? task.volume_gaps.some((g) => g.pending)
-                  ? '回执待核对'
-                  : task.volume_gaps.some((g) => g.assembly)
-                    ? '组装待处理'
-                    : '部分完成，待补传'
-                : task.status
-            }}
+            {{ task.status === 'failed' && task.volume_gaps?.length ? volumeStatus(task.volume_gaps) : task.status }}
           </n-tag>
         </template>
 
@@ -319,6 +311,7 @@
 </template>
 
 <script setup lang="ts">
+import { volumeStatus } from './volumeStatus'
 import { computed, nextTick, ref } from 'vue'
 import { NButton, NTag, NProgress, NCheckbox, NPopover, NInputNumber } from 'naive-ui'
 import type { InputNumberInst, PopoverInst } from 'naive-ui'

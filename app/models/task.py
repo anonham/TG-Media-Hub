@@ -143,6 +143,10 @@ class VolumeGap(BaseModel):
     reason: str
     pending: bool
     assembly: bool = False
+    waiting: bool = False
+    confirmed: int = 0
+    total: int = 0
+    directory: bool = False
     card_id: int | None = None
 
 
@@ -290,7 +294,7 @@ class UnconfirmedPartsResponse(BaseModel):
     parts: list[UnconfirmedPart]
 
 
-_VOLUME_KEY_PATTERN = r"^[1-9][0-9]*(?:\.[12])?$"
+_VOLUME_KEY_PATTERN = r"^[1-9][0-9]*(?:\.[1-4]){0,2}$"
 
 
 class ReleaseAssemblyRequest(BaseModel):

@@ -154,6 +154,7 @@ class VolumeDelivery:
         else:
             receipt["binding"] = v["binding"]
             v.pop("gap", None)
+            v.pop("waiting", None)
             if msg.id == op["edit"]:
                 v.pop("card", None)
         v.pop("card_due", None)
@@ -431,10 +432,10 @@ class VolumeDelivery:
         return request, rid
 
     async def card(self, v: Record, children: list[Record]) -> None:
-        caption = card_caption(self.plan, v, children)
-        if v.get("card", {}).get("caption") == caption:
-            return
         try:
+            caption = card_caption(self.plan, v, children)
+            if v.get("card", {}).get("caption") == caption:
+                return
             await self.deliver(v, caption, card=True)
         except PendingReceipt:
             return

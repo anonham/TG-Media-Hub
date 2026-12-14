@@ -1347,3 +1347,18 @@ async def test_skip_current_file_rejects_and_rolls_back_when_already_published(m
         assert "fid_dup" in row_a["params"].get("pikpak_part_checkpoints", {})
     finally:
         TaskQueueRepository.delete(task_a)
+
+
+@pytest.mark.asyncio
+async def test_bulk_clear_preserves_split_history_until_cleanup_is_confirmed():
+    TaskQueueRepository.create(
+        "split",
+        "pikpak_publish",
+        {"volume_history": {"file": {"messages": {}}}, "pending_cleanup_ids": ["file"]},
+        status="completed",
+    )
+    await TaskLifecycleService.clear_finished_tasks()
+    assert TaskQueueRepository.get_by_id("split")["params"]["pending_cleanup_ids"] == ["file"]
+    TaskQueueRepository.merge_params("split", {"pending_cleanup_ids": []})
+    await TaskLifecycleService.clear_finished_tasks()
+    assert TaskQueueRepository.get_by_id("split") is None

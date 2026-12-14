@@ -4421,6 +4421,14 @@ export type VolumeGap = {
      */
     card_id?: number | null;
     /**
+     * Confirmed
+     */
+    confirmed?: number;
+    /**
+     * Directory
+     */
+    directory?: boolean;
+    /**
      * End
      */
     end: number;
@@ -4445,9 +4453,17 @@ export type VolumeGap = {
      */
     start: number;
     /**
+     * Total
+     */
+    total?: number;
+    /**
      * Volume
      */
     volume: string;
+    /**
+     * Waiting
+     */
+    waiting?: boolean;
 };
 
 /**

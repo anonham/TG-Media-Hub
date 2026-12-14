@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -288,6 +289,56 @@ async def test_fmp4_sink_out_of_order_positional_write(capture_on):
 
     with open(os.path.join(session._root, "parts", "video.part001.mp4"), "rb") as f:
         assert f.read() == b"AAAABBBBCC"
+
+
+@pytest.mark.parametrize("outcome", ["sent", "failed", "discard"])
+async def test_fmp4_rekey_moves_partial_to_child(capture_on, outcome):
+    session = _open_session()
+    parts = Path(session._root) / "parts"
+    sink = session.make_fmp4_sink("root.mp4", part_size=4)
+    sink(1, 2, b"tail")
+    session.rekey_fmp4_sink("root.mp4", "left.mp4")
+    assert not (parts / "root.mp4.part").exists()
+    partial = parts / "left.mp4.part"
+    assert partial.exists()
+    sink(0, -1, b"head")
+    if outcome == "discard":
+        session.discard_part_sink("left.mp4")
+        assert not partial.exists()
+        return
+    if outcome == "sent":
+        session.record_part_sent("left.mp4", msg_id=1, channel="fmp4")
+        assert not partial.exists()
+        assert (parts / "left.mp4").read_bytes() == b"headtail"
+    else:
+        session.fail_pending_parts("interrupted")
+        assert partial.read_bytes() == b"headtail"
+    (entry,) = _manifest_on_disk(session)["parts"]
+    assert (entry["part_name"], entry["status"], entry["bytes_written"]) == ("left.mp4", outcome, 8)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "pending", "sent"])
+async def test_fmp4_rekey_rename_failure_keeps_actual_path(capture_on, monkeypatch, outcome):
+    session = _open_session()
+    parts = Path(session._root) / "parts"
+    sink = session.make_fmp4_sink("root.mp4", part_size=4)
+    sink(0, 1, b"data")
+    with monkeypatch.context() as patch:
+        patch.setattr(e2e_capture_mod.os, "replace", MagicMock(side_effect=PermissionError))
+        session.rekey_fmp4_sink("root.mp4", "left.mp4")
+    if outcome == "sent":
+        session.record_part_sent("left.mp4", msg_id=1, channel="fmp4")
+        assert (parts / "left.mp4").read_bytes() == b"data"
+        assert not (parts / "root.mp4.part").exists()
+        return
+    if outcome == "pending":
+        session.fail_pending_parts("abort")
+    else:
+        session.record_part_failed("left.mp4", "abort", channel="fmp4")
+    (entry,) = _manifest_on_disk(session)["parts"]
+    assert entry["part_name"] == "left.mp4" and entry["status"] == "failed"
+    assert entry["temporary_path"] == "parts/root.mp4.part"
+    assert (parts / "root.mp4.part").read_bytes() == b"data"
 
 
 async def test_fmp4_sink_truncates_on_new_attempt(capture_on):

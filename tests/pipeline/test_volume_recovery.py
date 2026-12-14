@@ -3030,6 +3030,14 @@ def _early_queue(case, monkeypatch, tmp_path, stop):
             interrupted = True
             raise OSError("simulated post-assembly write failure")
         await save(self)
+        if (
+            not interrupted
+            and stop == "uploaded"
+            and children
+            and children[0].get("assembly", {}).get("phase") == "uploaded"
+        ):
+            interrupted = True
+            raise asyncio.CancelledError
         if not interrupted and ((stop == "cas" and children) or (stop in ("staged", "changed") and staged)):
             interrupted = True
             raise asyncio.CancelledError
@@ -3093,3 +3101,30 @@ async def test_early_close_queue_restart(case, monkeypatch, tmp_path, stop):
         assert (0, 4) not in [x[:2] for x in attempts]
         assert case.client.uploads[0].id == attempts[0][2]
     assert nodes()["1"]["card"] and nodes()["1.1"]["message"] and nodes()["1.2"]["message"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
+@pytest.mark.parametrize(("stop", "phase"), [("uploaded", "uploaded"), ("assembled", "requested")])
+async def test_early_close_small_checkpoint_with_reuse(case, monkeypatch, tmp_path, stop, phase):
+    from app.config import settings
+
+    attempts, chunks, _ = _early_queue(case, monkeypatch, tmp_path, stop)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", True)
+    with pytest.raises(UnconfirmedPartError if stop == "assembled" else asyncio.CancelledError):
+        await case.run()
+    saved = nodes()["1.1"]["assembly"]
+    prefix = attempts[0][2]
+    assert saved["phase"] == phase and saved["big"] is False
+    assert saved["file_id"] == prefix
+    sent = chunks.count(prefix)
+    assert sent > 0
+    for _ in range(2):
+        result = await case.run()
+        assert result.assembly_volumes == ["1.1"] and not result.message_ids
+        assert nodes()["1.1"]["assembly"] == saved
+        assert nodes()["1.2"]["waiting"]
+        assert len(case.client.requests) == 1 and nodes()["1"]["card"]
+        assert not any(message.document for message in case.client.messages.values())
+        assert [x[:2] for x in attempts] == [(0, 8), (4, 8)]
+        assert chunks.count(prefix) == sent
+        assert sum(getattr(file, "id", None) == prefix for file in case.client.uploads) == int(stop == "assembled")

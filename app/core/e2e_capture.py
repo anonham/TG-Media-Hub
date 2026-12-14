@@ -101,7 +101,7 @@ class _CaptureFileWriter:
     def _ensure_open(self):
         if self._fh is None:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            self._fh = open(self.path, "wb")
+            self._fh = open(self.path, "r+b" if self._max_end else "wb")
         return self._fh
 
     def write_at(self, offset: int, data: bytes) -> None:
@@ -423,12 +423,29 @@ class E2ECaptureSession:
         writer = self._writers.pop(part_name, None)
         if writer is not None:
             writer.close()
-            entry["bytes_written"] = writer.bytes_written
+            self._record_partial(entry, writer)
         self._flush()
 
+    def _record_partial(self, entry: dict, writer: _CaptureFileWriter) -> None:
+        entry["bytes_written"] = writer.bytes_written
+        if writer.path != self._part_tmp_path(entry["part_name"]):
+            entry["temporary_path"] = "parts/" + os.path.basename(writer.path)
+
     def rekey_fmp4_sink(self, parent: str, child: str) -> None:
-        if self.active and (writer := self._writers.pop(parent, None)) is not None:
-            self._writers[child] = writer
+        """收卷后将临时文件和后续捕获记录一起改为子卷名。"""
+        if not self.active or parent == child or (writer := self._writers.pop(parent, None)) is None:
+            return
+        self._writers[child] = writer
+        writer.close()  # Windows cannot rename an open capture.
+        target = self._part_tmp_path(child)
+        if writer.bytes_written:
+            try:
+                os.replace(writer.path, target)
+            except OSError as exc:
+                # Keep the actual source for finalization or discard.
+                logger.warning("E2E 捕获临时文件改名失败 (%s -> %s): %s", parent, child, exc)
+                return
+        writer.path = target
 
     def discard_part_sink(self, part_name: str) -> None:
         """fMP4 attempt 失败: 关句柄 + 删除 .part (下 attempt 工厂 truncate 重建, E2)。"""
@@ -462,7 +479,7 @@ class E2ECaptureSession:
             entry = self._upsert_part(part_name, "fmp4", None, None)
             entry["status"] = "failed"
             entry["error"] = err_msg
-            entry["bytes_written"] = writer.bytes_written
+            self._record_partial(entry, writer)
         self._flush()
 
     def mark_parts_discarded(self, reason: str = "replan") -> None:

@@ -26,6 +26,8 @@ __all__ = [
     "parse_moof_video_fragment_info",
     "parse_moov_video_properties",
     "parse_moov_video_track",
+    "parse_tfhd_info",
+    "parse_trun_layout",
     "patch_all_durations",
     "patch_mvhd_duration",
     "plan_video_fmp4_parts",
@@ -157,7 +159,7 @@ def parse_moov_video_track(moov_bytes: bytes) -> tuple[int, int]:
     return (props[0], props[1])
 
 
-def _parse_tfhd_info(moof_bytes: bytes, t_pos: int, target_track_id: int) -> tuple[bool, int]:
+def parse_tfhd_info(moof_bytes: bytes, t_pos: int, target_track_id: int) -> tuple[bool, int]:
     flags = struct.unpack_from(">I", moof_bytes, t_pos + 8)[0] & 0xFFFFFF
     track_id = struct.unpack_from(">I", moof_bytes, t_pos + 12)[0]
     offset = t_pos + 16
@@ -185,14 +187,10 @@ def _extract_trun_first_sample_flags(
     return first_sample_flags, offset
 
 
-def _parse_trun_fragment(
-    moof_bytes: bytes,
-    t_pos: int,
-    sub_size: int,
-    t_end: int,
-    default_sample_duration: int,
-    current_sap: bool | None,
-) -> tuple[int, bool | None]:
+def parse_trun_layout(
+    moof_bytes: bytes, t_pos: int, sub_size: int, current_sap: bool | None
+) -> tuple[int, int, int, bool, bool]:
+    """Return sample count, record offset/stride, duration flag and first SAP from a trun prefix."""
     flags = struct.unpack_from(">I", moof_bytes, t_pos + 8)[0] & 0xFFFFFF
     sample_count = struct.unpack_from(">I", moof_bytes, t_pos + 12)[0]
     offset = t_pos + 16 + (4 if (flags & 0x000001) else 0)
@@ -213,7 +211,19 @@ def _parse_trun_fragment(
         + (4 if (flags & 0x400) else 0)
         + (4 if (flags & 0x800) else 0)
     )
-    if flags & 0x000100:
+    return sample_count, offset, stride, bool(flags & 0x100), sap
+
+
+def _parse_trun_fragment(
+    moof_bytes: bytes,
+    t_pos: int,
+    sub_size: int,
+    t_end: int,
+    default_sample_duration: int,
+    current_sap: bool | None,
+) -> tuple[int, bool | None]:
+    sample_count, offset, stride, has_duration, sap = parse_trun_layout(moof_bytes, t_pos, sub_size, current_sap)
+    if has_duration:
         dur = sum(
             struct.unpack_from(">I", moof_bytes, offset + i * stride)[0]
             for i in range(sample_count)
@@ -236,7 +246,7 @@ def _parse_traf_video_fragment(
         if sub_size < 8 or t_pos + sub_size > t_end:
             break
         if sub_type == b"tfhd":
-            is_target_track, default_sample_duration = _parse_tfhd_info(moof_bytes, t_pos, target_track_id)
+            is_target_track, default_sample_duration = parse_tfhd_info(moof_bytes, t_pos, target_track_id)
         elif sub_type == b"trun" and is_target_track:
             trun_dur, sap = _parse_trun_fragment(moof_bytes, t_pos, sub_size, t_end, default_sample_duration, sap)
             frag_duration += trun_dur

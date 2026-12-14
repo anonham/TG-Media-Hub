@@ -331,3 +331,149 @@ async def test_virtual_slow_flow_closes_nonzero_root_without_hitting_byte_cap(tm
     _, _, _, ranges = await upload(path, policy, 50 * 1024**2)
     assert ranges["v0"][:2] == pytest.approx([2.08, 4.16])
     policy.commit.assert_awaited_once()
+
+
+def _box(kind, data):
+    return struct.pack(">I4s", len(data) + 8, kind) + data
+
+
+def _fragment_header(count=2):
+    tfhd = _box(b"tfhd", struct.pack(">III", 8, 1, 40))
+    samples = struct.pack(">IIII", 40, 1, 0x02000000, 0) * count
+    trun = _box(b"trun", struct.pack(">II", 0xF00, count) + samples)
+    return _box(b"moof", _box(b"traf", tfhd + trun))
+
+
+def _box_session(data, mode):
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    reader.readexactly = AsyncMock(wraps=reader.readexactly)
+    uploader = pipe.ZeroDiskFmp4StreamUploader(None)
+    uploader.transfer = TransferBudget(10, True, None, None)
+    session = pipe._Fmp4StreamSession(
+        uploader=uploader,
+        proc=None,
+        proc_stdout=reader,
+        file_name="root.mp4",
+        part_index=1,
+        max_part_bytes=None,
+        progress_callback=None,
+        is_cancelled=None,
+        is_paused=None,
+        inspect_sink=AsyncMock(),
+    )
+    if mode != "off":
+        policy = policy_for(spec()) if mode in ("apply", "disabled") else ClosePolicy(spec())
+        if mode == "verify":
+            policy.expected = {"idr": "saved"}
+        session.boundary = BoundaryReader(policy, uploader.transfer, OutputTiming())
+        if mode == "disabled":
+            session.boundary.reject("prior_rejection")
+    return session
+
+
+async def _forwarded(session):
+    await session.read_box_stream()
+    assert session.incomplete_read is None
+    await session.emit_part0_and_tail(await session.finalize_tail_chunk())
+    chunks = sorted(call.args for call in session.inspect_sink.await_args_list)
+    return b"".join(chunk for _, _, chunk in chunks)
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "disabled"])
+async def test_oversize_moof_forwarded_in_windows(mode):
+    count = pipe.PART_SIZE // 16 + 1
+    data = _fragment_header(count) + _box(b"mdat", b"x" * count)
+    session = _box_session(data, mode)
+    assert await _forwarded(session) == data
+    assert session.fragments_meta == [(len(data), count * 40, True)]
+    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536
+    if session.boundary:
+        assert session.boundary.disabled and session.boundary.next is None
+
+
+@pytest.mark.parametrize("mode", ["apply", "verify"])
+async def test_active_boundary_still_rejects_oversize_moof(mode):
+    session = _box_session(_fragment_header(pipe.PART_SIZE // 16), mode)
+    with pytest.raises(UnsafeCut):
+        await session.read_box_stream()
+    assert not session.out_buf
+
+
+@pytest.mark.parametrize("mode", ["observe", "apply"])
+@pytest.mark.parametrize("unbounded", [False, True])
+async def test_fallback_replays_header_and_preserves_fragment_span(mode, unbounded):
+    from app.core.iso_bmff.fragmented import build_sidx_and_free_box
+
+    moof = _fragment_header()
+    media = _box(b"mdat", b"xy")
+    if unbounded:
+        first = moof + struct.pack(">I4s", 0, b"mdat") + b"xy"
+        data = first
+    else:
+        first = moof + _box(b"free", b"padding") + struct.pack(">I4sQ", 1, b"skip", 16) + media
+        data = first + moof + media
+    session = _box_session(data, mode)
+    assert await _forwarded(session) == data
+    assert session.boundary.disabled and session.boundary.next is None
+    assert session.uploader.transfer.fragment_bytes == len(data)
+    index = build_sidx_and_free_box(session.fragments_meta, session.video_timescale)
+    assert struct.unpack_from(">III", index, 32) == (len(first), 80, 0x90000000)
+    if not unbounded:
+        assert struct.unpack_from(">I", index, 44)[0] == len(moof + media)
+    if mode == "apply":
+        session.boundary.policy.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("following", [_box(b"free", b"x"), struct.pack(">I4s", 0, b"mdat")])
+async def test_saved_boundary_rejects_unproven_layout(following):
+    session = _box_session(_fragment_header() + following, "verify")
+    with pytest.raises(UnsafeCut, match="missing_adjacent_mdat"):
+        await session.read_box_stream()
+    assert not session.out_buf
+
+
+@pytest.mark.parametrize("suffix", [b"", _box(b"free", b"x")[:-1], _box(b"free", b"x"), _box(b"mdat", b"x")[:-1]])
+async def test_fallback_does_not_complete_truncated_fragment(suffix):
+    session = _box_session(_fragment_header() + suffix, "observe")
+    if suffix:
+        await session.read_box_stream()
+        assert session.incomplete_read
+    else:
+        with pytest.raises(asyncio.IncompleteReadError):
+            await session.read_box_stream()
+    assert not session.fragments_meta
+
+
+async def test_large_moof_tracks_and_runs_match_regular_parser():
+    from app.core.iso_bmff.fragmented import parse_moof_video_fragment_info
+
+    audio = _box(b"traf", _box(b"tfhd", struct.pack(">III", 8, 2, 1024)) + _box(b"trun", struct.pack(">II", 0, 5)))
+    video = _box(
+        b"traf",
+        _box(b"tfhd", struct.pack(">III", 8, 1, 40))
+        + _box(b"trun", struct.pack(">IIII", 5, 2, 0, 0x02000000))
+        + _box(b"trun", struct.pack(">IIII", 0x500, 1, 25, 0x01010000)),
+    )
+    moof = _box(b"moof", audio + _box(b"free", bytes(pipe.PART_SIZE)) + video + _box(b"free", b"end"))
+    data = moof + _box(b"mdat", b"sample")
+    session = _box_session(data, "observe")
+    assert await _forwarded(session) == data
+    assert parse_moof_video_fragment_info(moof) == (105, True)
+    assert session.fragments_meta == [(len(data), 105, True)]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _fragment_header() * 2,
+        _fragment_header() + _box(b"free", b"x") + _fragment_header(),
+        struct.pack(">I4s", 0, b"moof"),
+    ],
+)
+async def test_fallback_rejects_missing_media(data):
+    session = _box_session(data, "observe")
+    with pytest.raises(UnsafeCut, match="mdat"):
+        await session.read_box_stream()
+    assert not session.fragments_meta

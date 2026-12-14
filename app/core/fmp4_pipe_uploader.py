@@ -25,6 +25,7 @@ import aiohttp
 
 from app.core.cdn_transport import cdn_bulk_timeout
 from app.core.fmp4_early_close import BoundaryReader, ClosePolicy
+from app.core.fmp4_large_moof import LargeMoofReader
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget
 from app.core.iso_bmff.fragmented import (
     RESERVED_SIDX_SPACE,
@@ -937,7 +938,7 @@ class _Fmp4StreamSession:
         self.uploader.video_width = v_w
         self.uploader.video_height = v_h
 
-        if len(self.out_buf) + self.sidx_reserve_size <= PART_SIZE:
+        if not self.total_emitted_bytes and len(self.out_buf) + self.sidx_reserve_size <= PART_SIZE:
             self.sidx_insert_offset = len(self.out_buf)
             # 预留空间直接初始化为合法 free box，即便 sidx 回填异常或跳过，容器结构依然 100% 合规
             initial_free = struct.pack(">I4s", self.sidx_reserve_size, b"free") + b"\x00" * (self.sidx_reserve_size - 8)
@@ -980,15 +981,8 @@ class _Fmp4StreamSession:
                 return None
             box_size = struct.unpack(">Q", ext_len_bytes)[0]
             header += ext_len_bytes
-        elif box_size == 0:
-            if self.boundary:
-                raise UnsafeCut("提前收卷遇到无界容器")
-            await self._drain_unbounded_box(header)
-            return None
-        if box_size < len(header):
-            if self.boundary:
-                raise UnsafeCut("提前收卷容器长度异常")
-            return None
+        if box_size < len(header) and not (box_size == 0 and len(header) == 8):
+            raise UnsafeCut("容器长度异常")
         return header, box_size, box_type
 
     async def _lookahead(self, moof: bytes) -> bool:
@@ -998,10 +992,17 @@ class _Fmp4StreamSession:
         parsed = await self._read_next_box_header()
         if parsed is None:
             raise self.incomplete_read or asyncio.IncompleteReadError(b"", 8)
-        if parsed[2] != b"mdat":
-            raise UnsafeCut("提前收卷缺少完整 mdat 片头")
+        if parsed[2] != b"mdat" or not parsed[1]:
+            boundary.reject("missing_adjacent_mdat")
+            # The next header is already consumed. Replay it exactly once
+            # through the normal parser, after forwarding the pending moof.
+            self.out_buf.extend(moof)
+            await self.flush_available_chunks()
+            return await self._consume_box(*parsed)
         header, size, _ = parsed
         body_len = size - len(header)
+        if not body_len:
+            raise asyncio.IncompleteReadError(b"", 1)
         run = boundary.parse(moof, body_len, len(header))
         sample = b""
         if run:
@@ -1023,42 +1024,91 @@ class _Fmp4StreamSession:
         self._complete_fragment(size)
         return True
 
+    async def _forward_metadata(self, count: int) -> bytes:
+        self._check_control_signals()
+        data = await self._await_stdout_read(self.proc_stdout.readexactly, count)
+        self.out_buf.extend(data)
+        await self.flush_available_chunks()
+        return data
+
     async def _process_next_box(self) -> bool:
         parsed = await self._read_next_box_header()
         if parsed is None:
+            if self.cur_moof_size and self.incomplete_read is None:
+                self.incomplete_read = asyncio.IncompleteReadError(b"", 8)
             return False
-        header, box_size, box_type = parsed
+        return await self._consume_box(*parsed)
+
+    async def _consume_box(self, header: bytes, box_size: int, box_type: bytes) -> bool:
+        if self.cur_moof_size and box_type in (b"ftyp", b"moov", b"moof"):
+            raise UnsafeCut("分片缺少 mdat")
+        if not box_size:
+            return await self._consume_unbounded(header, box_type)
         body_len = box_size - len(header)
-
-        if self.boundary and not self.boundary.disabled and box_type not in (b"ftyp", b"moov", b"moof"):
-            self.boundary.reject("unexpected_box")
-        if box_type in (b"ftyp", b"moov", b"moof"):
-            if self.boundary and box_size > PART_SIZE:
-                raise UnsafeCut("提前收卷片头超出缓冲上限")
-            body = await self._read_exact_or_eof(body_len)
-            if body is None:
-                return False
-            full_box = header + body
-            if box_type == b"moov":
-                self._handle_moov_box(full_box)
-            elif box_type == b"ftyp":
-                if self.boundary and (self.total_emitted_bytes or self.out_buf):
-                    self.boundary.reject("duplicate_ftyp")
-                self.out_buf.extend(full_box)
-            else:
-                self.cur_moof_size = box_size
-                self.cur_moof_dur, self.cur_moof_sap = parse_moof_video_fragment_info(
-                    full_box, target_track_id=self.video_track_id
-                )
-                if self.boundary and not self.boundary.disabled:
-                    return await self._lookahead(full_box)
-                self.out_buf.extend(full_box)
-                await self.flush_available_chunks()
+        if box_type not in (b"ftyp", b"moov", b"moof"):
+            if self.boundary and not self.boundary.disabled:
+                self.boundary.reject("unexpected_box")
+            await self._passthrough_box_body(header, body_len)
+            if box_type == b"mdat":
+                if self.cur_moof_size and not body_len:
+                    raise asyncio.IncompleteReadError(b"", 1)
+                self._complete_fragment(box_size)
+            elif self.cur_moof_size:
+                # sidx references span every byte between moof and mdat.
+                self.cur_moof_size += box_size
             return True
+        return await self._consume_metadata(header, box_size, box_type)
 
-        await self._passthrough_box_body(header, body_len)
-        if box_type == b"mdat":
-            self._complete_fragment(box_size)
+    async def _consume_unbounded(self, header: bytes, box_type: bytes) -> bool:
+        if self.boundary and not self.boundary.disabled:
+            self.boundary.reject("unbounded_box")
+        if box_type == b"moof" or (self.cur_moof_size and box_type != b"mdat"):
+            raise UnsafeCut("分片缺少 mdat")
+        start = self.total_emitted_bytes + len(self.out_buf)
+        await self._drain_unbounded_box(header)
+        if self.cur_moof_size:
+            size = self.total_emitted_bytes + len(self.out_buf) - start
+            if size == len(header):
+                raise asyncio.IncompleteReadError(b"", 1)
+            self._complete_fragment(size)
+        return False
+
+    async def _consume_metadata(self, header: bytes, box_size: int, box_type: bytes) -> bool:
+        body_len = box_size - len(header)
+        if box_size > PART_SIZE:
+            if self.boundary and not self.boundary.disabled:
+                if self.boundary.policy.mode != "observe":
+                    raise UnsafeCut("提前收卷片头超出缓冲上限")
+                self.boundary.reject("oversize_header")
+            if box_type == b"moof":
+                self.out_buf.extend(header)
+                self.cur_moof_size = box_size
+                reader = LargeMoofReader(self._forward_metadata)
+                self.cur_moof_dur, self.cur_moof_sap = await reader.video_info(body_len, self.video_track_id)
+                return True
+            if box_type == b"ftyp":
+                await self._passthrough_box_body(header, body_len)
+                return True
+
+        body = await self._read_exact_or_eof(body_len)
+        if body is None:
+            return False
+        full_box = header + body
+        if box_type == b"moov":
+            self._handle_moov_box(full_box)
+        elif box_type == b"ftyp":
+            if self.boundary and (self.total_emitted_bytes or self.out_buf):
+                self.boundary.reject("duplicate_ftyp")
+            self.out_buf.extend(full_box)
+        else:
+            self.cur_moof_size = box_size
+            self.cur_moof_dur, self.cur_moof_sap = parse_moof_video_fragment_info(
+                full_box, target_track_id=self.video_track_id
+            )
+            if self.boundary and not self.boundary.disabled:
+                return await self._lookahead(full_box)
+            self.out_buf.extend(full_box)
+            await self.flush_available_chunks()
         return True
 
     def _complete_fragment(self, box_size: int) -> None:

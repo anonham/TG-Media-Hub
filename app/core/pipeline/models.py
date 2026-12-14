@@ -103,6 +103,7 @@ class TransportOutcome:
     retry_after_s: int = 0
     flood_marked: bool = False
     history_recorded: bool = False
+    waiting_volumes: list[str] = field(default_factory=list)
     missing_volumes: list[str] = field(default_factory=list)
     assembly_volumes: list[str] = field(default_factory=list)
     pending_volumes: list[str] = field(default_factory=list)

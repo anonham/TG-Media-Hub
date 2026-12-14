@@ -548,3 +548,16 @@ async def test_receipt_failure_keeps_diagnostics_without_classifying_session(mon
     finally:
         active_task_controls.pop(task_id, None)
         TaskQueueRepository.delete(task_id)
+
+
+@pytest.mark.parametrize(
+    ("details", "labels"),
+    [
+        ({"unfinished_directories": ["3"]}, ("目录待更新 1 个", "普通重试")),
+        ({"waiting_volumes": ["3.1"]}, ("已有媒体，等待验证 1 卷",)),
+        ({"missing_volumes": ["2"], "unfinished_directories": ["3"]}, ("待补传 1 卷", "目录待更新 1 个", "普通重试")),
+    ],
+)
+def test_volume_summary_reports_distinct_recovery_steps(details, labels):
+    title, summary = pr._volume_summary(0, 2, [], [details], "", "")
+    assert all(label in title + summary for label in labels)

@@ -1484,7 +1484,7 @@ def test_volume_repair_api_keeps_media_references_private_and_validates_the_jour
         item=SimpleNamespace(upload_name="demo.mp4"),
         plan_volumes=lambda: [Fmp4PartPlan(1, 1, 0, 8, 8, "demo.mp4")],
     )
-    plan = create_plan(channel, {"version": 1, "file": "f", "name": "demo.mp4", "duration": 8})
+    plan = create_plan(channel, {"version": 1, "file": "f", "name": "demo.mp4", "duration": 8, "paged": True})
     plan["poster"] = {"ref": "private-media-reference"}
     plan["volumes"][0]["gap"] = "无安全切点"
     TaskQueueRepository.create(

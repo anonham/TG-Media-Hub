@@ -16,7 +16,7 @@ def verify_range(ranges: dict[str, list[float]], start: float, end: float, *, le
         if len(span) == 2 and legacy:
             # Original journals already checked local packets before staging.
             slack = 0.001 if key == "v0" else 0.05
-            if abs(span[0] - start) > slack or abs(span[1] - end) > slack:
+            if any(abs(actual - expected) > slack + 1e-9 for actual, expected in zip(span, (start, end), strict=True)):
                 raise UnsafeCut("旧子卷证据超出范围")
             continue
         if len(span) != 4 or span[2] <= 0 or span[3] <= 0:
@@ -25,8 +25,10 @@ def verify_range(ranges: dict[str, list[float]], start: float, end: float, *, le
         # Copied audio uses half-open packet selection. The first included
         # packet (and first excluded packet) must be less than one packet late.
         for actual, expected in zip(span[:2], (start, end), strict=True):
-            delta = round((actual - expected) * scale)
-            if not 0 <= delta < (1 if key == "v0" else packet):
+            delta = (actual - expected) * scale
+            # Audio may be late by a fraction of a tick; do not round it to a packet.
+            valid = round(delta) == 0 if key == "v0" else -1e-7 <= delta < packet - 1e-7
+            if not valid:
                 raise UnsafeCut("子卷首尾采样偏离父卷范围")
 
 

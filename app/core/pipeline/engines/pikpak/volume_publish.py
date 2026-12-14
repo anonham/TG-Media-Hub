@@ -39,8 +39,9 @@ from app.core.pipeline.engines.pikpak.volume_input import checkpoint_input, drop
 from app.core.pipeline.interfaces import TaskStorePort
 from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
-from app.core.volume_timing import UnsafeCut, nearby_keyframe
+from app.core.volume_timing import UnsafeCut, cut_candidates, nearby_keyframe, probe_cut_candidates
 from app.volume_plan import (
+    MIN_SECONDS,
     Record,
     RevisionConflict,
     check_capacity,
@@ -123,6 +124,16 @@ class VolumePublisher:
         self.delivery: VolumeDelivery
         self.stale = False
 
+    async def refresh_conflict_snapshot(self) -> None:
+        try:
+            row = await self.store.get_by_id(self.ctx.task_id)
+        except Exception:
+            # Cancellation still propagates. A read error must not mask the conflict.
+            logger.warning("Cannot reload volume plan after revision conflict", exc_info=True)
+            return
+        if row:
+            self.ctx.volume_plans = row["params"].get("volume_plans", {})
+
     async def save(self) -> None:
         if self.stale:
             raise UnconfirmedPartError("分卷账本已变更，请恢复对账")
@@ -147,9 +158,7 @@ class VolumePublisher:
                 # Never retry a post-RPC write against a newer revision. The next
                 # run must reconcile its pending operation before doing more work.
                 self.stale = True
-                row = await self.store.get_by_id(self.ctx.task_id)
-                if row:
-                    self.ctx.volume_plans = row["params"].get("volume_plans", {})
+                await self.refresh_conflict_snapshot()
                 raise UnconfirmedPartError("分卷账本已变更，已重新读取，请恢复对账") from exc
             if cancellation is None:
                 # A failed post-send write leaves the prior pending operation on disk.
@@ -330,8 +339,10 @@ class VolumePublisher:
     def should_attempt(self, v: Record) -> bool:
         if v.get("message") or v.get("pending") or v.get("assembly"):
             return False
-        if v.get("waiting") and v.get("media"):
-            return True  # Only delivered after the selected group verifies.
+        if v.get("parent") and v.get("media") and not v.get("gap"):
+            # A restart may find media saved before its waiting marker. The selected
+            # group still verifies every child before publication, and stage() is a no-op.
+            return True
         if not v.get("gap"):
             return self.selected_leaf(v)
         selected = self.ctx.volume_repair.get(self.item.item_id, [])
@@ -382,51 +393,75 @@ class VolumePublisher:
         return await self.split(root, predictive=True)
 
     @staticmethod
-    def cached_cuts(a: float, b: float, count: int, points: list[float]) -> list[float]:
+    def cut_windows(a: float, b: float, count: int) -> list[tuple[float, float]]:
         step = (b - a) / count
-        return [
-            hit
-            for i in range(1, count)
-            if (
-                hit := min(
-                    (x for x in points if abs(x - (a + i * step)) <= step / 2),
-                    key=lambda x: abs(x - (a + i * step)),
-                    default=None,
-                )
-            )
-            is not None
-        ]
+        return [(a + (i - 1) * step, a + (i + 1) * step) for i in range(1, count)]
+
+    @classmethod
+    def cached_cuts(cls, a: float, b: float, count: int, points: list[float]) -> list[float]:
+        return sorted({p for lo, hi in cls.cut_windows(a, b, count) for p in cut_candidates(lo, hi, points)})
+
+    @staticmethod
+    def cut_sequence(
+        start: float, end: float, windows: list[tuple[float, float]], options: list[list[float]]
+    ) -> list[float]:
+        states: list[tuple[float, tuple[float, ...]]] = [(0.0, (start,))]
+        for (low, high), points in zip(windows, options, strict=True):
+            target = (low + high) / 2
+            next_states = []
+            for point in points:
+                if end - point < MIN_SECONDS:
+                    continue
+                prev = min((s for s in states if point - s[1][-1] >= MIN_SECONDS), default=None)
+                if prev is not None:
+                    next_states.append((prev[0] + abs(point - target), (*prev[1], point)))
+            states = next_states
+        return list(min(states)[1][1:]) if states else []
+
+    async def probe_cuts(self, low: float, high: float, cached: list[float], *, single: bool) -> list[float]:
+        if not cached and not self.started:
+            await self.url()
+        url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
+        source = url if isinstance(url, str) else url[0]
+        _raise_if_control_signal(self.ctx)
+        proxy = self.ch.proxy if not cached else None
+        if proxy:
+            proxy.read_error = None
+            proxy.set_backpressure(True)
+        try:
+            if single:
+                return [await nearby_keyframe(source, low, high, cached)]
+            return await probe_cut_candidates(source, low, high)
+        except UnsafeCut as exc:
+            if proxy and proxy.read_error:
+                raise wrap_pikpak_failure(proxy.read_error) from exc
+            raise
+        finally:
+            if proxy:
+                await proxy.end_read()
 
     async def cuts(self, v: Record, count: int) -> list[float]:
+        _raise_if_control_signal(self.ctx)
         a, b = v["spec"]["start_sec"], v["spec"]["end_sec"]
-        step = (b - a) / count
         cached = v.get("cues", [v["cue"]] if v.get("cue") else [])
-        result = []
-        for i in range(1, count):
-            _raise_if_control_signal(self.ctx)
-            center = a + i * step
-            low, high = center - step, center + step
-            margin = max(1.0, step / 2)
-            candidates = [x for x in cached if low + margin <= x <= high - margin]
-            if not candidates and not self.started:
-                await self.url()
-            url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
-            _raise_if_control_signal(self.ctx)
-            proxy = self.ch.proxy if not candidates else None
-            if proxy:
-                proxy.read_error = None
-                proxy.set_backpressure(True)
+        windows = self.cut_windows(a, b, count)
+        options = [cut_candidates(lo, hi, cached) for lo, hi in windows]
+        if count == 2:
+            lo, hi = windows[0]
+            return await self.probe_cuts(lo, hi, options[0], single=True)
+        if result := self.cut_sequence(a, b, windows, options):
+            return result
+        # An older journal may have cached only the closest cue per window.
+        # Probe each bounded window once before concluding that no complete split exists.
+        for (lo, hi), points in zip(windows, options, strict=True):
             try:
-                cut = await nearby_keyframe(url if isinstance(url, str) else url[0], low, high, candidates)
-                result.append(cut)
-            except UnsafeCut as exc:
-                if proxy and proxy.read_error:
-                    raise wrap_pikpak_failure(proxy.read_error) from exc
-                raise
-            finally:
-                if proxy:
-                    await proxy.end_read()
-        return result
+                points.extend(await self.probe_cuts(lo, hi, [], single=False))
+            except UnsafeCut:
+                if not points:
+                    raise
+        if result := self.cut_sequence(a, b, windows, options):
+            return result
+        raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
     async def split(self, v: Record, *, predictive: bool = False) -> list[Record]:
         count = 2 if v["parent"] else self.plan.get("fanout", 2)

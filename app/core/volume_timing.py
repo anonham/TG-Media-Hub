@@ -14,15 +14,25 @@ __all__ = ["OutputTiming", "UnsafeCut", "nearby_keyframe", "verify_join"]
 
 async def nearby_keyframe(url: str, start: float, end: float, cached: list[float]) -> float:
     midpoint = (start + end) / 2
+    points = cut_candidates(start, end, cached)
+    if not points:
+        points = await probe_cut_candidates(url, start, end)
+    return min(points, key=lambda x: abs(x - midpoint))
+
+
+def cut_candidates(start: float, end: float, points: list[float]) -> list[float]:
+    """Keep bounded alternatives on both sides of a window's target."""
+    midpoint = (start + end) / 2
     margin = max(1.0, (end - start) / 4)
+    eligible = sorted({p for p in points if start + margin <= p <= end - margin})
+    before = [p for p in eligible if p < midpoint]
+    after = [p for p in eligible if p >= midpoint]
+    # Preserve the feasible extremes even when dense keyframes fill the nearest slots.
+    return sorted(set(before[:1] + before[-8:] + after[:8] + after[-1:]))
 
-    def choose(points: list[float]) -> float | None:
-        return min(
-            (x for x in points if start + margin <= x <= end - margin), key=lambda x: abs(x - midpoint), default=None
-        )
 
-    if hit := choose(cached):
-        return hit
+async def probe_cut_candidates(url: str, start: float, end: float) -> list[float]:
+    midpoint = (start + end) / 2
     # ffprobe can seek back to a much earlier keyframe. A relative duration
     # would then stop before the midpoint. Both endpoints use source PTS,
     # including the non-zero transport-stream origin.
@@ -48,8 +58,8 @@ async def nearby_keyframe(url: str, start: float, end: float, cached: list[float
             for packet in parsed["packets"]
             if "K" in packet["flags"] and "pts_time" in packet
         ]
-        if hit := choose(pts):
-            return hit
+        if points := cut_candidates(start, end, pts):
+            return points
     except UnsafeCut:
         raise
     except (OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:

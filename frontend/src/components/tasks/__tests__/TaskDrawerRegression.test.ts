@@ -254,12 +254,13 @@ describe('Task components drawer and batch regressions', () => {
       waiting: true,
       confirmed: 1,
       total: 4,
-      reason: '已有媒体，等待验证',
+      reason: '子卷媒体已保存',
     }
     store.tasks = [{ ...row, volume_gaps: [gap] }]
     const wrapper = mountDrawer(row.id)
     expect(wrapper.text()).toContain('第 3.2.1 卷')
-    expect(wrapper.text()).toContain('已有媒体，等待验证')
+    expect(wrapper.find('summary').text()).toContain('已有媒体，等待验证')
+    expect(wrapper.text()).toContain('子卷媒体已保存')
     expect(wrapper.text()).toContain('已确认 1/4')
     expect(wrapper.text()).not.toContain('只补缺卷')
     store.tasks = [{ ...row, volume_gaps: [gap, { ...gap, volume: '3.3', waiting: false, reason: '超限' }] }]

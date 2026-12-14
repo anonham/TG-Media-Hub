@@ -2235,6 +2235,28 @@ async def test_middle_gap_reuses_both_neighbors_and_only_replaces_selected_leaf(
     assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
 
 
+async def test_missing_only_reuses_sibling_saved_without_waiting_marker(multi, monkeypatch):
+    from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+
+    multi.fail["part003-02"] = TimeoutError()
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(VolumePublisher, "wait_for_group", AsyncMock(side_effect=UploadCancelledError()))
+        with pytest.raises(UploadCancelledError):
+            await multi.run()
+    saved = nodes()
+    assert saved["3.1"]["media"] and not saved["3.1"].get("waiting")
+    assert saved["3.2"].get("gap")
+    multi.reads.clear()
+    multi.fail.clear()
+    await repair()
+    assert params()["volume_repair"] == {"f": ["3.2"]}
+    await multi.run()
+    assert "part003-01" not in multi.reads and "part003-03" not in multi.reads
+    current = nodes()
+    assert current["3.1"]["binding"] == saved["3.1"]["binding"] and current["3.1"]["message"]
+    assert current["3.2"]["message"] and current["3.3"]["message"]
+
+
 async def test_middle_gap_repair_does_not_send_unstarted_siblings(multi):
     multi.fail["part003-02"] = TimeoutError()
     multi.fail["part003-03"] = UploadCancelledError()
@@ -2411,33 +2433,89 @@ async def test_audio_evidence_at_last_join(boundary):
     assert "3" in faults and "0" not in faults and "1" not in faults
 
 
+async def test_cut_sequence_keeps_alternatives_instead_of_picking_each_nearest():
+    from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+    from app.core.volume_timing import cut_candidates
+
+    cached = VolumePublisher.cached_cuts(0, 8, 4, [2.75, 3.25, 4.75, 6.0])
+    windows = VolumePublisher.cut_windows(0, 8, 4)
+    options = [cut_candidates(lo, hi, cached) for lo, hi in windows]
+    assert VolumePublisher.cut_sequence(0, 8, windows, options) == [2.75, 4.75, 6.0]
+
+
+@pytest.mark.parametrize(("delta", "accepted"), [(0, True), (1023.5625, True), (1024.0, False)])
+async def test_audio_packet_limit_uses_unrounded_tick_offset(delta, accepted):
+    from app.volume_ranges import verify_range
+
+    offset = delta / 48000
+    ranges = {"v0": [0, 4, 90000, 3003], "a1": [offset, 4 + offset, 48000, 1024]}
+    if accepted:
+        verify_range(ranges, 0, 4, legacy=False)
+    else:
+        with pytest.raises(UnsafeCut):
+            verify_range(ranges, 0, 4, legacy=False)
+
+
+async def test_source_keyframe_retains_fractional_pts_for_exact_video_range():
+    from app.core.keyframe_prober import Mp4StssProber
+    from app.volume_ranges import verify_range
+
+    start, end = Mp4StssProber._compute_keyframe_pts([(120, 3003)], [49, 97], 90000)
+    assert start == 144144 / 90000
+    ranges = {"v0": [start, end, 90000, 3003]}
+    verify_range(ranges, start, end, legacy=False)
+    with pytest.raises(UnsafeCut):
+        verify_range(ranges, round(start, 3), round(end, 3), legacy=False)
+
+
+async def test_legacy_video_range_accepts_exactly_one_millisecond():
+    from app.volume_ranges import verify_range
+
+    verify_range({"v0": [4.001, 8.001]}, 4, 8, legacy=True)
+    with pytest.raises(UnsafeCut):
+        verify_range({"v0": [4.00101, 8.001]}, 4, 8, legacy=True)
+
+
 async def test_partial_prediction_is_not_committed_on_long_gop(multi, monkeypatch):
     from app.core.fmp4_transfer import TransferHistory
     from app.core.pipeline.engines.pikpak import volume_publish
 
     monkeypatch.setattr(TransferHistory, "at_risk", Mock(side_effect=[False, False, True, False, False]))
-    monkeypatch.setattr(volume_publish, "nearby_keyframe", AsyncMock(side_effect=[19, UnsafeCut("长 GOP")]))
+    multi.probe.return_value = (".mp4", True, 40.0, None)
+    monkeypatch.setattr(volume_publish, "probe_cut_candidates", AsyncMock(side_effect=[[19], UnsafeCut("长 GOP")]))
     multi.fail.clear()
     assert len((await multi.run()).message_ids) == 5
     assert len(nodes()) == 5 and "needs_cut" not in nodes()["3"]
 
 
-async def test_conflicting_layout_rereads_winner_and_stops_before_first_child(multi, monkeypatch):
+@pytest.mark.parametrize("reload_fails", [False, True])
+async def test_conflicting_layout_rereads_winner_and_stops_before_first_child(multi, monkeypatch, reload_fails):
     store = multi.engine._store
     save = store.save_volume_plan
-    fetch = AsyncMock(wraps=store.get_by_id)
+    original_get = store.get_by_id
+    conflicted = False
+
+    async def get(tid):
+        if reload_fails and conflicted:
+            raise OSError("cannot read snapshot")
+        return await original_get(tid)
+
+    fetch = AsyncMock(side_effect=get)
     monkeypatch.setattr(store, "get_by_id", fetch)
 
     async def race(tid, fid, plan, revision):
+        nonlocal conflicted
         if len(plan["volumes"]) > 5:
             await save(tid, fid, params()["volume_plans"][fid], revision)
+            conflicted = True
         await save(tid, fid, plan, revision)
 
     monkeypatch.setattr(store, "save_volume_plan", race)
     with pytest.raises(UnconfirmedPartError):
         await multi.run()
     assert fetch.await_count >= 2
-    assert multi.ctx.volume_plans["f"] == params()["volume_plans"]["f"]
+    if not reload_fails:
+        assert multi.ctx.volume_plans["f"] == params()["volume_plans"]["f"]
     assert multi.reads == ["part001", "part002", "part003"]
     assert nodes()["3"]["needs_cut"] and len(nodes()) == 5
 

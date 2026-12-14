@@ -138,14 +138,17 @@ def _volume_summary(
         item_desc = f"[{published_count}/{total_count}] 部分完成，待补传 {missing} 卷"
         summary_log = f"⏳ {item_desc}，请在任务详情选择「只补缺卷」"
     elif directories:
-        item_desc = f"[{published_count}/{total_count}] 目录待更新 {directories} 卷"
+        item_desc = f"[{published_count}/{total_count}] 目录待更新 {directories} 个"
         summary_log = f"⏳ {item_desc}，请普通重试"
+    if directories and (pending or assembly or missing):
+        item_desc += f" · 目录待更新 {directories} 个"
+        summary_log += f"。另有 {directories} 个目录待更新，请普通重试。"
     if waiting:
         item_desc += f" · 已有媒体，等待验证 {waiting} 卷"
         summary_log += f"（已有媒体，等待验证 {waiting} 卷）"
     deferred = sum(1 for d in failed_details if d.get("deferred"))
     if deferred:
-        if not assembly and not missing and not pending and deferred == len(failed_files):
+        if not any((assembly, missing, pending, directories, waiting)) and deferred == len(failed_files):
             item_desc = f"[{published_count}/{total_count}] 补传完成，尚有 {deferred} 个文件未处理"
             summary_log = f"⏳ {item_desc}，请用普通重试继续"
         else:

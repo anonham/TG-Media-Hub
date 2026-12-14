@@ -86,6 +86,7 @@
 | `PIKPAK_ENABLE_RING_BUFFER` | `bool` | 否 | `true` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 开启时，Provider 上传（PikPak 单发/`raw`/VSSE）的环形缓存和 fMP4 代理页池分别采用下方的生效预算。关闭时，Provider 停用环形缓存，每个分页代理仍保留 `8 MiB` 页池 |
 | `PIKPAK_RING_BUFFER_MB` | `int` | 否 | `50` | `app/core/fast_telethon/prefetch.py`、`app/core/pipeline/engines/pikpak/fmp4.py` | 每个 L1 缓存实例的预算（MiB）。启用环形缓存后，创建实例时优先读取设置中心的 `pikpak_ring_buffer_mb`（`10~1024` MiB），环境变量提供默认值。修改设置只影响新建实例，已创建实例的容量保持不变。Provider 上传路径（`SlidingWindowRingBuffer`）与 fMP4 分页代理路径（`LocalPagedRangeProxy` 共享页池，常规页 `2 MiB`，不超过 `32 MiB` 的源使用 `256 KiB` 页）各自分配。并发时将活跃实例的预算逐项相加。各实例预算相同时，按生效预算 ×（活跃环形缓存数 + 活跃代理页池数）估算，并另计约 `200~250 MiB` 基础 RSS；PikPak 新分卷默认使用代理，旧任务按原计划恢复。上传队列与在途数据另外计入峰值 |
 | `PIKPAK_FMP4_SPLIT_FANOUT` | `int` | 否 | `0` | `app/core/pipeline/engines/pikpak/volume_publish.py` | 实验性。0 沿用原二分，2、3、4 指定新布局主卷首次切分份数。已保存计划沿用原布局。其他值启动时报错。 |
+| `PIKPAK_FMP4_SIZING` | `str` | 否 | `observe` | `app/core/fmp4_transfer.py`、`app/core/fmp4_sizing.py` | 仅队列 fMP4。`off` 关闭，`observe` 只记录建议，`apply` 允许按体积和耗时选择子卷数。其他值启动时报错。只有新建时同时开启多卷实验的计划可应用，保存的扇出值是预测上限及强制重切默认份数。 |
 | `PIKPAK_FMP4_REUSE_INPUT` | `bool` | 否 | `false` | `app/core/pipeline/engines/pikpak/volume_input.py` | 实验性开关。普通恢复可在预算内用已确认的原大文件输入再次组装一次。关闭时仍保留待处理记录，允许按卷转为缺卷。 |
 | `PIKPAK_FMP4_PREFIX_REPAIR` | `bool` | 否 | `false` | `app/core/pipeline/engines/pikpak/fmp4.py` | 实验性功能。队列 fMP4 上传最多缓存前 8 块（每个活动上传最多 4 MiB），仅在缺块命中缓存且未临近过期时补发一次。未开启时不缓存。 |
 | `PIKPAK_UPLOAD_CONCURRENCY` | `int` | 否 | `2` | `app/core/pipeline/engines.py` | PikPak 发布默认并发连接数（稳健档：2） |

@@ -23,6 +23,7 @@ import random
 import re
 import time
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Awaitable, Callable
 
 import aiohttp
@@ -288,6 +289,9 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
         # Lifetime payload counters include partial responses and link refresh retries.
         self.range_requests = 0
         self.range_bytes = 0
+        self.expired_links = 0
+        self.repeat_bytes = 0
+        self.tracked_ranges: list[tuple[int, int]] | None = None
 
         from app.config import settings
 
@@ -448,6 +452,7 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
         try:
             data = await self._fetch_range(url, offset, size)
         except PikPakLinkExpiredError as exp_err:
+            self.expired_links += 1
             logger.info("直链疑似过期 (代际=%s, err=%s)，触发单飞刷新并重试一次", generation, exp_err)
             # L3: 单飞换链后本块仅重试一次; 仍 403/410 则 PikPakLinkExpiredError 直接上抛
             refreshed_url = await self._refresh_url(generation)
@@ -524,10 +529,30 @@ class PikPakStreamChunkProvider(BaseChunkProvider):
             else:
                 self._session_in_flight[session] = remaining
 
+    def track_range(self, start: int, end: int) -> None:
+        """Union half-open byte intervals, including partial responses. Bound metadata on random seeks."""
+        spans = self.tracked_ranges
+        if spans is None:
+            return
+        i = bisect_left(spans, (start, 0))
+        if i and spans[i - 1][1] >= start:
+            i -= 1
+        j = i
+        while j < len(spans) and spans[j][0] <= end:
+            left, right = spans[j]
+            self.repeat_bytes += min(end, right) - max(start, left)
+            start, end = min(start, left), max(end, right)
+            j += 1
+        spans[i:j] = [(start, end)]
+        if len(spans) > 1024:
+            spans.pop(0)  # Repeat count becomes a lower bound for highly fragmented access.
+
     async def _read_range_body(self, resp: aiohttp.ClientResponse, expected: int, offset: int) -> bytes:
         buf = bytearray()
         async for chunk in resp.content.iter_chunked(_RANGE_READ_CHUNK_BYTES):
             self.range_bytes += len(chunk)
+            if self.tracked_ranges is not None:
+                self.track_range(offset + len(buf), offset + len(buf) + len(chunk))
             if len(buf) + len(chunk) > expected:
                 raise ChunkFetchTransientError(
                     f"Range 响应超长 (file_id={self.file_id}, offset={offset}): "

@@ -2158,6 +2158,117 @@ def nodes():
     return {v["key"]: v for v in params()["volume_plans"]["f"]["volumes"]}
 
 
+@pytest.fixture
+def sized(multi, monkeypatch):
+    import time
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SIZING", "apply")
+    multi.fail.clear()
+    plans = eng.Fmp4SplitChannel.plan_volumes
+    original = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    def realistic_cap(channel):
+        # The fixture's 100-byte routing threshold is smaller than sidx alone.
+        channel.threshold = 200 * 1024**2
+        return plans(channel)
+
+    async def replay(self, **kw):
+        budget = self.transfer
+        first = "part001." in kw["file_name"]
+        age = multi.seconds if first else 10
+        start = budget.started = budget.first_part = time.monotonic() - age
+        if first:
+            for t in range(0, 395, 5):
+                budget.media_s = 8 * t / age
+                budget.emitted = int(100 * 1024**2 * t / age)
+                budget.confirmed = max(0, budget.emitted - pipe.PART_SIZE)
+                budget.check(start + t)
+        budget.emitted = budget.confirmed = 100 * 1024**2
+        return await original(self, **kw)
+
+    multi.seconds = 2100
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", realistic_cap)
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", replay)
+    return multi
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "apply"])
+async def test_preflight_sizing_modes_and_fast_children(sized, monkeypatch, mode, caplog):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SIZING", mode)
+    with caplog.at_level("INFO", logger="app.core"):
+        result = await sized.run()
+    assert not result.missing_volumes
+    assert len(result.message_ids) == (6 if mode == "apply" else 5)
+    assert ("suggested_parts=2" in caplog.text) == (mode != "off")
+    assert ("applied_parts=2" in caplog.text) == (mode == "apply")
+    assert sized.reads[-3:] == ["part003", "part004", "part005"]
+    if mode == "apply":
+        assert sized.reads[:3] == ["part001", "part002-01", "part002-02"]
+    else:
+        assert sized.reads[:2] == ["part001", "part002"]
+
+
+async def test_cold_slow_prediction_saved_before_child_and_resumed_while_off(sized, monkeypatch):
+    from app.config import settings
+
+    sized.seconds = 3003
+    sized.fail["part001-02"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await sized.run()
+    before = nodes()
+    assert len(before) == 7 and before["1.1"]["media"]
+    assert before["1.1"]["spec"]["end_sec"] == before["1.2"]["spec"]["start_sec"] == 4
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SIZING", "off")
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 0)
+    sized.fail.clear()
+    result = await sized.run()
+    assert len(result.message_ids) == 6 and not result.missing_volumes
+    assert sized.reads.count("part001-01") == 1 and "part001" not in sized.reads
+    assert sized.probe.await_count == 1
+
+
+async def test_sizing_does_not_reinterpret_older_n_way_journal(sized, monkeypatch):
+    from app.config import settings
+
+    with monkeypatch.context() as old:
+        old.setattr(settings, "PIKPAK_FMP4_SIZING", "off")
+        sized.fail["part001"] = UploadCancelledError()
+        with pytest.raises(UploadCancelledError):
+            await sized.run()
+    assert "sizing_version" not in params()["volume_plans"]["f"]["identity"]
+    sized.fail.clear()
+    assert len((await sized.run()).message_ids) == 5
+    assert len(nodes()) == 5
+
+
+async def test_sizing_keeps_manual_repair_scoped_to_selected_gap(sized):
+    sized.fail.update(part001=TimeoutError(), part003=UploadCancelledError())
+    with pytest.raises(UploadCancelledError):
+        await sized.run()
+    sized.fail.clear()
+    sized.reads.clear()
+    await repair()
+    result = await sized.run()
+    assert result.unfinished_volumes == ["3", "4", "5"]
+    assert sized.reads == ["part001"] and len(nodes()) == 5
+
+
+async def test_no_safe_cue_keeps_original_and_probe_is_bounded(sized, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish
+
+    sized.probe.return_value = (".ts", False, 40.0, None)
+    probe = AsyncMock(side_effect=UnsafeCut("no keyframe"))
+    monkeypatch.setattr(volume_publish, "nearby_keyframe", probe)
+    sized.seconds = 3003
+    result = await sized.run()
+    assert len(result.message_ids) == 5 and len(nodes()) == 5
+    assert probe.await_count == 1 and probe.await_args.args[0].startswith("http://127.0.0.1")
+
+
 @pytest.mark.parametrize("count", [2, 3, 4])
 @pytest.mark.parametrize("staged", [0, 1])
 async def test_n_way_restart_preserves_order_and_scope(multi, monkeypatch, count, staged):

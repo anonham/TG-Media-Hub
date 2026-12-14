@@ -240,6 +240,9 @@ class Settings:
     PIKPAK_FMP4_SPLIT_FANOUT: int = _optional_int("PIKPAK_FMP4_SPLIT_FANOUT") or 0
     if PIKPAK_FMP4_SPLIT_FANOUT not in (0, 2, 3, 4):
         raise ValueError("PIKPAK_FMP4_SPLIT_FANOUT 仅支持 0、2、3、4")
+    PIKPAK_FMP4_SIZING: str = os.getenv("PIKPAK_FMP4_SIZING", "observe").strip().lower()
+    if PIKPAK_FMP4_SIZING not in ("off", "observe", "apply"):
+        raise ValueError("PIKPAK_FMP4_SIZING 仅支持 off、observe、apply")
     PIKPAK_FMP4_REUSE_INPUT: bool = os.getenv("PIKPAK_FMP4_REUSE_INPUT", "false").lower() in ("true", "1", "yes")
     PIKPAK_FMP4_PREFIX_REPAIR: bool = os.getenv("PIKPAK_FMP4_PREFIX_REPAIR", "false").lower() in ("true", "1", "yes")
     PIKPAK_UPLOAD_CONCURRENCY: int = int(os.getenv("PIKPAK_UPLOAD_CONCURRENCY", "2"))

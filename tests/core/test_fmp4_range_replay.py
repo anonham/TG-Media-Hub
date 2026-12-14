@@ -74,6 +74,36 @@ async def copy_children(proxy, ext, size):
     return decoded
 
 
+async def check_shared_pages(proxy, data, requests, refresh):
+    provider = proxy.provider
+    async with aiohttp.ClientSession() as client:
+
+        async def page(url, index):
+            start = index * PAGE
+            async with client.get(url, headers={"Range": f"bytes={start}-{start + PAGE - 1}"}) as response:
+                assert response.status == 206
+                assert await response.read() == data[start : start + PAGE]
+
+        await asyncio.gather(page(proxy.video_url, 0), page(proxy.audio_url, 0))
+        assert requests == [(0, PAGE - 1)] * 2
+        refresh.assert_awaited_once()
+        assert provider.expired_links == 1 and provider.repeat_bytes == 0
+        await page(proxy.video_url, 1)
+        await page(proxy.video_url, 2)
+        # Adaptive reads run in the shared page pool. The foreground
+        # HTTP response may arrive before page 3 has finished loading.
+        video = proxy._get_channel_state("video")
+        await asyncio.wait_for(asyncio.gather(*video.in_flight.values()), timeout=5)
+        assert proxy.unused_bytes == PAGE
+        proxy.set_backpressure(True)
+        await page(proxy.video_url, 3)
+        assert len(requests) == 5
+        await page(proxy.video_url, 4)
+        await page(proxy.audio_url, 0)
+        assert provider.repeat_bytes == PAGE
+        assert provider.range_requests == len(requests)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
 @pytest.mark.parametrize("ext", ["ts", "mp4", "mkv"])
 @pytest.mark.asyncio
@@ -126,38 +156,22 @@ async def test_local_range_refresh_sharing_shrink_and_hash(tmp_path, ext):
             "sample", path.name, len(data), refresh, initial_url=str(server.make_url("/expired"))
         )
         provider.tracked_ranges = []
+        attempts = provider._fetch_range = AsyncMock(wraps=provider._fetch_range)
         proxy = LocalPagedRangeProxy(
             provider, page_size=PAGE, cache_budget_bytes=4 * PAGE, adaptive=True, page_prefetch_window=2
         )
         try:
             await proxy.start()
-            async with aiohttp.ClientSession() as client:
-
-                async def page(url, index):
-                    start = index * PAGE
-                    async with client.get(url, headers={"Range": f"bytes={start}-{start + PAGE - 1}"}) as response:
-                        assert response.status == 206
-                        assert await response.read() == data[start : start + PAGE]
-
-                await asyncio.gather(page(proxy.video_url, 0), page(proxy.audio_url, 0))
-                assert requests == [(0, PAGE - 1)] * 2
-                refresh.assert_awaited_once()
-                assert provider.expired_links == 1 and provider.repeat_bytes == 0
-                await page(proxy.video_url, 1)
-                await page(proxy.video_url, 2)
-                await asyncio.gather(*proxy._background_tasks)
-                assert proxy.unused_bytes == PAGE
-                proxy.set_backpressure(True)
-                await page(proxy.video_url, 3)
-                assert len(requests) == 5
-                await page(proxy.video_url, 4)
-                await page(proxy.audio_url, 0)
-                assert provider.repeat_bytes == PAGE
+            await check_shared_pages(proxy, data, requests, refresh)
             await proxy.end_read()
             decoded = await copy_children(proxy, ext, len(data))
             assert len(decoded) == 300 and decoded == await frame_hashes(path)
             assert all(0 < b - a + 1 <= PAGE for a, b in requests)
-            assert provider.range_requests == len(requests)
+            # FFmpeg seeks and end_read can cancel speculative requests after
+            # the provider starts them but before the loopback server sees them.
+            assert provider.range_requests == attempts.await_count
+            assert len(requests) <= provider.range_requests
+            assert all(0 < call.args[2] <= PAGE for call in attempts.await_args_list)
             assert provider.range_bytes - provider.repeat_bytes == sum(b - a for a, b in provider.tracked_ranges)
             assert provider.range_bytes - provider.repeat_bytes <= len(data)
             assert proxy.peak_pages <= 4 and proxy.peak_fetches <= 3

@@ -1002,17 +1002,18 @@ class _Fmp4StreamSession:
                 await self.flush_available_chunks()
             return True
 
-        ticks = 0
-        if box_type == b"mdat" and self.cur_moof_size > 0:
-            ticks = self.cur_moof_dur
-            self.fragments_meta.append((self.cur_moof_size + box_size, self.cur_moof_dur, self.cur_moof_sap))
+        await self._passthrough_box_body(header, body_len)
+        if box_type == b"mdat" and self.cur_moof_size > 0 and self.incomplete_read is None:
+            size = self.cur_moof_size + box_size
+            self.fragments_meta.append((size, self.cur_moof_dur, self.cur_moof_sap))
+            if self.uploader.transfer is not None:
+                # Audio-only fragments contribute payload without advancing the video clock.
+                self.uploader.transfer.fragment_bytes += size
+                if self.video_timescale > 0:
+                    self.uploader.transfer.media_s += self.cur_moof_dur / self.video_timescale
             self.cur_moof_size = 0
             self.cur_moof_dur = 0
             self.cur_moof_sap = None
-        await self._passthrough_box_body(header, body_len)
-        if self.uploader.transfer is not None and self.video_timescale > 0 and ticks and self.incomplete_read is None:
-            self.uploader.transfer.media_s += ticks / self.video_timescale
-            self.uploader.transfer.fragment_bytes += self.fragments_meta[-1][0]
         return True
 
     async def read_box_stream(self) -> None:

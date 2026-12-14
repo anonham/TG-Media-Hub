@@ -2245,7 +2245,11 @@ async def test_sizing_does_not_reinterpret_older_n_way_journal(sized, monkeypatc
     assert len(nodes()) == 5
 
 
-async def test_sizing_keeps_manual_repair_scoped_to_selected_gap(sized):
+@pytest.mark.parametrize("mode", ["off", "observe", "apply"])
+async def test_sizing_keeps_manual_repair_scoped_to_selected_gap(sized, mode, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SIZING", mode)
     sized.fail.update(part001=TimeoutError(), part003=UploadCancelledError())
     with pytest.raises(UploadCancelledError):
         await sized.run()
@@ -2255,6 +2259,29 @@ async def test_sizing_keeps_manual_repair_scoped_to_selected_gap(sized):
     result = await sized.run()
     assert result.unfinished_volumes == ["3", "4", "5"]
     assert sized.reads == ["part001"] and len(nodes()) == 5
+
+
+@pytest.mark.parametrize("refreshed", [False, True])
+async def test_sizing_probe_rechecks_link_before_committing_cuts(sized, monkeypatch, refreshed):
+    from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+
+    sized.probe.return_value = (".ts", False, 40.0, None)
+
+    async def probe(publisher, low, high, cached, *, single):
+        assert single and not cached and (low, high) == (8, 16)
+        if refreshed:
+            publisher.ch.proxy.provider.expired_links += 1
+        return [12.0]
+
+    monkeypatch.setattr(VolumePublisher, "probe_cuts", probe)
+    result = await sized.run()
+    assert not result.missing_volumes
+    if refreshed:
+        assert len(nodes()) == 5 and sized.reads[1] == "part002"
+        assert "needs_cut" not in nodes()["2"]
+    else:
+        assert sized.reads[1:3] == ["part002-01", "part002-02"]
+        assert nodes()["2.1"]["spec"]["end_sec"] == 12.0
 
 
 async def test_no_safe_cue_keeps_original_and_probe_is_bounded(sized, monkeypatch):

@@ -2845,6 +2845,24 @@ def _session(reader, cancelled):
     )
 
 
+@pytest.mark.parametrize(("ticks", "truncated"), [(0, False), (90000, False), (90000, True)])
+@pytest.mark.asyncio
+async def test_completed_fragment_payload_and_video_clock(ticks, truncated):
+    from app.core.fmp4_transfer import TransferBudget
+
+    reader = asyncio.StreamReader()
+    mdat = _box(b"mdat", b"sample")
+    reader.feed_data(mdat[:-1] if truncated else mdat)
+    reader.feed_eof()
+    session = _session(reader, lambda: False)
+    budget = session.uploader.transfer = TransferBudget(10, True, None, None)
+    session.cur_moof_size = 64
+    session.cur_moof_dur = ticks
+    await session.read_box_stream()
+    assert budget.fragment_bytes == (0 if truncated else 64 + len(mdat))
+    assert budget.media_s == (0 if truncated else ticks / session.video_timescale)
+
+
 @pytest.mark.asyncio
 async def test_stalled_read_observes_cancel():
     session = _session(asyncio.StreamReader(), lambda: True)

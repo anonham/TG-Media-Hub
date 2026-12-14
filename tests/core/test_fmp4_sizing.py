@@ -142,6 +142,30 @@ def test_link_refresh_blocks_predictive_stop_and_invalidates_evidence():
     assert budget.reason == "link_or_retry" and not budget.history.fresh()
 
 
+@pytest.mark.parametrize("event", ["cooldown", "retry", "refresh"])
+def test_excluded_volumes_keep_legacy_slow_stop_after_recovery(event):
+    from types import SimpleNamespace
+
+    from app.core.stream_readahead_proxy import LocalPagedRangeProxy
+
+    budget = budget_for()
+    budget.history.evaluate = None  # child or manually selected repair
+    provider = SimpleNamespace(file_id="synthetic", total_bytes=1000, expired_links=0)
+    budget.proxy = LocalPagedRangeProxy(provider, adaptive=True)
+    if event == "retry":
+        budget.stream_attempt = 2
+    for t in range(0, 390, 5):
+        if t == 350 and event == "cooldown":
+            budget.check(t, cooling=True)
+            continue
+        if t == 350 and event == "refresh":
+            provider.expired_links += 1
+        advance(budget, t, t / 5, t * MIB)
+    with pytest.raises(SlowVolumeError, match="persistent_slow_flow"):
+        advance(budget, 390, 78, 390 * MIB)
+    assert not budget.history.decision and not budget.history.fresh()
+
+
 @pytest.mark.parametrize("scenario", ["recovered", "near_tail", "no_cues", "cooldown", "retry"])
 def test_no_false_stop_or_stale_reuse(scenario):
     budget = budget_for(cues=[] if scenario == "no_cues" else CUES)

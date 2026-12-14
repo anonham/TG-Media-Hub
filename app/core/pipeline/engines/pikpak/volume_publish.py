@@ -452,6 +452,8 @@ class VolumePublisher:
             return advice
         # Unindexed sources (e.g. TS). Only probe bounded windows via the
         # existing page pool, never start a second scanner during a stream.
+        provider = self.ch.proxy.provider
+        expired = provider.expired_links
         try:
             cues = await self.cuts(root, advice.lower)
         except UnsafeCut:
@@ -460,8 +462,13 @@ class VolumePublisher:
             if exc.category not in _LOCAL_FAILURES:
                 raise
             return replace(advice, reason="probe_failed")
+        finally:
+            # The stream watcher is not running during this probe. A successful
+            # retry on a fresh URL also invalidates the old throughput sample.
+            if provider.expired_links != expired:
+                self.history.reset()
         if not self.history.fresh():
-            return Advice("expired")
+            return Advice("expired" if self.history.recent else "link_or_retry")
         return self.evaluator(dict(root, cues=cues))(flow)
 
     async def try_precut(self, root: Record) -> list[Record]:

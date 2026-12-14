@@ -167,11 +167,12 @@ class TransferBudget:
         history = self.history
         if not history or history.mode == "off":
             return False
+        predictive = history.mode == "apply" and history.evaluate is not None
         source = self.source_counts()
         if self._cooldown or source[7] != self._source[7] or self.stream_attempt > 1:
             self.reason = "cooldown" if self._cooldown else "link_or_retry"
             history.reset()
-            return history.mode == "apply"
+            return predictive
         self._flow = flow
         self.reason = flow.cause
         oversize = history.safe_bytes and flow.payload(self.duration) > history.safe_bytes
@@ -190,7 +191,7 @@ class TransferBudget:
                 history.recent = flow
                 history.measured_at = time.monotonic()
                 raise SlowVolumeError("persistent_slow_flow")
-        return history.mode == "apply" and history.evaluate is not None
+        return predictive
 
     def check(self, now: float, *, cooling: bool = False) -> None:
         if self.started is None or not self.queued:
@@ -201,7 +202,8 @@ class TransferBudget:
             self._last_progress = now
             self._previous = progress
         if cooling:
-            # Pause decisions, but retain evidence and count wall time across waits.
+            # The wall clock and legacy risk window span waits. A wait taints
+            # this entire attempt's rates for sizing, including after it ends.
             self._cooldown = True
             self.reason = "cooldown"
             return

@@ -341,9 +341,7 @@
           @keydown.space.prevent
           @keyup.space="receiptDetailExpanded = !receiptDetailExpanded"
         >
-          {{ receiptDetailExpanded ? '▾' : '▸' }} 策略过滤明细 ({{
-            forwardStore.receipt.filtered_detail.length
-          }}
+          {{ receiptDetailExpanded ? '▾' : '▸' }} 策略过滤明细 ({{ forwardStore.receipt.filtered_detail.length }}
           类，点击{{ receiptDetailExpanded ? '收起' : '展开' }})
         </div>
         <div v-if="receiptDetailExpanded" class="badge-list badge-list-column">

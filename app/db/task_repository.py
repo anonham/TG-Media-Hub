@@ -23,7 +23,7 @@ from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
 from app.db.task_cleanup_claims import claim_idle_tasks
 from app.db.volume_receipts import PREFIX, sync_intents
-from app.volume_plan import check_transition, completed_mapping, gaps, validate
+from app.volume_plan import RevisionConflict, check_transition, completed_mapping, gaps, validate
 
 logger = logging.getLogger(__name__)
 
@@ -914,13 +914,14 @@ class TaskQueueRepository:
             params = json.loads(row[0])
             plans = params.setdefault("volume_plans", {})
             previous = plans.get(file_id)
+            if (previous["revision"] if previous else 0) != revision:
+                raise RevisionConflict("分卷账本冲突，请重新读取")
             if (
                 file_id in params.get("pikpak_part_checkpoints", {})
                 or file_id in params.get("volume_history", {})
                 or file_id in params.get("pending_cleanup_ids", [])
                 or plan["identity"]["file"] != file_id
                 or plan["revision"] != revision
-                or (previous["revision"] if previous else 0) != revision
             ):
                 raise ValueError("分卷账本冲突，请人工核对")
             if previous:
@@ -928,11 +929,18 @@ class TaskQueueRepository:
                 if (
                     previous["identity"] != plan["identity"]
                     or previous["token"] != plan["token"]
+                    or previous.get("fanout") != plan.get("fanout")
                     or previous.get("journal_version", 1) > plan.get("journal_version", 1)
                 ):
                     raise ValueError("分卷身份冲突")
                 updated = {v["key"]: v for v in plan["volumes"]}
+                parents = {v["parent"] for v in plan["volumes"]}
                 for v in previous["volumes"]:
+                    if v["key"] not in updated or (
+                        v["key"] in parents
+                        and (v.get("media") or v.get("assembly") or v.get("pending", {}).get("kind") == "video")
+                    ):
+                        raise ValueError("禁止替换已有分卷成果")
                     check_transition(v, updated[v["key"]])
             sync_intents(cursor, task_id, previous or {}, plan)
             plans[file_id] = {**plan, "revision": revision + 1}
@@ -1559,6 +1567,8 @@ class TaskQueueRepository:
                 "SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed') "
                 "AND CASE WHEN json_valid(params_json) THEN "
                 "NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.volume_plans')) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.volume_history') h "
+                "JOIN json_each(params_json, '$.pending_cleanup_ids') p ON h.key = p.value) "
                 "AND NOT EXISTS (SELECT 1 FROM json_each(params_json, '$.pikpak_part_checkpoints') cp "
                 "WHERE CASE WHEN cp.type = 'object' THEN "
                 "EXISTS (SELECT 1 FROM json_each(cp.value, '$.delivered') WHERE value != 0) "

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import secrets
 from dataclasses import asdict, replace
@@ -10,10 +11,12 @@ from typing import Any
 import aiohttp
 from telethon import errors, utils
 
+from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
+from app.core.keyframe_prober import MkvCuesProber, Mp4StssProber
 from app.core.pikpak.taxonomy import (
     PikPakCliTimeoutError,
     PikPakPublishError,
@@ -38,13 +41,21 @@ from app.core.pipeline.engines.pikpak.volume_input import checkpoint_input, drop
 from app.core.pipeline.interfaces import TaskStorePort
 from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
-from app.core.volume_timing import UnsafeCut, nearby_keyframe, verify_join
+from app.core.volume_timing import UnsafeCut, cut_candidates, nearby_keyframe, probe_cut_candidates
 from app.volume_plan import (
+    MIN_SECONDS,
     Record,
+    RevisionConflict,
+    check_capacity,
+    children_by_parent,
+    coverage_errors,
     discard_media,
     input_binding,
+    leaves,
+    legacy_tail,
     media_binding,
     operation_binding,
+    replacement,
     signature,
     unfinished_directories,
     validate,
@@ -58,9 +69,14 @@ _LOCAL_FAILURES = {"transient", "link_expired", "fmp4_part_failed"}
 _META = ("width", "height", "audio_codec", "audio_codecs", "video_codec", "detected_ext")
 
 
-def caption(v: Record, name: str) -> str:
+def caption(v: Record, name: str, group: list[Record] | None) -> str:
     spec = v["spec"]
-    child = f" · {v['key'].split('.')[1]}/2" if v["parent"] else ""
+    child = ""
+    if group:
+        position = group.index(v) + 1
+        child = f" · {position}/{len(group)}"
+        if any(x["key"].count(".") > 1 for x in group):
+            child += f" · 第 {v['key']} 卷"
     return f"[{spec['part_index']:02}/{spec['total_parts']:02}{child}] {name[:380]}"
 
 
@@ -72,6 +88,8 @@ def create_plan(channel: Fmp4SplitChannel, identity: Record) -> Record:
         name = f"{stem}.part{plan.part_index:03}.mp4"
         volumes.append(dict(key=str(plan.part_index), parent="", spec=asdict(replace(plan, part_name=name))))
     result: Record = dict(journal_version=2, identity=identity, token=secrets.token_hex(6), volumes=volumes, revision=0)
+    if settings.PIKPAK_FMP4_SPLIT_FANOUT:
+        result.update(layout_version=2, fanout=settings.PIKPAK_FMP4_SPLIT_FANOUT)
     result["signature"] = signature(result)
     return result
 
@@ -107,8 +125,21 @@ class VolumePublisher:
         self.started = False
         self.plan: Record = {}
         self.delivery: VolumeDelivery
+        self.stale = False
+
+    async def refresh_conflict_snapshot(self) -> None:
+        try:
+            row = await self.store.get_by_id(self.ctx.task_id)
+        except Exception:
+            # Cancellation still propagates. A read error must not mask the conflict.
+            logger.warning("Cannot reload volume plan after revision conflict", exc_info=True)
+            return
+        if row:
+            self.ctx.volume_plans = row["params"].get("volume_plans", {})
 
     async def save(self) -> None:
+        if self.stale:
+            raise UnconfirmedPartError("分卷账本已变更，请恢复对账")
         revision = self.plan["revision"]
         write = asyncio.create_task(
             self.store.save_volume_plan(self.ctx.task_id, self.item.item_id, self.plan, revision)
@@ -126,6 +157,12 @@ class VolumePublisher:
                     if cancellation is None:
                         cancellation = exc
         except Exception as exc:
+            if isinstance(exc, RevisionConflict) and cancellation is None:
+                # Never retry a post-RPC write against a newer revision. The next
+                # run must reconcile its pending operation before doing more work.
+                self.stale = True
+                await self.refresh_conflict_snapshot()
+                raise UnconfirmedPartError("分卷账本已变更，已重新读取，请恢复对账") from exc
             if cancellation is None:
                 # A failed post-send write leaves the prior pending operation on disk.
                 raise UnconfirmedPartError("分卷账本写入失败，已保留消息，请恢复对账") from exc
@@ -194,11 +231,16 @@ class VolumePublisher:
             metadata=metadata,
             paged=self.ch.use_paged_proxy,
         )
+        if saved is None or "timing_version" in saved["identity"]:
+            identity["timing_version"] = 2
         if saved is None:
             self.plan = create_plan(self.ch, identity)
-            # Store only the nearest candidate per parent, not a full movie index.
+            # Save a bounded set of candidates, never the whole source index.
             for root in self.plan["volumes"]:
                 a, b = root["spec"]["start_sec"], root["spec"]["end_sec"]
+                if count := self.plan.get("fanout"):
+                    root["cues"] = self.cached_cuts(a, b, count, self.ch.keyframe_pts or [])
+                    continue
                 root["cue"] = min(
                     (x for x in self.ch.keyframe_pts or [] if a + (b - a) / 4 <= x <= b - (b - a) / 4),
                     key=lambda x: abs(x - (a + b) / 2),
@@ -239,11 +281,12 @@ class VolumePublisher:
                 await self.resume_assembly(v)
 
     async def process_roots(self, volumes: list[Record]) -> TransportOutcome:
-        roots = [v for v in volumes if not v["parent"]]
+        groups = children_by_parent(self.plan)
+        roots = groups[""]
         ordered = []
         for i, root in enumerate(roots, 1):
             _raise_if_control_signal(self.ctx)
-            children = [v for v in volumes if v["parent"] == root["key"]]
+            children = leaves(groups, root) if root["key"] in groups else []
             if not children and self.should_attempt(root):
                 try:
                     if root.get("needs_cut"):
@@ -256,9 +299,15 @@ class VolumePublisher:
                     children = await self.split(root)
                 except PikPakPublishError as exc:
                     await self.mark_local_failure(root, exc)
-            elif not children and root.get("card_due") and root.get("gap") and not root.get("pending"):
+            elif (
+                self.selected_group(root)
+                and not children
+                and root.get("card_due")
+                and root.get("gap")
+                and not root.get("pending")
+            ):
                 await self.delivery.card(root, [])
-            if children and not root.get("pending"):
+            if children and not root.get("pending") and self.selected_group(root):
                 await self.group(root, children)
             ordered.extend(children or [root])
             if (
@@ -275,27 +324,38 @@ class VolumePublisher:
         return TransportOutcome(
             message_ids=[v["message"]["id"] for v in ordered if v.get("message")],
             missing_volumes=missing,
+            waiting_volumes=[v["key"] for v in ordered if v.get("waiting") and not v.get("pending")],
             pending_volumes=pending,
             assembly_volumes=[v["key"] for v in volumes if v.get("assembly")],
             unfinished_volumes=[
                 v["key"]
                 for v in ordered
-                if not (v.get("message") or v.get("gap") or v.get("pending") or v.get("assembly"))
+                if not (v.get("message") or v.get("gap") or v.get("pending") or v.get("assembly") or v.get("waiting"))
             ],
             unfinished_directories=unfinished_directories(self.plan),
             speed_mb_s=self.speed,
             client_label=self.ctx.account_display or "Userbot",
         )
 
+    def selected_group(self, root: Record) -> bool:
+        selected = self.ctx.volume_repair.get(self.item.item_id, [])
+        return not self.ctx.volume_repair or any(k.split(".")[0] == root["key"] for k in selected)
+
     def should_attempt(self, v: Record) -> bool:
         if v.get("message") or v.get("pending") or v.get("assembly"):
             return False
+        if v.get("parent") and v.get("media") and not v.get("gap"):
+            # A restart may find media saved before its waiting marker. The selected
+            # group still verifies every child before publication, and stage() is a no-op.
+            return True
         if not v.get("gap"):
-            # A repair may create new children, but cannot pick up unrelated unsent roots.
-            selected = self.ctx.volume_repair.get(self.item.item_id, [])
-            return not self.ctx.volume_repair or v["key"] in selected or v["parent"] in selected
+            return self.selected_leaf(v)
         selected = self.ctx.volume_repair.get(self.item.item_id, [])
         return v["key"] in selected and v.get("attempt") != self.ctx.repair_id
+
+    def selected_leaf(self, v: Record) -> bool:
+        selected = self.ctx.volume_repair.get(self.item.item_id, [])
+        return not self.ctx.volume_repair or any(v["key"] == k or v["key"].startswith(k + ".") for k in selected)
 
     async def url(self) -> None:
         last_error: Exception | None = None
@@ -326,7 +386,7 @@ class VolumePublisher:
 
     async def try_precut(self, root: Record) -> list[Record]:
         spec = root["spec"]
-        if any(root.get(k) for k in ("media", "card", "gap", "pending", "message")):
+        if any(root.get(k) for k in ("media", "assembly", "card", "gap", "pending", "message", "request")):
             return []
         if not self.history.at_risk(spec["duration_sec"]):
             return []
@@ -337,61 +397,110 @@ class VolumePublisher:
         )
         return await self.split(root, predictive=True)
 
-    async def split(self, root: Record, *, predictive: bool = False) -> list[Record]:
-        spec = Fmp4PartPlan(**root["spec"])
-        # Predictions expire with this execution. Only a failed parent requires
-        # a durable cut before probing. Both paths persist children before use.
-        if not predictive:
-            drop_input(root)
-            root["needs_cut"] = True
-            await self.save()
-        cue = root.get("cue")
+    @staticmethod
+    def cut_windows(a: float, b: float, count: int) -> list[tuple[float, float]]:
+        step = (b - a) / count
+        return [(a + (i - 1) * step, a + (i + 1) * step) for i in range(1, count)]
+
+    @classmethod
+    def cached_cuts(cls, a: float, b: float, count: int, points: list[float]) -> list[float]:
+        return sorted({p for lo, hi in cls.cut_windows(a, b, count) for p in cut_candidates(lo, hi, points)})
+
+    @staticmethod
+    def cut_sequence(
+        start: float, end: float, windows: list[tuple[float, float]], options: list[list[float]]
+    ) -> list[float]:
+        states: list[tuple[float, tuple[float, ...]]] = [(0.0, (start,))]
+        for (low, high), points in zip(windows, options, strict=True):
+            target = (low + high) / 2
+            next_states = []
+            for point in points:
+                if end - point < MIN_SECONDS:
+                    continue
+                prev = min((s for s in states if point - s[1][-1] >= MIN_SECONDS), default=None)
+                if prev is not None:
+                    next_states.append((prev[0] + abs(point - target), (*prev[1], point)))
+            states = next_states
+        return list(min(states)[1][1:]) if states else []
+
+    async def probe_cuts(self, low: float, high: float, cached: list[float], *, single: bool) -> list[float]:
+        if not cached and not self.started:
+            await self.url()
+        url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
+        source = url if isinstance(url, str) else url[0]
+        _raise_if_control_signal(self.ctx)
+        proxy = self.ch.proxy if not cached else None
+        if proxy:
+            proxy.read_error = None
+            proxy.set_backpressure(True)
         try:
-            if not cue and not self.started:
-                await self.url()
-            url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
-            _raise_if_control_signal(self.ctx)
-            proxy = self.ch.proxy if not cue else None
+            if single:
+                return [await nearby_keyframe(source, low, high, cached)]
+            return await probe_cut_candidates(source, low, high)
+        except UnsafeCut as exc:
+            if proxy and proxy.read_error:
+                raise wrap_pikpak_failure(proxy.read_error) from exc
+            raise
+        finally:
             if proxy:
-                proxy.read_error = None
-                proxy.set_backpressure(True)
+                await proxy.end_read()
+
+    async def cuts(self, v: Record, count: int) -> list[float]:
+        _raise_if_control_signal(self.ctx)
+        a, b = v["spec"]["start_sec"], v["spec"]["end_sec"]
+        cached = v.get("cues", [v["cue"]] if v.get("cue") else [])
+        windows = self.cut_windows(a, b, count)
+        options = [cut_candidates(lo, hi, cached) for lo, hi in windows]
+        if count == 2:
+            lo, hi = windows[0]
+            return await self.probe_cuts(lo, hi, options[0], single=True)
+        if result := self.cut_sequence(a, b, windows, options):
+            return result
+        # An older journal may have cached only the closest cue per window.
+        # Probe each bounded window once before concluding that no complete split exists.
+        for (lo, hi), points in zip(windows, options, strict=True):
             try:
-                cut = await nearby_keyframe(
-                    url if isinstance(url, str) else url[0], spec.start_sec, spec.end_sec, [cue] if cue else []
-                )
-            except UnsafeCut as exc:
-                if proxy and proxy.read_error:
-                    raise wrap_pikpak_failure(proxy.read_error) from exc
-                raise
-            finally:
-                if proxy:
-                    await proxy.end_read()
+                points.extend(await self.probe_cuts(lo, hi, [], single=False))
+            except UnsafeCut:
+                if not points:
+                    raise
+        if result := self.cut_sequence(a, b, windows, options):
+            return result
+        raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
+
+    async def split(self, v: Record, *, predictive: bool = False) -> list[Record]:
+        count = 2 if v["parent"] else self.plan.get("fanout", 2)
+        if not predictive and not v.get("needs_cut"):
+            # Only a definitive failure (including exhausted missing-part repair)
+            # can retire an input. An uncertain assembly never reaches here.
+            drop_input(v)
+            v["needs_cut"] = True
+            await self.save()
+        try:
+            check_capacity(self.plan, v, count)
+            children = replacement(self.plan, v, await self.cuts(v, count))
         except PikPakPublishError as exc:
             if exc.category not in _LOCAL_FAILURES:
                 raise
             if not predictive:
-                await self.mark_local_failure(root, exc)
+                await self.mark_local_failure(v, exc)
             return []
-        except UnsafeCut as exc:
+        except ValueError as exc:
             if not predictive:
-                await self.gap(root, str(exc))
+                if v["parent"]:
+                    # A later manual retry may retry this exact range even at the depth limit.
+                    v.pop("needs_cut", None)
+                await self.gap(v, str(exc))
             return []
         _raise_if_control_signal(self.ctx)
-        children = []
-        for idx, (a, b) in enumerate(((spec.start_sec, cut), (cut, spec.end_sec)), 1):
-            child = replace(
-                spec,
-                start_sec=a,
-                end_sec=b,
-                duration_sec=b - a,
-                is_blind=False,
-                part_name=f"{spec.part_name[:-4]}-{idx:02}.mp4",
-            )
-            children.append(dict(key=f"{root['key']}.{idx}", parent=root["key"], spec=asdict(child)))
-        root["directory"] = bool(root.get("gap") or root.get("card"))
-        root.pop("gap", None)
-        root.pop("card_due", None)
-        root.pop("needs_cut", None)
+        if not v["parent"]:
+            v["directory"] = bool(self.plan.get("fanout") or v.get("gap") or v.get("card"))
+        if self.plan.get("fanout"):
+            for child in children:
+                spec = child["spec"]
+                child["cues"] = self.cached_cuts(spec["start_sec"], spec["end_sec"], 2, self.ch.keyframe_pts or [])
+        for field in ("gap", "card_due", "needs_cut"):
+            v.pop(field, None)
         self.plan["volumes"].extend(children)
         self.plan["signature"] = signature(self.plan)
         await self.save()
@@ -435,14 +544,35 @@ class VolumePublisher:
             # Explicit rejection of a recovered handle never authorizes a fresh stream.
             await self.gap(v, "原组装输入已失效，请手动补传此卷")
 
+    async def stream_spec(self, v: Record) -> Fmp4PartPlan:
+        spec = Fmp4PartPlan(**v["spec"])
+        if not legacy_tail(self.plan, v):
+            return spec
+        # A saved cut and its receipts are immutable. Recover the precise end
+        # only when a fresh stream of the last child is actually necessary.
+        if "source_end" in v:
+            end = v["source_end"]
+        elif self.ch.ext in (".mp4", ".mov", ".m4v"):
+            end = (await Mp4StssProber.probe_from_url(self.ch.current_url, file_size=self.item.size_bytes)).duration_s
+        elif self.ch.ext in (".mkv", ".webm"):
+            end = (await MkvCuesProber.probe_from_url(self.ch.current_url)).duration_s
+        else:
+            return spec
+        _raise_if_control_signal(self.ctx)
+        if not math.isfinite(end) or round(end, 3) != spec.end_sec or end <= spec.start_sec:
+            raise UnsafeCut("无法核对旧计划末尾的源时长")
+        return replace(spec, end_sec=end, duration_sec=end - spec.start_sec)
+
     async def stage(self, v: Record) -> None:
         if v.get("media"):
             return
-        spec = Fmp4PartPlan(**v["spec"])
         await self.url()
         _raise_if_control_signal(self.ctx)
+        spec = await self.stream_spec(v)
 
         async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
+            if spec.end_sec != v["spec"]["end_sec"]:
+                v["source_end"] = spec.end_sec
             checkpoint_input(self.plan, v, file, kwargs, uploader, started, duration)
             await self.save()
 
@@ -480,15 +610,17 @@ class VolumePublisher:
     async def publish(self, v: Record, children: list[Record] | None = None) -> None:
         for attempt in range(2):
             if children and any(other is not v and not other.get("ranges") for other in children):
-                await self.gap(v, "已暂存，等待相邻子卷验证")
+                await self.wait_for_group(v)
                 return
             await self.stage(v)
             if v.get("assembly"):
                 return
-            if children:
-                verify_join(children[0]["ranges"], children[1]["ranges"])
+            if children and attempt and (errors := coverage_errors(self.plan, children)):
+                # A refreshed reference required a new stream. Its packets must
+                # still agree with already verified (possibly sent) siblings.
+                raise UnsafeCut(next(iter(errors.values())))
             try:
-                text = caption(v, self.item.name)
+                text = caption(v, self.item.name, children)
                 # A repeated publication can have the same document and title.
                 if v.get("request", {}).get("scope", [None])[0] != "video":
                     text += f"\n#{self.plan['token']}_{v['key'].replace('.', '_')}"
@@ -498,7 +630,7 @@ class VolumePublisher:
             except PendingReceipt:
                 return
             except RefreshUpload:
-                if attempt:
+                if attempt or not self.selected_leaf(v):
                     await self.gap(v, "Telegram 媒体引用过期")
                     return
                 continue
@@ -511,23 +643,40 @@ class VolumePublisher:
             spec.part_name, msg_id=v["message"]["id"], channel="fmp4", plan=spec, sent_attributes=None
         )
 
+    async def wait_for_group(self, v: Record) -> None:
+        if v.get("media") and not v.get("waiting") and not v.get("message") and not v.get("pending"):
+            v["waiting"] = True
+            await self.save()
+
+    async def stage_child(self, v: Record) -> list[Record]:
+        try:
+            if v.get("needs_cut"):
+                return await self.split(v)
+            await self.stage(v)
+        except _REPLAN:
+            if self.plan.get("fanout"):
+                return await self.split(v)
+            await self.gap(v, "子卷仍超限、持续慢流或分块过期")
+        except UnsafeCut as exc:
+            await self.gap(v, str(exc))
+        except PikPakPublishError as exc:
+            await self.mark_local_failure(v, exc)
+        return []
+
     async def group(self, root: Record, children: list[Record]) -> None:
-        # No child is published until the actual packets of both outputs agree.
-        for v in children:
+        index = 0
+        while index < len(children):
+            v = children[index]
             if self.should_attempt(v):
                 _raise_if_control_signal(self.ctx)
-                try:
-                    await self.stage(v)
-                except SlowVolumeError:
-                    await self.gap(v, "子卷持续慢流或传输停滞")
-                except (*_REPLAN, UnsafeCut) as exc:
-                    await self.gap(v, str(exc) if isinstance(exc, UnsafeCut) else "子卷仍超限或分块过期")
-                except PikPakPublishError as exc:
-                    await self.mark_local_failure(v, exc)
-        if not all(x.get("ranges") for x in children):
+                if new := await self.stage_child(v):
+                    children[index : index + 1] = new
+                    continue
+            index += 1
+        if not all(x.get("media") for x in children):
             for v in children:
                 if self.should_attempt(v) and not v.get("gap"):
-                    await self.gap(v, "已暂存，等待相邻子卷验证")
+                    await self.wait_for_group(v)
         else:
             await self.publish_verified(root, children)
         if not root.get("directory") and not all(v.get("message") for v in children):
@@ -537,27 +686,28 @@ class VolumePublisher:
             await self.delivery.card(root, children)
 
     async def publish_verified(self, root: Record, children: list[Record]) -> None:
-        try:
-            verify_join(children[0]["ranges"], children[1]["ranges"])
-        except UnsafeCut as exc:
+        if errors := coverage_errors(self.plan, children):
             for v in children:
                 if self.should_attempt(v):
-                    # These packets cannot be published together. A manual repair
-                    # must generate fresh output, not replay the failed validation.
-                    discard_media(v)
-                    await self.gap(v, str(exc))
-        else:
-            for v in children:
-                if self.should_attempt(v):
-                    try:
-                        await self.publish(v, children)
-                    except (*_REPLAN, UnsafeCut):
+                    if reason := errors.get(v["key"]):
                         discard_media(v)
-                        await self.gap(v, "子卷覆盖范围或大小无法验证")
-                    except PikPakPublishError as exc:
-                        await self.mark_local_failure(v, exc)
-                    if (root.get("directory") or root.get("card")) and not root.get("pending"):
-                        await self.delivery.card(root, children)
+                        await self.gap(v, reason)
+                    else:
+                        await self.wait_for_group(v)
+            return
+        if self.plan.get("fanout") and not root.get("pending"):
+            await self.delivery.card(root, children)
+        for v in children:
+            if self.should_attempt(v):
+                try:
+                    await self.publish(v, children)
+                except (*_REPLAN, UnsafeCut):
+                    discard_media(v)
+                    await self.gap(v, "子卷覆盖范围或大小无法验证")
+                except PikPakPublishError as exc:
+                    await self.mark_local_failure(v, exc)
+                if (root.get("directory") or root.get("card")) and not root.get("pending"):
+                    await self.delivery.card(root, children)
 
     async def mark_local_failure(self, v: Record, exc: PikPakPublishError) -> None:
         if exc.category == "volume_rejected":
@@ -569,6 +719,7 @@ class VolumePublisher:
 
     async def gap(self, v: Record, reason: str) -> None:
         drop_input(v)
+        v.pop("waiting", None)
         v.update(gap=reason, attempt=self.ctx.repair_id)
         if not v["parent"] and not v.get("card"):
             v["card_due"] = True

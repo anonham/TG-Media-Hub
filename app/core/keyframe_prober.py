@@ -357,7 +357,7 @@ def _parse_mkv_cue_points(cues_data: bytes, c_pos: int, timescale: int) -> list[
         for qid, qval in _iter_ebml_elements(cue_body, 0, min_remaining=2):
             if qid == 0xB3:  # CueTime
                 cue_ticks = int.from_bytes(qval, "big")
-                keyframe_pts.append(round((cue_ticks * timescale) / 1e9, 3))
+                keyframe_pts.append(cue_ticks * timescale / 1e9)
     return keyframe_pts
 
 
@@ -432,10 +432,9 @@ class MkvCuesProber:
                 head_data, scan_start, segment_data_offset
             )
 
-            rounded_dur = max(0.001, round(duration_s, 3)) if duration_s > 0 else 0.0
             keyframe_pts = await _fetch_mkv_cues_pts(url, cues_pos, timescale) if cues_pos > 0 else []
             return CuesProbeResult(
-                duration_s=rounded_dur,
+                duration_s=duration_s,
                 timescale=timescale,
                 keyframe_pts_s=keyframe_pts,
                 has_cues=bool(keyframe_pts),
@@ -896,11 +895,11 @@ class Mp4StssProber:
 
         if has_elst_offset:
             return [
-                round((ticks - media_offset_ticks) / timescale + empty_dwell_s, 3)
+                (ticks - media_offset_ticks) / timescale + empty_dwell_s
                 for ticks in pts_ticks_list
                 if ticks >= media_offset_ticks
             ]
-        return [round(ticks / timescale, 3) for ticks in pts_ticks_list]
+        return [ticks / timescale for ticks in pts_ticks_list]
 
     @staticmethod
     def _parse_moov_keyframes(moov_bytes: bytes) -> CuesProbeResult:
@@ -961,9 +960,8 @@ class Mp4StssProber:
             if elst_dur_s > 0:
                 duration_s = elst_dur_s
 
-        rounded_dur = max(0.001, round(duration_s, 3)) if duration_s > 0 else 0.0
         return CuesProbeResult(
-            duration_s=rounded_dur,
+            duration_s=duration_s,
             timescale=timescale,
             keyframe_pts_s=keyframe_pts,
             has_cues=bool(keyframe_pts),

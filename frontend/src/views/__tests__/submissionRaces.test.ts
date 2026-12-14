@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, shallowMount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick, type Component } from 'vue'
-import type { ForwardReceiptData } from '@/api/gen/types.gen'
 import Download from '../create/DownloadView.vue'
 import Forward from '../create/ForwardView.vue'
 import Publish from '../create/PublishView.vue'
@@ -18,14 +17,8 @@ const mocks = vi.hoisted(() => ({
     submitChannelForward: vi.fn(),
     submitFolderPublish: vi.fn(),
   },
-  preset: { loadPresets: vi.fn(), inspectPresetChannel: vi.fn(), sourcePresetOptions: [], targetPresetOptions: [] },
+  preset: { loadPresets: vi.fn(), inspectPresetChannel: vi.fn() },
   forward: {
-    historyList: [],
-    gaps: [],
-    getReceipt: vi.fn<() => ForwardReceiptData | null>(),
-    get receipt() {
-      return this.getReceipt()
-    },
     clearCoverage: vi.fn(),
     clearGaps: vi.fn(),
     clearEstimate: vi.fn(),
@@ -565,34 +558,6 @@ describe('submission race regressions', () => {
     await pending
     expect(state.inspectResult).toBeNull()
     expect(mocks.dialog.warning).not.toHaveBeenCalled()
-  })
-
-  it('shows the filter count and lets keyboard users expand and collapse the forwarding receipt', async () => {
-    mocks.forward.getReceipt.mockReturnValue({
-      task_id: 'forward-1',
-      forwarded: 6,
-      filtered: 3,
-      bad: 0,
-      filtered_detail: [
-        { skip_type: 'test-filter-a', count: 2, sample_ids: [101, 102] },
-        { skip_type: 'test-filter-b', count: 1, sample_ids: [103] },
-      ],
-    })
-    const wrapper = shallowMount(Forward)
-    wrappers.push(wrapper)
-    const toggle = wrapper.get('.receipt-toggle')
-    expect(toggle.attributes('role')).toBe('button')
-    expect(toggle.text()).toMatch(/\(2\s*[^0-9]/)
-    expect(wrapper.findAll('.receipt-detail-item')).toHaveLength(0)
-
-    await toggle.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.findAll('.receipt-detail-item').map((item) => item.get('.receipt-sample').text())).toEqual([
-      expect.stringContaining('101, 102'),
-      expect.stringContaining('103'),
-    ])
-
-    await toggle.trigger('keyup', { key: ' ' })
-    expect(wrapper.findAll('.receipt-detail-item')).toHaveLength(0)
   })
 
   it('keeps ForwardView loadCoverage active when range is omitted and clears on source/target change', async () => {

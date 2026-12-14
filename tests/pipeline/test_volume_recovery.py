@@ -2764,7 +2764,7 @@ async def test_legacy_tail_reprobe_only_on_missing_stream(case, monkeypatch, dur
 
 async def test_long_audio_gap_blocks_publication_and_settlement_until_repair(multi, monkeypatch):
     from app.core.keyframe_prober import Mp4StssProber
-    from app.volume_plan import completed_mapping, media_binding
+    from app.volume_plan import media_binding
 
     plans = [Fmp4PartPlan(1, 2, 0, 32768, 32768, "a.mp4"), Fmp4PartPlan(2, 2, 32768, 32864, 96, "b.mp4")]
     monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
@@ -2801,10 +2801,24 @@ async def test_long_audio_gap_blocks_publication_and_settlement_until_repair(mul
 
     # Even a previously confirmed, consistently bound but defective range must
     # be rejected again before the recovery journal can be cleared.
+    healthy_plans = params()["volume_plans"]
     plan = params()["volume_plans"]["f"]
     first = next(v for v in plan["volumes"] if v["key"] == "2.1")
     first["ranges"]["a1"][0] += 1024 / 48000
     first["message"]["binding"] = first["binding"] = media_binding(plan, first)
+    checkpoint = {"f": {"delivered": {"1": 123}}}
+    Repo.merge_params("task", {"volume_plans": {"f": plan}, "pikpak_part_checkpoints": checkpoint})
     with pytest.raises(UnsafeCut):
-        completed_mapping(plan)
+        Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+
+    retained = params()
+    assert retained["volume_plans"]["f"] == plan
+    assert retained["pikpak_part_checkpoints"] == checkpoint
+    assert "f" not in retained.get("volume_history", {})
+
+    Repo.merge_params("task", {"volume_plans": healthy_plans})
     assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+    settled = params()
+    assert "f" in settled["volume_history"]
+    assert "f" not in settled["volume_plans"]
+    assert "f" not in settled["pikpak_part_checkpoints"]

@@ -671,8 +671,8 @@ def test_patch_all_durations_box_tree():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ticks", [50.0, 5021.6875])
-async def test_mkv_cues_prober_timecode_scale_order(tmp_path, ticks):
+@pytest.mark.parametrize(("ticks", "expected_seconds"), [(50.0, 0.1), (5021.6875, 10.043375)])
+async def test_mkv_cues_prober_timecode_scale_order(tmp_path, ticks, expected_seconds):
     """Test 9: MkvCuesProber correctly parses Info element with custom TimecodeScale & Duration order."""
     # Synthesize EBML stream with Segment, SeekHead, Info (Duration first, then TimecodeScale=2,000,000 ns)
     # Segment ID: 0x18538067
@@ -694,7 +694,7 @@ async def test_mkv_cues_prober_timecode_scale_order(tmp_path, ticks):
 
     res = await MkvCuesProber.probe_from_url(ebml_file)
     assert res.timescale == 2000000
-    assert res.duration_s == ticks * 2000000 / 1e9
+    assert res.duration_s == pytest.approx(expected_seconds, rel=0, abs=1e-9)
 
 
 def test_plan_video_fmp4_parts_monotonicity():

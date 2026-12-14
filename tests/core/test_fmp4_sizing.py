@@ -150,6 +150,10 @@ def test_excluded_volumes_keep_legacy_slow_stop_after_recovery(event):
 
     budget = budget_for()
     budget.history.evaluate = None  # child or manually selected repair
+    prior = Flow(1, MIB, MIB, "mux")
+    budget.history.recent = prior
+    budget.history.measured_at = time.monotonic()
+    assert budget.history.fresh() is prior
     provider = SimpleNamespace(file_id="synthetic", total_bytes=1000, expired_links=0)
     budget.proxy = LocalPagedRangeProxy(provider, adaptive=True)
     if event == "retry":
@@ -163,7 +167,8 @@ def test_excluded_volumes_keep_legacy_slow_stop_after_recovery(event):
         advance(budget, t, t / 5, t * MIB)
     with pytest.raises(SlowVolumeError, match="persistent_slow_flow"):
         advance(budget, 390, 78, 390 * MIB)
-    assert not budget.history.decision and not budget.history.fresh()
+    assert budget.history.decision is None
+    assert budget.history.recent is None
 
 
 @pytest.mark.parametrize("scenario", ["recovered", "near_tail", "no_cues", "cooldown", "retry"])

@@ -67,7 +67,10 @@ def replacement(plan: Record, v: Record, cuts: list[float]) -> list[Record]:
             is_blind=False,
             part_name=f"{spec['part_name'][:-4]}-{index:02}.mp4",
         )
-        result.append(dict(key=f"{v['key']}.{index}", parent=v["key"], spec=child))
+        leaf: Record = dict(key=f"{v['key']}.{index}", parent=v["key"], spec=child)
+        if proof := v.get("boundary"):
+            leaf["boundary"] = proof if index == 1 else dict(proof, idr=None)
+        result.append(leaf)
     return result
 
 
@@ -82,7 +85,7 @@ def digest(value: Any) -> str:
 
 
 def signature(plan: Record) -> str:
-    structure = [(v["key"], v["parent"], v["spec"]) for v in plan["volumes"]]
+    structure = [(v["key"], v["parent"], _bound_spec(v) if "boundary" in v else v["spec"]) for v in plan["volumes"]]
     if "fanout" in plan:
         return digest([plan["layout_version"], plan["fanout"], plan["identity"], structure])
     return digest([plan["identity"], structure])
@@ -100,6 +103,8 @@ def legacy_tail(plan: Record, v: Record) -> bool:
 
 def _bound_spec(v: Record) -> Record:
     # Preserve original layout signatures and existing input/media digests.
+    if "boundary" in v:
+        return dict(v["spec"], boundary=v["boundary"])
     if "source_end" in v:
         return dict(v["spec"], source_end=v["source_end"])
     return v["spec"]
@@ -179,6 +184,7 @@ def check_transition(previous: Record, current: Record) -> None:
     if (
         previous["spec"] != current["spec"]
         or previous["parent"] != current["parent"]
+        or previous.get("boundary") != current.get("boundary")
         or ("source_end" in previous and previous["source_end"] != current.get("source_end"))
         or (previous.get("message") and current.get("message") != previous["message"])
     ):
@@ -203,7 +209,28 @@ def check_transition(previous: Record, current: Record) -> None:
             raise ValueError("禁止覆盖原组装输入或重置预算")
 
 
+def _check_boundary(plan: Record, volume: Record) -> None:
+    if "boundary" in volume:
+        proof = volume["boundary"]
+        if (
+            not volume["parent"]
+            or not plan.get("fanout")
+            or plan["identity"].get("early_version") != 1
+            or not all(type(proof[k]) is int and proof[k] > 0 for k in ("tick", "scale"))
+            or type(proof["delay"]) is not int
+            or proof["delay"] < 0
+            or not isinstance(proof["config"], str)
+            or len(proof["config"]) != 64
+            or not (
+                (proof["idr"] is None and volume["key"].count(".") == 2)
+                or (isinstance(proof["idr"], str) and len(proof["idr"]) == 64)
+            )
+        ):
+            raise ValueError("提前收卷证据无效")
+
+
 def _check_operation(plan: Record, volume: Record) -> None:
+    _check_boundary(plan, volume)
     if "source_end" in volume:
         end = volume["source_end"]
         if (
@@ -349,6 +376,15 @@ def _check_tree(
         or (v["parent"] and (v.get("directory") or v.get("card") or v.get("pending")))
     ):
         raise ValueError("父卷替换关系冲突")
+    if "boundary" in v or any("boundary" in child for child in children):
+        proof = v.get("boundary", children[0].get("boundary"))
+        if (
+            not proof
+            or len(children) != 2
+            or children[0].get("boundary") != proof
+            or (dict(children[1].get("boundary", {}), idr=None) != dict(proof, idr=None))
+        ):
+            raise ValueError("相邻子卷解码证据不一致")
     for number, child in enumerate(children, 1):
         if (
             child["key"] != f"{key}.{number}"

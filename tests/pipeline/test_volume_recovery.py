@@ -129,6 +129,7 @@ def case(monkeypatch, fast_breathing):
             self.output_ranges["v0"].extend([1000, 40])
         return name, kw["end_sec"] - kw["start_sec"]
 
+    real_stream = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
     monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
 
     async def run():
@@ -138,7 +139,9 @@ def case(monkeypatch, fast_breathing):
         ctx.repair_id = state.get("volume_repair_id", "")
         return await engine.send_item(PublishItem("f", "movie.mp4", 500, source_type="pikpak"), ctx)
 
-    return Obj(client=client, ctx=ctx, reads=reads, fail=fail, run=run, probe=probe, engine=engine)
+    return Obj(
+        client=client, ctx=ctx, reads=reads, fail=fail, run=run, probe=probe, engine=engine, real_stream=real_stream
+    )
 
 
 async def repair():
@@ -2960,3 +2963,133 @@ async def test_long_audio_gap_blocks_publication_and_settlement_until_repair(mul
     assert "f" in settled["volume_history"]
     assert "f" not in settled["volume_plans"]
     assert "f" not in settled["pikpak_part_checkpoints"]
+
+
+def _early_queue(case, monkeypatch, tmp_path, stop):
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 3)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_EARLY_CLOSE", "apply")
+    path = tmp_path / "in.mp4"
+
+    def generate(pattern):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=25:d=8",
+                "-vf",
+                pattern,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "2100k",
+                "-g",
+                "50",
+                "-bf",
+                "0",
+                "-sc_threshold",
+                "0",
+                str(path),
+            ],
+            check=True,
+        )
+
+    generate("null")
+    case.probe.return_value = (".mp4", True, 8.0, [0, 2, 4, 6])
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: [Fmp4PartPlan(1, 1, 0, 8, 8, "in.mp4")])
+
+    async def local(self):
+        self.ch.stream_input_url = str(path)
+        self.ch.threshold = 1450000
+
+    monkeypatch.setattr(VolumePublisher, "url", local)
+    original = Telegram.__call__
+    save = VolumePublisher.save
+    attempts = []
+    chunks = []
+    interrupted = False
+
+    async def stream(self, **kw):
+        attempts.append((kw["start_sec"], kw["end_sec"], self.file_id))
+        return await case.real_stream(self, **kw)
+
+    async def transaction(self):
+        nonlocal interrupted
+        children = self.plan["volumes"][1:]
+        staged = children and children[0].get("media")
+        if not interrupted and stop == "assembled" and staged:
+            interrupted = True
+            raise OSError("simulated post-assembly write failure")
+        await save(self)
+        if not interrupted and ((stop == "cas" and children) or (stop in ("staged", "changed") and staged)):
+            interrupted = True
+            raise asyncio.CancelledError
+
+    async def send(self, req):
+        nonlocal interrupted
+        if isinstance(req, functions.upload.SaveFilePartRequest):
+            # For this small sample all chunks wait until after the split CAS.
+            assert nodes()["1.2"]["spec"]["start_sec"] == 4
+            chunks.append(req.file_id)
+            if not interrupted and ((stop == "head" and req.file_part == 0) or (stop == "tail" and req.file_part == 2)):
+                interrupted = True
+                raise asyncio.CancelledError
+            return True
+        if isinstance(req, functions.messages.UploadMediaRequest) and isinstance(
+            req.media, types.InputMediaUploadedDocument
+        ):
+            assert req.media.file.name.endswith(("-01.mp4", "-02.mp4"))
+            assert req.media.attributes[0].supports_streaming
+            assert req.media.attributes[0].duration == 4
+        return await original(self, req)
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+    monkeypatch.setattr(VolumePublisher, "save", transaction)
+    monkeypatch.setattr(Telegram, "__call__", send)
+    return attempts, chunks, generate
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
+@pytest.mark.parametrize("stop", ["cas", "head", "tail", "assembled", "staged", "changed", "complete"])
+async def test_early_close_queue_restart(case, monkeypatch, tmp_path, stop):
+    from app.config import settings
+
+    attempts, chunks, generate = _early_queue(case, monkeypatch, tmp_path, stop)
+    if stop != "complete":
+        with pytest.raises(UnconfirmedPartError if stop == "assembled" else asyncio.CancelledError):
+            await case.run()
+        assert not case.client.requests
+        assert nodes()["1"]["directory"]
+        assert "media" not in nodes()["1"]
+        assert nodes()["1.1"]["boundary"]["idr"] != nodes()["1.2"]["boundary"]["idr"]
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_EARLY_CLOSE", "off")
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 0)
+    if stop == "changed":
+        generate("hflip")
+        result = await case.run()
+        assert result.missing_volumes == ["1.2"]
+        assert nodes()["1.1"]["waiting"]
+        assert not any(x.document for x in case.client.messages.values())
+        generate("null")
+        await repair()
+    result = await case.run()
+    assert [x[:2] for x in attempts].count((0, 8)) == 1
+    assert len(set(chunks)) >= 2
+    if stop == "assembled":
+        assert result.assembly_volumes == ["1.1"] and not result.message_ids
+        assert nodes()["1.1"]["assembly"]["phase"] == "requested"
+        return
+    assert len(result.message_ids) == 2 and not result.missing_volumes
+    if stop in ("staged", "changed", "complete"):
+        assert (0, 4) not in [x[:2] for x in attempts]
+        assert case.client.uploads[0].id == attempts[0][2]
+    assert nodes()["1"]["card"] and nodes()["1.1"]["message"] and nodes()["1.2"]["message"]

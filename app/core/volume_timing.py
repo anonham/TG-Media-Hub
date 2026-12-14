@@ -128,7 +128,8 @@ class OutputTiming:
             return
         scale = round(ticks / float(seconds))
         track = self.tracks.setdefault(
-            kind + index, dict(first=pts, end=pts, next=dts, scale=scale, packet=ticks, reorder=[], expected=None)
+            kind + index,
+            dict(origin=(pts, dts), first=pts, end=pts, next=dts, scale=scale, packet=ticks, reorder=[], expected=None),
         )
         # Decode order alone cannot detect a duplicated presentation sample
         # paired with a missing one. Allow bounded reordering for B frames.

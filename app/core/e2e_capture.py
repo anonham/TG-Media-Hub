@@ -426,6 +426,10 @@ class E2ECaptureSession:
             entry["bytes_written"] = writer.bytes_written
         self._flush()
 
+    def rekey_fmp4_sink(self, parent: str, child: str) -> None:
+        if self.active and (writer := self._writers.pop(parent, None)) is not None:
+            self._writers[child] = writer
+
     def discard_part_sink(self, part_name: str) -> None:
         """fMP4 attempt 失败: 关句柄 + 删除 .part (下 attempt 工厂 truncate 重建, E2)。"""
         if not self.active:

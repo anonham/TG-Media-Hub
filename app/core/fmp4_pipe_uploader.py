@@ -24,7 +24,8 @@ from typing import Any, NoReturn
 import aiohttp
 
 from app.core.cdn_transport import cdn_bulk_timeout
-from app.core.fmp4_transfer import TransferBudget
+from app.core.fmp4_early_close import BoundaryReader, ClosePolicy
+from app.core.fmp4_transfer import SlowVolumeError, TransferBudget
 from app.core.iso_bmff.fragmented import (
     RESERVED_SIDX_SPACE,
     build_sidx_and_free_box,
@@ -46,7 +47,7 @@ from app.core.stream_chunk_provider import (
 from app.core.stream_chunk_provider import (
     PikPakNotFoundError as ProviderPikPakNotFoundError,
 )
-from app.core.volume_timing import OutputTiming
+from app.core.volume_timing import OutputTiming, UnsafeCut
 
 __all__ = [
     "PART_SIZE",
@@ -627,6 +628,7 @@ def _inject_sidx_and_patch_durations(
     sidx_reserve_size: int,
     has_reserved_sidx: bool,
     real_duration: float,
+    strict: bool = False,
 ) -> None:
     if (
         has_reserved_sidx
@@ -639,8 +641,12 @@ def _inject_sidx_and_patch_durations(
             )
             part_0_buffer[sidx_insert_offset : sidx_insert_offset + sidx_reserve_size] = sidx_and_free
         except Exception as sidx_err:
+            if strict:
+                raise UnsafeCut("提前收卷索引写入失败") from sidx_err
             logger.warning("Failed to build/inject sidx box (graceful fallback): %s", sidx_err)
     else:
+        if strict:
+            raise UnsafeCut("提前收卷未保留索引空间")
         logger.warning(
             "Skipping sidx injection (has_reserved=%s, offset=%d, part_0_len=%d)",
             has_reserved_sidx,
@@ -777,6 +783,7 @@ class _Fmp4StreamSession:
         self.total_emitted_bytes = 0
         self.speed_window: collections.deque[tuple[float, int]] = collections.deque(maxlen=10)
         self.incomplete_read: asyncio.IncompleteReadError | None = None
+        self.boundary: BoundaryReader | None = None
 
     def _check_control_signals(self) -> None:
         if self.uploader._error_event.is_set():
@@ -946,6 +953,9 @@ class _Fmp4StreamSession:
             self.sidx_insert_offset = 0
             self.has_reserved_sidx = False
 
+        if self.boundary and not self.boundary.disabled:
+            self.boundary.init(full_box, self.has_reserved_sidx)
+
     async def _passthrough_box_body(self, header: bytes, body_len: int) -> None:
         self.out_buf.extend(header)
         remain = body_len
@@ -971,11 +981,47 @@ class _Fmp4StreamSession:
             box_size = struct.unpack(">Q", ext_len_bytes)[0]
             header += ext_len_bytes
         elif box_size == 0:
+            if self.boundary:
+                raise UnsafeCut("提前收卷遇到无界容器")
             await self._drain_unbounded_box(header)
             return None
-        elif box_size < 8:
+        if box_size < len(header):
+            if self.boundary:
+                raise UnsafeCut("提前收卷容器长度异常")
             return None
         return header, box_size, box_type
+
+    async def _lookahead(self, moof: bytes) -> bool:
+        """Keep the next moof, mdat header and one bounded sample out of the queue."""
+        boundary = self.boundary
+        assert boundary is not None
+        parsed = await self._read_next_box_header()
+        if parsed is None:
+            raise self.incomplete_read or asyncio.IncompleteReadError(b"", 8)
+        if parsed[2] != b"mdat":
+            raise UnsafeCut("提前收卷缺少完整 mdat 片头")
+        header, size, _ = parsed
+        body_len = size - len(header)
+        run = boundary.parse(moof, body_len, len(header))
+        sample = b""
+        if run:
+            data = await self._read_exact_or_eof(run.first_size)
+            if data is None:
+                return False
+            sample = data
+            current = self.total_emitted_bytes + len(self.out_buf)
+            if boundary.consider(
+                run, sample, current, len(moof) + size, self.max_part_bytes or 0, self.sidx_reserve_size
+            ):
+                self._check_control_signals()
+                return False
+        self.out_buf.extend(moof)
+        self.out_buf.extend(header)
+        self.out_buf.extend(sample)
+        await self.flush_available_chunks()
+        await self._passthrough_box_body(b"", body_len - len(sample))
+        self._complete_fragment(size)
+        return True
 
     async def _process_next_box(self) -> bool:
         parsed = await self._read_next_box_header()
@@ -984,7 +1030,11 @@ class _Fmp4StreamSession:
         header, box_size, box_type = parsed
         body_len = box_size - len(header)
 
+        if self.boundary and not self.boundary.disabled and box_type not in (b"ftyp", b"moov", b"moof"):
+            self.boundary.reject("unexpected_box")
         if box_type in (b"ftyp", b"moov", b"moof"):
+            if self.boundary and box_size > PART_SIZE:
+                raise UnsafeCut("提前收卷片头超出缓冲上限")
             body = await self._read_exact_or_eof(body_len)
             if body is None:
                 return False
@@ -992,18 +1042,27 @@ class _Fmp4StreamSession:
             if box_type == b"moov":
                 self._handle_moov_box(full_box)
             elif box_type == b"ftyp":
+                if self.boundary and (self.total_emitted_bytes or self.out_buf):
+                    self.boundary.reject("duplicate_ftyp")
                 self.out_buf.extend(full_box)
             else:
                 self.cur_moof_size = box_size
                 self.cur_moof_dur, self.cur_moof_sap = parse_moof_video_fragment_info(
                     full_box, target_track_id=self.video_track_id
                 )
+                if self.boundary and not self.boundary.disabled:
+                    return await self._lookahead(full_box)
                 self.out_buf.extend(full_box)
                 await self.flush_available_chunks()
             return True
 
         await self._passthrough_box_body(header, body_len)
-        if box_type == b"mdat" and self.cur_moof_size > 0 and self.incomplete_read is None:
+        if box_type == b"mdat":
+            self._complete_fragment(box_size)
+        return True
+
+    def _complete_fragment(self, box_size: int) -> None:
+        if self.cur_moof_size > 0 and self.incomplete_read is None:
             size = self.cur_moof_size + box_size
             self.fragments_meta.append((size, self.cur_moof_dur, self.cur_moof_sap))
             if self.uploader.transfer is not None:
@@ -1014,13 +1073,43 @@ class _Fmp4StreamSession:
             self.cur_moof_size = 0
             self.cur_moof_dur = 0
             self.cur_moof_sap = None
-        return True
 
     async def read_box_stream(self) -> None:
         while True:
             self._check_control_signals()
             if not await self._process_next_box():
                 break
+
+    async def stop_at_boundary(self) -> bool:
+        if not self.boundary or not self.boundary.next or self.proc.returncode is not None:
+            return False
+        # The accepted prefix is complete. Drain buffered pipe bytes only
+        # after stopping the producer, never wait on a blocked writer.
+        self._check_control_signals()
+        self.proc.kill()
+        while await self.proc_stdout.read(65536):
+            self._check_control_signals()
+        return True
+
+    async def verify_boundary(self) -> None:
+        boundary = self.boundary
+        if not boundary or not (boundary.next or boundary.policy.expected):
+            return
+        self._check_control_signals()
+        size = self.total_emitted_bytes + len(self.out_buf)
+        boundary.verify_prefix(self.fragments_meta, size, self.sidx_insert_offset, self.sidx_reserve_size)
+        if boundary.next:
+            budget = boundary.budget
+            if budget.proxy and budget.proxy.read_error:
+                raise budget.proxy.read_error
+            if budget.close_reason(time.monotonic(), size, 0, self.max_part_bytes or 0) in (
+                "tainted",
+                "too_late",
+                "crossed",
+            ):
+                raise SlowVolumeError("unsafe_close")
+            self.uploader.output_ranges = await boundary.commit()
+            self._check_control_signals()
 
     async def finalize_tail_chunk(self) -> int:
         if len(self.out_buf) == 0:
@@ -1095,6 +1184,7 @@ class ZeroDiskFmp4StreamUploader:
         self.last_speed = 0.0
         self.total_emitted_bytes = 0
         self.stream_started_at: float | None = None
+        self.early: ClosePolicy | None = None
         self.verify_audio_tracks: int | None = None
         self.output_ranges: dict[str, list[float]] = {}
         self.video_width = 0
@@ -1623,6 +1713,16 @@ class ZeroDiskFmp4StreamUploader:
         await asyncio.gather(*workers, *stream_tasks, return_exceptions=True)
         await self._close_all_worker_senders()
 
+    def _configure_timing(self, cmd: list[str], start_sec: float, end_sec: float) -> OutputTiming | None:
+        timing = OutputTiming() if self.verify_audio_tracks is not None else None
+        if timing is not None:
+            _enable_packet_timing(cmd, start_sec, end_sec)
+        elif self.early:
+            timing = OutputTiming()
+            cmd[cmd.index("-loglevel") + 1] = "info"
+            cmd[1:1] = ["-debug_ts", "-nostats", *(["-xerror"] if self.early.commit else [])]
+        return timing
+
     async def _stream_to_telegram_core(
         self,
         pikpak_url: str | tuple[str, str] | list[str],
@@ -1665,9 +1765,7 @@ class ZeroDiskFmp4StreamUploader:
             video_codec=video_codec,
         )
 
-        timing = OutputTiming() if self.verify_audio_tracks is not None else None
-        if timing is not None:
-            _enable_packet_timing(cmd, start_sec, end_sec)
+        timing = self._configure_timing(cmd, start_sec, end_sec)
         pipe_http = full_stream and not custom_cmd and urls_for_stderr[0].startswith(("http://", "https://"))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1698,6 +1796,9 @@ class ZeroDiskFmp4StreamUploader:
             progress_total_bytes=estimated_output_bytes if full_stream else max_part_bytes,
         )
 
+        if self.early and self.transfer and timing:
+            session.boundary = BoundaryReader(self.early, self.transfer, timing)
+        boundary = session.boundary
         try:
             stderr_task = asyncio.create_task(_drain_stderr_lines(proc.stderr, stderr_lines, timing))
             if pipe_http:
@@ -1712,6 +1813,7 @@ class ZeroDiskFmp4StreamUploader:
             self._workers = workers
 
             await session.read_box_stream()
+            killed = await session.stop_at_boundary()
             await proc.wait()
             await _await_stderr_task(stderr_task)
             if http_input_task is not None:
@@ -1719,7 +1821,7 @@ class ZeroDiskFmp4StreamUploader:
 
             if self._error_event.is_set():
                 raise self._worker_exception or RuntimeError("Worker exception occurred during stream")
-            if proc.returncode != 0:
+            if proc.returncode != 0 and not killed:
                 _raise_from_ffmpeg_stderr(
                     stderr_lines,
                     pikpak_url=urls_for_stderr,
@@ -1730,6 +1832,10 @@ class ZeroDiskFmp4StreamUploader:
             if session.incomplete_read is not None:
                 raise session.incomplete_read
 
+            await session.verify_boundary()
+            if self.early and self.early.closed:
+                end_sec = self.early.closed.end_sec
+                file_name = self.early.closed.part_name
             total_parts = await session.finalize_tail_chunk()
             if session.part_0_buffer is None:
                 _raise_from_ffmpeg_stderr(
@@ -1748,7 +1854,7 @@ class ZeroDiskFmp4StreamUploader:
                 if (session.video_timescale > 0 and total_ticks > 0)
                 else duration
             )
-            if timing is not None:
+            if timing is not None and self.verify_audio_tracks is not None:
                 self.output_ranges = timing.verify(
                     start_sec, end_sec, session.fragments_meta, session.video_timescale, self.verify_audio_tracks or 0
                 )
@@ -1762,6 +1868,7 @@ class ZeroDiskFmp4StreamUploader:
                 sidx_reserve_size=session.sidx_reserve_size,
                 has_reserved_sidx=session.has_reserved_sidx,
                 real_duration=real_duration,
+                strict=bool(boundary and (boundary.next or boundary.policy.expected)),
             )
 
             await session.emit_part0_and_tail(total_parts)
@@ -1787,4 +1894,6 @@ class ZeroDiskFmp4StreamUploader:
             )
             return res_obj, real_duration
         finally:
+            if boundary:
+                boundary.finish()
             await self._cleanup_stream_resources(proc, stderr_task, workers, http_input_task)

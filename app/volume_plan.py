@@ -88,8 +88,25 @@ def signature(plan: Record) -> str:
     return digest([plan["identity"], structure])
 
 
+def legacy_tail(plan: Record, v: Record) -> bool:
+    """Only a pre-precision journal's last child can inherit a rounded duration."""
+    end = v["spec"]["end_sec"]
+    return bool(
+        v["parent"]
+        and "timing_version" not in plan["identity"]
+        and end == plan["identity"]["duration"] == round(end, 3)
+    )
+
+
+def _bound_spec(v: Record) -> Record:
+    # Preserve original layout signatures and existing input/media digests.
+    if "source_end" in v:
+        return dict(v["spec"], source_end=v["source_end"])
+    return v["spec"]
+
+
 def input_binding(plan: Record, v: Record) -> str:
-    return digest([plan["identity"], plan["token"], v["key"], v["spec"], v["assembly"]])
+    return digest([plan["identity"], plan["token"], v["key"], _bound_spec(v), v["assembly"]])
 
 
 def operation_binding(plan: Record, v: Record, op: Record) -> str:
@@ -99,7 +116,7 @@ def operation_binding(plan: Record, v: Record, op: Record) -> str:
 
 
 def media_binding(plan: Record, volume: Record) -> str:
-    return digest([plan["identity"], volume["key"], volume["spec"], volume["media"]["id"], volume["ranges"]])
+    return digest([plan["identity"], volume["key"], _bound_spec(volume), volume["media"]["id"], volume["ranges"]])
 
 
 def card_binding(plan: Record, volume: Record, card: Record) -> str:
@@ -162,6 +179,7 @@ def check_transition(previous: Record, current: Record) -> None:
     if (
         previous["spec"] != current["spec"]
         or previous["parent"] != current["parent"]
+        or ("source_end" in previous and previous["source_end"] != current.get("source_end"))
         or (previous.get("message") and current.get("message") != previous["message"])
     ):
         raise ValueError("禁止覆盖已有分卷或回执")
@@ -186,6 +204,15 @@ def check_transition(previous: Record, current: Record) -> None:
 
 
 def _check_operation(plan: Record, volume: Record) -> None:
+    if "source_end" in volume:
+        end = volume["source_end"]
+        if (
+            not legacy_tail(plan, volume)
+            or not math.isfinite(end)
+            or round(end, 3) != volume["spec"]["end_sec"]
+            or end <= volume["spec"]["start_sec"]
+        ):
+            raise ValueError("旧计划末尾时长证据无效")
     if volume.get("waiting") and (
         not volume.get("media") or not volume["parent"] or volume.get("message") or volume.get("gap")
     ):
@@ -403,7 +430,8 @@ def coverage_errors(plan: Record, group: list[Record]) -> dict[str, str]:
     for v in group:
         spec = v["spec"]
         try:
-            verify_range(v.get("ranges", {}), spec["start_sec"], spec["end_sec"], legacy="fanout" not in plan)
+            end = v.get("source_end", spec["end_sec"])
+            verify_range(v.get("ranges", {}), spec["start_sec"], end, legacy="fanout" not in plan)
         except UnsafeCut as exc:
             errors[v["key"]] = str(exc)
     invalid = set(errors)

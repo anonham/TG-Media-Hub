@@ -432,10 +432,9 @@ class MkvCuesProber:
                 head_data, scan_start, segment_data_offset
             )
 
-            rounded_dur = max(0.001, round(duration_s, 3)) if duration_s > 0 else 0.0
             keyframe_pts = await _fetch_mkv_cues_pts(url, cues_pos, timescale) if cues_pos > 0 else []
             return CuesProbeResult(
-                duration_s=rounded_dur,
+                duration_s=duration_s,
                 timescale=timescale,
                 keyframe_pts_s=keyframe_pts,
                 has_cues=bool(keyframe_pts),
@@ -961,9 +960,8 @@ class Mp4StssProber:
             if elst_dur_s > 0:
                 duration_s = elst_dur_s
 
-        rounded_dur = max(0.001, round(duration_s, 3)) if duration_s > 0 else 0.0
         return CuesProbeResult(
-            duration_s=rounded_dur,
+            duration_s=duration_s,
             timescale=timescale,
             keyframe_pts_s=keyframe_pts,
             has_cues=bool(keyframe_pts),

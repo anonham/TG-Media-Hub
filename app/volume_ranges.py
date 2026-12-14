@@ -7,6 +7,19 @@ class UnsafeCut(ValueError):
     pass
 
 
+def verify_offset(key: str, delta: float, packet: float, scale: float, origin: float) -> None:
+    """Check a tick offset before rebasing, and again from persisted absolute timestamps."""
+    if key == "v0":
+        valid = round(delta) == 0
+    else:
+        # A stored endpoint and its planned boundary can each lose precision at
+        # large origins. Treat an indistinguishable full packet as missing.
+        error = max(1e-7, 2 * math.ulp(origin) * scale)
+        valid = error < 0.5 and -error <= delta < packet - error
+    if not valid:
+        raise UnsafeCut("子卷首尾采样偏离父卷范围")
+
+
 def verify_range(ranges: dict[str, list[float]], start: float, end: float, *, legacy: bool) -> None:
     if "v0" not in ranges:
         raise UnsafeCut("缺少子卷视频轨道")
@@ -25,11 +38,7 @@ def verify_range(ranges: dict[str, list[float]], start: float, end: float, *, le
         # Copied audio uses half-open packet selection. The first included
         # packet (and first excluded packet) must be less than one packet late.
         for actual, expected in zip(span[:2], (start, end), strict=True):
-            delta = (actual - expected) * scale
-            # Audio may be late by a fraction of a tick; do not round it to a packet.
-            valid = round(delta) == 0 if key == "v0" else -1e-7 <= delta < packet - 1e-7
-            if not valid:
-                raise UnsafeCut("子卷首尾采样偏离父卷范围")
+            verify_offset(key, (actual - expected) * scale, packet, scale, max(abs(actual), abs(expected)))
 
 
 def verify_join(left: dict[str, list[float]], right: dict[str, list[float]]) -> None:

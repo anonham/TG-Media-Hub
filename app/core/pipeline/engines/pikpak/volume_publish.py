@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import secrets
 from dataclasses import asdict, replace
@@ -15,6 +16,7 @@ from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
+from app.core.keyframe_prober import MkvCuesProber, Mp4StssProber
 from app.core.pikpak.taxonomy import (
     PikPakCliTimeoutError,
     PikPakPublishError,
@@ -50,6 +52,7 @@ from app.volume_plan import (
     discard_media,
     input_binding,
     leaves,
+    legacy_tail,
     media_binding,
     operation_binding,
     replacement,
@@ -228,6 +231,8 @@ class VolumePublisher:
             metadata=metadata,
             paged=self.ch.use_paged_proxy,
         )
+        if saved is None or "timing_version" in saved["identity"]:
+            identity["timing_version"] = 2
         if saved is None:
             self.plan = create_plan(self.ch, identity)
             # Save a bounded set of candidates, never the whole source index.
@@ -539,14 +544,35 @@ class VolumePublisher:
             # Explicit rejection of a recovered handle never authorizes a fresh stream.
             await self.gap(v, "原组装输入已失效，请手动补传此卷")
 
+    async def stream_spec(self, v: Record) -> Fmp4PartPlan:
+        spec = Fmp4PartPlan(**v["spec"])
+        if not legacy_tail(self.plan, v):
+            return spec
+        # A saved cut and its receipts are immutable. Recover the precise end
+        # only when a fresh stream of the last child is actually necessary.
+        if "source_end" in v:
+            end = v["source_end"]
+        elif self.ch.ext in (".mp4", ".mov", ".m4v"):
+            end = (await Mp4StssProber.probe_from_url(self.ch.current_url, file_size=self.item.size_bytes)).duration_s
+        elif self.ch.ext in (".mkv", ".webm"):
+            end = (await MkvCuesProber.probe_from_url(self.ch.current_url)).duration_s
+        else:
+            return spec
+        _raise_if_control_signal(self.ctx)
+        if not math.isfinite(end) or round(end, 3) != spec.end_sec or end <= spec.start_sec:
+            raise UnsafeCut("无法核对旧计划末尾的源时长")
+        return replace(spec, end_sec=end, duration_sec=end - spec.start_sec)
+
     async def stage(self, v: Record) -> None:
         if v.get("media"):
             return
-        spec = Fmp4PartPlan(**v["spec"])
         await self.url()
         _raise_if_control_signal(self.ctx)
+        spec = await self.stream_spec(v)
 
         async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
+            if spec.end_sec != v["spec"]["end_sec"]:
+                v["source_end"] = spec.end_sec
             checkpoint_input(self.plan, v, file, kwargs, uploader, started, duration)
             await self.save()
 

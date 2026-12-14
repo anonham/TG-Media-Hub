@@ -7,7 +7,7 @@ import math
 import re
 from typing import Any
 
-from app.volume_ranges import UnsafeCut, verify_join, verify_range
+from app.volume_ranges import UnsafeCut, verify_join, verify_offset, verify_range
 
 __all__ = ["OutputTiming", "UnsafeCut", "nearby_keyframe", "verify_join"]
 
@@ -162,6 +162,10 @@ class OutputTiming:
             tolerance = 0.001 if key == "v0" else min(0.05, t["packet"] / t["scale"] + 0.001)
             if not -0.001 <= first <= tolerance or not -0.001 <= last - (end - start) <= tolerance:
                 raise UnsafeCut("输出分卷的音视频范围偏离父卷")
+            # The original packet ticks are still exact here. Adding a large
+            # source offset first can make a missing AAC packet appear in range.
+            verify_offset(key, t["first"], t["packet"], t["scale"], 0.0)
+            verify_offset(key, t["end"] - (end - start) * t["scale"], t["packet"], t["scale"], end)
             # Store the clock alongside the absolute endpoints. A rounded
             # duration in seconds alone cannot distinguish one audio tick.
             result[key] = [start + first, start + last, t["scale"], t["packet"]]

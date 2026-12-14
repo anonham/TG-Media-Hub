@@ -2443,17 +2443,41 @@ async def test_cut_sequence_keeps_alternatives_instead_of_picking_each_nearest()
     assert VolumePublisher.cut_sequence(0, 8, windows, options) == [2.75, 4.75, 6.0]
 
 
-@pytest.mark.parametrize(("delta", "accepted"), [(0, True), (1023.5625, True), (1024.0, False)])
-async def test_audio_packet_limit_uses_unrounded_tick_offset(delta, accepted):
+@pytest.mark.parametrize("start", [0, 32768, 65536])
+@pytest.mark.parametrize("key", ["a1", "a2"])
+@pytest.mark.parametrize("edge", [0, 1])
+@pytest.mark.parametrize(
+    ("delta", "accepted"), [(-1, False), (0, True), (1023.5625, True), (1024, False), (1025, False)]
+)
+async def test_audio_packet_limit_uses_unrounded_tick_offset(start, key, edge, delta, accepted):
     from app.volume_ranges import verify_range
 
-    offset = delta / 48000
-    ranges = {"v0": [0, 4, 90000, 3003], "a1": [offset, 4 + offset, 48000, 1024]}
+    end = start + 32
+    ranges = {"v0": [start, end, 90000, 3003], "a1": [start, end, 48000, 1024], "a2": [start, end, 44100, 1024]}
+    ranges[key][edge] += delta / ranges[key][2]
     if accepted:
-        verify_range(ranges, 0, 4, legacy=False)
+        verify_range(ranges, start, end, legacy=False)
     else:
         with pytest.raises(UnsafeCut):
-            verify_range(ranges, 0, 4, legacy=False)
+            verify_range(ranges, start, end, legacy=False)
+
+
+@pytest.mark.parametrize("start", [0, 32768, 65536])
+@pytest.mark.parametrize("first", [0, 1023, 1024])
+async def test_relative_audio_ticks_before_rebase(start, first):
+    from app.core.volume_timing import OutputTiming
+
+    timing = OutputTiming()
+    # 32 s is exactly 1500 AAC packets. Keep the end fixed even if packet 0 is missing.
+    timing.consume("[vost#0:0/h264] muxer <- pts:0 dts:0 duration:960000 duration_time:32")
+    for pts in range(first, 32 * 48000, 1024):
+        timing.consume(f"[aost#0:1/aac] muxer <- pts:{pts} dts:{pts} duration:1024 duration_time:0.0213333")
+    args = start, start + 32, [(0, 960000, True)], 30000, 1
+    if first == 1024:
+        with pytest.raises(UnsafeCut):
+            timing.verify(*args)
+    else:
+        assert timing.verify(*args)["a1"][0] == start + first / 48000
 
 
 async def test_source_keyframe_retains_fractional_pts_for_exact_video_range():
@@ -2582,3 +2606,205 @@ async def test_directory_edit_refused_reuses_children_and_tracks_new_card(multi)
     assert "已补齐 3/3" in updated["caption"]
     assert multi.reads == ["part003", "part003-01", "part003-02", "part003-03"]
     assert multi.client.messages[original["id"]].message == original["caption"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires ffmpeg")
+@pytest.mark.parametrize(("ext", "scale", "frames", "edit"), [("mp4", 30000, 301, 0), ("mov", 24000, 241, 1)])
+async def test_precise_tail_from_probe_to_copied_frames(tmp_path, ext, scale, frames, edit):
+    from dataclasses import asdict
+
+    from app.core.iso_bmff.fragmented import plan_video_fmp4_parts
+    from app.volume_plan import coverage_errors, replacement
+
+    source = tmp_path / f"source.{ext}"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=s=96x64:r={scale}/1001",
+            "-frames:v",
+            str(frames),
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            str(scale // 500),
+            "-sc_threshold",
+            "0",
+            "-video_track_timescale",
+            str(scale),
+            "-movie_timescale",
+            str(scale),
+            "-use_editlist",
+            str(edit),
+            str(source),
+        ],
+        check=True,
+    )
+    item = PublishItem("f", source.name, source.stat().st_size)
+    _, _, duration, cues = await eng.probe_fmp4_media(str(source), item, PublishContext("task", 123))
+    assert duration == item.duration_s == frames * 1001 / scale
+    assert cues and duration != round(duration, 3)
+    parts = plan_video_fmp4_parts(
+        total_bytes=100,
+        threshold_bytes=100,
+        safety_margin=1.0,
+        total_duration_s=duration,
+        keyframe_pts_s=cues,
+        file_name=source.name,
+    )
+    root = dict(key="2", parent="", spec=asdict(parts[-1]))
+    plan = {"volumes": [root]}
+    cut = next(t for t in cues if root["spec"]["start_sec"] + 1 < t < duration - 1)
+    children = replacement(plan, root, [cut])
+    assert children[-1]["spec"]["end_sec"] == duration
+
+    def hashes(path):
+        raw = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-"]
+        )
+        return [line.split(b",")[5] for line in raw.splitlines() if not line.startswith(b"#")]
+
+    async def copy(spec):
+        chunks = {}
+
+        async def sink(index, total, data):
+            chunks[index] = data
+
+        uploader = pipe.ZeroDiskFmp4StreamUploader(client=None, max_workers=2, queue_size=8)
+        uploader.verify_audio_tracks = 0
+        await uploader.stream_to_telegram(
+            pikpak_url=str(source),
+            start_sec=spec["start_sec"],
+            end_sec=spec["end_sec"],
+            file_name=spec["part_name"],
+            copy_audio=True,
+            inspect_sink=sink,
+        )
+        output = tmp_path / spec["part_name"]
+        output.write_bytes(b"".join(chunks[i] for i in sorted(chunks)))
+        return uploader.output_ranges, hashes(output)
+
+    _, decoded = await copy(asdict(parts[0]))
+    for child in children:
+        child["ranges"], batch = await copy(child["spec"])
+        decoded.extend(batch)
+    assert len(decoded) == frames and decoded == hashes(source)
+    assert not coverage_errors(plan, children)
+    for child in children:
+        span = child["ranges"]["v0"]
+        actual = span[1]
+        for ticks in (-1001, -1, 1, 1001):
+            span[1] = actual + ticks / scale
+            assert child["key"] in coverage_errors(plan, children)
+        span[1] = actual
+
+
+@pytest.mark.parametrize("duration", [40.00036666666667, 39.9997, 40.001, 0])
+async def test_legacy_tail_reprobe_only_on_missing_stream(case, monkeypatch, duration):
+    from app.core.pipeline.engines.pikpak import volume_publish
+    from app.volume_plan import validate
+
+    create = volume_publish.create_plan
+
+    def old_plan(channel, identity):
+        identity.pop("timing_version")
+        return create(channel, identity)
+
+    monkeypatch.setattr(volume_publish, "create_plan", old_plan)
+    probe = AsyncMock(return_value=Obj(duration_s=duration))
+    monkeypatch.setattr(volume_publish.Mp4StssProber, "probe_from_url", probe)
+    original = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    async def stream(self, **kwargs):
+        result = await original(self, **kwargs)
+        self.output_ranges["v0"].extend([30000, 1001])
+        return result
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+    case.fail["part005"] = pipe.PartOversizeError(5, 101, 100)
+    # Stop at the first child, before the tail needs a stream.
+    case.fail["part005-01"] = UploadCancelledError()
+    with pytest.raises(UploadCancelledError):
+        await case.run()
+    probe.assert_not_awaited()
+    saved = params()["volume_plans"]["f"]
+    case.reads.clear()
+    case.fail.clear()
+    case.fail["part005-01"] = TimeoutError()
+    result = await case.run()
+    probe.assert_awaited_once()
+    assert nodes()["1"]["message"] == saved["volumes"][0]["message"]
+    assert params()["volume_plans"]["f"]["signature"] == saved["signature"]
+    if round(duration, 3) != 40:
+        assert "5.2" in result.missing_volumes and "part005-02" not in case.reads
+        return
+    last = nodes()["5.2"]
+    assert last["waiting"] and last["source_end"] == duration == last["ranges"]["v0"][1]
+    assert last["spec"]["end_sec"] == 40
+    tampered = params()["volume_plans"]["f"]
+    tampered["volumes"][-1]["source_end"] = 40.0001
+    with pytest.raises(ValueError, match="媒体"):
+        validate(tampered)
+    case.reads.clear()
+    case.fail.clear()
+    await repair()
+    assert not (await case.run()).missing_volumes
+    assert case.reads == ["part005-01"]
+    assert nodes()["5.2"]["binding"] == last["binding"]
+    probe.assert_awaited_once()
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+
+
+async def test_long_audio_gap_blocks_publication_and_settlement_until_repair(multi, monkeypatch):
+    from app.core.keyframe_prober import Mp4StssProber
+    from app.volume_plan import completed_mapping, media_binding
+
+    plans = [Fmp4PartPlan(1, 2, 0, 32768, 32768, "a.mp4"), Fmp4PartPlan(2, 2, 32768, 32864, 96, "b.mp4")]
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
+    multi.probe.return_value = (".mp4", True, 32864.0, [32800, 32832])
+    multi.fail.clear()
+    multi.fail["part002"] = pipe.PartOversizeError(2, 101, 100)
+    probe = AsyncMock()
+    monkeypatch.setattr(Mp4StssProber, "probe_from_url", probe)
+    original = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+    missing = True
+
+    async def stream(self, **kwargs):
+        result = await original(self, **kwargs)
+        a, b = kwargs["start_sec"], kwargs["end_sec"]
+        self.output_ranges.update(a1=[a, b, 48000, 1024], a2=[a, b, 44100, 1024])
+        if missing and a == 32768:
+            self.output_ranges["a1"][0] += 1024 / 48000
+        return result
+
+    monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+    result = await multi.run()
+    assert result.missing_volumes == ["2.1"] and result.waiting_volumes == ["2.2", "2.3"]
+    saved = nodes()
+    assert not any(v.get("message") for v in saved.values() if v["parent"])
+    with pytest.raises(ValueError, match="尚未全部确认"):
+        Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")
+    multi.reads.clear()
+    missing = False
+    await repair()
+    assert not (await multi.run()).missing_volumes
+    assert multi.reads == ["part002-01"]
+    assert all(nodes()[key]["binding"] == saved[key]["binding"] for key in ("2.2", "2.3"))
+    probe.assert_not_awaited()
+
+    # Even a previously confirmed, consistently bound but defective range must
+    # be rejected again before the recovery journal can be cleared.
+    plan = params()["volume_plans"]["f"]
+    first = next(v for v in plan["volumes"] if v["key"] == "2.1")
+    first["ranges"]["a1"][0] += 1024 / 48000
+    first["message"]["binding"] = first["binding"] = media_binding(plan, first)
+    with pytest.raises(UnsafeCut):
+        completed_mapping(plan)
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f")

@@ -226,7 +226,7 @@ def _volume_retry_patch(task: dict[str, Any], missing_only: bool, status: str) -
             raise HTTPException(status_code=409, detail="仅部分完成的 PikPak 任务可补缺卷")
         entries = [entry for plan in _validated_plans(params).values() for entry in gaps(plan)]
         for gap in entries:
-            if not gap["pending"] and not gap["assembly"]:
+            if not any(gap[k] for k in ("pending", "assembly", "waiting", "directory")):
                 repair.setdefault(gap["file_id"], []).append(gap["volume"])
         if not repair or any(gap["pending"] for gap in entries) or _unconfirmed_checkpoints(params):
             raise HTTPException(status_code=409, detail="缺卷为空或存在未核对回执，请先恢复对账")

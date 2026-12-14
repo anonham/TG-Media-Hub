@@ -290,7 +290,9 @@ def _make_reconnect_args(url: str) -> list[str]:
             "-reconnect",
             "1",
             "-reconnect_at_eof",
-            "1",
+            # A local Range proxy serves a finite file. Reopening at its exact
+            # end returns 416 and can turn a complete MKV/TS tail into an I/O error.
+            "0" if url.startswith("http://127.0.0.1:") else "1",
             "-reconnect_on_network_error",
             "1",
             "-reconnect_streamed",
@@ -1000,16 +1002,18 @@ class _Fmp4StreamSession:
                 await self.flush_available_chunks()
             return True
 
-        ticks = 0
-        if box_type == b"mdat" and self.cur_moof_size > 0:
-            ticks = self.cur_moof_dur
-            self.fragments_meta.append((self.cur_moof_size + box_size, self.cur_moof_dur, self.cur_moof_sap))
+        await self._passthrough_box_body(header, body_len)
+        if box_type == b"mdat" and self.cur_moof_size > 0 and self.incomplete_read is None:
+            size = self.cur_moof_size + box_size
+            self.fragments_meta.append((size, self.cur_moof_dur, self.cur_moof_sap))
+            if self.uploader.transfer is not None:
+                # Audio-only fragments contribute payload without advancing the video clock.
+                self.uploader.transfer.fragment_bytes += size
+                if self.video_timescale > 0:
+                    self.uploader.transfer.media_s += self.cur_moof_dur / self.video_timescale
             self.cur_moof_size = 0
             self.cur_moof_dur = 0
             self.cur_moof_sap = None
-        await self._passthrough_box_body(header, body_len)
-        if self.uploader.transfer is not None and self.video_timescale > 0:
-            self.uploader.transfer.media_s += ticks / self.video_timescale
         return True
 
     async def read_box_stream(self) -> None:
@@ -1237,6 +1241,8 @@ class ZeroDiskFmp4StreamUploader:
             budget.first_part = start
         size = len(req.bytes)
         budget.sent += size
+        budget.in_flight += size
+        budget.peak_in_flight = max(budget.in_flight, budget.peak_in_flight)
         if repair:
             budget.repair_attempts += 1
             budget.repair_sent += size
@@ -1247,6 +1253,7 @@ class ZeroDiskFmp4StreamUploader:
             else:
                 budget.confirmed += size
         finally:
+            budget.in_flight -= size
             budget.rpc_s += time.monotonic() - start
 
     async def _send_part_rpc(self, sender: Any, req: Any) -> None:
@@ -1374,6 +1381,7 @@ class ZeroDiskFmp4StreamUploader:
     ) -> None:
         part_index, total_parts, payload = item
         part_uploaded = False
+        retry = False
         net_attempt = 0
         premium_attempts = 0
 
@@ -1385,6 +1393,9 @@ class ZeroDiskFmp4StreamUploader:
             sender = self._worker_senders.get(sender_idx)
             try:
                 if self.client:
+                    if retry and self.transfer is not None:
+                        self.transfer.retry_bytes += len(payload)
+                    retry = True
                     if self._use_small_file_parts and save_file_part_req:
                         req = save_file_part_req(
                             file_id=self.file_id,
@@ -1585,6 +1596,11 @@ class ZeroDiskFmp4StreamUploader:
         if self._error_event.is_set():
             raise self._worker_exception or RuntimeError("Worker exception occurred during final flush")
 
+    def _bind_process(self, proc: asyncio.subprocess.Process) -> None:
+        self._proc = proc
+        if self.transfer is not None:
+            self.transfer.ffmpeg_pid = getattr(proc, "pid", None)
+
     async def _cleanup_stream_resources(
         self,
         proc: asyncio.subprocess.Process,
@@ -1660,7 +1676,7 @@ class ZeroDiskFmp4StreamUploader:
             stderr=asyncio.subprocess.PIPE,
         )
         assert proc.stdout is not None and proc.stderr is not None  # 上方已显式声明双 PIPE
-        self._proc = proc
+        self._bind_process(proc)
 
         stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         stderr_task: asyncio.Task[None] | None = None

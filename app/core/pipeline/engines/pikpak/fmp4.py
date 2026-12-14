@@ -1096,13 +1096,14 @@ class Fmp4SplitChannel(SplitChannel):
             try:
                 await self.proxy.close()
                 logger.info(
-                    "fMP4 proxy source_B=%d ranges=%d served_B=%d unused_B=%d peak_pages=%d peak_fetches=%d",
+                    "fMP4 proxy source_B=%d ranges=%d served_B=%d unused_B=%d peak_pages=%d peak_fetches=%d source_repeat_B=%d",
                     self.proxy.provider.range_bytes,
                     self.proxy.provider.range_requests,
                     self.proxy.bytes_served,
                     self.proxy.wasted_bytes + self.proxy.unused_bytes,
                     self.proxy.peak_pages,
                     self.proxy.peak_fetches,
+                    getattr(self.proxy.provider, "repeat_bytes", 0),
                 )
             except Exception as p_stop_err:
                 logger.debug("关闭 LocalPagedRangeProxy 异常 (非致命): %s", p_stop_err)

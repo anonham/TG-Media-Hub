@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import secrets
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -14,6 +15,7 @@ from telethon import errors, utils
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_sizing import Advice, Flow, recommend
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.keyframe_prober import MkvCuesProber, Mp4StssProber
@@ -43,6 +45,7 @@ from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
 from app.core.volume_timing import UnsafeCut, cut_candidates, nearby_keyframe, probe_cut_candidates
 from app.volume_plan import (
+    MAX_FANOUT,
     MIN_SECONDS,
     Record,
     RevisionConflict,
@@ -119,7 +122,7 @@ class VolumePublisher:
         self.client = client
         self.store = store
         self.capture = capture
-        self.history = TransferHistory()
+        self.history = TransferHistory(mode=settings.PIKPAK_FMP4_SIZING)
         self.speed = 0.0
         self.prior = 0
         self.started = False
@@ -233,6 +236,17 @@ class VolumePublisher:
         )
         if saved is None or "timing_version" in saved["identity"]:
             identity["timing_version"] = 2
+        # Bind opt-in to new N-way journals only. A restart can disable future
+        # advice without changing the signature or reinterpreting legacy plans.
+        adaptive = (
+            self.history.mode == "apply" and bool(settings.PIKPAK_FMP4_SPLIT_FANOUT)
+            if saved is None
+            else "sizing_version" in saved["identity"]
+        )
+        if adaptive:
+            identity["sizing_version"] = 1
+        elif self.history.mode == "apply":
+            self.history.mode = "observe"
         if saved is None:
             self.plan = create_plan(self.ch, identity)
             # Save a bounded set of candidates, never the whole source index.
@@ -240,6 +254,8 @@ class VolumePublisher:
                 a, b = root["spec"]["start_sec"], root["spec"]["end_sec"]
                 if count := self.plan.get("fanout"):
                     root["cues"] = self.cached_cuts(a, b, count, self.ch.keyframe_pts or [])
+                    if adaptive:
+                        root["cues"] = self.sizing_cues(root)
                     continue
                 root["cue"] = min(
                     (x for x in self.ch.keyframe_pts or [] if a + (b - a) / 4 <= x <= b - (b - a) / 4),
@@ -296,7 +312,8 @@ class VolumePublisher:
                         if not children:
                             await self.publish(root)
                 except _REPLAN:
-                    children = await self.split(root)
+                    decision = self.history.decision
+                    children = await self.split(root, advice=decision if self.history.mode == "apply" else None)
                 except PikPakPublishError as exc:
                     await self.mark_local_failure(root, exc)
             elif (
@@ -321,6 +338,16 @@ class VolumePublisher:
         _raise_if_control_signal(self.ctx)
         pending = [v["key"] for v in volumes if v.get("pending")]
         missing = [v["key"] for v in ordered if v.get("gap") and not v.get("pending")]
+        if self.history.mode != "off":
+            logger.info(
+                "fMP4 sizing=%s planned_parts=%d delivered_parts=%d gaps=%d pending=%d undelivered_s=%.3f",
+                self.history.mode,
+                len(ordered),
+                sum(bool(v.get("message")) for v in ordered),
+                len(missing),
+                len(pending),
+                sum(v["spec"]["duration_sec"] for v in ordered if not v.get("message")),
+            )
         return TransportOutcome(
             message_ids=[v["message"]["id"] for v in ordered if v.get("message")],
             missing_volumes=missing,
@@ -380,14 +407,81 @@ class VolumePublisher:
                 self.ch.current_url = await self.ch.get_fresh_url()
                 self.ch.stream_input_url = self.ch.current_url
             await self.ch.init_proxy()
+            if self.history.mode != "off" and self.ch.inner_provider:
+                self.ch.inner_provider.tracked_ranges = []
             self.started = True
         else:
             self.ch.stream_input_url = await self.ch.refresh_url()
 
+    def sizing_cues(self, root: Record) -> list[float]:
+        spec = root["spec"]
+        points = set(root.get("cues", []))
+        if root.get("cue"):
+            points.add(root["cue"])
+        for n in range(2, self.plan.get("fanout", MAX_FANOUT) + 1):
+            points.update(self.cached_cuts(spec["start_sec"], spec["end_sec"], n, self.ch.keyframe_pts or []))
+        return sorted(points)
+
+    def evaluator(self, root: Record) -> Callable[[Flow], Advice]:
+        spec = root["spec"]
+        cues = root.get("cues", []) if self.history.mode == "apply" else self.sizing_cues(root)
+        limit = self.plan.get("fanout", MAX_FANOUT)
+        plan, threshold, mode = self.plan, self.ch.threshold, self.history.mode
+
+        def evaluate(flow: Flow) -> Advice:
+            advice = recommend(flow, spec["start_sec"], spec["end_sec"], cues, threshold, limit)
+            if advice.cuts and mode == "apply":
+                try:
+                    check_capacity(plan, root, len(advice.cuts) + 1)
+                except ValueError:
+                    return replace(advice, reason="capacity", cuts=())
+            return advice
+
+        return evaluate
+
+    async def predict(self, root: Record) -> Advice:
+        flow = self.history.fresh()
+        if not flow:
+            return Advice("expired" if self.history.recent else "insufficient")
+        # A previous prefix belongs to another range. Start from the file estimate
+        # until complete local fragments become available.
+        rate = max(self.item.size_bytes, self.ch.estimated_output_bytes or 0) / self.ch.total_duration
+        flow = replace(flow, prefix_s=0, prefix_bytes=0, output_rate=rate)
+        advice = self.evaluator(root)(flow)
+        if self.history.mode != "apply" or advice.reason != "no_safe_cut" or not self.ch.proxy:
+            return advice
+        # Unindexed sources (e.g. TS). Only probe bounded windows via the
+        # existing page pool, never start a second scanner during a stream.
+        provider = self.ch.proxy.provider
+        expired = provider.expired_links
+        try:
+            cues = await self.cuts(root, advice.lower)
+        except UnsafeCut:
+            return advice
+        except PikPakPublishError as exc:
+            if exc.category not in _LOCAL_FAILURES:
+                raise
+            return replace(advice, reason="probe_failed")
+        finally:
+            # The stream watcher is not running during this probe. A successful
+            # retry on a fresh URL also invalidates the old throughput sample.
+            if provider.expired_links != expired:
+                self.history.reset()
+        if not self.history.fresh():
+            return Advice("expired" if self.history.recent else "link_or_retry")
+        return self.evaluator(dict(root, cues=cues))(flow)
+
     async def try_precut(self, root: Record) -> list[Record]:
         spec = root["spec"]
-        if any(root.get(k) for k in ("media", "assembly", "card", "gap", "pending", "message", "request")):
+        if self.ctx.volume_repair or any(
+            root.get(k) for k in ("media", "assembly", "card", "gap", "pending", "message", "request")
+        ):
             return []
+        if self.history.mode != "off":
+            advice = await self.predict(root)
+            self.history.log_advice(root["key"], advice)
+            if self.history.mode == "apply":
+                return await self.split(root, predictive=True, advice=advice) if advice.cuts else []
         if not self.history.at_risk(spec["duration_sec"]):
             return []
         logger.info(
@@ -468,8 +562,10 @@ class VolumePublisher:
             return result
         raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
-    async def split(self, v: Record, *, predictive: bool = False) -> list[Record]:
+    async def split(self, v: Record, *, predictive: bool = False, advice: Advice | None = None) -> list[Record]:
         count = 2 if v["parent"] else self.plan.get("fanout", 2)
+        if advice and advice.cuts:
+            count = len(advice.cuts) + 1
         if not predictive and not v.get("needs_cut"):
             # Only a definitive failure (including exhausted missing-part repair)
             # can retire an input. An uncertain assembly never reaches here.
@@ -478,7 +574,8 @@ class VolumePublisher:
             await self.save()
         try:
             check_capacity(self.plan, v, count)
-            children = replacement(self.plan, v, await self.cuts(v, count))
+            cuts = list(advice.cuts) if advice and advice.cuts else await self.cuts(v, count)
+            children = replacement(self.plan, v, cuts)
         except PikPakPublishError as exc:
             if exc.category not in _LOCAL_FAILURES:
                 raise
@@ -504,6 +601,13 @@ class VolumePublisher:
         self.plan["volumes"].extend(children)
         self.plan["signature"] = signature(self.plan)
         await self.save()
+        logger.info(
+            "fMP4 volume=%s applied_parts=%d predictive=%s revision=%d",
+            v["key"],
+            len(children),
+            predictive,
+            self.plan["revision"],
+        )
         return children
 
     async def assemble(self, v: Record, file: Any, kwargs: Record, transfer: TransferBudget | None) -> None:
@@ -569,6 +673,12 @@ class VolumePublisher:
         await self.url()
         _raise_if_control_signal(self.ctx)
         spec = await self.stream_spec(v)
+        self.history.decision = None
+        self.history.evaluate = None
+        self.history.key = v["key"]
+        self.history.safe_bytes = int(self.ch.threshold * 0.9)
+        if self.history.mode != "off" and not v["parent"] and not self.ctx.volume_repair and not v.get("request"):
+            self.history.evaluate = self.evaluator(v)
 
         async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
             if spec.end_sec != v["spec"]["end_sec"]:

@@ -16,7 +16,7 @@ from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
 from app.core.fmp4_continuous import ContinuousRead
-from app.core.fmp4_early_close import ClosePolicy
+from app.core.fmp4_early_close import ClosePolicy, UnsupportedContinuous
 from app.core.fmp4_sizing import Advice, Flow, recommend
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
@@ -131,6 +131,7 @@ class VolumePublisher:
         self.prior = 0
         self.started = False
         self.reader: ContinuousRead | None = None
+        self.reader_unsupported = False
         self.plan: Record = {}
         self.delivery: VolumeDelivery
         self.stale = False
@@ -767,7 +768,7 @@ class VolumePublisher:
         )
 
     def start_reader(self, v: Record) -> None:
-        if not settings.PIKPAK_FMP4_CONTINUOUS or not self.ch.proxy or not self.eligible(v):
+        if self.reader_unsupported or not settings.PIKPAK_FMP4_CONTINUOUS or not self.ch.proxy or not self.eligible(v):
             return
         groups = children_by_parent(self.plan)
         ordered = [leaf for root in groups[""] for leaf in leaves(groups, root)]
@@ -781,7 +782,15 @@ class VolumePublisher:
 
     async def stage(self, v: Record) -> list[Record] | None:
         try:
-            result = await self.stream_leaf(v)
+            try:
+                result = await self.stream_leaf(v)
+            except UnsupportedContinuous as exc:
+                # The probe uses actual trun entries, including later GOPs.
+                # No assembly or boundary CAS has taken place for this attempt.
+                await self.stop_reader()
+                self.reader_unsupported = True
+                logger.info("fMP4 continuous fallback part=%s reason=%s", v["key"], exc)
+                result = await self.stream_leaf(v)
         except BaseException:
             await self.stop_reader()
             raise

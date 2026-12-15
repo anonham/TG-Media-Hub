@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.fmp4_transfer import TransferBudget
-from app.core.iso_bmff.early_close import MAX_MOOF, Run, Video, idr_digest
+from app.core.iso_bmff.early_close import MAX_MOOF, Run, UnsupportedRun, Video, idr_digest
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.volume_timing import OutputTiming
 from app.volume_plan import MIN_SECONDS
@@ -17,6 +17,10 @@ from app.volume_ranges import UnsafeCut
 logger = logging.getLogger(__name__)
 Proof = dict[str, Any]
 Commit = Callable[[float, Proof, Proof], Awaitable[Fmp4PartPlan]]
+
+
+class UnsupportedContinuous(UnsafeCut):
+    """Discard the uncommitted reader and retry the same leaf independently."""
 
 
 @dataclass
@@ -49,6 +53,7 @@ class BoundaryReader:
         self.ticks = 0
         self.count = 0
         self.disabled = False
+        self.packet_validation_only = False
         self.probed = 0
         self.reason = "no_boundary"
 
@@ -66,7 +71,7 @@ class BoundaryReader:
         except (ValueError, IndexError, struct.error) as exc:
             self.reject(str(exc))
 
-    def parse(self, moof: bytes, payload: int, head: int) -> Run | None:
+    def parse(self, moof: bytes, payload: int, head: int, *, shared: bool = False) -> Run | None:
         try:
             if not self.video or len(moof) > MAX_MOOF:
                 raise ValueError("header")
@@ -76,6 +81,19 @@ class BoundaryReader:
             ):
                 raise ValueError("clock")
             return run
+        except UnsupportedRun as exc:
+            # Saved early-close proofs must always be revalidated. Otherwise
+            # a standalone stream can use the strict packet and index checks.
+            if exc.dts != self.ticks:
+                self.reject("clock")
+            elif self.policy.expected or not self.policy.required:
+                self.reject(str(exc))
+            elif shared:
+                raise UnsupportedContinuous(str(exc)) from exc
+            else:
+                self.reason = str(exc)
+                self.disabled = self.packet_validation_only = True
+            return None
         except (ValueError, IndexError, struct.error) as exc:
             self.reject(str(exc))
             return None

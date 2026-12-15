@@ -15,6 +15,14 @@ MAX_ACCESS_UNIT = 256 * 1024
 MAX_SAMPLES = 4096
 
 
+class UnsupportedRun(ValueError):
+    """A layout outside the bounded fixed-rate reader's capabilities."""
+
+    def __init__(self, reason: str, dts: int) -> None:
+        super().__init__(reason)
+        self.dts = dts
+
+
 def _one(data: bytes, kind: bytes) -> bytes:
     matches = []
     end = 0
@@ -106,7 +114,7 @@ class Run:
             or _u32(tfhd, 4) != video.track
             or len(tfdt) != 12
             or _u32(tfdt, 0) != 0x1000000
-            or (flags not in (0x205, 0xA05) and not (count == 1 and flags in (5, 0x805)))
+            or (flags not in (0x205, 0xA05, 0x305, 0xB05) and not (count == 1 and flags in (5, 0x805)))
             or not 1 <= count <= MAX_SAMPLES
             or offset != len(moof) + header
             or first != 0x2000000
@@ -118,6 +126,16 @@ class Run:
             # A one-frame tail may omit trun sizes and use the tfhd default.
             trun = trun[:16] + tfhd[12:16] + trun[16:]
         stride = 8 if flags & 0x800 else 4
+        if flags & 0x100:
+            stride += 4
+            if not tick or len(trun) != 16 + count * stride:
+                raise ValueError("samples")
+            entries = range(16, len(trun), stride)
+            if any(not _u32(trun, i) or not _u32(trun, i + 4) for i in entries):
+                raise ValueError("samples")
+            if sum(_u32(trun, i + 4) for i in entries) != payload:
+                raise ValueError("payload")
+            raise UnsupportedRun("explicit_durations", dts)
         if not tick or len(trun) != 16 + count * stride:
             raise ValueError("samples")
         delay = _u32(trun, 20) if stride == 8 else 0
@@ -137,8 +155,10 @@ class Run:
                 raise ValueError("presentation")
             seen[slot] = 1
         first_size = _u32(trun, 16)
-        if total != payload or first_size > MAX_ACCESS_UNIT or count * tick > 0xFFFFFFFF:
+        if total != payload or count * tick > 0xFFFFFFFF:
             raise ValueError("payload")
+        if first_size > MAX_ACCESS_UNIT:
+            raise UnsupportedRun("access_unit_limit", dts)
         return cls(dts, delay, tick, count * tick, first_size, tuple(sizes))
 
 

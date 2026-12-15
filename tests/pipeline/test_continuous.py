@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock
 
 import psutil
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from telethon.tl import functions
+from telethon.tl import functions, types
 
 from app.config import settings
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
@@ -24,7 +24,10 @@ from pipeline import test_volume_recovery as recovery
 from pipeline.test_volume_recovery import Telegram, eng, nodes, params, pipe, repair
 
 queue_case = recovery.case
-pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")]
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg and ffprobe"),
+]
 
 
 def ffmpeg(*args):
@@ -115,6 +118,8 @@ async def peak_rss(samples):
 class Replay:
     def __init__(self, case, monkeypatch, ext, mode, experiment):
         self.chunks = defaultdict(dict)
+        self.documents = {}
+        self.in_flight = asyncio.Event()
         self.uploaders = []
         self.proxies = []
         self.scenario = experiment
@@ -127,6 +132,8 @@ class Replay:
         monkeypatch.setattr(settings, "PIKPAK_FMP4_EARLY_CLOSE", "apply" if experiment == "early" else "off")
         case.probe.return_value = (ext, True, 12.0, [0, 2, 4, 6, 8, 10])
         cuts = [0, 8, 12] if experiment == "early" else [0, 4, 8, 12]
+        if experiment in ("child", "saved"):
+            cuts = [0, 4, 12]
         if experiment == "blind":
             cuts = [0, 4.2, 8.6, 12]
         plans = [
@@ -145,35 +152,93 @@ class Replay:
 
         async def send(client, req):
             if isinstance(req, (functions.upload.SaveFilePartRequest, functions.upload.SaveBigFilePartRequest)):
+                if self.stop and experiment == "cancel" and self.attempts[-1] == 4:
+                    self.in_flight.set()
+                    await asyncio.Event().wait()  # cancelled with the active worker
                 if experiment == "slow":
                     await asyncio.sleep(0.01)
                 assert req.file_part not in self.chunks[req.file_id]
                 self.chunks[req.file_id][req.file_part] = req.bytes
                 return True
-            if isinstance(req, functions.messages.UploadMediaRequest) and self.uploaders[-1].continuous:
-                assert self.proxies[-1].suppress_prefetch
-            return await original(client, req)
+            document = isinstance(req, functions.messages.UploadMediaRequest) and isinstance(
+                req.media, types.InputMediaUploadedDocument
+            )
+            if document and self.uploaders[-1].continuous:
+                active = self.proxies[-1]
+                assert active.suppress_prefetch
+                if experiment == "demand" and len(self.uploaders) == 1:
+                    await self.hold_demand(active, monkeypatch)
+            result = await original(client, req)
+            if document:
+                self.documents[result.document.id] = req.media.file.id
+            return result
 
         async def stream(uploader, **kw):
-            self.attempts.append(kw["start_sec"])
-            if self.stop and experiment == "sparse" and kw["start_sec"] in (0, 8):
-                raise TimeoutError
-            if self.stop and experiment == "cancel" and kw["start_sec"] == 4:
-                raise asyncio.CancelledError
-            if experiment == "exit" and kw["start_sec"] == 4 and self.stop:
-                self.stop = False
-                if uploader.continuous:
-                    proc = uploader.continuous.proc
-                    if proc.returncode is None:
-                        proc.kill()
-                raise OSError("simulated broken FFmpeg pipe")
-            self.uploaders.append(uploader)
-            assert uploader.transfer.first_part is None and uploader.transfer.confirmed == 0
-            return await case.real_stream(uploader, **kw)
+            return await self.stream(uploader, **kw)
 
         monkeypatch.setattr(eng.Fmp4SplitChannel, "init_proxy", proxy)
         monkeypatch.setattr(Telegram, "__call__", send)
         monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+
+    async def stream(self, uploader, **kw):
+        self.attempts.append(kw["start_sec"])
+        if self.stop and self.scenario == "sparse" and kw["start_sec"] in (0, 8):
+            raise TimeoutError
+        if self.stop and self.scenario == "saved" and kw["start_sec"] == 4:
+            raise TimeoutError
+        if self.scenario == "exit" and kw["start_sec"] == 4 and self.stop:
+            self.stop = False
+            if uploader.continuous:
+                proc = uploader.continuous.proc
+                if proc.returncode is None:
+                    proc.kill()
+            raise OSError("simulated broken FFmpeg pipe")
+        if self.scenario == "demand" and kw["start_sec"] == 4:
+            proxy = self.proxies[-1]
+            assert await asyncio.wait_for(self.demand, 5) == self.data[: proxy.page_size + 1]
+        self.uploaders.append(uploader)
+        assert uploader.transfer.first_part is None and uploader.transfer.confirmed == 0
+        return await self.case.real_stream(uploader, **kw)
+
+    async def hold_demand(self, proxy, monkeypatch):
+        waiting = asyncio.Event()
+        resumed = asyncio.Event()
+        gate = proxy._consumer_ready
+        wait = gate.wait
+
+        async def observe():
+            waiting.set()
+            await wait()
+            resumed.set()
+
+        async def read():
+            async with (
+                ClientSession() as client,
+                client.get(proxy.main_url, headers={"Range": f"bytes=0-{proxy.page_size}"}) as response,
+            ):
+                assert response.status == 206
+                return await response.read()
+
+        monkeypatch.setattr(gate, "wait", observe)
+        self.demand = asyncio.create_task(read())
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert not resumed.is_set() and not self.demand.done()
+
+    async def cancel_in_flight(self):
+        task = asyncio.create_task(self.publish())
+        try:
+            await asyncio.wait_for(self.in_flight.wait(), 10)
+            current = self.uploaders[-1]
+            assert current._workers and any(not t.done() for t in current._workers)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert all(t.done() for t in current._workers)
+        assert current._proc.returncode is not None
+        if reader := current.continuous:
+            assert reader.closed and reader.stderr.done() and reader.pending is None
+        assert nodes()["1"]["message"] and not nodes()["2"].get("message")
 
     async def serve(self, request):
         start, end = map(int, request.headers["Range"][6:].split("-"))
@@ -204,14 +269,16 @@ class Replay:
             )
             self.case.engine._link_provider.return_value = [fresh]
             if self.scenario == "cancel":
-                with pytest.raises(asyncio.CancelledError):
-                    await self.publish()
+                await self.cancel_in_flight()
                 self.stop = False
-                assert nodes()["1"]["message"]
                 self.attempts.clear()
                 settings.PIKPAK_FMP4_CONTINUOUS = False
-            if self.scenario == "sparse":
-                assert (await self.publish()).missing_volumes == ["1", "3"]
+            if self.scenario in ("sparse", "saved"):
+                expected = ["2.1"] if self.scenario == "saved" else ["1", "3"]
+                assert (await self.publish()).missing_volumes == expected
+                if self.scenario == "saved":
+                    assert params()["volume_plans"]["f"]["identity"]["continuous_version"] == 1
+                    settings.PIKPAK_FMP4_CONTINUOUS = False
                 await repair()
                 self.stop = False
                 self.attempts.clear()
@@ -220,6 +287,7 @@ class Replay:
                 self.case.ctx.repair_id = params()["volume_repair_id"]
             result = await self.publish()
             assert len(result.message_ids) == 3 and not result.missing_volumes
+            self.message_ids = result.message_ids
             if self.scenario == "cancel":
                 assert self.attempts == [4, 8]
             if self.scenario == "sparse":
@@ -228,19 +296,25 @@ class Replay:
             assert (await self.publish()).message_ids == result.message_ids
             assert count == (len(self.proxies), len(self.case.client.requests))
 
+    def delivered_files(self):
+        messages = self.case.client.messages
+        ids = [self.documents[messages[mid].document.id] for mid in self.message_ids]
+        assert len(set(ids)) == 3
+        return [b"".join(parts[i] for i in range(len(parts))) for parts in (self.chunks[key] for key in ids)]
+
     def report(self, mode, seconds, rss):
-        delivered = sorted(self.uploaders, key=lambda u: u.transfer.part)
-        files = [
-            b"".join(u[i] for i in sorted(u)) for uploader in delivered if (u := self.chunks.get(uploader.file_id))
-        ]
+        delivered = self.uploaders
+        files = self.delivered_files()
         if self.scenario == "early" and mode:
             assert nodes()["1.1"]["boundary"]
+            assert delivered[0].early.align is None and delivered[0].early.closed
         assert len(files) == len(self.chunks) == 3
         assert all(u._proc.returncode is not None and all(t.done() for t in u._workers) for u in delivered)
         starts = len({id(u._proc) for u in delivered})
         sent = sum(u.transfer.sent for u in delivered)
         ack = sum(u.transfer.confirmed for u in delivered)
-        assert sent == ack == sum(map(len, files))
+        assert ack == sum(map(len, files))
+        assert sent > ack if self.scenario == "cancel" else sent == ack
         metrics = dict(
             ext=self.ext,
             mode=mode,
@@ -263,7 +337,7 @@ class Replay:
         if self.scenario == "refresh":
             assert sum(p.provider.expired_links for p in self.proxies) == 1
         expected = 1 if mode and self.ext == ".ts" and self.scenario not in ("cancel", "sparse", "exit") else 3
-        assert starts == (4 if self.scenario == "early" and not mode else expected)
+        assert starts == (4 if self.scenario in ("early", "cancel") and not mode else expected)
         return files
 
 
@@ -290,6 +364,107 @@ async def test_replay(queue_case, tmp_path, monkeypatch, mode, ext, experiment):
         await asyncio.gather(watcher, return_exceptions=True)
     files = replay.report(mode, time.monotonic() - start, max(samples))
     verify(path, files)
+
+
+async def test_cancel_then_reopen_with_b_frames(queue_case, tmp_path, monkeypatch):
+    path = tmp_path / "reordered.ts"
+    replay = Replay(queue_case, monkeypatch, ".ts", True, "cancel")
+    await replay.run(sample(path, bf=3))
+    verify(path, replay.report(True, 0, 0))
+
+
+def unsupported_sample(path, kind):
+    # The first four seconds are eligible. Only a later GOP in child 2.1
+    # requires independent processing, after volume 1 has a receipt.
+    if kind in ("vfr", "jump"):
+        video = "testsrc2=s=384x216:r=25:d=12"
+        last = 165 if kind == "vfr" else 166
+        options = ["-vf", rf"select=not(between(n\,165\,{last}))", "-fps_mode", "vfr"]
+    else:
+        video = "testsrc2=s=768x432:r=5:d=12"
+        index = 30 if kind == "idr" else 31
+        options = ["-vf", rf"noise=alls=85:allf=u:enable=eq(n\,{index})", "-qp", "6"]
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        video,
+        *options,
+        "-c:v",
+        "libx264",
+        "-bf",
+        0,
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        "-sc_threshold",
+        0,
+        "-preset",
+        "ultrafast",
+        path,
+    )
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("kind", ["vfr", "idr", "non_idr"])
+@pytest.mark.parametrize("scenario", ["child", "saved"])
+async def test_strict_child_fallback(queue_case, tmp_path, monkeypatch, kind, scenario):
+    from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+
+    async def split_second(publisher, root):
+        if root["key"] == "2":
+            return await publisher.split(root, predictive=True)
+        return None
+
+    monkeypatch.setattr(VolumePublisher, "try_precut", split_second)
+    path = tmp_path / "unsupported.ts"
+    replay = Replay(queue_case, monkeypatch, ".ts", True, scenario)
+    await replay.run(unsupported_sample(path, kind))
+    assert replay.attempts == ([0, 4, 4, 8] if scenario == "child" else [4])
+    assert replay.uploaders[0].continuous.closed
+    assert not replay.uploaders[-1].continuous
+    assert all(u.verify_audio_tracks == 0 for u in replay.uploaders)
+    assert len({u.file_id for u in replay.uploaders}) == len(replay.uploaders)
+    reference = tmp_path / "ref.mp4"
+    ffmpeg("-i", path, "-c:v", "copy", reference)
+    copied, decoded = [], []
+    for i, data in enumerate(replay.delivered_files()):
+        part = tmp_path / f"out{i}.mp4"
+        part.write_bytes(data)
+        duration, hashes = packets(part)
+        assert duration == pytest.approx(4)
+        copied.extend(hashes)
+        decoded.extend(frames(part))
+    assert copied == packets(reference)[1]
+    assert decoded == frames(path)
+
+
+@pytest.mark.parametrize("kind", ["jump", "idr"])
+async def test_standalone_rejects_jump_or_unverifiable_proof(tmp_path, kind):
+    from app.core.fmp4_early_close import ClosePolicy
+    from app.core.fmp4_transfer import TransferBudget
+    from app.volume_ranges import UnsafeCut
+
+    path = tmp_path / "unsafe.ts"
+    unsupported_sample(path, kind)
+    plan = Fmp4PartPlan(2, 3, 6, 8, 2, "out.mp4")
+    uploader = pipe.ZeroDiskFmp4StreamUploader(None)
+    uploader.transfer = TransferBudget(2, True, None, None)
+    proof = {"idr": "saved"} if kind == "idr" else None
+    uploader.early = ClosePolicy(plan, required=True, expected=proof)
+    uploader.verify_audio_tracks = 0
+    with pytest.raises(UnsafeCut, match="access_unit_limit" if proof else "时间戳"):
+        await uploader.stream_to_telegram(
+            str(path), 6, 8, plan.part_name, force_single_input=True, inspect_sink=AsyncMock(), audio_copy_tracks=()
+        )
+
+
+async def test_demand_waits_for_next_volume(queue_case, tmp_path, monkeypatch):
+    from app.core.stream_readahead_proxy import LocalPagedRangeProxy
+
+    monkeypatch.setattr(LocalPagedRangeProxy, "DEFAULT_PAGE_SIZE", 256 * 1024)
+    replay = Replay(queue_case, monkeypatch, ".ts", True, "demand")
+    await replay.run(sample(tmp_path / "demand.ts"))
+    assert replay.demand.done() and replay.attempts == [0, 4, 8]
 
 
 async def test_blind_joins_move_before_upload(queue_case, tmp_path, monkeypatch):
@@ -359,9 +534,9 @@ async def test_multitrack_keeps_per_volume_audio(queue_case, tmp_path, monkeypat
     await replay.run(path.read_bytes())
     assert all(not u.continuous for u in replay.uploaders)
     totals = [0, 0]
-    for i, parts in enumerate(replay.chunks.values()):
+    for i, data in enumerate(replay.delivered_files()):
         output = tmp_path / f"audio{i}.mp4"
-        output.write_bytes(b"".join(parts[k] for k in sorted(parts)))
+        output.write_bytes(data)
         streams = json.loads(
             await asyncio.to_thread(
                 subprocess.check_output,
@@ -422,7 +597,18 @@ async def local_sequence(path, cuts, fault=None):
         await reader.close()
         await proxy.close()
         await provider.aclose()
-        assert reader.proc.returncode is not None and reader.stderr.done()
+        if reader.proc is not None:
+            assert reader.proc.returncode is not None
+        if reader.stderr is not None:
+            assert reader.stderr.done()
+
+
+async def test_start_failure_preserves_original_error(tmp_path, monkeypatch):
+    path = tmp_path / "source.ts"
+    sample(path)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("failed to launch")))
+    with pytest.raises(OSError, match="failed to launch"):
+        await local_sequence(path, [0, 4, 8, 12])
 
 
 async def test_concurrent_short_tail_and_rejected_discontinuities(tmp_path):
@@ -448,7 +634,17 @@ async def test_concurrent_short_tail_and_rejected_discontinuities(tmp_path):
 
     def config(reader):
         moof, header, sample = reader.pending
-        pos = sample.index(b"\x67")
+        pos = 0
+        while pos < len(sample):
+            size = struct.unpack_from(">I", sample, pos)[0]
+            pos += 4
+            assert 0 < size <= len(sample) - pos
+            if sample[pos] & 31 == 7:
+                assert size > 1
+                break
+            pos += size
+        else:
+            pytest.fail("fixture must contain an SPS in the pending IDR")
         reader.pending = (moof, header, sample[: pos + 1] + bytes([sample[pos + 1] ^ 1]) + sample[pos + 2 :])
 
     for fault in (jump, scale, config):

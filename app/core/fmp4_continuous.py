@@ -6,7 +6,7 @@ import contextlib
 import struct
 
 from app.core import fmp4_pipe_uploader as pipe
-from app.core.fmp4_early_close import BoundaryReader
+from app.core.fmp4_early_close import BoundaryReader, UnsupportedContinuous
 from app.core.iso_bmff.early_close import MAX_ACCESS_UNIT, MAX_MOOF, Run, idr_digest
 from app.core.iso_bmff.fragmented import _iter_iso_boxes, ensure_mvex_mehd_box
 from app.core.stream_readahead_proxy import LocalPagedRangeProxy
@@ -143,7 +143,7 @@ class ContinuousRead:
         if kind != b"mdat" or not 8 < size < 2**31 - len(moof):
             raise UnsafeCut("顺读 mdat 异常")
         local = rebase(moof, self.sequence, self.ticks)
-        run = b.parse(local, size - 8, 8)
+        run = b.parse(local, size - 8, 8, shared=True)
         assert run and b.video
         if self.clock is None:
             self.clock = (run.tick, run.delay)
@@ -196,7 +196,7 @@ class ContinuousRead:
             await s.flush_available_chunks()
             for length in run.sizes[1:]:
                 if length > MAX_ACCESS_UNIT:
-                    raise UnsafeCut("顺读采样过大")
+                    raise UnsupportedContinuous("access_unit_limit")
                 data = await exact(s, length)
                 check_picture(data)
                 s.out_buf.extend(data)

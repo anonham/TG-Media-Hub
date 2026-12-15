@@ -1177,7 +1177,11 @@ class _Fmp4StreamSession:
 
     async def verify_boundary(self) -> None:
         boundary = self.boundary
-        if not boundary or not (boundary.next or boundary.policy.expected or boundary.policy.required):
+        if (
+            not boundary
+            or boundary.packet_validation_only
+            or not (boundary.next or boundary.policy.expected or boundary.policy.required)
+        ):
             return
         self._check_control_signals()
         size = self.total_emitted_bytes + len(self.out_buf)
@@ -1806,6 +1810,14 @@ class ZeroDiskFmp4StreamUploader:
         timing = OutputTiming() if self.verify_audio_tracks is not None else None
         if timing is not None:
             _enable_packet_timing(cmd, start_sec, end_sec)
+            if self.early and self.early.required and not self.early.expected:
+                # TS may report nominal packet durations even when movenc uses
+                # the next DTS. Preserve PTS/DTS, reordering and larger jumps.
+                cmd[1:1] = ["-dts_delta_threshold", "100000000"]
+                cmd[cmd.index("-bsf:v") + 1] += (
+                    r",setts=pts=PTS:dts=DTS:duration=if(eq(PTS\,DTS)*between(NEXT_DTS-DTS\,DURATION\,2*DURATION)"
+                    r"\,NEXT_DTS-DTS\,DURATION)"
+                )
         elif self.early:
             timing = OutputTiming()
             cmd[cmd.index("-loglevel") + 1] = "info"

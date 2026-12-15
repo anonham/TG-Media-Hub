@@ -5195,6 +5195,10 @@
             "title": "Rpc Calls",
             "type": "integer"
           },
+          "target_problem": {
+            "title": "Target Problem",
+            "type": "string"
+          },
           "volume": {
             "title": "Volume",
             "type": "string"
@@ -5205,6 +5209,7 @@
           "volume",
           "phase",
           "problem",
+          "target_problem",
           "age_seconds",
           "overdue",
           "pending_cleanup",
@@ -10995,6 +11000,26 @@
               }
             },
             "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "暂存记录不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "暂存状态、依赖或原账号核验冲突"
           },
           "422": {
             "content": {

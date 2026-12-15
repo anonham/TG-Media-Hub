@@ -1579,3 +1579,27 @@ def test_unconfirmed_part_contract_ignores_malformed_entries_and_preserves_them(
     checkpoints["valid"]["delivered"]["2"] = 200
     checkpoints["valid"]["manual_delivered"] = {"2": 200}
     assert actual == checkpoints
+
+
+def test_staging_routes_return_redacted_status_and_documented_errors(monkeypatch):
+    from app.db import volume_staging
+
+    op = {"volume": "1.1", "created": time.time(), "peer": -1000000000123, "caption": "private-marker"}
+    row = dict(
+        seal="a" * 64,
+        stage=op,
+        phase="prepared",
+        deps=[dict(task="t", confirmed=False)],
+        problem="",
+        rpc=0,
+        refreshed=0,
+    )
+    monkeypatch.setattr(volume_staging, "records", lambda task=None: [row] if task in (None, "t") else [])
+    response = client.get("/api/tasks/staging/records?task_id=t", headers=auth_headers())
+    assert response.status_code == 200 and response.json()[0]["phase"] == "prepared"
+    assert "private-marker" not in response.text and str(op["peer"]) not in response.text
+    for record_id, code in [("a" * 64, 409), ("b" * 64, 404)]:
+        response = client.post("/api/tasks/staging/review", json={"record_id": record_id}, headers=auth_headers())
+        assert response.status_code == code and isinstance(response.json()["detail"], str)
+    responses = app.openapi()["paths"]["/api/tasks/staging/review"]["post"]["responses"]
+    assert {"404", "409"} <= responses.keys()

@@ -118,7 +118,6 @@ class Source:
             and not getattr(msg, "edit_date", None)
             and not getattr(msg, "fwd_from", None)
             and not getattr(msg, "noforwards", False)
-            and not getattr(getattr(msg, "document", None), "noforwards", False)
             and getattr(getattr(msg, "document", None), "id", None) == self.op["media_id"]
         )
 

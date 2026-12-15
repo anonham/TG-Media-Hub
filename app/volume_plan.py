@@ -178,6 +178,7 @@ def discard_media(volume: Record) -> None:
     if volume.get("stage"):
         # Keep the obligation until the replacement range is delivered.
         volume["stage_retired"] = True
+        volume.pop("stage_target_problem", None)
     for key in ("media", "binding", "ranges", "waiting"):
         volume.pop(key, None)
 

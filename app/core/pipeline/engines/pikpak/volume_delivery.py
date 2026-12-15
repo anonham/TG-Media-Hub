@@ -111,9 +111,9 @@ class VolumeDelivery:
                 transfer.assembly_finished = time.monotonic()
         if not getattr(result, "document", None):
             raise PendingAssembly("Telegram 媒体组装未返回文档，已保留分卷计划，未发帖")
+        # UploadMedia returns a fresh MessageMediaDocument, without a source
+        # Message. Check forwarding restrictions on the actual channel/message.
         media = reference(result.document)
-        if getattr(result, "noforwards", False) or getattr(result.document, "noforwards", False):
-            media["protected"] = True
         if transfer:
             transfer.assembled = transfer.assembly_finished
         return media
@@ -166,6 +166,7 @@ class VolumeDelivery:
             receipt["binding"] = v["binding"]
             v.pop("gap", None)
             v.pop("waiting", None)
+            v.pop("stage_target_problem", None)
             if msg.id == op["edit"]:
                 v.pop("card", None)
         v.pop("card_due", None)
@@ -426,7 +427,7 @@ class VolumeDelivery:
                 raise PendingReceipt("原请求已有更新，请重新核对")
             _raise_if_control_signal(self.context)
 
-    async def rejected(self, v: Record, edit: int, exc: Exception) -> bool:
+    async def rejected(self, v: Record, edit: int, exc: Exception, *, staged_retry: bool) -> bool:
         refused = bool(edit and isinstance(exc, _EDIT_REFUSED))
         if refused:
             current = await self.client.get_messages(self.peer, ids=edit)
@@ -437,13 +438,14 @@ class VolumeDelivery:
                 raise PendingReceipt("无法确认原编辑未生效，已停止追加") from exc
             v["append_only"] = True
         v.pop("pending")
+        if staged_retry and isinstance(exc, _EXPIRED):
+            v["stage_target_problem"] = "expired"
         await self.save()
         return refused
 
     async def retry_reference(self, v: Record, ref: Record, card: bool, staged: bool, refreshed: bool) -> bool:
         if staged:
             if refreshed:
-                await asyncio.to_thread(volume_staging.update, v["stage"], problem="expired")
                 raise PendingReceipt("刷新后的暂存引用仍被拒绝，请核对")
             return await self.refresh_stage(v, expired=True)
         return not refreshed and await self.refresh(ref, card)
@@ -486,7 +488,7 @@ class VolumeDelivery:
                 await self.reconcile(v)
                 return
             except (errors.BadRequestError, errors.ForbiddenError, errors.FloodError, errors.UnauthorizedError) as exc:
-                if await self.rejected(v, edit, exc):
+                if await self.rejected(v, edit, exc, staged_retry=staged and refreshed):
                     if not v.get("append_only"):
                         return
                     edit = 0

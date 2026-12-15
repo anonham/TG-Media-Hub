@@ -155,6 +155,7 @@ class StageStatus(BaseModel):
     volume: str
     phase: str
     problem: str
+    target_problem: str
     age_seconds: int
     overdue: bool
     pending_cleanup: bool

@@ -3438,6 +3438,10 @@ export type StageStatus = {
      */
     rpc_calls: number;
     /**
+     * Target Problem
+     */
+    target_problem: string;
+    /**
      * Volume
      */
     volume: string;
@@ -6706,6 +6710,14 @@ export type ReviewStagingApiTasksStagingReviewPostData = {
 };
 
 export type ReviewStagingApiTasksStagingReviewPostErrors = {
+    /**
+     * 暂存记录不存在
+     */
+    404: CleanupRetryErrorResponse;
+    /**
+     * 暂存状态、依赖或原账号核验冲突
+     */
+    409: CleanupRetryErrorResponse;
     /**
      * Validation Error
      */

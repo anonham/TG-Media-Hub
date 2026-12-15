@@ -1,10 +1,14 @@
 <template>
-  <section v-if="!taskId || rows.length || failed" class="stage-panel">
-    <strong>私有暂存 · {{ rows.length }} 条 · 待回收 {{ rows.filter((r) => r.pending_cleanup).length }} 条</strong>
-    <p>
+  <section class="stage-panel">
+    <strong v-if="!taskId || rows.length"
+      >私有暂存 · {{ rows.length }} 条 · 待回收 {{ rows.filter((r) => r.pending_cleanup).length }} 条</strong
+    >
+    <p v-if="!taskId || rows.length">
       仅部署端可开启，默认关闭。等待相邻卷时可能在专用私有频道额外留存视频，频道成员均可查看。取消或禁用后仍会保留，七天后提醒。所有依赖交付后可单独回收。
     </p>
-    <n-button size="small" :disabled="busy" @click="load">刷新记录</n-button>
+    <n-button size="small" :disabled="busy" @click="load">{{
+      taskId && !rows.length ? '刷新私有暂存记录' : '刷新记录'
+    }}</n-button>
     <span v-if="failed" role="alert"> 暂存记录读取失败，请刷新。</span>
     <div v-for="row in rows" :key="row.record_id" class="stage-record">
       <strong
@@ -16,6 +20,7 @@
         {{ row.rpc_calls }} · 过期后刷新 {{ row.refreshes }}
       </p>
       <p v-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
+      <p v-if="row.target_problem" role="alert">目标拒绝了刷新后的媒体引用，请核对目标并重试任务。</p>
       <input
         v-if="row.phase === 'sending'"
         v-model.number="ids[row.record_id]"
@@ -24,7 +29,9 @@
         aria-label="原暂存消息 ID"
         placeholder="原暂存消息 ID（可选）"
       />
-      <n-button size="small" :disabled="busy" @click="review(row, false)">核对原消息</n-button>
+      <n-button v-if="['sending', 'held'].includes(row.phase)" size="small" :disabled="busy" @click="review(row, false)"
+        >核对原消息</n-button
+      >
       <n-button
         v-if="row.phase === 'sending' && row.problem === 'unknown' && !ids[row.record_id] && !row.pending_cleanup"
         size="small"
@@ -32,7 +39,7 @@
         @click="confirmRelease(row)"
         >确认未发出</n-button
       >
-      <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="review(row, true)"
+      <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="confirmCleanup(row)"
         >仅回收暂存</n-button
       >
     </div>
@@ -81,6 +88,16 @@ async function load() {
   } finally {
     busy.value = false
   }
+}
+function confirmCleanup(row: StageStatus) {
+  dialog.warning({
+    title: '仅回收这条私有暂存？',
+    content:
+      '将核验并删除原私有频道中第 ' + row.volume + ' 卷的暂存消息。删除后无法恢复，目标消息和 PikPak 文件不受影响。',
+    positiveText: '确认回收',
+    negativeText: '取消',
+    onPositiveClick: () => review(row, true),
+  })
 }
 function confirmRelease(row: StageStatus) {
   dialog.warning({

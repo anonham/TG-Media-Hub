@@ -36,12 +36,14 @@ def stage_send(state, req):
         raise TimeoutError
     if state.fault == "flood":
         raise errors.FloodWaitError(req, capture=12)
-    msg = Obj(
+    msg = types.Message(
         id=100,
         peer_id=types.PeerChannel(456),
         out=True,
         message=req.message,
-        document=Obj(id=req.media.id.id, access_hash=74, file_reference=b"renewed"),
+        media=types.MessageMediaDocument(
+            document=types.Document(req.media.id.id, 74, b"renewed", None, "video/mp4", 500, 2, [])
+        ),
     )
     state.messages[100] = msg
     if state.fault == "hidden":
@@ -49,6 +51,17 @@ def stage_send(state, req):
     if state.fault == "cancel":
         raise asyncio.CancelledError
     return Obj(updates=[types.UpdateMessageID(100, req.random_id)])
+
+
+def read_private(state, req):
+    assert req.channel.channel_id == 456
+    mid = req.id[0].id
+    state.reads.append(mid)
+    if mid in state.messages and len(state.reads) > 2:
+        state.messages[mid].document.file_reference = b"post-expiry"
+    if state.fault == "timeout":
+        raise TimeoutError
+    return Obj(messages=[state.messages.get(mid, types.MessageEmpty(mid, types.PeerChannel(456)))])
 
 
 @pytest.fixture
@@ -59,7 +72,7 @@ def pair(queue_case, monkeypatch):
     monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", "41")
     monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", str(PEER))
     channel = types.Channel(456, "private", types.ChatPhotoEmpty(), None, broadcast=True, creator=True, access_hash=9)
-    state = Obj(messages={}, posts=[], deletes=[], channel=channel, fault="", reads=[], protected=False, expire=0)
+    state = Obj(messages={}, posts=[], deletes=[], channel=channel, fault="", reads=[], expire=0, attempted=[])
     case.private = state
 
     async def entity(peer):
@@ -79,12 +92,7 @@ def pair(queue_case, monkeypatch):
 
     async def rpc(self, req):
         if isinstance(req, functions.channels.GetMessagesRequest):
-            assert req.channel.channel_id == 456
-            mid = req.id[0].id
-            state.reads.append(mid)
-            if state.fault == "timeout":
-                raise TimeoutError
-            return Obj(messages=[state.messages.get(mid, types.MessageEmpty(mid, types.PeerChannel(456)))])
+            return read_private(state, req)
         if isinstance(req, functions.channels.DeleteMessagesRequest):
             assert req.channel.channel_id == 456
             state.deletes.append(req.id)
@@ -98,8 +106,14 @@ def pair(queue_case, monkeypatch):
             return stage_send(state, req)
         if isinstance(req, functions.messages.UploadMediaRequest):
             result = await send(self, req)
-            result.noforwards = state.protected
+            if isinstance(req.media, types.InputMediaUploadedDocument):
+                doc = result.document
+                return types.MessageMediaDocument(
+                    document=types.Document(doc.id, doc.access_hash, doc.file_reference, None, "video/mp4", 500, 2, [])
+                )
             return result
+        if isinstance(req.media, types.InputMediaDocument) and "1/2" in req.message:
+            state.attempted.append(req.media.id.file_reference)
         if isinstance(req.media, types.InputMediaDocument) and "1/2" in req.message and state.fault == "target":
             self.action = TimeoutError()
         if isinstance(req.media, types.InputMediaDocument) and "1/2" in req.message and state.expire:
@@ -138,7 +152,7 @@ async def test_admission(pair, monkeypatch, mode):
     elif mode == "target":
         monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", "-1000000000123")
     elif mode == "protected":
-        s.protected = True
+        s.channel.noforwards = True
     elif mode == "immediate":
         del pair.fail["part003-02"]
     elif mode == "public":
@@ -183,7 +197,8 @@ async def test_source_refresh_and_independent_reclaim(pair, monkeypatch):
     result = await resume(pair)
     assert len(result.message_ids) == 6 and pair.reads == ["part003-02"]
     sent = next(r for r in pair.client.requests if "1/2" in r.message and isinstance(r.media, types.InputMediaDocument))
-    assert sent.media.id.file_reference == b"renewed" and s.reads == [100] * 3
+    assert s.attempted == [b"renewed", b"post-expiry"]
+    assert sent.media.id.file_reference == b"post-expiry" and s.reads == [100] * 3
     assert ledger.read(op)["refreshed"] == 1 and ledger.pending(ledger.read(op))
     assert (await pair.run()).message_ids == result.message_ids
     assert len(s.posts) == 1
@@ -240,7 +255,14 @@ async def test_changed_source_never_reuploads_on_ambiguous_read(pair, fault):
         return
     assert not nodes()["3.1"].get("message") and nodes()["3.2"].get("message")
     assert pair.reads == ["part003-02"] and not s.deletes
-    assert ledger.records()[0]["problem"]
+    if fault == "expired":
+        row = (await service.inspect_stages())[0]
+        await service.review_stage(StageAction(record_id=row.record_id))
+        assert (await service.inspect_stages("task"))[0].target_problem == "expired"
+        await pair.run()
+        assert (await service.inspect_stages("task"))[0].target_problem == ""
+    else:
+        assert ledger.records()[0]["problem"]
 
 
 @pytest.mark.parametrize("fault", ["hidden", "cancel", "prepared", "flood"])
@@ -490,3 +512,59 @@ async def test_telegram_cooldown_and_stats_isolation(pair, monkeypatch, premium)
         assert service._premium_until[41] > 0
     else:
         mark.assert_called_once_with(7, 9)
+
+
+@pytest.mark.parametrize("phase", ["prepared", "rejected"])
+async def test_no_source_is_not_a_successful_review(pair, monkeypatch, phase):
+    if phase == "prepared":
+        pair.private.channel.creator = False
+        await pair.run()
+    else:
+        pair.private.fault = "flood"
+        with pytest.raises(RetryableTaskError):
+            await pair.run()
+    row = ledger.records()[0]
+    assert row["phase"] == phase
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(StageAction(record_id=row["seal"]))
+    assert caught.value.status_code == 409 and "没有可核对" in caught.value.detail
+    service.client_manager.get_client_for_task.assert_not_awaited()
+
+
+async def test_confirmed_absence_allows_cleanup(pair):
+    await pair.run()
+    await resume(pair)
+    pair.private.messages.clear()
+    req = StageAction(record_id=ledger.records()[0]["seal"])
+    assert "不存在" in (await service.review_stage(req))["message"]
+    with pytest.raises(HTTPException):
+        await service.review_stage(req)
+    await service.review_stage(req.model_copy(update={"cleanup": True}))
+    assert not ledger.records() and not pair.private.deletes
+
+
+async def test_immutable_receipt_fields_and_logging(pair, monkeypatch, caplog):
+    await pair.run()
+    state = ledger.records()[0]
+    for field in ("stage", "deps", "seal", "mid", "target_errors", "refreshed"):
+        with pytest.raises(TypeError):
+            ledger.update(state["stage"], **{field: 1})
+    assert ledger.read(state["stage"]) == state
+    monkeypatch.setattr(
+        service.client_manager, "get_client_for_task", AsyncMock(side_effect=RuntimeError("private-token"))
+    )
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(StageAction(record_id=state["seal"]))
+    assert "action=review failed (RuntimeError)" in caplog.text
+    assert "private-token" not in caplog.text + str(caught.value.detail)
+
+
+async def test_cleanup_success_survives_failed_backlog_scan(pair, monkeypatch):
+    await pair.run()
+    await resume(pair)
+    rows = ledger.records()
+    req = StageAction(record_id=rows[0]["seal"], cleanup=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "records", Mock(side_effect=[rows, RuntimeError("statistics")]))
+        assert (await service.review_stage(req))["message"] == "已回收"
+    assert not ledger.records() and len(pair.private.deletes) == 1

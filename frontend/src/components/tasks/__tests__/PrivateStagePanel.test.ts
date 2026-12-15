@@ -12,6 +12,7 @@ it('separates source review from cleanup and reloads only staging records', asyn
     record_id: 'opaque',
     volume: '3.1',
     phase: 'sending',
+    target_problem: '',
     age_seconds: 700000,
     overdue: true,
     dependencies: 1,
@@ -43,8 +44,13 @@ it('separates source review from cleanup and reloads only staging records', asyn
   expect(wrapper.text()).toContain('待回收 1 条')
   await wrapper.findAll('button')[2]!.trigger('click')
   await flushPromises()
+  expect(tasksApi.reviewStage).toHaveBeenCalledTimes(1)
+  const options = vi.mocked(dialog.warning).mock.calls.at(-1)![0]
+  expect(options.positiveText).toBe('确认回收')
+  await (options.onPositiveClick as () => Promise<void>)()
+  await flushPromises()
   expect(tasksApi.reviewStage).toHaveBeenCalledWith('opaque', true, undefined)
-  expect(wrapper.text()).toBe('')
+  expect(wrapper.text()).toContain('刷新私有暂存记录')
 })
 
 it('requires explicit absence confirmation before releasing an unresolved send', async () => {
@@ -52,6 +58,7 @@ it('requires explicit absence confirmation before releasing an unresolved send',
     record_id: 'intent',
     volume: '2.1',
     phase: 'sending',
+    target_problem: '',
     problem: 'unknown',
     dependencies: 1,
     pending_cleanup: false,
@@ -75,4 +82,31 @@ it('requires explicit absence confirmation before releasing an unresolved send',
   const options = vi.mocked(dialog.warning).mock.calls.at(-1)![0]
   await (options.onPositiveClick as () => Promise<void>)()
   expect(tasksApi.releaseStage).toHaveBeenCalledWith('intent')
+})
+
+it('refreshes an initially empty drawer and hides actions without a source', async () => {
+  const rows = ['prepared', 'gone', 'rejected'].map((phase) => ({
+    record_id: phase,
+    phase,
+    volume: '3.2',
+    problem: '',
+    target_problem: 'expired',
+    dependencies: 1,
+    pending_cleanup: false,
+    overdue: false,
+    age_seconds: 0,
+    rpc_calls: 0,
+    refreshes: 0,
+  }))
+  type Response = Awaited<ReturnType<typeof tasksApi.listStages>>
+  vi.mocked(tasksApi.listStages)
+    .mockResolvedValueOnce({ data: rows.slice(0, 0) } as Response)
+    .mockResolvedValueOnce({ data: rows } as Response)
+  const wrapper = mount(PrivateStagePanel, { props: { taskId: 'empty' } })
+  await flushPromises()
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('目标拒绝')
+  expect(wrapper.text()).not.toContain('核对原消息')
+  expect(wrapper.text()).not.toContain('仅回收暂存')
 })

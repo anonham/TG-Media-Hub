@@ -97,7 +97,14 @@ async def list_stages(task_id: str | None = None):
     return await inspect_stages(task_id)
 
 
-@router.post("/staging/review", response_model=StatusOkResponse)
+@router.post(
+    "/staging/review",
+    response_model=StatusOkResponse,
+    responses={
+        404: {"model": CleanupRetryErrorResponse, "description": "暂存记录不存在"},
+        409: {"model": CleanupRetryErrorResponse, "description": "暂存状态、依赖或原账号核验冲突"},
+    },
+)
 async def review_staging(req: StageAction):
     """仅核对原暂存来源，或在全部目标确认后独立回收。"""
     return await review_stage(req)

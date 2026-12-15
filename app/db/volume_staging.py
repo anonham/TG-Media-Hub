@@ -7,7 +7,6 @@ settlement. Once the last target is confirmed, admission closes permanently.
 import json
 import sqlite3
 import time
-from typing import Any
 
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.volume_receipts import PREFIX, intent_key
@@ -120,6 +119,24 @@ def _attach(state: Record | None, op: Record, dep: Record, identity: Record, v: 
     return state
 
 
+def _advance(state: Record, dep: Record, v: Record, confirmed: bool) -> None:
+    index = state["deps"].index(dep)
+    # The source can be shared. A rejected target belongs to only one dependency.
+    errors = state.setdefault("target_errors", {})
+    if not confirmed and v.get("stage_target_problem") == "expired":
+        errors[digest(dep)] = "expired"
+    else:
+        errors.pop(digest(dep), None)
+    state["deps"][index]["confirmed"] = confirmed
+
+
+def target_problem(state: Record, task: str | None) -> str:
+    errors = state.get("target_errors", {})
+    return (
+        "expired" if any(digest(dep) in errors for dep in state["deps"] if task is None or dep["task"] == task) else ""
+    )
+
+
 def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> None:
     old = {v["key"]: v for v in previous.get("volumes", [])}
     groups = children_by_parent(plan)
@@ -132,7 +149,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
         if not op:
             continue
         confirmed = all(x.get("message") for x in leaves(groups, v))
-        if prior.get("stage") and not confirmed:
+        if prior.get("stage") and not confirmed and prior.get("stage_target_problem") == v.get("stage_target_problem"):
             continue
         state = _load(cursor, op)
         if prior.get("stage") and not state:
@@ -147,8 +164,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
         elif state:
             if {**dep, "confirmed": True} in state["deps"]:
                 continue
-            index = state["deps"].index(dep)
-            state["deps"][index]["confirmed"] = True
+            _advance(state, dep, v, confirmed)
         if state:
             if pending(state) and state["phase"] in ("gone", "prepared", "rejected"):
                 cursor.execute("DELETE FROM system_settings WHERE key=?", (key(op),))
@@ -207,18 +223,32 @@ def release(op: Record) -> None:
         _store(cursor, state)
 
 
-def update(op: Record, *, expected: str = "", rpc: int = 0, refresh: bool = False, **changes: Any) -> Record:
+def update(
+    op: Record,
+    *,
+    expected: str = "",
+    rpc: int = 0,
+    refresh: bool = False,
+    phase: str | None = None,
+    source: int | None = None,
+    problem: str | None = None,
+) -> Record:
     with db_immediate_tx() as cursor:
         state = _load(cursor, op)
         if not state or (expected and state["phase"] != expected):
             raise StageConflict("暂存状态已变化")
-        if changes.get("phase") in ("prepared", "rejected") and (state["mid"] or state["source"]):
+        if phase in ("prepared", "rejected") and (state["mid"] or state["source"]):
             raise StageConflict("暂存映射已变化")
-        if changes.get("source") and (
-            state["mid"] not in (0, changes["source"]) or state["source"] not in (0, changes["source"])
-        ):
-            raise StageConflict("暂存映射冲突")
-        state.update(changes)
+        if source is not None:
+            if source <= 0 or state["mid"] not in (0, source) or state["source"] not in (0, source):
+                raise StageConflict("暂存映射冲突")
+            state["source"] = source
+        if phase is not None:
+            if not expected or phase not in {"prepared", "sending", "rejected", "held", "gone"}:
+                raise StageConflict("暂存状态转换无效")
+            state["phase"] = phase
+        if problem is not None:
+            state["problem"] = problem
         state["rpc"] += rpc
         state["refreshed"] += int(refresh)
         _store(cursor, state)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.fmp4_transfer import TransferBudget
-from app.core.iso_bmff.early_close import MAX_MOOF, Run, Video, idr_digest
+from app.core.iso_bmff.early_close import MAX_MOOF, Run, UnsupportedRun, Video, idr_digest
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.volume_timing import OutputTiming
 from app.volume_plan import MIN_SECONDS
@@ -19,11 +19,18 @@ Proof = dict[str, Any]
 Commit = Callable[[float, Proof, Proof], Awaitable[Fmp4PartPlan]]
 
 
+class UnsupportedContinuous(UnsafeCut):
+    """Discard the uncommitted reader and retry the same leaf independently."""
+
+
 @dataclass
 class ClosePolicy:
     plan: Fmp4PartPlan
     commit: Commit | None = None  # absent for observation and child verification
     expected: Proof | None = None
+    required: bool = False
+    align: Callable[[float], Awaitable[Fmp4PartPlan]] | None = None
+    aligned: Fmp4PartPlan | None = None
     committing: bool = False
     closed: Fmp4PartPlan | None = None
 
@@ -42,16 +49,18 @@ class BoundaryReader:
         self.video: Video | None = None
         self.first: Proof | None = None
         self.next: Proof | None = None
+        self.origin_ticks = 0
         self.ticks = 0
         self.count = 0
         self.disabled = False
+        self.packet_validation_only = False
         self.probed = 0
         self.reason = "no_boundary"
 
     def reject(self, reason: str) -> None:
         self.reason = reason
         self.disabled = True
-        if self.policy.expected:
+        if self.policy.expected or self.policy.required:
             raise UnsafeCut("提前收卷后无法重新验证视频边界 · " + reason)
 
     def init(self, moov: bytes, reserved: bool) -> None:
@@ -62,7 +71,7 @@ class BoundaryReader:
         except (ValueError, IndexError, struct.error) as exc:
             self.reject(str(exc))
 
-    def parse(self, moof: bytes, payload: int, head: int) -> Run | None:
+    def parse(self, moof: bytes, payload: int, head: int, *, shared: bool = False) -> Run | None:
         try:
             if not self.video or len(moof) > MAX_MOOF:
                 raise ValueError("header")
@@ -72,6 +81,19 @@ class BoundaryReader:
             ):
                 raise ValueError("clock")
             return run
+        except UnsupportedRun as exc:
+            # Saved early-close proofs must always be revalidated. Otherwise
+            # a standalone stream can use the strict packet and index checks.
+            if exc.dts != self.ticks:
+                self.reject("clock")
+            elif self.policy.expected or not self.policy.required:
+                self.reject(str(exc))
+            elif shared:
+                raise UnsupportedContinuous(str(exc)) from exc
+            else:
+                self.reason = str(exc)
+                self.disabled = self.packet_validation_only = True
+            return None
         except (ValueError, IndexError, struct.error) as exc:
             self.reject(str(exc))
             return None
@@ -86,7 +108,7 @@ class BoundaryReader:
             and track["origin"] == (0, -run.delay)
             and track["scale"] == self.video.scale
             and track["packet"] == run.tick
-            and track["next"] >= run.dts - run.delay + run.tick
+            and track["next"] >= self.origin_ticks + run.dts - run.delay + run.tick
         )
 
     def consider(self, run: Run, sample: bytes, size: int, upcoming: int, limit: int, reserve: int) -> bool:
@@ -94,7 +116,7 @@ class BoundaryReader:
         assert video is not None
         self.probed += len(sample)
         try:
-            digest = idr_digest(sample)
+            digest = idr_digest(sample, video.parameter_sets if self.policy.required or self.policy.expected else ())
         except (ValueError, struct.error) as exc:
             self.reject(str(exc))
             return False

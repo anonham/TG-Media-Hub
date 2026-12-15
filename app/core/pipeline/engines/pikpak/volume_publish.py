@@ -5,7 +5,7 @@ import logging
 import math
 import os
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -15,7 +15,8 @@ from telethon import errors, utils
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
-from app.core.fmp4_early_close import ClosePolicy
+from app.core.fmp4_continuous import ContinuousRead
+from app.core.fmp4_early_close import ClosePolicy, UnsupportedContinuous
 from app.core.fmp4_sizing import Advice, Flow, recommend
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
@@ -28,6 +29,7 @@ from app.core.pikpak.taxonomy import (
     wrap_pikpak_failure,
 )
 from app.core.pipeline.engines._common import _inter_part_breathing_delay, _raise_if_control_signal
+from app.core.pipeline.engines._remux import REMUX_TARGET_EXTENSIONS
 from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.pipeline.engines.pikpak.fmp4 import (
     Fmp4SplitChannel,
@@ -50,6 +52,7 @@ from app.volume_plan import (
     MIN_SECONDS,
     Record,
     RevisionConflict,
+    align_roots,
     check_capacity,
     children_by_parent,
     coverage_errors,
@@ -127,6 +130,8 @@ class VolumePublisher:
         self.speed = 0.0
         self.prior = 0
         self.started = False
+        self.reader: ContinuousRead | None = None
+        self.reader_unsupported = False
         self.plan: Record = {}
         self.delivery: VolumeDelivery
         self.stale = False
@@ -185,6 +190,14 @@ class VolumePublisher:
                 retry_after=getattr(exc, "seconds", 60),
                 is_flood_wait=not isinstance(exc, errors.FloodPremiumWaitError),
             ) from exc
+
+        finally:
+            await self.stop_reader()
+
+    async def stop_reader(self) -> None:
+        if self.reader:
+            await self.reader.close()
+            self.reader = None
 
     async def read_source(self, source_metadata: Any) -> Record:
         attempt = 0
@@ -258,6 +271,18 @@ class VolumePublisher:
             paged=self.ch.use_paged_proxy,
         )
         adaptive = self.bind_features(identity, saved)
+        if (
+            settings.PIKPAK_FMP4_CONTINUOUS
+            and settings.PIKPAK_FMP4_SPLIT_FANOUT
+            and self.ch.use_paged_proxy
+            and self.ch.ext in REMUX_TARGET_EXTENSIONS
+            and (self.item.video_codec or "").lower() in ("avc", "avc1", "h264")
+            and not self.item.audio_codec
+            and not self.item.audio_codecs
+            if saved is None
+            else "continuous_version" in saved["identity"]
+        ):
+            identity["continuous_version"] = 1
         if saved is None:
             self.plan = create_plan(self.ch, identity)
             # Save a bounded set of candidates, never the whole source index.
@@ -469,6 +494,7 @@ class VolumePublisher:
             return advice
         # Unindexed sources (e.g. TS). Only probe bounded windows via the
         # existing page pool, never start a second scanner during a stream.
+        await self.stop_reader()
         provider = self.ch.proxy.provider
         expired = provider.expired_links
         try:
@@ -580,6 +606,7 @@ class VolumePublisher:
         raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
     async def split(self, v: Record, *, predictive: bool = False, advice: Advice | None = None) -> list[Record]:
+        await self.stop_reader()
         count = 2 if v["parent"] else self.plan.get("fanout", 2)
         if advice and advice.cuts:
             count = len(advice.cuts) + 1
@@ -717,10 +744,70 @@ class VolumePublisher:
 
         return ClosePolicy(spec, commit=commit)
 
+    def aligner(self, v: Record, spec: Fmp4PartPlan) -> Callable[[float], Awaitable[Fmp4PartPlan]] | None:
+        if v["parent"] or spec.part_index == spec.total_parts:
+            return None
+        following = children_by_parent(self.plan)[""][spec.part_index]
+        if not following["spec"]["is_blind"] or not self.eligible(following):
+            return None
+
+        async def align(cut: float) -> Fmp4PartPlan:
+            _raise_if_control_signal(self.ctx)
+            left, right = align_roots(v, following, cut)
+            v.update(left)
+            following.update(right)
+            self.plan["signature"] = signature(self.plan)
+            await self.save()
+            return Fmp4PartPlan(**left["spec"])
+
+        return align
+
+    def eligible(self, v: Record) -> bool:
+        return self.should_attempt(v) and not any(
+            v.get(k) for k in ("media", "needs_cut", "request", "waiting", "generation", "gap", "card")
+        )
+
+    def start_reader(self, v: Record) -> None:
+        if self.reader_unsupported or not settings.PIKPAK_FMP4_CONTINUOUS or not self.ch.proxy or not self.eligible(v):
+            return
+        groups = children_by_parent(self.plan)
+        ordered = [leaf for root in groups[""] for leaf in leaves(groups, root)]
+        start, end = v["spec"]["start_sec"], v["spec"]["end_sec"]
+        for other in ordered[ordered.index(v) + 1 :]:
+            if other["spec"]["start_sec"] != end or not self.eligible(other):
+                break
+            end = other["spec"]["end_sec"]
+        if end > v["spec"]["end_sec"]:
+            self.reader = ContinuousRead(start, end, self.ch.proxy, through_eof=end == self.ch.total_duration)
+
     async def stage(self, v: Record) -> list[Record] | None:
+        try:
+            try:
+                result = await self.stream_leaf(v)
+            except UnsupportedContinuous as exc:
+                # The probe uses actual trun entries, including later GOPs.
+                # No assembly or boundary CAS has taken place for this attempt.
+                await self.stop_reader()
+                self.reader_unsupported = True
+                logger.info("fMP4 continuous fallback part=%s reason=%s", v["key"], exc)
+                result = await self.stream_leaf(v)
+        except BaseException:
+            await self.stop_reader()
+            raise
+        if self.reader and (self.reader.closed or self.reader.cursor == self.reader.end):
+            await self.stop_reader()
+        return result
+
+    async def stream_leaf(self, v: Record) -> list[Record] | None:
         if v.get("media"):
             return None
-        await self.url()
+        verified = bool(self.plan["identity"].get("continuous_version"))
+        if self.reader and (self.reader.cursor != v["spec"]["start_sec"] or not self.eligible(v)):
+            await self.stop_reader()
+        if not self.reader:
+            await self.url()
+            if verified and not self.ctx.volume_repair:
+                self.start_reader(v)
         _raise_if_control_signal(self.ctx)
         spec = await self.stream_spec(v)
         self.history.decision = None
@@ -731,6 +818,11 @@ class VolumePublisher:
             self.history.evaluate = self.evaluator(v)
 
         early = self.early_policy(v, spec)
+        if verified:
+            early = early or ClosePolicy(spec)
+            early.required = True
+            if self.reader:
+                early.align = self.aligner(v, spec)
         children: list[Record] = []
 
         async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
@@ -738,7 +830,7 @@ class VolumePublisher:
             if early and early.closed:
                 children.extend(children_by_parent(self.plan)[v["key"]])
                 v = children[0]
-            elif spec.end_sec != v["spec"]["end_sec"]:
+            elif not (early and early.aligned) and spec.end_sec != v["spec"]["end_sec"]:
                 v["source_end"] = spec.end_sec
             checkpoint_input(self.plan, v, file, kwargs, uploader, started, duration)
             await self.save()
@@ -770,7 +862,8 @@ class VolumePublisher:
             proxy=self.ch.proxy,
             stage=store,
             checkpoint=checkpoint,
-            strict=bool(v["parent"]),
+            strict=verified or bool(v["parent"]),
+            continuous=self.reader,
             early=early,
         )
         self.prior += size

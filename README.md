@@ -298,6 +298,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `DEFAULT_TARGET_CHANNEL` | ❌ | `-1009000000010` | 默认转存目标频道 ID（占位值，请改为自己的频道） |
 | `PIKPAK_FMP4_SPLIT_FANOUT` | ❌ | `0` | `0` 保持原二分。实验值 `2`、`3`、`4` 指定新计划首次局部替换的子卷数；其他值将导致启动失败，生产启用留待 #85 |
 | `PIKPAK_FMP4_SIZING` | ❌ | `observe` | 队列 fMP4 默认只记卷数建议。`off` 关闭预测。`apply` 仅供离线验证，须在新建计划时将上述扇出设为 2、3 或 4，作为预测上限。其他值会导致启动失败。已保存的分卷仍可恢复，真实验证留待 #85 |
+| `PIKPAK_FMP4_CONTINUOUS` | ❌ | `false` | 队列 fMP4 顺读实验。新建计划需开启扇出 2、3 或 4。仅分页代理下的单视频轨 H.264 TS 可连续生成相邻卷。生产保持关闭，真实验证留待 #85 |
 | `PIKPAK_FMP4_EARLY_CLOSE` | ❌ | `off` | 队列 fMP4 提前收卷。`observe` 仅记录候选，`apply` 仅供新建多卷计划离线测试，需同时设置扇出 2、3 或 4。仅支持经验证的无音轨 H.264，其他布局沿用原恢复流程。生产保持关闭，真实验证留待 #85 |
 | `PIKPAK_FMP4_REUSE_INPUT` | ❌ | `false` | 实验性开关，允许普通恢复在预算内再尝试一次原大文件输入组装，真实环境验证留待 #85 |
 | `AUTO_RESUME_TASKS_ON_STARTUP` | ❌ | `false` | 启动时自动恢复遗留任务为 queued（默认 false = 安全暂停保护）；设置中心同名动态项可覆盖环境变量（`app/core/scheduler.py`） |

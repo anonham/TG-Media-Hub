@@ -153,6 +153,11 @@ class OutputTiming:
             or not {"v0", *(f"a{i + 1}" for i in range(audio_count))}.issubset(self.tracks)
         ):
             raise UnsafeCut("输出分卷关键帧、轨道或时间戳无法验证")
+        return self.verify_packets(start, end)
+
+    def verify_packets(self, start: float, end: float) -> dict[str, list[float]]:
+        if self.invalid or "v0" not in self.tracks:
+            raise UnsafeCut("输出视频时间戳无法验证")
         result = {}
         for key, t in self.tracks.items():
             while t["reorder"]:

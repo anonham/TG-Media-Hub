@@ -12,9 +12,9 @@ import pytest
 from telethon.tl import functions, types
 
 from app.core import fmp4_pipe_uploader as pipe
-from app.core.fmp4_early_close import BoundaryReader, ClosePolicy
+from app.core.fmp4_early_close import BoundaryReader, ClosePolicy, UnsupportedContinuous
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget
-from app.core.iso_bmff.early_close import MAX_ACCESS_UNIT, Run, Video, idr_digest
+from app.core.iso_bmff.early_close import MAX_ACCESS_UNIT, MAX_SAMPLES, Run, Video, idr_digest
 from app.core.iso_bmff.fragmented import Fmp4PartPlan, _iter_iso_boxes, parse_mdhd_timescale
 from app.core.volume_timing import OutputTiming, UnsafeCut, verify_join
 
@@ -335,6 +335,67 @@ async def test_virtual_slow_flow_closes_nonzero_root_without_hitting_byte_cap(tm
 
 def _box(kind, data):
     return struct.pack(">I4s", len(data) + 8, kind) + data
+
+
+def _run_box(flags, count, table, *, default_size=10, dts=80):
+    mfhd = _box(b"mfhd", struct.pack(">II", 0, 1))
+    tfhd = _box(b"tfhd", struct.pack(">5I", 0x20038, 1, 40, default_size, 0x1010000))
+    tfdt = _box(b"tfdt", struct.pack(">IQ", 0x1000000, dts))
+
+    def fragment(offset):
+        trun = _box(b"trun", struct.pack(">4I", flags, count, offset, 0x2000000) + table)
+        return _box(b"moof", mfhd + _box(b"traf", tfhd + tfdt + trun))
+
+    return fragment(len(fragment(0)) + 8)
+
+
+def _required_reader(*, saved=False):
+    policy = ClosePolicy(spec(), required=True, expected={"idr": "saved"} if saved else None)
+    reader = BoundaryReader(policy, TransferBudget(10, True, None, None), OutputTiming())
+    reader.video = Video(1, 1000, 1000, "config")
+    reader.ticks = 80
+    return reader
+
+
+@pytest.mark.parametrize(
+    ("flags", "count", "table", "reason"),
+    [
+        (0x105, 2, struct.pack(">II", 40, 80), "explicit_durations"),
+        (0x905, 2, struct.pack(">4I", 40, 0, 80, 0), "explicit_durations"),
+        (0x205, MAX_SAMPLES + 1, struct.pack(">I", 10) * (MAX_SAMPLES + 1), "sample_limit"),
+    ],
+    ids=["default-size", "default-size-cts", "sample-limit"],
+)
+def test_valid_runs_fall_back_without_waiving_proofs(flags, count, table, reason):
+    moof = _run_box(flags, count, table)
+    payload = count * 10
+    with pytest.raises(UnsupportedContinuous, match=reason):
+        _required_reader().parse(moof, payload, 8, shared=True)
+    solo = _required_reader()
+    assert solo.parse(moof, payload, 8) is None
+    assert solo.packet_validation_only and solo.disabled
+    with pytest.raises(UnsafeCut, match=reason) as saved:
+        _required_reader(saved=True).parse(moof, payload, 8, shared=True)
+    assert not isinstance(saved.value, UnsupportedContinuous)
+    for invalid, size, error in [
+        (_run_box(flags, count, table, dts=81), payload, "clock"),
+        (_run_box(flags, count, table[:-1]), payload, "samples"),
+        (moof, payload + 1, "payload"),
+    ]:
+        with pytest.raises(UnsafeCut, match=error):
+            _required_reader().parse(invalid, size, 8, shared=True)
+
+
+def test_run_table_limits_and_zero_fields():
+    table = struct.pack(">I", 10) * MAX_SAMPLES
+    run = _required_reader().parse(_run_box(0x205, MAX_SAMPLES, table), MAX_SAMPLES * 10, 8, shared=True)
+    assert len(run.sizes) == MAX_SAMPLES
+    with pytest.raises(UnsafeCut, match="run_layout"):
+        _required_reader().parse(_run_box(0x205, 0, b""), 0, 8, shared=True)
+    with pytest.raises(UnsafeCut, match="samples"):
+        _required_reader().parse(_run_box(0x105, 1, struct.pack(">I", 40), default_size=0), 10, 8, shared=True)
+    with pytest.raises(UnsafeCut, match="samples"):
+        _required_reader().parse(_run_box(0x905, 1, struct.pack(">II", 0, 40)), 10, 8, shared=True)
 
 
 def _fragment_header(count=2):

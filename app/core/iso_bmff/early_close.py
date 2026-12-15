@@ -8,11 +8,19 @@ import hashlib
 import struct
 from dataclasses import dataclass
 
-from app.core.iso_bmff.fragmented import _iter_iso_boxes
+from app.core.iso_bmff.fragmented import _iter_iso_boxes, parse_trun_layout
 
 MAX_MOOF = 64 * 1024
 MAX_ACCESS_UNIT = 256 * 1024
 MAX_SAMPLES = 4096
+
+
+class UnsupportedRun(ValueError):
+    """A layout outside the bounded fixed-rate reader's capabilities."""
+
+    def __init__(self, reason: str, dts: int) -> None:
+        super().__init__(reason)
+        self.dts = dts
 
 
 def _one(data: bytes, kind: bytes) -> bytes:
@@ -37,6 +45,7 @@ class Video:
     scale: int
     movie_scale: int
     config: str
+    parameter_sets: tuple[bytes, ...] = ()
 
     @classmethod
     def parse(cls, box: bytes) -> "Video":
@@ -63,6 +72,7 @@ class Video:
         if _u32(stsd, 4) != 1 or len(config) < 7 or config[0] != 1 or config[4] & 3 != 3:
             raise ValueError("avcc")
         # Require out-of-band SPS and PPS, four-byte NAL lengths.
+        sets = []
         pos = 6
         for kind in (7, 8):
             count = config[5] & 31 if kind == 7 else config[pos]
@@ -75,8 +85,32 @@ class Video:
                 pos += 2
                 if not size or pos + size > len(config) or config[pos] & 31 != kind:
                     raise ValueError("parameter_sets")
+                sets.append(config[pos : pos + size])
                 pos += size
-        return cls(track, scale, movie, hashlib.sha256(config).hexdigest())
+        return cls(track, scale, movie, hashlib.sha256(config).hexdigest(), tuple(sets))
+
+
+def _validate_fallback_table(trun: bytes, tfhd: bytes, payload: int) -> None:
+    """Check the on-wire table before falling back, without expanding it."""
+    count, start, stride, timed, _ = parse_trun_layout(trun, None)
+    if len(trun) != start + count * stride:
+        raise ValueError("samples")
+    if timed and any(not _u32(trun, i) for i in range(start, len(trun), stride)):
+        raise ValueError("samples")
+    if _u32(trun, 0) & 0x200:
+        total = 0
+        for pos in range(start + (4 if timed else 0), len(trun), stride):
+            size = _u32(trun, pos)
+            if not size:
+                raise ValueError("samples")
+            total += size
+    else:
+        default_size = _u32(tfhd, 12)
+        if not default_size:
+            raise ValueError("samples")
+        total = count * default_size
+    if total != payload:
+        raise ValueError("payload")
 
 
 @dataclass(frozen=True)
@@ -86,6 +120,7 @@ class Run:
     tick: int
     duration: int
     first_size: int
+    sizes: tuple[int, ...] = ()
 
     @classmethod
     def parse(cls, moof: bytes, video: Video, seq: int, payload: int, header: int) -> "Run":
@@ -102,25 +137,35 @@ class Run:
             or _u32(tfhd, 4) != video.track
             or len(tfdt) != 12
             or _u32(tfdt, 0) != 0x1000000
-            or flags not in (0x205, 0xA05)
-            or not 1 <= count <= MAX_SAMPLES
+            or (flags not in (0x105, 0x205, 0x305, 0x905, 0xA05, 0xB05) and not (count == 1 and flags in (5, 0x805)))
+            or not count
             or offset != len(moof) + header
             or first != 0x2000000
         ):
             raise ValueError("run_layout")
         tick = _u32(tfhd, 8)
         dts = int(struct.unpack_from(">Q", tfdt, 4)[0])
+        if not tick:
+            raise ValueError("samples")
+        if flags & 0x100 or count > MAX_SAMPLES:
+            _validate_fallback_table(trun, tfhd, payload)
+            raise UnsupportedRun("sample_limit" if count > MAX_SAMPLES else "explicit_durations", dts)
+        if not flags & 0x200:
+            # A one-frame tail may omit trun sizes and use the tfhd default.
+            trun = trun[:16] + tfhd[12:16] + trun[16:]
         stride = 8 if flags & 0x800 else 4
-        if not tick or len(trun) != 16 + count * stride:
+        if len(trun) != 16 + count * stride:
             raise ValueError("samples")
         delay = _u32(trun, 20) if stride == 8 else 0
         total = 0
         # The presentation order must be a permutation of exactly this
         # fragment's decode slots. Reject leading pictures and cross-GOP CTS.
+        sizes = []
         seen = bytearray(count)
         for i in range(count):
             at = 16 + i * stride
             size = _u32(trun, at)
+            sizes.append(size)
             total += size
             cts = _u32(trun, at + 4) if stride == 8 else 0
             slot, rem = divmod(i * tick + cts - delay, tick)
@@ -128,12 +173,14 @@ class Run:
                 raise ValueError("presentation")
             seen[slot] = 1
         first_size = _u32(trun, 16)
-        if total != payload or first_size > MAX_ACCESS_UNIT or count * tick > 0xFFFFFFFF:
+        if total != payload or count * tick > 0xFFFFFFFF:
             raise ValueError("payload")
-        return cls(dts, delay, tick, count * tick, first_size)
+        if first_size > MAX_ACCESS_UNIT:
+            raise UnsupportedRun("access_unit_limit", dts)
+        return cls(dts, delay, tick, count * tick, first_size, tuple(sizes))
 
 
-def idr_digest(sample: bytes) -> str:
+def idr_digest(sample: bytes, parameter_sets: tuple[bytes, ...] = ()) -> str:
     pos = 0
     idr = False
     while pos < len(sample):
@@ -144,6 +191,9 @@ def idr_digest(sample: bytes) -> str:
         kind = sample[pos] & 31
         if kind == 5 and sample[pos] & 0x60 and size > 1:
             idr = True
+        elif kind in (7, 8) and not idr and sample[pos : pos + size] in parameter_sets:
+            # Annex B sources often repeat the exact avcC parameter sets.
+            pass
         elif kind not in (6, 9, 12):
             raise ValueError("non_idr_or_inband_config")
         pos += size

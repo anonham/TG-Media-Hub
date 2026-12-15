@@ -18,8 +18,12 @@ import struct
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
+
+if TYPE_CHECKING:
+    from app.core.fmp4_continuous import ContinuousRead
 
 import aiohttp
 
@@ -1173,7 +1177,11 @@ class _Fmp4StreamSession:
 
     async def verify_boundary(self) -> None:
         boundary = self.boundary
-        if not boundary or not (boundary.next or boundary.policy.expected):
+        if (
+            not boundary
+            or boundary.packet_validation_only
+            or not (boundary.next or boundary.policy.expected or boundary.policy.required)
+        ):
             return
         self._check_control_signals()
         size = self.total_emitted_bytes + len(self.out_buf)
@@ -1264,6 +1272,7 @@ class ZeroDiskFmp4StreamUploader:
         self.last_speed = 0.0
         self.total_emitted_bytes = 0
         self.stream_started_at: float | None = None
+        self.continuous: ContinuousRead | None = None
         self.early: ClosePolicy | None = None
         self.verify_audio_tracks: int | None = None
         self.output_ranges: dict[str, list[float]] = {}
@@ -1707,7 +1716,11 @@ class ZeroDiskFmp4StreamUploader:
             # 允许按调用覆盖 (构造期注入与调用期注入二选一即可)
             self._capture_sink = capture_sink
         sem = get_fmp4_global_semaphore()
-        async with sem:
+        if self.continuous:
+            # Hold the same permit until the shared process exits. Waiting for
+            # admission must not consume this volume's progress timeout.
+            await self.continuous.acquire(sem)
+        async with nullcontext() if self.continuous else sem:
             self.stream_started_at = time.monotonic()
             if self.transfer is not None:
                 self.transfer.started = self.stream_started_at
@@ -1797,11 +1810,51 @@ class ZeroDiskFmp4StreamUploader:
         timing = OutputTiming() if self.verify_audio_tracks is not None else None
         if timing is not None:
             _enable_packet_timing(cmd, start_sec, end_sec)
+            if self.early and self.early.required and not self.early.expected:
+                # TS may report nominal packet durations even when movenc uses
+                # the next DTS. Preserve PTS/DTS, reordering and larger jumps.
+                cmd[1:1] = ["-dts_delta_threshold", "100000000"]
+                cmd[cmd.index("-bsf:v") + 1] += (
+                    r",setts=pts=PTS:dts=DTS:duration=if(eq(PTS\,DTS)*between(NEXT_DTS-DTS\,DURATION\,2*DURATION)"
+                    r"\,NEXT_DTS-DTS\,DURATION)"
+                )
         elif self.early:
             timing = OutputTiming()
             cmd[cmd.index("-loglevel") + 1] = "info"
             cmd[1:1] = ["-debug_ts", "-nostats", *(["-xerror"] if self.early.commit else [])]
         return timing
+
+    async def _read_single(
+        self,
+        session: _Fmp4StreamSession,
+        stderr_task: asyncio.Task[None],
+        http_input_task: asyncio.Task[None] | None,
+        stderr_lines: collections.deque[str],
+        urls_for_stderr: tuple[str, ...],
+    ) -> None:
+        proc = session.proc
+        part_index = session.part_index
+        await session.read_box_stream()
+        killed = await session.stop_at_boundary()
+        await proc.wait()
+        await _await_stderr_task(stderr_task)
+        if http_input_task is not None:
+            await _finish_full_http_source(http_input_task, proc.returncode, session._check_control_signals)
+
+        if self._error_event.is_set():
+            raise self._worker_exception or RuntimeError("Worker exception occurred during stream")
+        if proc.returncode != 0 and not killed:
+            _raise_from_ffmpeg_stderr(
+                stderr_lines,
+                pikpak_url=urls_for_stderr,
+                returncode=proc.returncode,
+                part_index=part_index,
+                prefix="FFmpeg process exited abnormally",
+            )
+        if session.incomplete_read is not None:
+            raise session.incomplete_read
+
+        await session.verify_boundary()
 
     async def _stream_to_telegram_core(
         self,
@@ -1845,14 +1898,21 @@ class ZeroDiskFmp4StreamUploader:
             video_codec=video_codec,
         )
 
-        timing = self._configure_timing(cmd, start_sec, end_sec)
-        pipe_http = full_stream and not custom_cmd and urls_for_stderr[0].startswith(("http://", "https://"))
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE if pipe_http else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        timing: OutputTiming | None
+        reader = self.continuous
+        if reader:
+            proc = await reader.open(cmd)
+            timing = reader.timing
+            pipe_http = False
+        else:
+            timing = self._configure_timing(cmd, start_sec, end_sec)
+            pipe_http = full_stream and not custom_cmd and urls_for_stderr[0].startswith(("http://", "https://"))
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE if pipe_http else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
         assert proc.stdout is not None and proc.stderr is not None  # 上方已显式声明双 PIPE
         self._bind_process(proc)
 
@@ -1880,7 +1940,8 @@ class ZeroDiskFmp4StreamUploader:
             session.boundary = BoundaryReader(self.early, self.transfer, timing)
         boundary = session.boundary
         try:
-            stderr_task = asyncio.create_task(_drain_stderr_lines(proc.stderr, stderr_lines, timing))
+            if not reader:
+                stderr_task = asyncio.create_task(_drain_stderr_lines(proc.stderr, stderr_lines, timing))
             if pipe_http:
                 assert proc.stdin is not None
                 http_input_task = asyncio.create_task(
@@ -1892,30 +1953,15 @@ class ZeroDiskFmp4StreamUploader:
             workers = [asyncio.create_task(self._upload_worker(i)) for i in range(total_worker_coros)]
             self._workers = workers
 
-            await session.read_box_stream()
-            killed = await session.stop_at_boundary()
-            await proc.wait()
-            await _await_stderr_task(stderr_task)
-            if http_input_task is not None:
-                await _finish_full_http_source(http_input_task, proc.returncode, session._check_control_signals)
-
-            if self._error_event.is_set():
-                raise self._worker_exception or RuntimeError("Worker exception occurred during stream")
-            if proc.returncode != 0 and not killed:
-                _raise_from_ffmpeg_stderr(
-                    stderr_lines,
-                    pikpak_url=urls_for_stderr,
-                    returncode=proc.returncode,
-                    part_index=part_index,
-                    prefix="FFmpeg process exited abnormally",
-                )
-            if session.incomplete_read is not None:
-                raise session.incomplete_read
-
-            await session.verify_boundary()
-            if self.early and self.early.closed:
-                end_sec = self.early.closed.end_sec
-                file_name = self.early.closed.part_name
+            if reader:
+                assert boundary and boundary.policy.required
+                await reader.read(session, boundary)
+            else:
+                assert stderr_task
+                await self._read_single(session, stderr_task, http_input_task, stderr_lines, urls_for_stderr)
+            if self.early and (actual := self.early.aligned or self.early.closed):
+                end_sec = actual.end_sec
+                file_name = actual.part_name
             total_parts = await session.finalize_tail_chunk()
             if session.part_0_buffer is None:
                 _raise_from_ffmpeg_stderr(
@@ -1934,7 +1980,12 @@ class ZeroDiskFmp4StreamUploader:
                 if (session.video_timescale > 0 and total_ticks > 0)
                 else duration
             )
-            if timing is not None and self.verify_audio_tracks is not None:
+            if (
+                not reader
+                and timing is not None
+                and self.verify_audio_tracks is not None
+                and not (self.early and self.early.closed)
+            ):
                 self.output_ranges = timing.verify(
                     start_sec, end_sec, session.fragments_meta, session.video_timescale, self.verify_audio_tracks or 0
                 )
@@ -1948,7 +1999,7 @@ class ZeroDiskFmp4StreamUploader:
                 sidx_reserve_size=session.sidx_reserve_size,
                 has_reserved_sidx=session.has_reserved_sidx,
                 real_duration=real_duration,
-                strict=bool(boundary and (boundary.next or boundary.policy.expected)),
+                strict=bool(boundary and (boundary.next or boundary.policy.expected or boundary.policy.required)),
             )
 
             await session.emit_part0_and_tail(total_parts)
@@ -1976,4 +2027,10 @@ class ZeroDiskFmp4StreamUploader:
         finally:
             if boundary:
                 boundary.finish()
-            await self._cleanup_stream_resources(proc, stderr_task, workers, http_input_task)
+            if reader:
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                await self._close_all_worker_senders()
+            else:
+                await self._cleanup_stream_resources(proc, stderr_task, workers, http_input_task)

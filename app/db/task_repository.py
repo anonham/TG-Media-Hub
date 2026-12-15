@@ -23,7 +23,7 @@ from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
 from app.db.task_cleanup_claims import claim_idle_tasks
 from app.db.volume_receipts import PREFIX, sync_intents
-from app.volume_plan import RevisionConflict, check_transition, completed_mapping, gaps, validate
+from app.volume_plan import RevisionConflict, check_alignment, check_transition, completed_mapping, gaps, validate
 
 logger = logging.getLogger(__name__)
 
@@ -934,6 +934,7 @@ class TaskQueueRepository:
                 ):
                     raise ValueError("分卷身份冲突")
                 updated = {v["key"]: v for v in plan["volumes"]}
+                aligned = check_alignment(previous, plan, updated)
                 parents = {v["parent"] for v in plan["volumes"]}
                 for v in previous["volumes"]:
                     if v["key"] not in updated or (
@@ -941,7 +942,8 @@ class TaskQueueRepository:
                         and (v.get("media") or v.get("assembly") or v.get("pending", {}).get("kind") == "video")
                     ):
                         raise ValueError("禁止替换已有分卷成果")
-                    check_transition(v, updated[v["key"]])
+                    if v["key"] not in aligned:
+                        check_transition(v, updated[v["key"]])
             sync_intents(cursor, task_id, previous or {}, plan)
             plans[file_id] = {**plan, "revision": revision + 1}
             params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]

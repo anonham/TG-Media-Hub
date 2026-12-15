@@ -23,6 +23,7 @@ from app.core import stream_chunk_provider as scp_mod
 from app.core import stream_readahead_proxy as srp_mod
 from app.core import stream_splitter as ss_mod
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_continuous import ContinuousRead
 from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff import fragmented as frag_mod
@@ -427,6 +428,8 @@ async def _finish_volume(
     capture_session: E2ECaptureSession,
 ) -> None:
     early = uploaded.uploader.early
+    if early and early.aligned:
+        plan = early.aligned
     if early and early.closed:
         plan = early.closed
         strict = True
@@ -437,7 +440,7 @@ async def _finish_volume(
 
     try:
         kwargs = build_fmp4_send_kwargs(item, uploaded.uploader, plan, uploaded.actual_dur, thumb_bytes)
-        if early and (early.closed or early.expected):
+        if early and (early.closed or early.expected or early.required):
             _check_early_upload(uploaded, plan, kwargs)
         if checkpoint:
             await checkpoint(uploaded.file, kwargs, uploaded.uploader, uploaded.started, uploaded.actual_dur)
@@ -487,6 +490,7 @@ async def _attempt_fmp4_part_upload(
     stream_started_ref: list[float] | None = None,
     strict: bool = False,
     early: ClosePolicy | None = None,
+    continuous: ContinuousRead | None = None,
 ) -> _UploadedVolume | tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """Queue uploads stop at confirmed video parts. The compatibility channel still sends inline."""
     uploader = fmp4_mod.ZeroDiskFmp4StreamUploader(
@@ -498,6 +502,8 @@ async def _attempt_fmp4_part_upload(
     )
 
     uploader.early = early
+    uploader.continuous = continuous
+    transfer.shared_reader = continuous is not None
     is_mpegts = ext in REMUX_TARGET_EXTENSIONS
     if transfer.queued and settings.PIKPAK_FMP4_PREFIX_REPAIR:
         uploader.prefix_cache = {}
@@ -521,7 +527,7 @@ async def _attempt_fmp4_part_upload(
         is_mkv=bool(ext in (".mkv", ".webm")),
         is_blind=plan.is_blind,
         force_single_input=is_mpegts,
-        auto_small_file_mode=bool(early and early.mode != "observe"),
+        auto_small_file_mode=bool(early and (early.required or early.mode != "observe")),
         pause_yield=bool(early),
         audio_copy_tracks=mpegts_audio_copy_tracks(item) if is_mpegts else None,
         # Only tag Annex B MPEG-TS HEVC as hvc1; length-prefixed MP4/MOV hev1 inputs may carry in-band parameter sets.
@@ -711,6 +717,16 @@ async def _retry_delay(plan: Fmp4PartPlan, context: PublishContext, attempt: int
     await _sleep_backoff_with_control_watch(context, delay)
 
 
+def _stream_flood_wait(exc: FloodError) -> RetryableTaskError:
+    wait_sec = float(getattr(exc, "seconds", 60) or 60)
+    is_premium_flood = type(exc).__name__ == "FloodPremiumWaitError"
+    return RetryableTaskError(
+        f"分卷发送遇 {type(exc).__name__} ({int(wait_sec)}s)",
+        retry_after=wait_sec,
+        is_flood_wait=not is_premium_flood,
+    )
+
+
 async def stream_fmp4_volume(
     client: Any,
     item: PublishItem,
@@ -735,6 +751,7 @@ async def stream_fmp4_volume(
     checkpoint: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
     early: ClosePolicy | None = None,
+    continuous: ContinuousRead | None = None,
 ) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """Retry the data stream at most twice. Only the legacy channel sends inside that retry boundary."""
     last_part_exc: Exception | None = None
@@ -778,17 +795,12 @@ async def stream_fmp4_volume(
                     stream_started_ref=stream_started_ref,
                     strict=strict,
                     early=early,
+                    continuous=continuous,
                 )
             except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
                 raise
             except (FloodWaitError, FloodError) as exc:
-                wait_sec = float(getattr(exc, "seconds", 60) or 60)
-                is_premium_flood = type(exc).__name__ == "FloodPremiumWaitError"
-                raise RetryableTaskError(
-                    f"分卷发送遇 {type(exc).__name__} ({int(wait_sec)}s)",
-                    retry_after=wait_sec,
-                    is_flood_wait=not is_premium_flood,
-                ) from exc
+                raise _stream_flood_wait(exc) from exc
             except (
                 SlowVolumeError,
                 fmp4_mod.PartOversizeError,
@@ -813,6 +825,7 @@ async def stream_fmp4_volume(
                     raise
                 raise wrap_pikpak_failure(risk_or_fatal_exc) from risk_or_fatal_exc
             except (UnsafeCut, RetryableTaskError):
+                capture_session.discard_part_sink(plan.part_name)
                 raise
             except Exception as pe:
                 if stage is not None and isinstance(pe, RPCError) and not is_file_part_missing_error(pe):
@@ -855,6 +868,9 @@ async def stream_fmp4_volume(
                     capture_session,
                 )
                 return 0, result.uploader.total_emitted_bytes, result.uploader.last_speed, url
+        if continuous:
+            await continuous.close()
+            continuous = None
         if part_attempt < 2:
             await _retry_delay(plan, context, part_attempt)
 

@@ -90,7 +90,9 @@ def parse_tkhd_track_and_dims(box_content: bytes) -> tuple[int, int, int]:
 def parse_mdhd_timescale(payload: bytes) -> int:
     if len(payload) < 16:
         return 0
-    offset = 20 if payload[0] == 1 and len(payload) >= 24 else 12
+    if payload[0] == 1 and len(payload) < 24:
+        return 0
+    offset = 20 if payload[0] == 1 else 12
     return int.from_bytes(payload[offset : offset + 4], "big")
 
 

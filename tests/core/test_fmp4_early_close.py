@@ -15,7 +15,7 @@ from app.core import fmp4_pipe_uploader as pipe
 from app.core.fmp4_early_close import BoundaryReader, ClosePolicy
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget
 from app.core.iso_bmff.early_close import MAX_ACCESS_UNIT, Run, Video, idr_digest
-from app.core.iso_bmff.fragmented import Fmp4PartPlan, _iter_iso_boxes
+from app.core.iso_bmff.fragmented import Fmp4PartPlan, _iter_iso_boxes, parse_mdhd_timescale
 from app.core.volume_timing import OutputTiming, UnsafeCut, verify_join
 
 requires_media = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
@@ -349,6 +349,7 @@ def _box_session(data, mode):
     reader.feed_data(data)
     reader.feed_eof()
     reader.readexactly = AsyncMock(wraps=reader.readexactly)
+    reader.read = AsyncMock(wraps=reader.read)
     uploader = pipe.ZeroDiskFmp4StreamUploader(None)
     uploader.transfer = TransferBudget(10, True, None, None)
     session = pipe._Fmp4StreamSession(
@@ -381,6 +382,12 @@ async def _forwarded(session):
     return b"".join(chunk for _, _, chunk in chunks)
 
 
+def _assert_bounded_reads(session):
+    reader = session.proc_stdout
+    sizes = [call.args[0] for method in (reader.read, reader.readexactly) for call in method.await_args_list]
+    assert sizes and all(0 <= size <= 65536 for size in sizes)
+
+
 @pytest.mark.parametrize("mode", ["off", "observe", "disabled"])
 async def test_oversize_moof_forwarded_in_windows(mode):
     count = pipe.PART_SIZE // 16 + 1
@@ -388,7 +395,7 @@ async def test_oversize_moof_forwarded_in_windows(mode):
     session = _box_session(data, mode)
     assert await _forwarded(session) == data
     assert session.fragments_meta == [(len(data), count * 40, True)]
-    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536
+    _assert_bounded_reads(session)
     if session.boundary:
         assert session.boundary.disabled and session.boundary.next is None
 
@@ -546,7 +553,7 @@ async def test_large_movie_bounded_reads_keep_track_and_mehd(mode, extended, exi
     assert not session.has_reserved_sidx
     assert (session.video_track_id, session.video_timescale) == (7, 25000)
     assert (session.uploader.video_width, session.uploader.video_height) == (1280, 720)
-    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536
+    _assert_bounded_reads(session)
     if session.boundary:
         assert session.boundary.disabled and session.boundary.next is None
 
@@ -577,4 +584,36 @@ async def test_large_movie_preserves_mvex_when_growth_is_unsafe(late_header):
     movie = _box(b"moov", mvex + _box(b"free", bytes(pipe.PART_SIZE)))
     session = _box_session(ftyp + movie, "observe")
     assert await _forwarded(session) == ftyp + movie
-    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536
+    _assert_bounded_reads(session)
+    if late_header:
+        session.proc_stdout.read.assert_awaited()
+
+
+@pytest.mark.parametrize("length", range(24))
+def test_mdhd_v1_requires_complete_timescale(length):
+    payload = bytearray(24)
+    payload[0] = 1
+    struct.pack_into(">I", payload, 12, 1234)
+    struct.pack_into(">I", payload, 20, 25000)
+    assert parse_mdhd_timescale(payload[:length]) == 0
+    assert parse_mdhd_timescale(payload) == 25000
+
+
+def test_mdhd_v0_timescale():
+    payload = bytes(12) + struct.pack(">I", 48000)
+    assert parse_mdhd_timescale(payload) == 48000
+    assert parse_mdhd_timescale(payload[:-1]) == 0
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_truncated_mdhd_does_not_supply_video_timescale(large):
+    tkhd = bytearray(84)
+    struct.pack_into(">I", tkhd, 12, 7)
+    mdhd = bytes([1]) + bytes(11) + struct.pack(">I", 1234)
+    mdia = _box(b"mdhd", mdhd) + _box(b"hdlr", bytes(8) + b"vide")
+    if large:
+        mdia += _box(b"free", bytes(pipe.PART_SIZE))
+    movie = _box(b"moov", _box(b"trak", _box(b"tkhd", tkhd) + _box(b"mdia", mdia)))
+    session = _box_session(movie, "observe")
+    await _forwarded(session)
+    assert session.video_timescale == pipe.parse_moov_video_properties(movie)[1] == 90000

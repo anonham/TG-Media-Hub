@@ -16,9 +16,12 @@ pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("
 
 
 def remux(bf):
+    # Isolate AAC overlap-add. With perceptual noise substitution enabled,
+    # restarting the decoder can also change the noise in the final frame.
+    # Keep exact PCM checks through EOF, including after preroll.
     ts = subprocess.check_output(
         f"ffmpeg -v error -f lavfi -i testsrc2=s=640x360:r=25:d=48 -f lavfi -i sine=d=48:r=48000 "
-        f"-c:v libx264 -preset ultrafast -b:v 3700k -g 50 -bf {bf} -sc_threshold 0 -c:a aac -f mpegts pipe:1".split()
+        f"-c:v libx264 -preset ultrafast -b:v 3700k -g 50 -bf {bf} -sc_threshold 0 -c:a aac -aac_pns 0 -f mpegts pipe:1".split()
     )
     cmd, _, _ = pipe._build_ffmpeg_command(
         video_url="pipe:0",

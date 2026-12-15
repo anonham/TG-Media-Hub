@@ -25,7 +25,7 @@ import aiohttp
 
 from app.core.cdn_transport import cdn_bulk_timeout
 from app.core.fmp4_early_close import BoundaryReader, ClosePolicy
-from app.core.fmp4_large_moof import LargeMoofReader
+from app.core.fmp4_large_boxes import LargeBoxReader
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget
 from app.core.iso_bmff.fragmented import (
     RESERVED_SIDX_SPACE,
@@ -1024,12 +1024,53 @@ class _Fmp4StreamSession:
         self._complete_fragment(size)
         return True
 
-    async def _forward_metadata(self, count: int) -> bytes:
+    async def _read_metadata(self, count: int) -> bytes:
         self._check_control_signals()
-        data = await self._await_stdout_read(self.proc_stdout.readexactly, count)
+        return await self._await_stdout_read(self.proc_stdout.readexactly, count)
+
+    async def _emit_metadata(self, data: bytes) -> None:
         self.out_buf.extend(data)
         await self.flush_available_chunks()
-        return data
+
+    async def _large_metadata(self, header: bytes, size: int, kind: bytes) -> None:
+        if self.boundary and not self.boundary.disabled:
+            if self.boundary.policy.mode != "observe":
+                raise UnsafeCut("提前收卷片头超出缓冲上限")
+            self.boundary.reject("oversize_header")
+
+        length = size - len(header)
+        if kind == b"ftyp":
+            await self._passthrough_box_body(header, length)
+            return
+
+        start = self.total_emitted_bytes + len(self.out_buf)
+        await self._emit_metadata(header)
+        reader = LargeBoxReader(self._read_metadata, self._emit_metadata)
+        if kind == b"moof":
+            self.cur_moof_size = size
+            self.cur_moof_dur, self.cur_moof_sap = await reader.video_info(length, self.video_track_id)
+            return
+
+        # No room for sidx. Only grow a complete mvex if the moov size
+        # field can still be changed in the retained first upload block.
+        self.has_reserved_sidx = False
+        self.sidx_insert_offset = 0
+
+        def grow_movie(growth: int) -> bool:
+            if start + len(header) > PART_SIZE or size + growth >= 1 << (32 if len(header) == 8 else 64):
+                return False
+            first = self.part_0_buffer if self.part_0_buffer is not None else self.out_buf
+            struct.pack_into(
+                ">I" if len(header) == 8 else ">Q", first, start if len(header) == 8 else start + 8, size + growth
+            )
+            return True
+
+        (
+            self.video_track_id,
+            self.video_timescale,
+            self.uploader.video_width,
+            self.uploader.video_height,
+        ) = await reader.movie_info(length, grow_movie)
 
     async def _process_next_box(self) -> bool:
         parsed = await self._read_next_box_header()
@@ -1076,19 +1117,8 @@ class _Fmp4StreamSession:
     async def _consume_metadata(self, header: bytes, box_size: int, box_type: bytes) -> bool:
         body_len = box_size - len(header)
         if box_size > PART_SIZE:
-            if self.boundary and not self.boundary.disabled:
-                if self.boundary.policy.mode != "observe":
-                    raise UnsafeCut("提前收卷片头超出缓冲上限")
-                self.boundary.reject("oversize_header")
-            if box_type == b"moof":
-                self.out_buf.extend(header)
-                self.cur_moof_size = box_size
-                reader = LargeMoofReader(self._forward_metadata)
-                self.cur_moof_dur, self.cur_moof_sap = await reader.video_info(body_len, self.video_track_id)
-                return True
-            if box_type == b"ftyp":
-                await self._passthrough_box_body(header, body_len)
-                return True
+            await self._large_metadata(header, box_size, box_type)
+            return True
 
         body = await self._read_exact_or_eof(body_len)
         if body is None:

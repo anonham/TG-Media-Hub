@@ -477,3 +477,104 @@ async def test_fallback_rejects_missing_media(data):
     with pytest.raises(UnsafeCut, match="mdat"):
         await session.read_box_stream()
     assert not session.fragments_meta
+
+
+def _extended(kind, body):
+    return struct.pack(">I4sQ", 1, kind, 16 + len(body)) + body
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("extended", [b"free", b"traf", b"tfhd", b"trun", b"all"])
+async def test_extended_fragment_children_preserve_index_and_clock(extended, large):
+    def wrap(kind, body):
+        return (_extended if extended in (kind, b"all") else _box)(kind, body)
+
+    padding = wrap(b"free", bytes(pipe.PART_SIZE if large else 0))
+    tfhd = wrap(b"tfhd", struct.pack(">III", 8, 1, 40))
+    trun = wrap(b"trun", struct.pack(">IIII", 5, 2, 0, 0x02000000))
+    timed = wrap(b"trun", struct.pack(">IIII", 0x500, 1, 15, 0x01010000))
+    moof = _extended(b"moof", padding + wrap(b"traf", tfhd + trun + timed))
+    data = moof + _box(b"mdat", b"abc")
+    session = _box_session(data, "observe")
+    assert await _forwarded(session) == data
+    assert session.fragments_meta == [(len(data), 95, True)]
+    assert session.uploader.transfer.media_s == pytest.approx(95 / session.video_timescale)
+    index = pipe.build_sidx_and_free_box(session.fragments_meta, session.video_timescale)
+    assert struct.unpack_from(">III", index, 32) == (len(data), 95, 0x90000000)
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("invalid", [b"", struct.pack(">Q", 15), struct.pack(">Q", 80)])
+async def test_extended_child_cannot_cross_traf(large, invalid):
+    # Invalid size or a truncated extended header inside the first traf.
+    # The following video traf must remain independently readable.
+    padding = _box(b"free", bytes(pipe.PART_SIZE if large else 0))
+    malformed = _box(b"traf", struct.pack(">I4s", 1, b"free") + invalid)
+    moof = _box(b"moof", padding + malformed + _fragment_header()[8:])
+    data = moof + _box(b"mdat", b"xy")
+    session = _box_session(data, "observe")
+    assert await _forwarded(session) == data
+    assert session.fragments_meta == [(len(data), 80, True)]
+
+
+def _large_movie(*, extended, existing, late):
+    box = _extended if extended else _box
+    tkhd = bytearray(96)
+    tkhd[0] = 1
+    struct.pack_into(">I", tkhd, 20, 7)
+    struct.pack_into(">II", tkhd, 88, 1280 << 16, 720 << 16)
+    mdhd = bytes([1]) + bytes(19) + struct.pack(">I", 25000)
+    hdlr = box(b"hdlr", bytes(8) + b"vide")
+    pad = box(b"free", bytes(2 * pipe.PART_SIZE))
+    mdia = box(b"mdia", pad + box(b"mdhd", mdhd) + hdlr)
+    track = box(b"trak", box(b"tkhd", tkhd) + mdia)
+    mvex = box(b"mvex", (box(b"mehd", bytes(8)) if existing else b"") + box(b"trex", bytes(24)))
+    return box(b"moov", track + mvex if late else mvex + track)
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "disabled"])
+@pytest.mark.parametrize(
+    ("extended", "existing", "late"), [(True, False, True), (False, False, False), (True, True, True)]
+)
+async def test_large_movie_bounded_reads_keep_track_and_mehd(mode, extended, existing, late):
+    movie = _large_movie(extended=extended, existing=existing, late=late)
+    ftyp = _box(b"ftyp", b"isom")
+    session = _box_session(ftyp + movie, mode)
+    output = await _forwarded(session)
+    assert output == ftyp + pipe.ensure_mvex_mehd_box(movie)
+    assert output.count(b"mehd") == 1
+    assert not session.has_reserved_sidx
+    assert (session.video_track_id, session.video_timescale) == (7, 25000)
+    assert (session.uploader.video_width, session.uploader.video_height) == (1280, 720)
+    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536
+    if session.boundary:
+        assert session.boundary.disabled and session.boundary.next is None
+
+
+@pytest.mark.parametrize("mode", ["apply", "verify"])
+async def test_active_boundary_rejects_large_movie_before_body(mode):
+    header = struct.pack(">I4sQ", 1, b"moov", 2**32)
+    session = _box_session(header, mode)
+    with pytest.raises(UnsafeCut):
+        await session.read_box_stream()
+    assert not session.out_buf
+
+
+@pytest.mark.parametrize("kind", [b"moov", b"moof"])
+async def test_large_box_truncation_does_not_complete(kind):
+    session = _box_session(_extended(kind, _box(b"free", bytes(pipe.PART_SIZE)))[:-1], "observe")
+    with pytest.raises(asyncio.IncompleteReadError):
+        await session.read_box_stream()
+    assert not session.fragments_meta
+
+
+@pytest.mark.parametrize("late_header", [False, True])
+async def test_large_movie_preserves_mvex_when_growth_is_unsafe(late_header):
+    # An oversized mvex would need unbounded lookahead to rule out a later mehd.
+    # A moov header outside the retained block may already have been dispatched.
+    ftyp = _box(b"ftyp", bytes(pipe.PART_SIZE if late_header else 4))
+    mvex = _box(b"mvex", _box(b"free", bytes(16 if late_header else 65536)))
+    movie = _box(b"moov", mvex + _box(b"free", bytes(pipe.PART_SIZE)))
+    session = _box_session(ftyp + movie, "observe")
+    assert await _forwarded(session) == ftyp + movie
+    assert max(call.args[0] for call in session.proc_stdout.readexactly.await_args_list) <= 65536

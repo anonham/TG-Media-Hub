@@ -130,17 +130,7 @@ class Replay:
         monkeypatch.setattr(settings, "PIKPAK_FMP4_CONTINUOUS", mode)
         monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 2)
         monkeypatch.setattr(settings, "PIKPAK_FMP4_EARLY_CLOSE", "apply" if experiment == "early" else "off")
-        case.probe.return_value = (ext, True, 12.0, [0, 2, 4, 6, 8, 10])
-        cuts = [0, 8, 12] if experiment == "early" else [0, 4, 8, 12]
-        if experiment in ("child", "saved"):
-            cuts = [0, 4, 12]
-        if experiment == "blind":
-            cuts = [0, 4.2, 8.6, 12]
-        plans = [
-            Fmp4PartPlan(i + 1, len(cuts) - 1, a, b, b - a, "out.mp4", is_blind=experiment == "blind")
-            for i, (a, b) in enumerate(pairwise(cuts))
-        ]
-        monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
+        self.configure_plans(monkeypatch)
         monkeypatch.setattr(fmp4, "_resolve_fmp4_proxy_cache_budget_bytes", AsyncMock(return_value=512 * 1024))
         original = Telegram.__call__
         init = eng.Fmp4SplitChannel.init_proxy
@@ -179,6 +169,23 @@ class Replay:
         monkeypatch.setattr(eng.Fmp4SplitChannel, "init_proxy", proxy)
         monkeypatch.setattr(Telegram, "__call__", send)
         monkeypatch.setattr(pipe.ZeroDiskFmp4StreamUploader, "stream_to_telegram", stream)
+
+    def configure_plans(self, monkeypatch):
+        experiment = self.scenario
+        self.case.probe.return_value = (self.ext, True, 12.0, [0, 2, 4, 6, 8, 10])
+        cuts = [0, 8, 12] if experiment == "early" else [0, 4, 8, 12]
+        if experiment in ("child", "saved"):
+            cuts = [0, 4, 12]
+        if experiment == "long_run":
+            cuts = [0, 72, 76, 80]
+            self.case.probe.return_value = (self.ext, True, 80.0, cuts[:-1])
+        if experiment == "blind":
+            cuts = [0, 4.2, 8.6, 12]
+        plans = [
+            Fmp4PartPlan(i + 1, len(cuts) - 1, a, b, b - a, "out.mp4", is_blind=experiment == "blind")
+            for i, (a, b) in enumerate(pairwise(cuts))
+        ]
+        monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
 
     async def stream(self, uploader, **kw):
         self.attempts.append(kw["start_sec"])
@@ -424,14 +431,49 @@ async def test_strict_child_fallback(queue_case, tmp_path, monkeypatch, kind, sc
     assert not replay.uploaders[-1].continuous
     assert all(u.verify_audio_tracks == 0 for u in replay.uploaders)
     assert len({u.file_id for u in replay.uploaders}) == len(replay.uploaders)
-    reference = tmp_path / "ref.mp4"
+    verify_fallback(path, replay.delivered_files(), [4, 4, 4])
+
+
+async def test_long_run_retries_same_volume(queue_case, tmp_path, monkeypatch):
+    path = tmp_path / "long-run.ts"
+    # 72 seconds at 60 fps puts 4320 samples in one otherwise valid GOP.
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=64x64:r=60:d=80",
+        "-c:v",
+        "libx264",
+        "-bf",
+        0,
+        "-g",
+        4500,
+        "-force_key_frames",
+        "0,72,76",
+        "-sc_threshold",
+        0,
+        "-preset",
+        "ultrafast",
+        path,
+    )
+    replay = Replay(queue_case, monkeypatch, ".ts", True, "long_run")
+    await replay.run(path.read_bytes())
+    assert replay.attempts == [0, 0, 72, 76]
+    first, *standalone = replay.uploaders
+    assert first.continuous.closed and first.file_id != standalone[0].file_id
+    assert all(not u.continuous and u.verify_audio_tracks == 0 for u in standalone)
+    verify_fallback(path, replay.delivered_files(), [72, 4, 4])
+
+
+def verify_fallback(path, files, durations):
+    reference = path.with_name("ref.mp4")
     ffmpeg("-i", path, "-c:v", "copy", reference)
     copied, decoded = [], []
-    for i, data in enumerate(replay.delivered_files()):
-        part = tmp_path / f"out{i}.mp4"
+    for i, (data, expected) in enumerate(zip(files, durations, strict=True)):
+        part = path.with_name(f"out{i}.mp4")
         part.write_bytes(data)
         duration, hashes = packets(part)
-        assert duration == pytest.approx(4)
+        assert duration == pytest.approx(expected)
         copied.extend(hashes)
         decoded.extend(frames(part))
     assert copied == packets(reference)[1]

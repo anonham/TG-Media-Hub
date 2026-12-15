@@ -8,7 +8,7 @@ import hashlib
 import struct
 from dataclasses import dataclass
 
-from app.core.iso_bmff.fragmented import _iter_iso_boxes
+from app.core.iso_bmff.fragmented import _iter_iso_boxes, parse_trun_layout
 
 MAX_MOOF = 64 * 1024
 MAX_ACCESS_UNIT = 256 * 1024
@@ -90,6 +90,29 @@ class Video:
         return cls(track, scale, movie, hashlib.sha256(config).hexdigest(), tuple(sets))
 
 
+def _validate_fallback_table(trun: bytes, tfhd: bytes, payload: int) -> None:
+    """Check the on-wire table before falling back, without expanding it."""
+    count, start, stride, timed, _ = parse_trun_layout(trun, None)
+    if len(trun) != start + count * stride:
+        raise ValueError("samples")
+    if timed and any(not _u32(trun, i) for i in range(start, len(trun), stride)):
+        raise ValueError("samples")
+    if _u32(trun, 0) & 0x200:
+        total = 0
+        for pos in range(start + (4 if timed else 0), len(trun), stride):
+            size = _u32(trun, pos)
+            if not size:
+                raise ValueError("samples")
+            total += size
+    else:
+        default_size = _u32(tfhd, 12)
+        if not default_size:
+            raise ValueError("samples")
+        total = count * default_size
+    if total != payload:
+        raise ValueError("payload")
+
+
 @dataclass(frozen=True)
 class Run:
     dts: int
@@ -114,29 +137,24 @@ class Run:
             or _u32(tfhd, 4) != video.track
             or len(tfdt) != 12
             or _u32(tfdt, 0) != 0x1000000
-            or (flags not in (0x205, 0xA05, 0x305, 0xB05) and not (count == 1 and flags in (5, 0x805)))
-            or not 1 <= count <= MAX_SAMPLES
+            or (flags not in (0x105, 0x205, 0x305, 0x905, 0xA05, 0xB05) and not (count == 1 and flags in (5, 0x805)))
+            or not count
             or offset != len(moof) + header
             or first != 0x2000000
         ):
             raise ValueError("run_layout")
         tick = _u32(tfhd, 8)
         dts = int(struct.unpack_from(">Q", tfdt, 4)[0])
+        if not tick:
+            raise ValueError("samples")
+        if flags & 0x100 or count > MAX_SAMPLES:
+            _validate_fallback_table(trun, tfhd, payload)
+            raise UnsupportedRun("sample_limit" if count > MAX_SAMPLES else "explicit_durations", dts)
         if not flags & 0x200:
             # A one-frame tail may omit trun sizes and use the tfhd default.
             trun = trun[:16] + tfhd[12:16] + trun[16:]
         stride = 8 if flags & 0x800 else 4
-        if flags & 0x100:
-            stride += 4
-            if not tick or len(trun) != 16 + count * stride:
-                raise ValueError("samples")
-            entries = range(16, len(trun), stride)
-            if any(not _u32(trun, i) or not _u32(trun, i + 4) for i in entries):
-                raise ValueError("samples")
-            if sum(_u32(trun, i + 4) for i in entries) != payload:
-                raise ValueError("payload")
-            raise UnsupportedRun("explicit_durations", dts)
-        if not tick or len(trun) != 16 + count * stride:
+        if len(trun) != 16 + count * stride:
             raise ValueError("samples")
         delay = _u32(trun, 20) if stride == 8 else 0
         total = 0

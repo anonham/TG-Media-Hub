@@ -15,6 +15,7 @@ from telethon import errors, utils
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_sizing import Advice, Flow, recommend
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
@@ -202,6 +203,28 @@ class VolumePublisher:
         delays = self.ctx.breathing.retry_backoff_s
         await _sleep_backoff_with_control_watch(self.ctx, delays[min(attempt, len(delays) - 1)])
 
+    def bind_features(self, identity: Record, saved: Record | None) -> bool:
+        if saved is None or "timing_version" in saved["identity"]:
+            identity["timing_version"] = 2
+        # Bind opt-in to new N-way journals only. A restart can disable future
+        # advice without changing the signature or reinterpreting legacy plans.
+        if (
+            settings.PIKPAK_FMP4_EARLY_CLOSE == "apply" and settings.PIKPAK_FMP4_SPLIT_FANOUT
+            if saved is None
+            else "early_version" in saved["identity"]
+        ):
+            identity["early_version"] = 1
+        adaptive = (
+            self.history.mode == "apply" and bool(settings.PIKPAK_FMP4_SPLIT_FANOUT)
+            if saved is None
+            else "sizing_version" in saved["identity"]
+        )
+        if adaptive:
+            identity["sizing_version"] = 1
+        elif self.history.mode == "apply":
+            self.history.mode = "observe"
+        return adaptive
+
     async def execute(self, saved: Record | None, source_metadata: Any) -> TransportOutcome:
         _raise_if_control_signal(self.ctx)
         peer = await self.client.get_input_entity(self.ctx.target_chat_id)
@@ -234,19 +257,7 @@ class VolumePublisher:
             metadata=metadata,
             paged=self.ch.use_paged_proxy,
         )
-        if saved is None or "timing_version" in saved["identity"]:
-            identity["timing_version"] = 2
-        # Bind opt-in to new N-way journals only. A restart can disable future
-        # advice without changing the signature or reinterpreting legacy plans.
-        adaptive = (
-            self.history.mode == "apply" and bool(settings.PIKPAK_FMP4_SPLIT_FANOUT)
-            if saved is None
-            else "sizing_version" in saved["identity"]
-        )
-        if adaptive:
-            identity["sizing_version"] = 1
-        elif self.history.mode == "apply":
-            self.history.mode = "observe"
+        adaptive = self.bind_features(identity, saved)
         if saved is None:
             self.plan = create_plan(self.ch, identity)
             # Save a bounded set of candidates, never the whole source index.
@@ -296,6 +307,23 @@ class VolumePublisher:
                 _raise_if_control_signal(self.ctx)
                 await self.resume_assembly(v)
 
+    async def process_root(self, root: Record) -> list[Record]:
+        try:
+            if root.get("needs_cut"):
+                return await self.split(root)
+            return await self.try_precut(root) or await self.publish(root) or []
+        except (*_REPLAN, UnsafeCut):
+            if root.get("directory"):
+                children = children_by_parent(self.plan)[root["key"]]
+                await self.gap(children[0], "提前收卷后校验失败或分块失效")
+                return children
+            decision = self.history.decision
+            return await self.split(root, advice=decision if self.history.mode == "apply" else None)
+        except PikPakPublishError as exc:
+            children = children_by_parent(self.plan).get(root["key"], [])
+            await self.mark_local_failure(children[0] if children else root, exc)
+            return children
+
     async def process_roots(self, volumes: list[Record]) -> TransportOutcome:
         groups = children_by_parent(self.plan)
         roots = groups[""]
@@ -304,18 +332,7 @@ class VolumePublisher:
             _raise_if_control_signal(self.ctx)
             children = leaves(groups, root) if root["key"] in groups else []
             if not children and self.should_attempt(root):
-                try:
-                    if root.get("needs_cut"):
-                        children = await self.split(root)
-                    else:
-                        children = await self.try_precut(root)
-                        if not children:
-                            await self.publish(root)
-                except _REPLAN:
-                    decision = self.history.decision
-                    children = await self.split(root, advice=decision if self.history.mode == "apply" else None)
-                except PikPakPublishError as exc:
-                    await self.mark_local_failure(root, exc)
+                children = await self.process_root(root)
             elif (
                 self.selected_group(root)
                 and not children
@@ -667,9 +684,42 @@ class VolumePublisher:
             raise UnsafeCut("无法核对旧计划末尾的源时长")
         return replace(spec, end_sec=end, duration_sec=end - spec.start_sec)
 
-    async def stage(self, v: Record) -> None:
+    def early_policy(self, v: Record, spec: Fmp4PartPlan) -> ClosePolicy | None:
+        if proof := v.get("boundary"):
+            return ClosePolicy(spec, expected=proof)
+        mode = settings.PIKPAK_FMP4_EARLY_CLOSE
+        if (
+            mode == "off"
+            or v["parent"]
+            or self.ctx.volume_repair
+            or not self.ch.use_paged_proxy
+            or any(v.get(k) for k in ("card", "gap", "pending", "message", "request", "assembly", "generation"))
+        ):
+            return None
+        if mode == "observe":
+            return ClosePolicy(spec)
+        if not self.plan["identity"].get("early_version") or not self.plan.get("fanout"):
+            return None
+        try:
+            check_capacity(self.plan, v, 2)
+        except ValueError:
+            return None
+
+        async def commit(cut: float, first: Record, following: Record) -> Fmp4PartPlan:
+            _raise_if_control_signal(self.ctx)
+            prefix, remainder = replacement(self.plan, v, [cut])
+            prefix["boundary"], remainder["boundary"] = first, following
+            v["directory"] = True
+            self.plan["volumes"].extend([prefix, remainder])
+            self.plan["signature"] = signature(self.plan)
+            await self.save()
+            return Fmp4PartPlan(**prefix["spec"])
+
+        return ClosePolicy(spec, commit=commit)
+
+    async def stage(self, v: Record) -> list[Record] | None:
         if v.get("media"):
-            return
+            return None
         await self.url()
         _raise_if_control_signal(self.ctx)
         spec = await self.stream_spec(v)
@@ -680,8 +730,15 @@ class VolumePublisher:
         if self.history.mode != "off" and not v["parent"] and not self.ctx.volume_repair and not v.get("request"):
             self.history.evaluate = self.evaluator(v)
 
+        early = self.early_policy(v, spec)
+        children: list[Record] = []
+
         async def checkpoint(file: Any, kwargs: Record, uploader: Any, started: float, duration: float) -> None:
-            if spec.end_sec != v["spec"]["end_sec"]:
+            nonlocal v
+            if early and early.closed:
+                children.extend(children_by_parent(self.plan)[v["key"]])
+                v = children[0]
+            elif spec.end_sec != v["spec"]["end_sec"]:
                 v["source_end"] = spec.end_sec
             checkpoint_input(self.plan, v, file, kwargs, uploader, started, duration)
             await self.save()
@@ -714,17 +771,20 @@ class VolumePublisher:
             stage=store,
             checkpoint=checkpoint,
             strict=bool(v["parent"]),
+            early=early,
         )
         self.prior += size
+        return children or None
 
-    async def publish(self, v: Record, children: list[Record] | None = None) -> None:
+    async def publish(self, v: Record, children: list[Record] | None = None) -> list[Record] | None:
         for attempt in range(2):
             if children and any(other is not v and not other.get("ranges") for other in children):
                 await self.wait_for_group(v)
-                return
-            await self.stage(v)
+                return None
+            if split := await self.stage(v):
+                return split
             if v.get("assembly"):
-                return
+                return None
             if children and attempt and (errors := coverage_errors(self.plan, children)):
                 # A refreshed reference required a new stream. Its packets must
                 # still agree with already verified (possibly sent) siblings.
@@ -738,14 +798,16 @@ class VolumePublisher:
                     text = v["request"]["scope"][1]
                 await self.delivery.deliver(v, text)
             except PendingReceipt:
-                return
+                return None
             except RefreshUpload:
                 if attempt or not self.selected_leaf(v):
                     await self.gap(v, "Telegram 媒体引用过期")
-                    return
+                    return None
                 continue
             self.record_sent(v)
-            return
+            break
+
+        return None
 
     def record_sent(self, v: Record) -> None:
         spec = Fmp4PartPlan(**v["spec"])

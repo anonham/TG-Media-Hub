@@ -11,9 +11,11 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_pipe_uploader import ZeroDiskFmp4StreamUploader
 from app.core.fmp4_sizing import Flow, recommend
 from app.core.fmp4_transfer import TransferBudget, TransferHistory
+from app.core.iso_bmff.fragmented import Fmp4PartPlan
 from app.core.stream_chunk_provider import PikPakStreamChunkProvider
 from app.core.stream_readahead_proxy import LocalPagedRangeProxy
 
@@ -71,6 +73,46 @@ async def copy_children(proxy, ext, size):
             await budget.watch(stream, lambda: None, lambda: False, lambda: False)
         assert budget.media_s == end - start and budget.fragment_bytes > 0
         decoded.extend(await frame_hashes(b"".join(chunks[i] for i in sorted(chunks))))
+    return decoded
+
+
+async def close_and_seek(proxy, cap):
+    plans = [Fmp4PartPlan(1, 1, 0, 12, 12, "root.mp4")]
+    proofs = []
+
+    async def commit(end, first, following):
+        plans.append(Fmp4PartPlan(1, 1, end, 12, 12 - end, "right.mp4"))
+        proofs.append(following)
+        return Fmp4PartPlan(1, 1, 0, end, end, "left.mp4")
+
+    decoded = []
+    for plan in plans:
+        chunks = {}
+
+        async def collect(index, total, data, chunks=chunks):
+            chunks[index] = data
+
+        uploader = ZeroDiskFmp4StreamUploader(None)
+        if proofs:
+            uploader.early = ClosePolicy(plan, expected=proofs[0])
+            uploader.verify_audio_tracks = 0
+        else:
+            uploader.early = ClosePolicy(plan, commit=commit)
+        budget = uploader.transfer = TransferBudget(plan.duration_sec, True, proxy, None)
+        with budget:
+            stream = uploader.stream_to_telegram(
+                proxy.main_url,
+                plan.start_sec,
+                plan.end_sec,
+                plan.part_name,
+                copy_audio=True,
+                force_single_input=True,
+                inspect_sink=collect,
+                max_part_bytes=None if proofs else cap,
+            )
+            await budget.watch(stream, lambda: None, lambda: False, lambda: False)
+        decoded.extend(await frame_hashes(b"".join(chunks[i] for i in sorted(chunks))))
+    assert len(plans) == 2 and plans[1].start_sec in (4, 6, 8)
     return decoded
 
 
@@ -166,6 +208,8 @@ async def test_local_range_refresh_sharing_shrink_and_hash(tmp_path, ext):
             await proxy.end_read()
             decoded = await copy_children(proxy, ext, len(data))
             assert len(decoded) == 300 and decoded == await frame_hashes(path)
+            if ext == "mp4":
+                assert await close_and_seek(proxy, len(data) // 2 + PAGE) == decoded
             assert all(0 < b - a + 1 <= PAGE for a, b in requests)
             # FFmpeg seeks and end_read can cancel speculative requests after
             # the provider starts them but before the loopback server sees them.

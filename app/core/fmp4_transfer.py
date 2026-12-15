@@ -122,6 +122,9 @@ class TransferBudget:
         self._last_progress = self.created
         self._previous = (0, 0)
         self._risk_since: float | None = None
+        self.early_mode = "off"
+        self._early_flow: Flow | None = None
+        self._warning_since: float | None = None
         self._samples: deque[tuple[float, float, int, int]] = deque()
         self._source = self.source_counts()
 
@@ -150,7 +153,7 @@ class TransferBudget:
         )
 
     def sample_memory(self, now: float) -> None:
-        if now - self._last_rss < 5 or not self.history or self.history.mode == "off":
+        if now - self._last_rss < 5 or (self.early_mode == "off" and (not self.history or self.history.mode == "off")):
             return
         self._last_rss = now
         try:
@@ -243,10 +246,41 @@ class TransferBudget:
         # The partial mdat is already included in the projection of the remaining media.
         pending = max(self.in_flight, backlog, flow.payload(self.duration) - self.confirmed)
         eta = flow.seconds(remaining, pending)
+        self._warn(now, flow, remaining, eta, part_age)
         if self.forecast(now, flow, remaining, eta, part_age):
             self.eta = eta
         else:
             self.legacy_risk(now, part_age, flow, remaining, backlog)
+
+    def _warn(self, now: float, flow: Flow, remaining: float, eta: float, part_age: float) -> None:
+        if self.early_mode != "off":
+            self._early_flow = flow
+            if remaining > self.duration * 0.05 and eta >= 120 and part_age + eta + RESERVE_S > RISK_S:
+                if self._warning_since is None:
+                    self._warning_since = now
+            else:
+                self._warning_since = None
+
+    def close_reason(self, now: float, size: int, upcoming: int, limit: int) -> str:
+        """Soft warning only. Keep the watchdog and the byte cap independent."""
+        if self._cooldown or self.stream_attempt > 1 or self.source_counts()[7] != self._source[7]:
+            return "tainted"
+        if limit and size > limit:
+            return "crossed"
+        age = now - self.first_part if self.first_part is not None else 0
+        # size includes part zero, the pending full block, the partial tail,
+        # queued RPCs and all in-flight bytes. Only unique ACKs can subtract.
+        backlog = max(self.in_flight, size - self.confirmed)
+        flow = self._early_flow
+        rate = flow.ack_rate if flow else self.confirmed / age if age > 0 else 0
+        margin = RISK_S - age - RESERVE_S
+        if margin <= 0 or (rate and backlog / rate >= margin) or (not rate and age >= SAMPLE_S):
+            return "too_late"
+        if limit and size + upcoming > limit:
+            return "size"
+        if flow and self._warning_since is not None and now - self._warning_since >= PERSIST_S / 2:
+            return "slow"
+        return "time" if rate and (backlog + upcoming) / rate >= margin else "continue"
 
     def legacy_risk(self, now: float, part_age: float, flow: Flow, remaining: float, backlog: int) -> None:
         # Observe and off preserve the production stop rule verbatim.

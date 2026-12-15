@@ -22,10 +22,15 @@ __all__ = [
     "RESERVED_SIDX_SPACE",
     "Fmp4PartPlan",
     "build_sidx_and_free_box",
+    "ensure_mehd_in_mvex",
     "ensure_mvex_mehd_box",
+    "parse_mdhd_timescale",
     "parse_moof_video_fragment_info",
     "parse_moov_video_properties",
     "parse_moov_video_track",
+    "parse_tfhd_info",
+    "parse_tkhd_track_and_dims",
+    "parse_trun_layout",
     "patch_all_durations",
     "patch_mvhd_duration",
     "plan_video_fmp4_parts",
@@ -65,7 +70,7 @@ def _iter_iso_boxes(buf: bytes | bytearray, start: int, end: int) -> Iterator[tu
         pos += b_size
 
 
-def _parse_tkhd_track_and_dims(box_content: bytes) -> tuple[int, int, int]:
+def parse_tkhd_track_and_dims(box_content: bytes) -> tuple[int, int, int]:
     track_id = 0
     width = 0
     height = 0
@@ -82,6 +87,15 @@ def _parse_tkhd_track_and_dims(box_content: bytes) -> tuple[int, int, int]:
     return track_id, width, height
 
 
+def parse_mdhd_timescale(payload: bytes) -> int:
+    if len(payload) < 16:
+        return 0
+    if payload[0] == 1 and len(payload) < 24:
+        return 0
+    offset = 20 if payload[0] == 1 else 12
+    return int.from_bytes(payload[offset : offset + 4], "big")
+
+
 def _parse_mdia_video_and_timescale(mdia_content: bytes) -> tuple[bool, int]:
     is_video = False
     timescale = 0
@@ -91,11 +105,7 @@ def _parse_mdia_video_and_timescale(mdia_content: bytes) -> tuple[bool, int]:
             if m_data[8:12] == b"vide":
                 is_video = True
         elif mb_type == b"mdhd" and len(m_data) >= 16:
-            version = m_data[0]
-            if version == 1 and len(m_data) >= 24:
-                timescale = struct.unpack_from(">I", m_data, 20)[0]
-            else:
-                timescale = struct.unpack_from(">I", m_data, 12)[0]
+            timescale = parse_mdhd_timescale(m_data)
     return is_video, timescale
 
 
@@ -108,7 +118,7 @@ def _parse_trak_video_properties(trak_body: bytes) -> tuple[bool, int, int, int,
     for sub_type, t_pos, sub_head, sub_size in _iter_iso_boxes(trak_body, 0, len(trak_body)):
         box_content = trak_body[t_pos + sub_head : t_pos + sub_size]
         if sub_type == b"tkhd":
-            curr_track_id, curr_width, curr_height = _parse_tkhd_track_and_dims(box_content)
+            curr_track_id, curr_width, curr_height = parse_tkhd_track_and_dims(box_content)
         elif sub_type == b"mdia":
             is_video, curr_timescale = _parse_mdia_video_and_timescale(box_content)
     return is_video, curr_track_id, curr_timescale, curr_width, curr_height
@@ -157,15 +167,15 @@ def parse_moov_video_track(moov_bytes: bytes) -> tuple[int, int]:
     return (props[0], props[1])
 
 
-def _parse_tfhd_info(moof_bytes: bytes, t_pos: int, target_track_id: int) -> tuple[bool, int]:
-    flags = struct.unpack_from(">I", moof_bytes, t_pos + 8)[0] & 0xFFFFFF
-    track_id = struct.unpack_from(">I", moof_bytes, t_pos + 12)[0]
-    offset = t_pos + 16
+def parse_tfhd_info(payload: bytes, target_track_id: int) -> tuple[bool, int]:
+    """Read the fixed fields from a tfhd payload, excluding either form of box header."""
+    flags, track_id = struct.unpack_from(">II", payload)
+    offset = 8
     if flags & 0x000001:
         offset += 8
     if flags & 0x000002:
         offset += 4
-    default_sample_duration = struct.unpack_from(">I", moof_bytes, offset)[0] if (flags & 0x000008) else 0
+    default_sample_duration = struct.unpack_from(">I", payload, offset)[0] if (flags & 0x000008) else 0
     return track_id == target_track_id, default_sample_duration
 
 
@@ -185,20 +195,11 @@ def _extract_trun_first_sample_flags(
     return first_sample_flags, offset
 
 
-def _parse_trun_fragment(
-    moof_bytes: bytes,
-    t_pos: int,
-    sub_size: int,
-    t_end: int,
-    default_sample_duration: int,
-    current_sap: bool | None,
-) -> tuple[int, bool | None]:
-    flags = struct.unpack_from(">I", moof_bytes, t_pos + 8)[0] & 0xFFFFFF
-    sample_count = struct.unpack_from(">I", moof_bytes, t_pos + 12)[0]
-    offset = t_pos + 16 + (4 if (flags & 0x000001) else 0)
-    first_sample_flags, offset = _extract_trun_first_sample_flags(
-        moof_bytes, offset, t_pos + sub_size, flags, sample_count
-    )
+def parse_trun_layout(payload: bytes, current_sap: bool | None) -> tuple[int, int, int, bool, bool]:
+    """Read a trun payload prefix. Record offsets are relative to the payload."""
+    flags, sample_count = struct.unpack_from(">II", payload)
+    offset = 8 + (4 if flags & 0x000001 else 0)
+    first_sample_flags, offset = _extract_trun_first_sample_flags(payload, offset, len(payload), flags, sample_count)
     sap = current_sap
     if sap is None:
         # SAP 判定只看首个视频 trun (分片首视频样本), 后续 trun 不改写
@@ -213,14 +214,19 @@ def _parse_trun_fragment(
         + (4 if (flags & 0x400) else 0)
         + (4 if (flags & 0x800) else 0)
     )
-    if flags & 0x000100:
-        dur = sum(
-            struct.unpack_from(">I", moof_bytes, offset + i * stride)[0]
-            for i in range(sample_count)
-            if offset + i * stride + 4 <= t_end
-        )
-        return dur, sap
-    return sample_count * default_sample_duration, sap
+    return sample_count, offset, stride, bool(flags & 0x100), sap
+
+
+def _parse_trun_fragment(
+    data: bytes, start: int, end: int, default_sample_duration: int, current_sap: bool | None
+) -> tuple[int, bool]:
+    count, offset, stride, timed, sap = parse_trun_layout(data[start : min(start + 32, end)], current_sap)
+    if not timed:
+        return count * default_sample_duration, sap
+    first = start + offset
+    if first + count * stride > end:
+        raise ValueError("incomplete trun sample table")
+    return sum(struct.unpack_from(">I", data, first + i * stride)[0] for i in range(count)), sap
 
 
 def _parse_traf_video_fragment(
@@ -231,16 +237,15 @@ def _parse_traf_video_fragment(
     frag_duration = 0
     sap: bool | None = None
 
-    while t_pos + 8 <= t_end:
-        sub_size, sub_type = struct.unpack_from(">I4s", moof_bytes, t_pos)
-        if sub_size < 8 or t_pos + sub_size > t_end:
-            break
-        if sub_type == b"tfhd":
-            is_target_track, default_sample_duration = _parse_tfhd_info(moof_bytes, t_pos, target_track_id)
-        elif sub_type == b"trun" and is_target_track:
-            trun_dur, sap = _parse_trun_fragment(moof_bytes, t_pos, sub_size, t_end, default_sample_duration, sap)
+    for kind, pos, head, size in _iter_iso_boxes(moof_bytes, t_pos, t_end):
+        start, end = pos + head, pos + size
+        if kind == b"tfhd":
+            is_target_track, default_sample_duration = parse_tfhd_info(
+                moof_bytes[start : min(end, start + 32)], target_track_id
+            )
+        elif kind == b"trun" and is_target_track:
+            trun_dur, sap = _parse_trun_fragment(moof_bytes, start, end, default_sample_duration, sap)
             frag_duration += trun_dur
-        t_pos += sub_size
 
     return is_target_track, frag_duration, sap
 
@@ -265,17 +270,13 @@ def parse_moof_video_fragment_info(moof_bytes: bytes, target_track_id: int = 1) 
         b_size, _b_type = struct.unpack_from(">I4s", moof_bytes, 0)
         if b_size == 1 and end >= 16:
             pos = 16
-    while pos + 8 <= end:
-        b_size, b_type = struct.unpack_from(">I4s", moof_bytes, pos)
-        if b_size < 8 or pos + b_size > end:
-            break
-        if b_type == b"traf":
+    for kind, offset, head, size in _iter_iso_boxes(moof_bytes, pos, end):
+        if kind == b"traf":
             is_target_track, frag_duration, sap = _parse_traf_video_fragment(
-                moof_bytes, pos + 8, pos + b_size, target_track_id
+                moof_bytes, offset + head, offset + size, target_track_id
             )
             if is_target_track:
                 return frag_duration, sap
-        pos += b_size
     return 0, None
 
 
@@ -427,16 +428,20 @@ def _parse_moov_header(moov_bytes: bytes) -> tuple[int, int] | None:
     return moov_head, moov_size
 
 
-def _can_inject_mehd_into_mvex(moov_bytes: bytes, mvex_pos: int, mvex_head: int, mvex_size: int) -> bool:
-    if mvex_head == 8 and mvex_size + 16 > 0xFFFFFFFF:
-        return False
-    mvex_end = mvex_pos + mvex_size
-    sub_pos = mvex_pos + mvex_head
-    for sub_type, cur_pos, _sub_head, sub_size in _iter_iso_boxes(moov_bytes, sub_pos, mvex_end):
-        if sub_type == b"mehd":
-            return False
-        sub_pos = cur_pos + sub_size
-    return sub_pos == mvex_end
+def ensure_mehd_in_mvex(mvex: bytes, header_size: int) -> bytes:
+    """Insert a missing mehd only when the entire mvex can be checked."""
+    if header_size == 8 and len(mvex) + 16 > 0xFFFFFFFF:
+        return mvex
+    end = header_size
+    for kind, pos, _, size in _iter_iso_boxes(mvex, header_size, len(mvex)):
+        if kind == b"mehd":
+            return mvex
+        end = pos + size
+    if end != len(mvex):
+        return mvex
+    header = bytearray(mvex[:header_size])
+    struct.pack_into(">I" if header_size == 8 else ">Q", header, 0 if header_size == 8 else 8, len(mvex) + 16)
+    return bytes(header) + struct.pack(">I4sII", 16, b"mehd", 0, 0) + mvex[header_size:]
 
 
 def ensure_mvex_mehd_box(moov_bytes: bytes) -> bytes:
@@ -463,19 +468,12 @@ def ensure_mvex_mehd_box(moov_bytes: bytes) -> bytes:
         return moov_bytes
 
     mvex_pos, mvex_head, mvex_size = mvex_info
-    if not _can_inject_mehd_into_mvex(moov_bytes, mvex_pos, mvex_head, mvex_size):
+    mvex = ensure_mehd_in_mvex(moov_bytes[mvex_pos : mvex_pos + mvex_size], mvex_head)
+    if len(mvex) == mvex_size:
         return moov_bytes
-
-    # 构造 16 字节 mehd Box: size=16, type=b"mehd", version=0, flags=0, duration=0
-    mehd_box = struct.pack(">I4sBBHI", 16, b"mehd", 0, 0, 0, 0)
     moov_ba = bytearray(moov_bytes)
     struct.pack_into(">I" if moov_head == 8 else ">Q", moov_ba, 0 if moov_head == 8 else 8, moov_size + 16)
-    struct.pack_into(
-        ">I" if mvex_head == 8 else ">Q", moov_ba, mvex_pos if mvex_head == 8 else mvex_pos + 8, mvex_size + 16
-    )
-
-    insert_pos = mvex_pos + mvex_head
-    moov_ba[insert_pos:insert_pos] = mehd_box
+    moov_ba[mvex_pos : mvex_pos + mvex_size] = mvex
     return bytes(moov_ba)
 
 

@@ -1,0 +1,152 @@
+"""Strict subset of FFmpeg's fragmented AVC output eligible for early close.
+
+Every check is local to the current header or first access unit. Unsupported
+layouts can still use the normal upload and split paths.
+"""
+
+import hashlib
+import struct
+from dataclasses import dataclass
+
+from app.core.iso_bmff.fragmented import _iter_iso_boxes
+
+MAX_MOOF = 64 * 1024
+MAX_ACCESS_UNIT = 256 * 1024
+MAX_SAMPLES = 4096
+
+
+def _one(data: bytes, kind: bytes) -> bytes:
+    matches = []
+    end = 0
+    for typ, offset, head, size in _iter_iso_boxes(data, 0, len(data)):
+        end = offset + size
+        if typ == kind:
+            matches.append(data[offset + head : end])
+    if end != len(data) or len(matches) != 1:
+        raise ValueError("layout")
+    return matches[0]
+
+
+def _u32(data: bytes, offset: int) -> int:
+    return int(struct.unpack_from(">I", data, offset)[0])
+
+
+@dataclass(frozen=True)
+class Video:
+    track: int
+    scale: int
+    movie_scale: int
+    config: str
+
+    @classmethod
+    def parse(cls, box: bytes) -> "Video":
+        moov = _one(box, b"moov")
+        # A second track (including AAC) needs independent overlap/preroll proof.
+        trak = _one(moov, b"trak")
+        mdia = _one(trak, b"mdia")
+        if _one(mdia, b"hdlr")[8:12] != b"vide":
+            raise ValueError("not_video")
+        mvhd, tkhd, mdhd = _one(moov, b"mvhd"), _one(trak, b"tkhd"), _one(mdia, b"mdhd")
+        mehd = _one(_one(moov, b"mvex"), b"mehd")
+        if (
+            any(not x or x[0] for x in (mvhd, tkhd, mdhd, mehd))
+            or min(len(mvhd) - 20, len(tkhd) - 84, len(mdhd) - 20, len(mehd) - 8) < 0
+        ):
+            raise ValueError("duration_fields")
+        track, scale, movie = _u32(tkhd, 12), _u32(mdhd, 12), _u32(mvhd, 12)
+        if not all((track, scale, movie, _u32(tkhd, 76), _u32(tkhd, 80))):
+            raise ValueError("track")
+        table = _one(_one(mdia, b"minf"), b"stbl")
+        stsd = _one(table, b"stsd")
+        avc = _one(stsd[8:], b"avc1")
+        config = _one(avc[78:], b"avcC")
+        if _u32(stsd, 4) != 1 or len(config) < 7 or config[0] != 1 or config[4] & 3 != 3:
+            raise ValueError("avcc")
+        # Require out-of-band SPS and PPS, four-byte NAL lengths.
+        pos = 6
+        for kind in (7, 8):
+            count = config[5] & 31 if kind == 7 else config[pos]
+            if kind == 8:
+                pos += 1
+            if not count:
+                raise ValueError("parameter_sets")
+            for _ in range(count):
+                size = struct.unpack_from(">H", config, pos)[0]
+                pos += 2
+                if not size or pos + size > len(config) or config[pos] & 31 != kind:
+                    raise ValueError("parameter_sets")
+                pos += size
+        return cls(track, scale, movie, hashlib.sha256(config).hexdigest())
+
+
+@dataclass(frozen=True)
+class Run:
+    dts: int
+    delay: int
+    tick: int
+    duration: int
+    first_size: int
+
+    @classmethod
+    def parse(cls, moof: bytes, video: Video, seq: int, payload: int, header: int) -> "Run":
+        body = _one(moof, b"moof")
+        traf = _one(body, b"traf")
+        tfhd, tfdt, trun = _one(traf, b"tfhd"), _one(traf, b"tfdt"), _one(traf, b"trun")
+        # movenc default-base-is-moof, default duration/size/flags, one run
+        # with explicit offset, first sample flags, sizes and optional CTS.
+        flags, count, offset, first = struct.unpack_from(">4I", trun)
+        if (
+            _u32(_one(body, b"mfhd"), 4) != seq
+            or len(tfhd) != 20
+            or _u32(tfhd, 0) != 0x20038
+            or _u32(tfhd, 4) != video.track
+            or len(tfdt) != 12
+            or _u32(tfdt, 0) != 0x1000000
+            or flags not in (0x205, 0xA05)
+            or not 1 <= count <= MAX_SAMPLES
+            or offset != len(moof) + header
+            or first != 0x2000000
+        ):
+            raise ValueError("run_layout")
+        tick = _u32(tfhd, 8)
+        dts = int(struct.unpack_from(">Q", tfdt, 4)[0])
+        stride = 8 if flags & 0x800 else 4
+        if not tick or len(trun) != 16 + count * stride:
+            raise ValueError("samples")
+        delay = _u32(trun, 20) if stride == 8 else 0
+        total = 0
+        # The presentation order must be a permutation of exactly this
+        # fragment's decode slots. Reject leading pictures and cross-GOP CTS.
+        seen = bytearray(count)
+        for i in range(count):
+            at = 16 + i * stride
+            size = _u32(trun, at)
+            total += size
+            cts = _u32(trun, at + 4) if stride == 8 else 0
+            slot, rem = divmod(i * tick + cts - delay, tick)
+            if not size or rem or not 0 <= slot < count or seen[slot]:
+                raise ValueError("presentation")
+            seen[slot] = 1
+        first_size = _u32(trun, 16)
+        if total != payload or first_size > MAX_ACCESS_UNIT or count * tick > 0xFFFFFFFF:
+            raise ValueError("payload")
+        return cls(dts, delay, tick, count * tick, first_size)
+
+
+def idr_digest(sample: bytes) -> str:
+    pos = 0
+    idr = False
+    while pos < len(sample):
+        size = _u32(sample, pos)
+        pos += 4
+        if not size or pos + size > len(sample) or sample[pos] & 0x80:
+            raise ValueError("nal_length")
+        kind = sample[pos] & 31
+        if kind == 5 and sample[pos] & 0x60 and size > 1:
+            idr = True
+        elif kind not in (6, 9, 12):
+            raise ValueError("non_idr_or_inband_config")
+        pos += size
+    if not idr:
+        raise ValueError("no_idr")
+    return hashlib.sha256(sample).hexdigest()

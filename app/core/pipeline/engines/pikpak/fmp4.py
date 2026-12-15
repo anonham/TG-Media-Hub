@@ -23,6 +23,7 @@ from app.core import stream_chunk_provider as scp_mod
 from app.core import stream_readahead_proxy as srp_mod
 from app.core import stream_splitter as ss_mod
 from app.core.e2e_capture import E2ECaptureSession
+from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff import fragmented as frag_mod
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
@@ -390,6 +391,28 @@ def pipe_expiry(plan: Fmp4PartPlan, started: float, reason: str) -> fmp4_mod.Par
     )
 
 
+def _check_early_upload(uploaded: _UploadedVolume, plan: Fmp4PartPlan, kwargs: SendFileKwargs) -> None:
+    uploader, file = uploaded.uploader, uploaded.file
+    size = uploader.total_emitted_bytes
+    block = fmp4_mod.PART_SIZE
+    attrs = kwargs.get("attributes") or []
+    if (
+        not uploader.transfer
+        or uploader.transfer.confirmed != size
+        or size <= 0
+        or file.id != uploader.file_id
+        or file.name != plan.part_name
+        or file.parts != (size + block - 1) // block
+        or abs(uploaded.actual_dur - plan.duration_sec) > 0.001
+        or len(attrs) != 1
+        or not isinstance(attrs[0], types.DocumentAttributeVideo)
+        or not attrs[0].supports_streaming
+        or min(attrs[0].w, attrs[0].h) <= 0
+    ):
+        raise UnsafeCut("提前收卷的分块、文件名或视频属性异常")
+    attrs[0].duration = uploaded.actual_dur
+
+
 async def _finish_volume(
     uploaded: _UploadedVolume,
     client: Any,
@@ -403,11 +426,19 @@ async def _finish_volume(
     strict: bool,
     capture_session: E2ECaptureSession,
 ) -> None:
+    early = uploaded.uploader.early
+    if early and early.closed:
+        plan = early.closed
+        strict = True
+        capture_session.rekey_fmp4_sink(early.plan.part_name, plan.part_name)
+
     async def assemble(file: Any, kwargs: SendFileKwargs, ranges: Any) -> None:
         await stage(file, kwargs, ranges, transfer)
 
     try:
         kwargs = build_fmp4_send_kwargs(item, uploaded.uploader, plan, uploaded.actual_dur, thumb_bytes)
+        if early and (early.closed or early.expected):
+            _check_early_upload(uploaded, plan, kwargs)
         if checkpoint:
             await checkpoint(uploaded.file, kwargs, uploaded.uploader, uploaded.started, uploaded.actual_dur)
         _raise_if_control_signal(context)
@@ -421,7 +452,7 @@ async def _finish_volume(
         raise PikPakPublishFatalError("permission", f"Telegram 目标不可用 · {type(exc).__name__}") from exc
     except (UploadCancelledError, UploadPausedError, FloodError, *_SHARED_RPC_ERRORS):
         raise
-    except (fmp4_mod.PartTtlExpiredError, PikPakPublishError):
+    except (fmp4_mod.PartTtlExpiredError, PikPakPublishError, UnsafeCut):
         capture_session.discard_part_sink(plan.part_name)
         raise
     except _VOLUME_REJECTION_ERRORS as exc:
@@ -455,6 +486,7 @@ async def _attempt_fmp4_part_upload(
     transfer: TransferBudget,
     stream_started_ref: list[float] | None = None,
     strict: bool = False,
+    early: ClosePolicy | None = None,
 ) -> _UploadedVolume | tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """Queue uploads stop at confirmed video parts. The compatibility channel still sends inline."""
     uploader = fmp4_mod.ZeroDiskFmp4StreamUploader(
@@ -465,6 +497,7 @@ async def _attempt_fmp4_part_upload(
         capture_sink=capture_session.make_fmp4_sink(plan.part_name, fmp4_mod.PART_SIZE),
     )
 
+    uploader.early = early
     is_mpegts = ext in REMUX_TARGET_EXTENSIONS
     if transfer.queued and settings.PIKPAK_FMP4_PREFIX_REPAIR:
         uploader.prefix_cache = {}
@@ -488,6 +521,8 @@ async def _attempt_fmp4_part_upload(
         is_mkv=bool(ext in (".mkv", ".webm")),
         is_blind=plan.is_blind,
         force_single_input=is_mpegts,
+        auto_small_file_mode=bool(early and early.mode != "observe"),
+        pause_yield=bool(early),
         audio_copy_tracks=mpegts_audio_copy_tracks(item) if is_mpegts else None,
         # Only tag Annex B MPEG-TS HEVC as hvc1; length-prefixed MP4/MOV hev1 inputs may carry in-band parameter sets.
         video_codec=item.video_codec if is_mpegts else None,
@@ -669,6 +704,13 @@ async def _refresh_stream_url(
         return previous
 
 
+async def _retry_delay(plan: Fmp4PartPlan, context: PublishContext, attempt: int) -> None:
+    ladder = context.breathing.retry_backoff_s
+    delay = ladder[min(attempt, len(ladder) - 1)]
+    logger.info("fMP4 Part %d/%d 网络抖动退避 %.1fs 后重试...", plan.part_index, plan.total_parts, delay)
+    await _sleep_backoff_with_control_watch(context, delay)
+
+
 async def stream_fmp4_volume(
     client: Any,
     item: PublishItem,
@@ -692,6 +734,7 @@ async def stream_fmp4_volume(
     stage: Callable[..., Awaitable[None]] | None = None,
     checkpoint: Callable[..., Awaitable[None]] | None = None,
     strict: bool = False,
+    early: ClosePolicy | None = None,
 ) -> tuple[int, int, float, str | tuple[str, str] | list[str]]:
     """Retry the data stream at most twice. Only the legacy channel sends inside that retry boundary."""
     last_part_exc: Exception | None = None
@@ -734,6 +777,7 @@ async def stream_fmp4_volume(
                     transfer=transfer,
                     stream_started_ref=stream_started_ref,
                     strict=strict,
+                    early=early,
                 )
             except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
                 raise
@@ -773,6 +817,8 @@ async def stream_fmp4_volume(
             except Exception as pe:
                 if stage is not None and isinstance(pe, RPCError) and not is_file_part_missing_error(pe):
                     raise
+                if early and early.committing:
+                    raise UnconfirmedPartError("提前收卷期间中断，请按保存的子卷计划恢复") from pe
                 last_part_exc = pe
                 consecutive_part_missing = _handle_fmp4_attempt_exception(
                     pe,
@@ -810,16 +856,7 @@ async def stream_fmp4_volume(
                 )
                 return 0, result.uploader.total_emitted_bytes, result.uploader.last_speed, url
         if part_attempt < 2:
-            # 退避阶梯入 BreathingPolicy (生产代码不再感知测试环境/幽灵属性)
-            backoff_ladder = context.breathing.retry_backoff_s
-            backoff = backoff_ladder[min(part_attempt, len(backoff_ladder) - 1)]
-            logger.info(
-                "⏳ fMP4 Part %d/%d 网络抖动退避 %.1fs 后重试...",
-                plan.part_index,
-                plan.total_parts,
-                backoff,
-            )
-            await _sleep_backoff_with_control_watch(context, backoff)
+            await _retry_delay(plan, context, part_attempt)
 
     _raise_exhausted_fmp4_part_error(plan, last_part_exc)
     raise AssertionError("unreachable")

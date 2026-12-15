@@ -84,6 +84,30 @@ it('requires explicit absence confirmation before releasing an unresolved send',
   expect(tasksApi.releaseStage).toHaveBeenCalledWith('intent')
 })
 
+it('keeps conflicting receipts visible without offering deletion or release', async () => {
+  const rows = ['gone', 'held', 'sending'].map((phase) => ({
+    record_id: phase,
+    phase,
+    volume: '3.2',
+    problem: 'mapping_conflict',
+    target_problem: '',
+    dependencies: 0,
+    pending_cleanup: true,
+    overdue: false,
+    age_seconds: 0,
+    rpc_calls: 2,
+    refreshes: 0,
+  }))
+  vi.mocked(tasksApi.listStages).mockResolvedValue({ data: rows } as Awaited<ReturnType<typeof tasksApi.listStages>>)
+  const wrapper = mount(PrivateStagePanel)
+  await flushPromises()
+  expect(wrapper.findAll('[role="alert"]')).toHaveLength(3)
+  expect(wrapper.text()).toContain('暂存回执冲突')
+  expect(wrapper.text()).toContain('人工核对原频道')
+  expect(wrapper.findAll('button').map((button) => button.text())).toEqual(['刷新记录'])
+  expect(wrapper.find('input').exists()).toBe(false)
+})
+
 it('refreshes an initially empty drawer and hides actions without a source', async () => {
   const rows = ['prepared', 'gone', 'rejected'].map((phase) => ({
     record_id: phase,

@@ -270,10 +270,13 @@ class Source:
                     await self.rpc(self.client, functions.channels.DeleteMessagesRequest(self.peer, [state["source"]]))
                     if await self.exact(state["source"]):
                         raise SourceUnavailable("cleanup")
+                    await self.save(expected="held", phase="gone", source=state["source"], problem="deleted")
                 return doc
         except (UploadCancelledError, UploadPausedError, errors.FloodError, errors.UnauthorizedError):
             raise
         except Exception as exc:
+            if cleanup and isinstance(exc, ledger.StageConflict):
+                raise
             reason = exc.args[0] if isinstance(exc, SourceUnavailable) else "unreadable"
             if isinstance(exc, (errors.ForbiddenError, errors.ChannelPrivateError, errors.ChatAdminRequiredError)):
                 reason = "permission"

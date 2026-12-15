@@ -21,27 +21,33 @@
       </p>
       <p v-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
       <p v-if="row.target_problem" role="alert">目标拒绝了刷新后的媒体引用，请核对目标并重试任务。</p>
-      <input
-        v-if="row.phase === 'sending'"
-        v-model.number="ids[row.record_id]"
-        type="number"
-        min="1"
-        aria-label="原暂存消息 ID"
-        placeholder="原暂存消息 ID（可选）"
-      />
-      <n-button v-if="['sending', 'held'].includes(row.phase)" size="small" :disabled="busy" @click="review(row, false)"
-        >核对原消息</n-button
-      >
-      <n-button
-        v-if="row.phase === 'sending' && row.problem === 'unknown' && !ids[row.record_id] && !row.pending_cleanup"
-        size="small"
-        :disabled="busy"
-        @click="confirmRelease(row)"
-        >确认未发出</n-button
-      >
-      <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="confirmCleanup(row)"
-        >仅回收暂存</n-button
-      >
+      <template v-if="row.problem !== 'mapping_conflict'">
+        <input
+          v-if="row.phase === 'sending'"
+          v-model.number="ids[row.record_id]"
+          type="number"
+          min="1"
+          aria-label="原暂存消息 ID"
+          placeholder="原暂存消息 ID（可选）"
+        />
+        <n-button
+          v-if="['sending', 'held'].includes(row.phase)"
+          size="small"
+          :disabled="busy"
+          @click="review(row, false)"
+          >核对原消息</n-button
+        >
+        <n-button
+          v-if="row.phase === 'sending' && row.problem === 'unknown' && !ids[row.record_id] && !row.pending_cleanup"
+          size="small"
+          :disabled="busy"
+          @click="confirmRelease(row)"
+          >确认未发出</n-button
+        >
+        <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="confirmCleanup(row)"
+          >仅回收暂存</n-button
+        >
+      </template>
     </div>
   </section>
 </template>
@@ -71,6 +77,7 @@ const reasons: Record<string, string> = {
   unreadable: '暂不可刷新，请稍后核对',
   permission: '请检查原账号和频道权限',
   identity: '来源身份或内容已变化，请人工核对',
+  mapping_conflict: '暂存回执冲突，已保留记录。请人工核对原频道，请勿自行删除消息。',
   unknown: '请核对原频道，请勿自行删除消息。找到原消息时先填写消息 ID 核对。',
   deleted: '来源已删除，原引用过期后需补传',
   expired: '刷新后引用仍过期，请核对',

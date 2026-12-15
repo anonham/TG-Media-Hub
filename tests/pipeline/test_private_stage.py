@@ -14,6 +14,7 @@ from telethon.tl import functions, types
 from app.config import settings
 from app.core import private_stage
 from app.core.scheduler import RetryableTaskError, UploadCancelledError
+from app.db import volume_receipts
 from app.db import volume_staging as ledger
 from app.db.account_repository import SystemSettingsRepository
 from app.db.task_repository import TaskDeletionBusyError
@@ -581,10 +582,124 @@ async def test_confirmed_absence_allows_cleanup(pair):
     pair.private.messages.clear()
     req = StageAction(record_id=ledger.records()[0]["seal"])
     assert "不存在" in (await service.review_stage(req))["message"]
+    await pair.client.observe(types.UpdateMessageID(100, pair.private.posts[0].random_id))
     with pytest.raises(HTTPException):
         await service.review_stage(req)
     await service.review_stage(req.model_copy(update={"cleanup": True}))
     assert not ledger.records() and not pair.private.deletes
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+async def test_late_mapping_blocks_retirement_of_absent_source(pair, mapped):
+    if not mapped:
+        pair.private.fault = "hidden"
+    await pair.run()
+    row = ledger.records()[0]
+    op = row["stage"]
+    req = StageAction(record_id=row["seal"])
+    if not mapped:
+        await service.review_stage(req.model_copy(update={"message_id": 100}))
+    await resume(pair)
+    pair.private.messages.clear()
+    await service.review_stage(req)
+    assert ledger.read(op)["phase"] == "gone"
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(req.model_copy(update={"cleanup": True}))
+    assert caught.value.status_code == 409 and "人工核对" in caught.value.detail
+    state = ledger.read(op)
+    assert state["mid"] == (-1 if mapped else 101) and state["source"] == 100
+    assert not pair.private.deletes
+    assert (await service.inspect_stages())[0].problem == "mapping_conflict"
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+async def test_mapping_during_retirement_preserves_latest_evidence(pair, monkeypatch, deleted):
+    await pair.run()
+    await resume(pair)
+    row = ledger.records()[0]
+    op = row["stage"]
+    if not deleted:
+        pair.private.messages.clear()
+    retire = ledger.retire
+
+    def late_mapping(stage):
+        volume_receipts.record_update(stage["sender"], stage["random_id"], 101)
+        retire(stage)
+
+    monkeypatch.setattr(ledger, "retire", late_mapping)
+    req = StageAction(record_id=row["seal"], cleanup=True)
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(req)
+    assert caught.value.status_code == 409 and "人工核对" in caught.value.detail
+    assert ledger.read(op)["mid"] == -1 and ledger.pending(ledger.read(op))
+    with pytest.raises(HTTPException):
+        await service.review_stage(req)
+    assert pair.private.deletes == ([[100]] if deleted else [])
+
+
+async def test_conflict_during_delete_readback_keeps_receipt(pair, monkeypatch):
+    await pair.run()
+    await resume(pair)
+    row = ledger.records()[0]
+    op = row["stage"]
+    original = private_stage.Source.exact
+
+    async def late_mapping(source, mid):
+        msg = await original(source, mid)
+        if msg is None:
+            await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+        return msg
+
+    monkeypatch.setattr(private_stage.Source, "exact", late_mapping)
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(StageAction(record_id=row["seal"], cleanup=True))
+    assert caught.value.status_code == 409 and "人工核对" in caught.value.detail
+    assert ledger.read(op)["mid"] == -1 and pair.private.deletes == [[100]]
+    assert (await service.inspect_stages())[0].problem == "mapping_conflict"
+
+
+@pytest.mark.parametrize("phase", ["prepared", "rejected"])
+async def test_unexpected_receipt_pins_unsent_stage(pair, phase):
+    if phase == "prepared":
+        pair.private.channel.creator = False
+        await pair.run()
+    else:
+        pair.private.fault = "flood"
+        with pytest.raises(RetryableTaskError):
+            await pair.run()
+    row = ledger.records()[0]
+    assert row["phase"] == phase
+    op = row["stage"]
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    if phase == "prepared":
+        with pytest.raises(ledger.StageConflict):
+            ledger.update(op, expected="prepared", phase="sending")
+    await resume(pair)
+    assert nodes()["3.1"]["message"] and nodes()["3.2"]["message"]
+    assert ledger.read(op)["mid"] == 101 and ledger.pending(ledger.read(op))
+    assert (await service.inspect_stages())[0].problem == "mapping_conflict"
+
+
+async def test_conflict_survives_final_target_confirmation(pair):
+    await pair.run()
+    row = ledger.records()[0]
+    op = row["stage"]
+    pair.private.messages.clear()
+    await service.review_stage(StageAction(record_id=row["seal"]))
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    result = await resume(pair)
+    assert len(result.message_ids) == 6
+    state = ledger.read(op)
+    assert state["mid"] == -1 and ledger.pending(state)
+    assert (await service.inspect_stages("task"))[0].problem == "mapping_conflict"
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+    Repo.update_status("task", "completed")
+    assert not Repo.clear_finished()
+    with pytest.raises(TaskDeletionBusyError):
+        Repo.delete("task")
+    assert ledger.read(op) == state
+    assert pair.reads == ["part003-02"] and not pair.private.deletes
 
 
 async def test_immutable_receipt_fields_and_logging(pair, monkeypatch, caplog):

@@ -30,7 +30,7 @@ async def inspect_stages(task_id: str | None = None) -> list[StageStatus]:
                 volume=row["stage"]["volume"],
                 phase="sending" if row["phase"] == "released" and row["mid"] else row["phase"],
                 target_problem=ledger.target_problem(row, task_id),
-                problem=row["problem"],
+                problem="mapping_conflict" if ledger.mapping_conflict(row) else row["problem"],
                 age_seconds=age,
                 overdue=age >= 7 * 86400,
                 pending_cleanup=ledger.pending(row),
@@ -70,6 +70,8 @@ async def log_backlog(op: Record) -> None:
 
 
 async def perform_review(row: Record, req: StageAction) -> str:
+    if ledger.mapping_conflict(row):
+        raise ledger.StageConflict("暂存映射冲突")
     if req.cleanup and not ledger.pending(row):
         raise HTTPException(409, "暂存仍有未交付依赖")
     if row["phase"] in ("prepared", "rejected") or (row["phase"] == "released" and not row["mid"]):
@@ -121,6 +123,8 @@ async def review_stage(req: StageAction) -> Record:
             return {"status": "success", "message": message}
         except HTTPException:
             raise
+        except ledger.StageConflict:
+            raise HTTPException(409, "暂存回执或依赖已变化，请刷新记录并人工核对原频道") from None
         except Exception as exc:
             action = "release" if req.confirm_absent else "cleanup" if req.cleanup else "review"
             logger.warning("fMP4 private stage action=%s failed (%s)", action, type(exc).__name__)

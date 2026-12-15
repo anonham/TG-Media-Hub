@@ -68,6 +68,20 @@ def pending(state: Record) -> bool:
     return bool(state["deps"]) and all(d["confirmed"] for d in state["deps"])
 
 
+def mapping_conflict(state: Record) -> bool:
+    """Raw updates may change the mapping even after a source was verified absent."""
+    mid, source = state["mid"], state["source"]
+    if state["phase"] in ("prepared", "rejected"):
+        return bool(mid or source)
+    if state["phase"] == "gone" and source <= 0:
+        return True
+    return mid < 0 or (source > 0 and mid not in (0, source))
+
+
+def _can_retire(state: Record) -> bool:
+    return pending(state) and state["phase"] in ("gone", "prepared", "rejected") and not mapping_conflict(state)
+
+
 def reusable(binding: str, peer: int) -> Record | None:
     for state in records():
         op: Record = state["stage"]
@@ -76,6 +90,7 @@ def reusable(binding: str, peer: int) -> Record | None:
             and op["peer"] == peer
             and state["phase"] == "held"
             and not state["problem"]
+            and not mapping_conflict(state)
             and not pending(state)
         ):
             return op
@@ -113,7 +128,7 @@ def _attach(state: Record | None, op: Record, dep: Record, identity: Record, v: 
             rpc=0,
             refreshed=0,
         )
-    elif state["phase"] != "held" or pending(state) or state["problem"]:
+    elif state["phase"] != "held" or pending(state) or state["problem"] or mapping_conflict(state):
         raise ValueError("暂存来源不可共享")
     state["deps"].append(dep)
     return state
@@ -166,7 +181,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
                 continue
             _advance(state, dep, v, confirmed)
         if state:
-            if pending(state) and state["phase"] in ("gone", "prepared", "rejected"):
+            if _can_retire(state):
                 cursor.execute("DELETE FROM system_settings WHERE key=?", (key(op),))
             else:
                 _store(cursor, state)
@@ -237,7 +252,7 @@ def update(
         state = _load(cursor, op)
         if not state or (expected and state["phase"] != expected):
             raise StageConflict("暂存状态已变化")
-        if phase in ("prepared", "rejected") and (state["mid"] or state["source"]):
+        if phase in ("prepared", "sending", "rejected") and (state["mid"] or state["source"]):
             raise StageConflict("暂存映射已变化")
         if source is not None:
             if source <= 0 or state["mid"] not in (0, source) or state["source"] not in (0, source):
@@ -258,6 +273,7 @@ def update(
 def retire(op: Record) -> None:
     with db_immediate_tx() as cursor:
         state = _load(cursor, op)
-        if not state or not pending(state):
-            raise ValueError("仍有卷依赖暂存")
+        # Read and retire in the same write transaction. Never trust a pre-RPC snapshot.
+        if not state or state["phase"] != "gone" or not _can_retire(state):
+            raise StageConflict("暂存回收条件已变化")
         cursor.execute("DELETE FROM system_settings WHERE key=?", (key(op),))

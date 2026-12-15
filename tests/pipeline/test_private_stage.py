@@ -2,8 +2,9 @@
 
 import asyncio
 import copy
+from threading import Event
 from types import SimpleNamespace as Obj
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
@@ -31,6 +32,8 @@ def stage_send(state, req):
     assert isinstance(req, functions.messages.SendMediaRequest)
     assert isinstance(req.media, types.InputMediaDocument)
     state.posts.append(req)
+    if state.fault == "absent":
+        raise TimeoutError
     if state.fault == "flood":
         raise errors.FloodWaitError(req, capture=12)
     msg = Obj(
@@ -105,7 +108,9 @@ def pair(queue_case, monkeypatch):
         return await send(self, req)
 
     monkeypatch.setattr(Telegram, "__call__", rpc)
-    monkeypatch.setattr(service.client_manager, "get_account", lambda _: Obj(is_flood_locked=lambda: False))
+    monkeypatch.setattr(
+        service.client_manager, "get_account", lambda _: Obj(account_id=7, is_flood_locked=lambda: False)
+    )
     monkeypatch.setattr(service.client_manager, "get_client_for_task", AsyncMock(return_value=client))
     case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
     case.fail["part003-02"] = TimeoutError()
@@ -362,3 +367,126 @@ async def test_stage_refresh_edit_refusal_appends_same_document(pair):
     ]
     assert edit.id == 320 and edit.media.id == append.media.id and append.media.id.file_reference == b"renewed"
     assert pair.reads == ["part003-02"] and pair.client.messages[320].photo
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_operator_release_and_late_mapping(pair, expired):
+    pair.private.fault = "absent"
+    await pair.run()
+    row = ledger.records()[0]
+    op = row["stage"]
+    assert row["phase"] == "sending" and row["problem"] == "unknown"
+    req = StageAction(record_id=row["seal"], confirm_absent=True)
+    with pytest.raises(HTTPException):
+        await service.review_stage(req)
+    Repo.update_status("task", "failed")
+    await service.review_stage(req)
+    assert ledger.read(op)["phase"] == "released"
+    pair.private.fault = ""
+    pair.private.expire = int(expired)
+    result = await resume(pair)
+    assert pair.reads == ["part003-02"]
+    if expired:
+        assert "3.1" in result.missing_volumes and not nodes()["3.1"].get("pending")
+        assert len((await resume(pair)).message_ids) == 6
+        assert pair.reads == ["part003-01"]
+    else:
+        assert len(result.message_ids) == 6
+    assert len([r for r in pair.private.posts if r.random_id == op["random_id"]]) == 1
+    assert not pair.private.deletes and not any(r["stage"] == op for r in ledger.records())
+    await pair.client.observe(types.UpdateMessageID(112, op["random_id"]))
+    assert any(r["stage"] == op for r in ledger.records())
+
+
+@pytest.mark.parametrize("fault", ["protected", "late", "changed", "permission"])
+async def test_operator_cannot_release_ambiguous_match(pair, fault):
+    pair.private.fault = "hidden"
+    await pair.run()
+    row = ledger.records()[0]
+    pair.private.fault = ""
+    Repo.update_status("task", "failed")
+    if fault == "protected":
+        pair.private.messages[100].noforwards = True
+    elif fault == "late":
+        await pair.client.observe(types.UpdateMessageID(100, row["stage"]["random_id"]))
+        pair.private.messages.clear()
+    elif fault == "permission":
+        pair.private.channel.creator = False
+        pair.private.messages.clear()
+    else:
+        pair.private.messages[100].message = "manual"
+    with pytest.raises(HTTPException):
+        await service.review_stage(StageAction(record_id=row["seal"], confirm_absent=True))
+    assert ledger.records()[0]["phase"] == "sending" and not pair.private.deletes
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_cancel_during_sending_commit(pair, monkeypatch, timed_out):
+    start, go = Event(), Event()
+    original = ledger.update
+
+    def blocked(op, **kwargs):
+        if kwargs.get("phase") == "sending":
+            start.set()
+            assert go.wait(5)
+        return original(op, **kwargs)
+
+    monkeypatch.setattr(ledger, "update", blocked)
+    deadline = asyncio.timeout(None)
+
+    async def run():
+        async with deadline:
+            await pair.run()
+
+    task = asyncio.create_task(run())
+    assert await asyncio.to_thread(start.wait, 5)
+    if timed_out:
+        deadline.reschedule(asyncio.get_running_loop().time())
+    else:
+        task.cancel()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    go.set()
+    with pytest.raises(TimeoutError if timed_out else asyncio.CancelledError):
+        await task
+    assert not pair.private.posts and ledger.records()[0]["phase"] == "prepared"
+    await pair.run()
+    assert len(pair.private.posts) == 1
+
+
+async def test_stale_review_cannot_reopen_deleted_source(pair, monkeypatch):
+    await pair.run()
+    op = nodes()["3.1"]["stage"]
+    source = private_stage.Source(pair.client, op)
+
+    async def stale(mid):
+        ledger.update(op, expected="held", phase="gone", problem="deleted", source=mid)
+        return pair.private.messages[mid]
+
+    monkeypatch.setattr(source, "exact", stale)
+    assert await source.run() is None
+    assert ledger.read(op)["phase"] == "gone"
+
+
+@pytest.mark.parametrize("premium", [True, False])
+async def test_telegram_cooldown_and_stats_isolation(pair, monkeypatch, premium):
+    await pair.run()
+    row = ledger.records()[0]
+    monkeypatch.setattr(service, "_premium_until", {})
+    monkeypatch.setattr(service.task_scheduler, "is_pikpak_in_cooldown", lambda: True)
+    global_lock = Mock()
+    mark = Mock()
+    monkeypatch.setattr(service.task_scheduler, "set_pikpak_cooldown", global_lock)
+    monkeypatch.setattr(service.client_manager, "mark_flood_wait", mark)
+    exc = errors.FloodPremiumWaitError if premium else errors.FloodWaitError
+    pair.client.get_entity.side_effect = exc(None, capture=9)
+    monkeypatch.setattr(ledger, "update", Mock(side_effect=RuntimeError("metrics")))
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(StageAction(record_id=row["seal"]))
+    assert caught.value.headers == {"Retry-After": "9"}
+    global_lock.assert_not_called()
+    if premium:
+        mark.assert_not_called()
+        assert service._premium_until[41] > 0
+    else:
+        mark.assert_called_once_with(7, 9)

@@ -3384,6 +3384,10 @@ export type StageAction = {
      */
     cleanup?: boolean;
     /**
+     * Confirm Absent
+     */
+    confirm_absent?: boolean;
+    /**
      * Message Id
      */
     message_id?: number | null;

@@ -166,6 +166,7 @@ class StageStatus(BaseModel):
 class StageAction(BaseModel):
     record_id: str = Field(pattern="^[a-f0-9]{64}$")
     cleanup: bool = False
+    confirm_absent: bool = False
     message_id: int | None = Field(default=None, gt=0, le=2147483647)
 
 

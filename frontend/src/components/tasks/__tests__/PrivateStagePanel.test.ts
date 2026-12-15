@@ -1,10 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
+import { dialog } from '@/utils/discreteApi'
 import { tasksApi } from '@/api'
 import PrivateStagePanel from '../drawer/PrivateStagePanel.vue'
 
-vi.mock('@/api', () => ({ tasksApi: { listStages: vi.fn(), reviewStage: vi.fn() } }))
-vi.mock('@/utils/discreteApi', () => ({ message: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('@/api', () => ({ tasksApi: { listStages: vi.fn(), reviewStage: vi.fn(), releaseStage: vi.fn() } }))
+vi.mock('@/utils/discreteApi', () => ({ dialog: { warning: vi.fn() }, message: { success: vi.fn(), error: vi.fn() } }))
 
 it('separates source review from cleanup and reloads only staging records', async () => {
   const row = {
@@ -44,4 +45,34 @@ it('separates source review from cleanup and reloads only staging records', asyn
   await flushPromises()
   expect(tasksApi.reviewStage).toHaveBeenCalledWith('opaque', true, undefined)
   expect(wrapper.text()).toBe('')
+})
+
+it('requires explicit absence confirmation before releasing an unresolved send', async () => {
+  const row = {
+    record_id: 'intent',
+    volume: '2.1',
+    phase: 'sending',
+    problem: 'unknown',
+    dependencies: 1,
+    pending_cleanup: false,
+    overdue: false,
+    age_seconds: 100,
+    rpc_calls: 3,
+    refreshes: 0,
+  }
+  vi.mocked(tasksApi.listStages).mockResolvedValue({ data: [row] } as Awaited<ReturnType<typeof tasksApi.listStages>>)
+  vi.mocked(tasksApi.releaseStage).mockResolvedValue({ data: { status: 'ok' } } as Awaited<
+    ReturnType<typeof tasksApi.releaseStage>
+  >)
+  const wrapper = mount(PrivateStagePanel)
+  await flushPromises()
+  expect(wrapper.text()).toContain('请勿自行删除')
+  await wrapper
+    .findAll('button')
+    .find((b) => b.text() === '确认未发出')!
+    .trigger('click')
+  expect(tasksApi.releaseStage).not.toHaveBeenCalled()
+  const options = vi.mocked(dialog.warning).mock.calls.at(-1)![0]
+  await (options.onPositiveClick as () => Promise<void>)()
+  expect(tasksApi.releaseStage).toHaveBeenCalledWith('intent')
 })

@@ -5127,6 +5127,11 @@
             "title": "Cleanup",
             "type": "boolean"
           },
+          "confirm_absent": {
+            "default": false,
+            "title": "Confirm Absent",
+            "type": "boolean"
+          },
           "message_id": {
             "anyOf": [
               {

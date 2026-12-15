@@ -138,6 +138,29 @@ class Source:
             raise SourceUnavailable("identity")
         return msg
 
+    async def finish_write(self, **changes: Any) -> asyncio.CancelledError | None:
+        """Drain the SQLite writer through repeated cancellation before deciding whether to send."""
+        writer = asyncio.create_task(self.save(**changes))
+        cancelled = None
+        while True:
+            try:
+                await asyncio.shield(writer)
+                return cancelled
+            except asyncio.CancelledError as exc:
+                if writer.cancelled():
+                    raise
+                cancelled = exc
+
+    async def start_send(self) -> None:
+        cancelled = await self.finish_write(expected="prepared", phase="sending")
+        try:
+            if cancelled:
+                raise cancelled
+            self.check()
+        except (asyncio.CancelledError, UploadCancelledError, UploadPausedError):
+            await self.finish_write(expected="sending", phase="prepared")
+            raise
+
     async def send(self, media: Any) -> None:
         # Probe read access before creating an extra message. Only the prepared -> sending
         # winner can issue the RPC. After an ambiguous outcome we only ever read.
@@ -145,12 +168,7 @@ class Source:
         op = self.op
         request = functions.messages.SendMediaRequest(self.peer, media, op["caption"], random_id=op["random_id"])
         self.check()
-        await self.save(expected="prepared", phase="sending")
-        try:
-            self.check()
-        except (UploadCancelledError, UploadPausedError):
-            await self.save(expected="sending", phase="prepared")
-            raise
+        await self.start_send()
         try:
             self.calls += 1
             result = await self.client(request)
@@ -159,13 +177,33 @@ class Source:
         except errors.RandomIdDuplicateError:
             return
         except (errors.BadRequestError, errors.ForbiddenError, errors.FloodError, errors.UnauthorizedError):
-            await self.save(phase="rejected", problem="rejected")
+            try:
+                await self.save(expected="sending", phase="rejected", problem="rejected")
+            except Exception as error:
+                logger.warning("暂存拒绝回执未写入，保留原意图 (%s)", type(error).__name__)
             raise
         except Exception:
             return
         for update in getattr(result, "updates", []):
             if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
                 await asyncio.to_thread(volume_receipts.record_update, op["sender"], op["random_id"], update.id)
+
+    async def candidates(self) -> list[Any]:
+        recent = await self.rpc(self.client.get_messages, self.peer, limit=100)
+        # A replaced, protected or edited candidate is evidence, never absence.
+        return [
+            msg
+            for msg in recent
+            if self.op["caption"] in (getattr(msg, "message", "") or "")
+            or getattr(getattr(msg, "document", None), "id", None) == self.op["media_id"]
+        ]
+
+    async def release(self) -> None:
+        async with asyncio.timeout(30):
+            await self.connect()
+            if await self.candidates():
+                raise SourceUnavailable("identity")
+            await asyncio.to_thread(ledger.release, self.op)
 
     async def resolve(self, state: Record, reviewed: int | None) -> Any:
         mid = state["source"] or state["mid"]
@@ -174,19 +212,44 @@ class Source:
         if reviewed and not mid:
             mid = reviewed
         if not mid:
-            recent = await self.rpc(self.client.get_messages, self.peer, limit=100)
-            found = [msg.id for msg in recent if self.matches(msg)]
-            if len(found) != 1:
+            recent = await self.candidates()
+            if not recent and state["phase"] == "released":
+                current = await asyncio.to_thread(ledger.read, self.op)
+                if current["phase"] != "released" or current["mid"] or current["source"]:
+                    raise ledger.StageConflict("暂存映射已变化")
+                return None
+            if not recent:
                 raise SourceUnavailable("unknown")
-            mid = found[0]
+            if len(recent) != 1 or not self.matches(recent[0]):
+                raise SourceUnavailable("identity")
+            mid = recent[0].id
         msg = await self.exact(mid)
         if not msg:
             if not (state["mid"] or state["source"]):
                 raise SourceUnavailable("unknown")
-            await self.save(phase="gone", problem="deleted", source=mid)
+            await self.save(expected=state["phase"], phase="gone", problem="deleted", source=mid)
             return None
-        await self.save(phase="held", source=mid, problem="")
+        await self.save(expected=state["phase"], phase="held", source=mid, problem="")
         return msg.document
+
+    async def reverify(self, state: Record, reviewed: int | None) -> Any:
+        try:
+            return await self.resolve(state, reviewed)
+        except ledger.StageConflict:
+            # An overlapping read may have advanced the phase. Verify the winner once.
+            fresh = await asyncio.to_thread(ledger.read, self.op)
+            if fresh["phase"] == "gone":
+                return None
+            if fresh["phase"] not in ("sending", "held", "released"):
+                raise
+            return await self.resolve(fresh, reviewed)
+
+    async def account_calls(self) -> None:
+        try:
+            await self.save(rpc=self.calls)
+        except Exception as exc:
+            logger.warning("暂存调用计数写入失败 (%s)", type(exc).__name__)
+        logger.info("fMP4 private stage rpc=%d age_s=%d", self.calls, time.time() - self.op["created"])
 
     async def run(self, *, media: Any = None, cleanup: bool = False, reviewed: int | None = None) -> Any:
         op = self.op
@@ -201,7 +264,7 @@ class Source:
                 if state["phase"] == "prepared":
                     await self.send(media)
                     state = await asyncio.to_thread(ledger.read, op)
-                doc = await self.resolve(state, reviewed)
+                doc = await self.reverify(state, reviewed)
                 if cleanup and doc:
                     state = await asyncio.to_thread(ledger.read, op)
                     if not ledger.pending(state) or state["mid"] != state["source"]:
@@ -217,10 +280,10 @@ class Source:
             reason = exc.args[0] if isinstance(exc, SourceUnavailable) else "unreadable"
             if isinstance(exc, (errors.ForbiddenError, errors.ChannelPrivateError, errors.ChatAdminRequiredError)):
                 reason = "permission"
-            await self.save(problem=reason)
+            try:
+                await self.save(expected=state["phase"], problem=reason)
+            except ledger.StageConflict:
+                logger.info("暂存状态已变化，未覆盖新回执")
             raise SourceUnavailable(reason) from None
         finally:
-            await self.save(rpc=self.calls)
-            logger.info(
-                "fMP4 private stage rpc=%d age_s=%d cleanup=%s", self.calls, time.time() - op["created"], cleanup
-            )
+            await self.account_calls()

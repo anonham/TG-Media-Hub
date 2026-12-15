@@ -376,6 +376,13 @@ export const tasksApi = {
   listStages(taskId?: string) {
     return listStagesApiTasksStagingRecordsGet({ query: { task_id: taskId }, throwOnError: true })
   },
+  releaseStage(record_id: string) {
+    return reviewStagingApiTasksStagingReviewPost({
+      body: { record_id, confirm_absent: true },
+      timeout: 45000,
+      throwOnError: true,
+    })
+  },
   reviewStage(record_id: string, cleanup: boolean, message_id?: number) {
     return reviewStagingApiTasksStagingReviewPost({
       body: { record_id, cleanup, message_id },

@@ -338,6 +338,11 @@ class VolumeDelivery:
         except private_stage.SourceUnavailable:
             raise PendingReceipt("私有暂存待核对，保留原卷") from None
         if not doc:
+            if expired and state["phase"] == "released":
+                discard_media(v)
+                v.update(gap="解除暂存后原引用过期，请手动补传", attempt=self.context.repair_id)
+                await self.save()
+                raise PendingReceipt("原引用过期，等待手动补传")
             return False
         v["media"].update(reference(doc))
         await self.save()

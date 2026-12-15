@@ -62,7 +62,7 @@
 | `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
 | `GET` | `/api/tasks/staging/records` | 本地私有暂存摘要 | 可选 `task_id`，不传时包括孤儿记录。仅返回记录标识、卷号、阶段、异常、时长、超期、待回收、依赖数、调用与刷新计数 |
-| `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。可选 `message_id` 仅提示核对原频道消息。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。返回 status、message，缺记录 404，冲突或无法核验 409 |
+| `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。仅人工确认原频道未发出且任务已停止时可传 `confirm_absent=true` 解除暂存阻塞，不可与回收或消息 ID 同用。可选 `message_id` 仅提示核对原频道消息。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。返回 status、message，缺记录 404，冲突或无法核验 409 |
 | `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |

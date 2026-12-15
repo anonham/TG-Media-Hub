@@ -14,6 +14,10 @@ from app.db.volume_receipts import PREFIX, intent_key
 from app.volume_plan import Record, children_by_parent, digest, leaves
 
 
+class StageConflict(ValueError):
+    """The caller must reload the original source before acting on stale evidence."""
+
+
 def key(op: Record) -> str:
     return intent_key(op["sender"], op["random_id"])
 
@@ -48,11 +52,17 @@ def _rows(cursor: sqlite3.Cursor) -> list[Record]:
 
 def records(task: str | None = None) -> list[Record]:
     with db_cursor() as cursor:
-        return [s for s in _rows(cursor) if task is None or any(d["task"] == task for d in s["deps"])]
+        return [s for s in _rows(cursor) if active(s) and (task is None or any(d["task"] == task for d in s["deps"]))]
+
+
+def active(state: Record) -> bool:
+    # Keep manually released intents indexed. A late raw update reopens reconciliation
+    # even after file settlement and task deletion.
+    return not (state["phase"] == "released" and not state["mid"] and pending(state))
 
 
 def protected_tasks(cursor: sqlite3.Cursor) -> set[str]:
-    return {d["task"] for s in _rows(cursor) for d in s["deps"]}
+    return {d["task"] for s in _rows(cursor) if active(s) for d in s["deps"]}
 
 
 def pending(state: Record) -> bool:
@@ -154,15 +164,60 @@ def read(op: Record) -> Record:
         return state
 
 
+def release(op: Record) -> None:
+    """Record a manual absence decision without discarding the send intent."""
+    with db_immediate_tx() as cursor:
+        state = _load(cursor, op)
+        if (
+            not state
+            or state["phase"] != "sending"
+            or state["source"]
+            or state["mid"]
+            or len(state["deps"]) != 1
+            or pending(state)
+        ):
+            raise StageConflict("暂存映射已变化")
+        dep = state["deps"][0]
+        row = cursor.execute(
+            "SELECT params_json FROM task_queue WHERE id=? AND status IN ('failed','paused','cancelled')",
+            (dep["task"],),
+        ).fetchone()
+        plans = json.loads(row[0]).get("volume_plans", {}) if row else {}
+        leaf = next(
+            (
+                v
+                for plan in plans.values()
+                if plan["token"] == dep["token"]
+                for v in plan["volumes"]
+                if v["key"] == dep["volume"]
+            ),
+            None,
+        )
+        if (
+            not leaf
+            or leaf.get("stage") != op
+            or leaf.get("binding") != op["binding"]
+            or leaf.get("pending")
+            or leaf.get("message")
+            or leaf.get("stage_retired")
+            or leaf["media"].get("protected")
+        ):
+            raise StageConflict("请先停止任务并核对目标回执")
+        state.update(phase="released", problem="", released_at=time.time())
+        _store(cursor, state)
+
+
 def update(op: Record, *, expected: str = "", rpc: int = 0, refresh: bool = False, **changes: Any) -> Record:
     with db_immediate_tx() as cursor:
         state = _load(cursor, op)
         if not state or (expected and state["phase"] != expected):
-            raise ValueError("暂存状态已变化")
+            raise StageConflict("暂存状态已变化")
+        if changes.get("phase") in ("prepared", "rejected") and (state["mid"] or state["source"]):
+            raise StageConflict("暂存映射已变化")
         if changes.get("source") and (
             state["mid"] not in (0, changes["source"]) or state["source"] not in (0, changes["source"])
         ):
-            raise ValueError("暂存映射冲突")
+            raise StageConflict("暂存映射冲突")
         state.update(changes)
         state["rpc"] += rpc
         state["refreshed"] += int(refresh)

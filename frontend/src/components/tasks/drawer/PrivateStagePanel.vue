@@ -25,6 +25,13 @@
         placeholder="原暂存消息 ID（可选）"
       />
       <n-button size="small" :disabled="busy" @click="review(row, false)">核对原消息</n-button>
+      <n-button
+        v-if="row.phase === 'sending' && row.problem === 'unknown' && !ids[row.record_id] && !row.pending_cleanup"
+        size="small"
+        :disabled="busy"
+        @click="confirmRelease(row)"
+        >确认未发出</n-button
+      >
       <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="review(row, true)"
         >仅回收暂存</n-button
       >
@@ -37,7 +44,7 @@ import { onMounted, ref } from 'vue'
 import { NButton } from 'naive-ui'
 import { tasksApi } from '@/api'
 import type { StageStatus } from '@/api/gen'
-import { message } from '@/utils/discreteApi'
+import { dialog, message } from '@/utils/discreteApi'
 import { errDetail } from '@/utils/errors'
 
 const props = defineProps<{ taskId?: string }>()
@@ -48,6 +55,7 @@ const failed = ref(false)
 const phases: Record<string, string> = {
   prepared: '等待暂存',
   sending: '暂存回执待核对',
+  released: '已解除阻塞，保留暂存意图',
   held: '已暂存，等待交付',
   gone: '来源已删除',
   rejected: '暂存被拒绝',
@@ -56,7 +64,7 @@ const reasons: Record<string, string> = {
   unreadable: '暂不可刷新，请稍后核对',
   permission: '请检查原账号和频道权限',
   identity: '来源身份或内容已变化，请人工核对',
-  unknown: '无法确认发送映射，请在原频道核对。缺少映射时请手动回收后再核验。',
+  unknown: '请核对原频道，请勿自行删除消息。找到原消息时先填写消息 ID 核对。',
   deleted: '来源已删除，原引用过期后需补传',
   expired: '刷新后引用仍过期，请核对',
   rejected: '暂存被拒绝，已保留原引用',
@@ -74,15 +82,27 @@ async function load() {
     busy.value = false
   }
 }
-async function review(row: StageStatus, cleanup: boolean) {
+function confirmRelease(row: StageStatus) {
+  dialog.warning({
+    title: '确认原频道没有这条消息？',
+    content:
+      '请先停止任务，检查原频道完整记录。仅在确认未发出后解除阻塞。系统会保留发送意图，重试时复用原媒体。引用过期需手动补缺卷。',
+    positiveText: '确认未发出并解除阻塞',
+    negativeText: '继续核对',
+    onPositiveClick: () => review(row, false, true),
+  })
+}
+async function review(row: StageStatus, cleanup: boolean, release = false) {
   if (busy.value) return
   busy.value = true
   try {
-    const { data } = await tasksApi.reviewStage(
-      row.record_id,
-      cleanup,
-      row.phase === 'sending' ? ids.value[row.record_id] || undefined : undefined,
-    )
+    const { data } = release
+      ? await tasksApi.releaseStage(row.record_id)
+      : await tasksApi.reviewStage(
+          row.record_id,
+          cleanup,
+          row.phase === 'sending' ? ids.value[row.record_id] || undefined : undefined,
+        )
     message.success(data.message || '核对完成')
   } catch (error) {
     message.error(errDetail(error, '暂存核对失败'))

@@ -36,6 +36,8 @@ import {
   getSettingsApiSettingsGet,
   updateSettingsApiSettingsPut,
   verifyTransitSettingsApiSettingsVerifyTransitPost,
+  listStagesApiTasksStagingRecordsGet,
+  reviewStagingApiTasksStagingReviewPost,
   getTasksApiTasksGet,
   getTaskApiTasksTaskIdGet,
   getTaskLogsApiTasksTaskIdLogsGet,
@@ -370,6 +372,16 @@ export const tasksApi = {
   },
   retryMissing(taskId: string) {
     return retryMissingApiTasksTaskIdRetryMissingPost({ path: { task_id: taskId }, throwOnError: true })
+  },
+  listStages(taskId?: string) {
+    return listStagesApiTasksStagingRecordsGet({ query: { task_id: taskId }, throwOnError: true })
+  },
+  reviewStage(record_id: string, cleanup: boolean, message_id?: number) {
+    return reviewStagingApiTasksStagingReviewPost({
+      body: { record_id, cleanup, message_id },
+      timeout: 45000,
+      throwOnError: true,
+    })
   },
   retryCleanup(taskId: string) {
     // Each provider verification can exceed the default 30s HTTP timeout.

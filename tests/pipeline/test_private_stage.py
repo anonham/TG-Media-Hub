@@ -1,0 +1,364 @@
+"""Two independent Telegram channels with deliberately overlapping message numbers."""
+
+import asyncio
+import copy
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+from telethon import errors
+from telethon.tl import functions, types
+
+from app.config import settings
+from app.core import private_stage
+from app.core.scheduler import RetryableTaskError, UploadCancelledError
+from app.db import volume_staging as ledger
+from app.db.account_repository import SystemSettingsRepository
+from app.db.task_repository import TaskDeletionBusyError
+from app.db.task_repository import TaskQueueRepository as Repo
+from app.models.task import StageAction, TaskResponse
+from app.services import private_stage_service as service
+from app.volume_plan import card_binding
+from pipeline import test_volume_recovery as recovery
+from pipeline.test_volume_recovery import Telegram, nodes, params, pipe, repair
+
+queue_case = recovery.case
+PEER = -1000000000456
+
+
+def stage_send(state, req):
+    assert isinstance(req, functions.messages.SendMediaRequest)
+    assert isinstance(req.media, types.InputMediaDocument)
+    state.posts.append(req)
+    if state.fault == "flood":
+        raise errors.FloodWaitError(req, capture=12)
+    msg = Obj(
+        id=100,
+        peer_id=types.PeerChannel(456),
+        out=True,
+        message=req.message,
+        document=Obj(id=req.media.id.id, access_hash=74, file_reference=b"renewed"),
+    )
+    state.messages[100] = msg
+    if state.fault == "hidden":
+        raise TimeoutError
+    if state.fault == "cancel":
+        raise asyncio.CancelledError
+    return Obj(updates=[types.UpdateMessageID(100, req.random_id)])
+
+
+@pytest.fixture
+def pair(queue_case, monkeypatch):
+    case = queue_case
+    client = case.client
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", True)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", "41")
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", str(PEER))
+    channel = types.Channel(456, "private", types.ChatPhotoEmpty(), None, broadcast=True, creator=True, access_hash=9)
+    state = Obj(messages={}, posts=[], deletes=[], channel=channel, fault="", reads=[], protected=False, expire=0)
+    case.private = state
+
+    async def entity(peer):
+        assert peer == PEER
+        return channel
+
+    client.get_entity = AsyncMock(side_effect=entity)
+    target_read = client.get_messages
+
+    async def read(peer, **kwargs):
+        if peer.channel_id == 456:
+            return [] if state.fault == "hidden" else list(state.messages.values())
+        return await target_read(peer, **kwargs)
+
+    client.get_messages = read
+    send = Telegram.__call__
+
+    async def rpc(self, req):
+        if isinstance(req, functions.channels.GetMessagesRequest):
+            assert req.channel.channel_id == 456
+            mid = req.id[0].id
+            state.reads.append(mid)
+            if state.fault == "timeout":
+                raise TimeoutError
+            return Obj(messages=[state.messages.get(mid, types.MessageEmpty(mid, types.PeerChannel(456)))])
+        if isinstance(req, functions.channels.DeleteMessagesRequest):
+            assert req.channel.channel_id == 456
+            state.deletes.append(req.id)
+            if state.fault == "delete":
+                raise TimeoutError
+            state.messages.pop(req.id[0])
+            if state.fault == "lost-delete":
+                raise TimeoutError
+            return None
+        if req.peer.channel_id == 456:
+            return stage_send(state, req)
+        if isinstance(req, functions.messages.UploadMediaRequest):
+            result = await send(self, req)
+            result.noforwards = state.protected
+            return result
+        if isinstance(req.media, types.InputMediaDocument) and "1/2" in req.message and state.fault == "target":
+            self.action = TimeoutError()
+        if isinstance(req.media, types.InputMediaDocument) and "1/2" in req.message and state.expire:
+            state.expire -= 1
+            raise errors.FileReferenceExpiredError(req)
+        return await send(self, req)
+
+    monkeypatch.setattr(Telegram, "__call__", rpc)
+    monkeypatch.setattr(service.client_manager, "get_account", lambda _: Obj(is_flood_locked=lambda: False))
+    monkeypatch.setattr(service.client_manager, "get_client_for_task", AsyncMock(return_value=client))
+    case.fail["part003"] = pipe.PartOversizeError(3, 101, 100)
+    case.fail["part003-02"] = TimeoutError()
+    return case
+
+
+async def resume(case):
+    case.fail.clear()
+    case.reads.clear()
+    await repair()
+    return await case.run()
+
+
+@pytest.mark.parametrize(
+    "mode", ["off", "empty", "wrong", "target", "protected", "immediate", "public", "linked", "rights", "transit"]
+)
+async def test_admission(pair, monkeypatch, mode):
+    s = pair.private
+    if mode == "off":
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", False)
+    elif mode == "empty":
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", "")
+    elif mode == "wrong":
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", "42")
+    elif mode == "target":
+        monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", "-1000000000123")
+    elif mode == "protected":
+        s.protected = True
+    elif mode == "immediate":
+        del pair.fail["part003-02"]
+    elif mode == "public":
+        s.channel.username = "public"
+    elif mode == "linked":
+        s.channel.has_link = True
+    elif mode == "rights":
+        s.channel.creator = False
+    elif mode == "transit":
+        SystemSettingsRepository.set("transit_chat_id", str(PEER))
+    result = await pair.run()
+    assert not s.posts
+    if mode == "immediate":
+        assert len(result.message_ids) == len(pair.client.uploads) == 6
+        pair.client.get_entity.assert_not_awaited()
+        assert not ledger.records()
+
+
+async def test_source_refresh_and_independent_reclaim(pair, monkeypatch):
+    result = await pair.run()
+    s = pair.private
+    assert result.waiting_volumes == ["3.1"] and len(result.message_ids) == 4
+    assert pair.client.messages[100].peer_id != s.messages[100].peer_id
+    assert len(s.posts) == 1 and not nodes()["3.1"].get("message")
+    op = nodes()["3.1"]["stage"]
+    assert ledger.read(op)["phase"] == "held"
+    view = (await service.inspect_stages("task"))[0]
+    for public in (
+        view.model_dump_json(),
+        TaskResponse.model_validate(Repo.get_by_id("task")).model_dump_json(),
+        str(SystemSettingsRepository.get_all_grouped()),
+    ):
+        assert str(PEER) not in public and op["caption"] not in public and "renewed" not in public
+    action = StageAction(record_id=view.record_id, cleanup=True)
+    with pytest.raises(HTTPException):
+        await service.review_stage(action)
+    with pytest.raises(TaskDeletionBusyError):
+        Repo.delete("task")
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", False)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", "-1000000000999")
+    s.expire = 1
+    result = await resume(pair)
+    assert len(result.message_ids) == 6 and pair.reads == ["part003-02"]
+    sent = next(r for r in pair.client.requests if "1/2" in r.message and isinstance(r.media, types.InputMediaDocument))
+    assert sent.media.id.file_reference == b"renewed" and s.reads == [100] * 3
+    assert ledger.read(op)["refreshed"] == 1 and ledger.pending(ledger.read(op))
+    assert (await pair.run()).message_ids == result.message_ids
+    assert len(s.posts) == 1
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+    Repo.update_status("task", "completed")
+    assert not Repo.clear_finished()
+    assert params()["pending_cleanup_ids"] == ["f"]
+    saved = params()
+    s.fault = "delete"
+    with pytest.raises(HTTPException):
+        await service.review_stage(action)
+    assert ledger.pending(ledger.read(op))
+    s.fault = "lost-delete"
+    with pytest.raises(HTTPException):
+        await service.review_stage(action)
+    await service.review_stage(action)
+    assert not ledger.records() and s.deletes == [[100], [100]] and pair.client.messages[100]
+    assert params() == saved and pair.reads == ["part003-02"]
+    assert Repo.delete("task")
+
+
+@pytest.mark.parametrize(
+    "fault", ["permission", "document", "peer", "manual", "protected", "timeout", "expired", "deleted"]
+)
+async def test_changed_source_never_reuploads_on_ambiguous_read(pair, fault):
+    await pair.run()
+    s = pair.private
+    msg = s.messages[100]
+    if fault == "permission":
+        s.channel.creator = False
+    elif fault == "document":
+        msg.document.id += 1
+    elif fault == "peer":
+        msg.peer_id = types.PeerChannel(123)
+    elif fault == "manual":
+        msg.message = "changed"
+    elif fault == "protected":
+        msg.noforwards = True
+    elif fault == "timeout":
+        s.fault = "timeout"
+    elif fault == "expired":
+        s.expire = 2
+    else:
+        s.messages.clear()
+        s.expire = 1
+    await resume(pair)
+    if fault == "deleted":
+        assert nodes()["3.1"].get("gap") and pair.reads == ["part003-02"]
+        assert len((await resume(pair)).message_ids) == 6
+        assert pair.reads == ["part003-01"]
+        # The independently validated sibling had to wait for this new gap.
+        assert [s["stage"]["volume"] for s in ledger.records()] == ["3.2"]
+        assert not s.deletes
+        return
+    assert not nodes()["3.1"].get("message") and nodes()["3.2"].get("message")
+    assert pair.reads == ["part003-02"] and not s.deletes
+    assert ledger.records()[0]["problem"]
+
+
+@pytest.mark.parametrize("fault", ["hidden", "cancel", "prepared", "flood"])
+async def test_interrupted_send_never_duplicates(pair, monkeypatch, fault):
+    s = pair.private
+    s.fault = fault
+    if fault == "prepared":
+        with monkeypatch.context() as patch:
+            patch.setattr(private_stage.Source, "connect", AsyncMock(side_effect=UploadCancelledError()))
+            with pytest.raises(UploadCancelledError):
+                await pair.run()
+        assert ledger.records()[0]["phase"] == "prepared" and not s.posts
+    elif fault == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await pair.run()
+    elif fault == "flood":
+        with pytest.raises(RetryableTaskError):
+            await pair.run()
+    else:
+        await pair.run()
+        assert ledger.records()[0]["phase"] == "sending"
+        await pair.run()
+    s.fault = ""
+    await pair.run()
+    assert len(s.posts) == 1 and not s.deletes
+    if fault != "flood":
+        assert ledger.records()[0]["phase"] == "held"
+
+
+async def test_second_task_pins_the_same_verified_source(pair):
+    await pair.run()
+    plan = copy.deepcopy(params()["volume_plans"]["f"])
+    plan["token"] = "000000000099"
+    plan["revision"] = 0
+    # Keep a clean copy of the layout and the waiting media, without target receipts.
+    for v in plan["volumes"]:
+        for key in ("message", "card", "request"):
+            v.pop(key, None)
+    v = next(v for v in plan["volumes"] if v["key"] == "3.1")
+    op = await private_stage.intent("other", plan, v, PEER)
+    assert op == v["stage"]
+    Repo.create("other", "pikpak_publish", {}, status="running")
+    Repo.save_volume_plan("other", "f", plan, 0)
+    await resume(pair)
+    assert not ledger.pending(ledger.read(op))
+    action = StageAction(record_id=ledger.read(op)["seal"], cleanup=True)
+    with pytest.raises(HTTPException):
+        await service.review_stage(action)
+    assert not pair.private.deletes
+
+
+async def test_target_unknown_reconciles_before_replay_and_retirement(pair):
+    await pair.run()
+    pair.private.fault = "target"
+    assert (await resume(pair)).pending_volumes == ["3.1"]
+    old = nodes()["3.1"]["pending"]
+    reads = pair.private.reads.copy()
+    pair.private.fault = ""
+    assert (await pair.run()).pending_volumes == ["3.1"]
+    assert pair.private.reads == reads and not ledger.pending(ledger.records()[0])
+    Repo.update_status("task", "failed")
+    assert Repo.reconcile_unconfirmed_part("task", "f", 3, Repo.get_by_id("task")["updated_at"], None, "3.1")
+    assert len((await pair.run()).message_ids) == 6
+    assert nodes()["3.1"]["message"]["random_id"] == old["random_id"]
+    assert ledger.pending(ledger.records()[0]) and len(pair.private.posts) == 1
+
+
+@pytest.mark.parametrize("fault", ["account", "manual", "unmapped", "conflict"])
+async def test_manual_cleanup_checks_origin_again(pair, fault):
+    s = pair.private
+    if fault == "unmapped":
+        s.fault = "hidden"
+    await pair.run()
+    view = (await service.inspect_stages())[0]
+    if fault == "unmapped":
+        with pytest.raises(HTTPException):
+            await service.review_stage(StageAction(record_id=view.record_id, message_id=101))
+        await service.review_stage(StageAction(record_id=view.record_id, message_id=100))
+    await resume(pair)
+    if fault == "account":
+        pair.client.account = 42
+    elif fault == "manual":
+        s.messages[100].edit_date = 1
+    elif fault == "conflict":
+        await pair.client.observe(types.UpdateMessageID(101, s.posts[0].random_id))
+    action = StageAction(record_id=view.record_id, cleanup=True)
+    with pytest.raises(HTTPException):
+        await service.review_stage(action)
+    assert not s.deletes and ledger.records()
+    if fault == "unmapped":
+        s.messages.clear()
+        await service.review_stage(action)
+        assert not ledger.records()
+
+
+async def test_stage_binding_and_marker_cannot_be_swapped(pair):
+    await pair.run()
+    plan = params()["volume_plans"]["f"]
+    v = next(v for v in plan["volumes"] if v["key"] == "3.1")
+    v["stage"]["peer"] = plan["identity"]["peer"]
+    with pytest.raises(ValueError, match="暂存"):
+        Repo.save_volume_plan("task", "f", plan, plan["revision"])
+    v["stage"]["peer"] = PEER
+    v["stage"]["caption"] = "changed"
+    with pytest.raises(ValueError, match="暂存"):
+        Repo.save_volume_plan("task", "f", plan, plan["revision"])
+
+
+async def test_stage_refresh_edit_refusal_appends_same_document(pair):
+    await pair.run()
+    plan = params()["volume_plans"]["f"]
+    leaf = next(v for v in plan["volumes"] if v["key"] == "3.1")
+    card = copy.deepcopy(nodes()["3"]["card"])
+    msg = copy.copy(pair.client.messages[card["id"]])
+    msg.id = card["id"] = 320
+    card["binding"] = card_binding(plan, leaf, card)
+    leaf["card"] = card
+    pair.client.messages[320] = msg
+    Repo.save_volume_plan("task", "f", plan, plan["revision"])
+    pair.client.action = errors.MessageEditTimeExpiredError(None)
+    assert len((await resume(pair)).message_ids) == 6
+    edit, append = [
+        r for r in pair.client.requests if "1/2" in r.message and isinstance(r.media, types.InputMediaDocument)
+    ]
+    assert edit.id == 320 and edit.media.id == append.media.id and append.media.id.file_reference == b"renewed"
+    assert pair.reads == ["part003-02"] and pair.client.messages[320].photo

@@ -150,6 +150,25 @@ class VolumeGap(BaseModel):
     card_id: int | None = None
 
 
+class StageStatus(BaseModel):
+    record_id: str
+    volume: str
+    phase: str
+    problem: str
+    age_seconds: int
+    overdue: bool
+    pending_cleanup: bool
+    dependencies: int
+    rpc_calls: int
+    refreshes: int
+
+
+class StageAction(BaseModel):
+    record_id: str = Field(pattern="^[a-f0-9]{64}$")
+    cleanup: bool = False
+    message_id: int | None = Field(default=None, gt=0, le=2147483647)
+
+
 class TaskResponse(BaseModel):
     """任务 API 契约 (单轨制): 进度元数据仅存在于嵌套 progress (TaskProgressDTO),
     顶层扁平影子字段已收口删除。仓储层产出 dict 中残留的扁平物理列在 pydantic 校验时

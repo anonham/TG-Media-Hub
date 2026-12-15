@@ -175,6 +175,9 @@ def unfinished_directories(plan: Record) -> list[str]:
 
 
 def discard_media(volume: Record) -> None:
+    if volume.get("stage"):
+        # Keep the obligation until the replacement range is delivered.
+        volume["stage_retired"] = True
     for key in ("media", "binding", "ranges", "waiting"):
         volume.pop(key, None)
 
@@ -263,6 +266,20 @@ def _check_boundary(plan: Record, volume: Record) -> None:
             raise ValueError("提前收卷证据无效")
 
 
+def _check_stage(plan: Record, volume: Record) -> None:
+    if (stage := volume.get("stage")) and not volume.get("stage_retired"):
+        if (
+            stage["binding"] != volume.get("binding")
+            or stage["media_id"] != volume["media"]["id"]
+            or stage["volume"] != volume["key"]
+            or stage["account"] != plan["identity"]["account"]
+            or stage["target"] != plan["identity"]["peer"]
+            or stage["sender"] != plan["identity"]["sender"]
+            or stage["peer"] == stage["target"]
+        ):
+            raise ValueError("暂存与原卷身份冲突")
+
+
 def _check_operation(plan: Record, volume: Record) -> None:
     _check_boundary(plan, volume)
     if "source_end" in volume:
@@ -278,6 +295,7 @@ def _check_operation(plan: Record, volume: Record) -> None:
         not volume.get("media") or not volume["parent"] or volume.get("message") or volume.get("gap")
     ):
         raise ValueError("等待验证的子卷缺少媒体或状态冲突")
+    _check_stage(plan, volume)
     if "assembly" in volume:
         state = volume["assembly"]
         if (

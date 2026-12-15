@@ -159,6 +159,11 @@
             }}
           </n-button>
         </section>
+        <PrivateStagePanel
+          v-if="show && task.task_type === 'pikpak_publish'"
+          :key="task.id + task.status"
+          :task-id="task.id"
+        />
         <UnconfirmedPartsPanel
           ref="receiptPanel"
           v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
@@ -254,6 +259,7 @@ import type { NormalizedTask } from '@/utils/taskNormalizer'
 import TaskLogTerminal from '@/components/console/TaskLogTerminal.vue'
 import TaskRealtimeMetricsTab from '@/components/tasks/drawer/TaskRealtimeMetricsTab.vue'
 import TaskParamsMetadataTab from '@/components/tasks/drawer/TaskParamsMetadataTab.vue'
+import PrivateStagePanel from './drawer/PrivateStagePanel.vue'
 import UnconfirmedPartsPanel from '@/components/tasks/drawer/UnconfirmedPartsPanel.vue'
 import TaskDiagnosisTab from '@/components/tasks/drawer/TaskDiagnosisTab.vue'
 

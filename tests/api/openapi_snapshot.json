@@ -5120,6 +5120,96 @@
         "title": "SkipCurrentFileRequest",
         "type": "object"
       },
+      "StageAction": {
+        "properties": {
+          "cleanup": {
+            "default": false,
+            "title": "Cleanup",
+            "type": "boolean"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "record_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Record Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id"
+        ],
+        "title": "StageAction",
+        "type": "object"
+      },
+      "StageStatus": {
+        "properties": {
+          "age_seconds": {
+            "title": "Age Seconds",
+            "type": "integer"
+          },
+          "dependencies": {
+            "title": "Dependencies",
+            "type": "integer"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "pending_cleanup": {
+            "title": "Pending Cleanup",
+            "type": "boolean"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "problem": {
+            "title": "Problem",
+            "type": "string"
+          },
+          "record_id": {
+            "title": "Record Id",
+            "type": "string"
+          },
+          "refreshes": {
+            "title": "Refreshes",
+            "type": "integer"
+          },
+          "rpc_calls": {
+            "title": "Rpc Calls",
+            "type": "integer"
+          },
+          "volume": {
+            "title": "Volume",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id",
+          "volume",
+          "phase",
+          "problem",
+          "age_seconds",
+          "overdue",
+          "pending_cleanup",
+          "dependencies",
+          "rpc_calls",
+          "refreshes"
+        ],
+        "title": "StageStatus",
+        "type": "object"
+      },
       "StatusOkResponse": {
         "properties": {
           "message": {
@@ -10811,6 +10901,114 @@
           }
         ],
         "summary": "Resume Queue",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/staging/records": {
+      "get": {
+        "description": "只读本地暂存摘要。省略任务 ID 时包括已脱离任务的记录。",
+        "operationId": "list_stages_api_tasks_staging_records_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/StageStatus"
+                  },
+                  "title": "Response List Stages Api Tasks Staging Records Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "List Stages",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/staging/review": {
+      "post": {
+        "description": "仅核对原暂存来源，或在全部目标确认后独立回收。",
+        "operationId": "review_staging_api_tasks_staging_review_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusOkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Review Staging",
         "tags": [
           "Tasks"
         ]

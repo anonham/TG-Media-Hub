@@ -3376,6 +3376,70 @@ export type SkipCurrentFileRequest = {
 };
 
 /**
+ * StageAction
+ */
+export type StageAction = {
+    /**
+     * Cleanup
+     */
+    cleanup?: boolean;
+    /**
+     * Message Id
+     */
+    message_id?: number | null;
+    /**
+     * Record Id
+     */
+    record_id: string;
+};
+
+/**
+ * StageStatus
+ */
+export type StageStatus = {
+    /**
+     * Age Seconds
+     */
+    age_seconds: number;
+    /**
+     * Dependencies
+     */
+    dependencies: number;
+    /**
+     * Overdue
+     */
+    overdue: boolean;
+    /**
+     * Pending Cleanup
+     */
+    pending_cleanup: boolean;
+    /**
+     * Phase
+     */
+    phase: string;
+    /**
+     * Problem
+     */
+    problem: string;
+    /**
+     * Record Id
+     */
+    record_id: string;
+    /**
+     * Refreshes
+     */
+    refreshes: number;
+    /**
+     * Rpc Calls
+     */
+    rpc_calls: number;
+    /**
+     * Volume
+     */
+    volume: string;
+};
+
+/**
  * StatusOkResponse
  */
 export type StatusOkResponse = {
@@ -6597,6 +6661,63 @@ export type ResumeQueueApiTasksQueueResumePostResponses = {
 };
 
 export type ResumeQueueApiTasksQueueResumePostResponse = ResumeQueueApiTasksQueueResumePostResponses[keyof ResumeQueueApiTasksQueueResumePostResponses];
+
+export type ListStagesApiTasksStagingRecordsGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Task Id
+         */
+        task_id?: string | null;
+    };
+    url: '/api/tasks/staging/records';
+};
+
+export type ListStagesApiTasksStagingRecordsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListStagesApiTasksStagingRecordsGetError = ListStagesApiTasksStagingRecordsGetErrors[keyof ListStagesApiTasksStagingRecordsGetErrors];
+
+export type ListStagesApiTasksStagingRecordsGetResponses = {
+    /**
+     * Response List Stages Api Tasks Staging Records Get
+     *
+     * Successful Response
+     */
+    200: Array<StageStatus>;
+};
+
+export type ListStagesApiTasksStagingRecordsGetResponse = ListStagesApiTasksStagingRecordsGetResponses[keyof ListStagesApiTasksStagingRecordsGetResponses];
+
+export type ReviewStagingApiTasksStagingReviewPostData = {
+    body: StageAction;
+    path?: never;
+    query?: never;
+    url: '/api/tasks/staging/review';
+};
+
+export type ReviewStagingApiTasksStagingReviewPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReviewStagingApiTasksStagingReviewPostError = ReviewStagingApiTasksStagingReviewPostErrors[keyof ReviewStagingApiTasksStagingReviewPostErrors];
+
+export type ReviewStagingApiTasksStagingReviewPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: StatusOkResponse;
+};
+
+export type ReviewStagingApiTasksStagingReviewPostResponse = ReviewStagingApiTasksStagingReviewPostResponses[keyof ReviewStagingApiTasksStagingReviewPostResponses];
 
 export type DeleteTaskApiTasksTaskIdDeleteData = {
     body?: never;

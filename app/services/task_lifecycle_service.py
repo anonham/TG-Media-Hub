@@ -30,7 +30,12 @@ from app.core.task_strategy import StrategyRegistry
 from app.db.account_repository import AccountRepository
 from app.db.download_repository import DownloadBreakpointRepository
 from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryRepository
-from app.db.task_repository import DuplicateDownloadTaskError, TaskDeletionBusyError, TaskQueueRepository
+from app.db.task_repository import (
+    DuplicateDownloadTaskError,
+    TaskDeletionBusyError,
+    TaskQueueRepository,
+    TaskStagingBusyError,
+)
 from app.models.common import TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
@@ -1028,6 +1033,8 @@ class TaskLifecycleService:
             deleted = await TaskQueueRepository.delete_async(
                 task_id, allowed_statuses=("completed", "cancelled", "failed", "paused")
             )
+        except TaskStagingBusyError as exc:
+            raise HTTPException(status_code=409, detail="任务仍有私有暂存，请先核对暂存记录") from exc
         except TaskDeletionBusyError as exc:
             raise HTTPException(status_code=409, detail="任务正在清理或删除，请稍后重试") from exc
         if not deleted:

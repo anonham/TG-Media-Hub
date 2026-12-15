@@ -229,6 +229,8 @@ uv run python run.py
 
 ## 📖 API 接口索引
 
+私有暂存默认关闭，启用决策留待 #85。队列 fMP4 仅为等待相邻卷的合格子卷保留额外消息，频道成员可见。任务抽屉和「应用设置 → PikPak 搬运」通过 `GET /api/tasks/staging/records` 查看摘要，通过 `POST /api/tasks/staging/review` 核对或单独回收。详见[部署与保留策略](docs/guides/DEPLOYMENT.md#私有暂存)。
+
 任务列表和详情的 `volume_gaps` 用 `waiting` 区分已有媒体、等待验证的卷，用 `directory` 标记待更新的目录，`confirmed/total` 表示同一主卷下已确认和计划交付的子卷数。对账和释放组装输入时请传回原始 `volume_key`，例如 `3.2.1`。
 
 Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 仅在本机直连模式开放。公网部署可凭 `X-API-Key` 程序化拉取 `/openapi.json`。通过前置门禁后，匿名公网文档请求返回 `404`。
@@ -299,6 +301,9 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `PIKPAK_FMP4_SPLIT_FANOUT` | ❌ | `0` | `0` 保持原二分。实验值 `2`、`3`、`4` 指定新计划首次局部替换的子卷数；其他值将导致启动失败，生产启用留待 #85 |
 | `PIKPAK_FMP4_SIZING` | ❌ | `observe` | 队列 fMP4 默认只记卷数建议。`off` 关闭预测。`apply` 仅供离线验证，须在新建计划时将上述扇出设为 2、3 或 4，作为预测上限。其他值会导致启动失败。已保存的分卷仍可恢复，真实验证留待 #85 |
 | `PIKPAK_FMP4_CONTINUOUS` | ❌ | `false` | 队列 fMP4 顺读实验。新建计划需开启扇出 2、3 或 4。仅分页代理下的单视频轨 H.264 TS 可连续生成相邻卷。生产保持关闭，真实验证留待 #85 |
+| `PIKPAK_FMP4_STAGING` | ❌ | `false` | 允许新建私有暂存，仅供离线验证。关闭后仍可核对、刷新及回收旧记录 |
+| `PIKPAK_FMP4_STAGE_SENDER` | ❌ | `空` | 允许暂存的 Telegram 用户数字 ID，必须与实际发送账号一致 |
+| `PIKPAK_FMP4_STAGE_CHANNEL` | ❌ | `空` | 专用私有广播频道的 -100… 数字 ID。不得使用发布目标、中转群或收藏夹 |
 | `PIKPAK_FMP4_EARLY_CLOSE` | ❌ | `off` | 队列 fMP4 提前收卷。`observe` 仅记录候选，`apply` 仅供新建多卷计划离线测试，需同时设置扇出 2、3 或 4。仅支持经验证的无音轨 H.264，其他布局沿用原恢复流程。生产保持关闭，真实验证留待 #85 |
 | `PIKPAK_FMP4_REUSE_INPUT` | ❌ | `false` | 实验性开关，允许普通恢复在预算内再尝试一次原大文件输入组装，真实环境验证留待 #85 |
 | `AUTO_RESUME_TASKS_ON_STARTUP` | ❌ | `false` | 启动时自动恢复遗留任务为 queued（默认 false = 安全暂停保护）；设置中心同名动态项可覆盖环境变量（`app/core/scheduler.py`） |

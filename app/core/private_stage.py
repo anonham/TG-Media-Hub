@@ -1,0 +1,226 @@
+"""Bounded Telegram operations for private fMP4 sources. No target writes or file uploads."""
+
+import asyncio
+import logging
+import secrets
+import time
+from collections.abc import Callable
+from typing import Any
+
+from telethon import errors, utils
+from telethon.tl import functions, types
+
+from app.config import settings
+from app.core.entity_resolver import parse_chat_identifier
+from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.db import volume_receipts
+from app.db import volume_staging as ledger
+from app.db.account_repository import SystemSettingsRepository
+from app.volume_plan import Record, digest
+
+logger = logging.getLogger(__name__)
+MAX_PER_FILE = 8
+
+
+class SourceUnavailable(Exception):
+    """A read or identity check failed. Never infer deletion from this."""
+
+
+def configured(identity: Record) -> int:
+    raw = settings.PIKPAK_FMP4_STAGE_CHANNEL
+    if (
+        settings.PIKPAK_FMP4_STAGING
+        and str(identity["sender"]) == settings.PIKPAK_FMP4_STAGE_SENDER
+        and raw.startswith("-100")
+        and raw[1:].isascii()
+        and raw[1:].isdigit()
+        and len(raw) <= 20
+    ):
+        peer = int(raw)
+        if peer != identity["peer"] and utils.resolve_id(peer)[1] is types.PeerChannel:
+            return peer
+    return 0
+
+
+async def intent(task: str, plan: Record, v: Record, peer: int) -> Record:
+    if shared := await asyncio.to_thread(ledger.reusable, v["binding"], peer):
+        return shared
+    identity = plan["identity"]
+    dep = dict(task=task, token=plan["token"], volume=v["key"], confirmed=False)
+    return dict(
+        sender=identity["sender"],
+        account=identity["account"],
+        target=identity["peer"],
+        peer=peer,
+        media_id=v["media"]["id"],
+        volume=v["key"],
+        binding=v["binding"],
+        origin=digest(dep),
+        random_id=secrets.randbits(63) or 1,
+        caption="#stage_" + secrets.token_hex(16),
+        created=time.time(),
+    )
+
+
+def private_channel(channel: Any, peer: int) -> bool:
+    if (
+        not isinstance(channel, types.Channel)
+        or utils.get_peer_id(channel) != peer
+        or not channel.broadcast
+        or any(
+            getattr(channel, flag, False)
+            for flag in ("username", "usernames", "left", "restricted", "min", "noforwards", "has_link", "megagroup")
+        )
+    ):
+        return False
+    rights = channel.admin_rights
+    return bool(channel.creator or (rights and rights.post_messages and rights.delete_messages))
+
+
+class Source:
+    def __init__(self, client: Any, op: Record, check: Callable[[], None] = lambda: None):
+        self.client = client
+        self.op = op
+        self.check = check
+        self.peer: Any = None
+        self.calls = 0
+
+    async def save(self, **kwargs: Any) -> Record:
+        return await asyncio.to_thread(ledger.update, self.op, **kwargs)
+
+    async def rpc(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self.check()
+        self.calls += 1
+        return await fn(*args, **kwargs)
+
+    async def connect(self) -> None:
+        op = self.op
+        user = await self.rpc(self.client.get_me)
+        if user.id != op["sender"] or getattr(user, "bot", False) or op["peer"] == op["target"]:
+            raise SourceUnavailable("identity")
+        transit = await SystemSettingsRepository.get_str_async("transit_chat_id", settings.TRANSIT_CHAT_ID)
+        parsed = parse_chat_identifier(transit)
+        if str(parsed).startswith("+") or str(parsed) in (str(op["peer"]), str(utils.resolve_id(op["peer"])[0])):
+            raise SourceUnavailable("identity")
+        channel = await self.rpc(self.client.get_entity, op["peer"])
+        if not private_channel(channel, op["peer"]):
+            raise SourceUnavailable("permission")
+        self.peer = utils.get_input_peer(channel)
+
+    def matches(self, msg: Any, mid: int = 0) -> bool:
+        return bool(
+            msg
+            and getattr(msg, "id", 0) > 0
+            and (not mid or msg.id == mid)
+            and utils.get_peer_id(msg.peer_id) == self.op["peer"]
+            and getattr(msg, "out", False)
+            and msg.message == self.op["caption"]
+            and not getattr(msg, "edit_date", None)
+            and not getattr(msg, "fwd_from", None)
+            and not getattr(msg, "noforwards", False)
+            and not getattr(getattr(msg, "document", None), "noforwards", False)
+            and getattr(getattr(msg, "document", None), "id", None) == self.op["media_id"]
+        )
+
+    async def exact(self, mid: int) -> Any:
+        request = functions.channels.GetMessagesRequest(self.peer, [types.InputMessageID(mid)])
+        result = await self.rpc(self.client, request)
+        if len(result.messages) != 1:
+            raise SourceUnavailable("unreadable")
+        msg = result.messages[0]
+        if (
+            isinstance(msg, types.MessageEmpty)
+            and msg.id == mid
+            and (msg.peer_id is None or utils.get_peer_id(msg.peer_id) == self.op["peer"])
+        ):
+            return None
+        if not self.matches(msg, mid):
+            raise SourceUnavailable("identity")
+        return msg
+
+    async def send(self, media: Any) -> None:
+        # Probe read access before creating an extra message. Only the prepared -> sending
+        # winner can issue the RPC. After an ambiguous outcome we only ever read.
+        await self.rpc(self.client.get_messages, self.peer, limit=1)
+        op = self.op
+        request = functions.messages.SendMediaRequest(self.peer, media, op["caption"], random_id=op["random_id"])
+        self.check()
+        await self.save(expected="prepared", phase="sending")
+        try:
+            self.check()
+        except (UploadCancelledError, UploadPausedError):
+            await self.save(expected="sending", phase="prepared")
+            raise
+        try:
+            self.calls += 1
+            result = await self.client(request)
+        except (UploadCancelledError, UploadPausedError):
+            raise
+        except errors.RandomIdDuplicateError:
+            return
+        except (errors.BadRequestError, errors.ForbiddenError, errors.FloodError, errors.UnauthorizedError):
+            await self.save(phase="rejected", problem="rejected")
+            raise
+        except Exception:
+            return
+        for update in getattr(result, "updates", []):
+            if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
+                await asyncio.to_thread(volume_receipts.record_update, op["sender"], op["random_id"], update.id)
+
+    async def resolve(self, state: Record, reviewed: int | None) -> Any:
+        mid = state["source"] or state["mid"]
+        if state["mid"] < 0 or (state["mid"] and mid != state["mid"]):
+            raise SourceUnavailable("identity")
+        if reviewed and not mid:
+            mid = reviewed
+        if not mid:
+            recent = await self.rpc(self.client.get_messages, self.peer, limit=100)
+            found = [msg.id for msg in recent if self.matches(msg)]
+            if len(found) != 1:
+                raise SourceUnavailable("unknown")
+            mid = found[0]
+        msg = await self.exact(mid)
+        if not msg:
+            if not (state["mid"] or state["source"]):
+                raise SourceUnavailable("unknown")
+            await self.save(phase="gone", problem="deleted", source=mid)
+            return None
+        await self.save(phase="held", source=mid, problem="")
+        return msg.document
+
+    async def run(self, *, media: Any = None, cleanup: bool = False, reviewed: int | None = None) -> Any:
+        op = self.op
+        state = await asyncio.to_thread(ledger.read, op)
+        if state["phase"] in ("gone", "rejected") or (state["phase"] == "prepared" and media is None):
+            return None
+        if cleanup and not ledger.pending(state):
+            raise SourceUnavailable("dependency")
+        try:
+            async with asyncio.timeout(30):
+                await self.connect()
+                if state["phase"] == "prepared":
+                    await self.send(media)
+                    state = await asyncio.to_thread(ledger.read, op)
+                doc = await self.resolve(state, reviewed)
+                if cleanup and doc:
+                    state = await asyncio.to_thread(ledger.read, op)
+                    if not ledger.pending(state) or state["mid"] != state["source"]:
+                        # A search match alone is insufficient authority to delete.
+                        raise SourceUnavailable("unknown")
+                    await self.rpc(self.client, functions.channels.DeleteMessagesRequest(self.peer, [state["source"]]))
+                    if await self.exact(state["source"]):
+                        raise SourceUnavailable("cleanup")
+                return doc
+        except (UploadCancelledError, UploadPausedError, errors.FloodError, errors.UnauthorizedError):
+            raise
+        except Exception as exc:
+            reason = exc.args[0] if isinstance(exc, SourceUnavailable) else "unreadable"
+            if isinstance(exc, (errors.ForbiddenError, errors.ChannelPrivateError, errors.ChatAdminRequiredError)):
+                reason = "permission"
+            await self.save(problem=reason)
+            raise SourceUnavailable(reason) from None
+        finally:
+            await self.save(rpc=self.calls)
+            logger.info(
+                "fMP4 private stage rpc=%d age_s=%d cleanup=%s", self.calls, time.time() - op["created"], cleanup
+            )

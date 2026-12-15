@@ -1,0 +1,75 @@
+"""Operator-driven staging reconciliation, independent of publishing and PikPak cleanup."""
+
+import asyncio
+import logging
+import time
+
+from fastapi import HTTPException
+from telethon import errors
+
+from app.core.client_manager import client_manager
+from app.core.private_stage import Source
+from app.core.scheduler import task_scheduler
+from app.db import volume_staging as ledger
+from app.db.task_cleanup_claims import claim_idle_tasks
+from app.models.task import StageAction, StageStatus
+from app.volume_plan import Record
+
+logger = logging.getLogger(__name__)
+
+
+async def inspect_stages(task_id: str | None = None) -> list[StageStatus]:
+    rows = await asyncio.to_thread(ledger.records, task_id)
+    result = []
+    for row in rows:
+        age = max(0, int(time.time() - row["stage"]["created"]))
+        result.append(
+            StageStatus(
+                record_id=row["seal"],
+                volume=row["stage"]["volume"],
+                phase=row["phase"],
+                problem=row["problem"],
+                age_seconds=age,
+                overdue=age >= 7 * 86400,
+                pending_cleanup=ledger.pending(row),
+                dependencies=sum(not d["confirmed"] for d in row["deps"]),
+                rpc_calls=row["rpc"],
+                refreshes=row["refreshed"],
+            )
+        )
+    return result
+
+
+async def review_stage(req: StageAction) -> Record:
+    rows = await asyncio.to_thread(ledger.records)
+    row = next((s for s in rows if s["seal"] == req.record_id), None)
+    if not row:
+        raise HTTPException(404, "暂存记录不存在")
+    with claim_idle_tasks([req.record_id]) as claimed:
+        if not claimed or (req.cleanup and not ledger.pending(row)) or task_scheduler.is_pikpak_in_cooldown():
+            raise HTTPException(409, "仍有依赖、正在冷却或已在处理")
+        op = row["stage"]
+        owner = client_manager.get_account(op["account"])
+        if not owner or owner.is_flood_locked():
+            raise HTTPException(409, "原账号不可用或正在冷却")
+        try:
+            client = await client_manager.get_client_for_task(op["account"], mode="userbot")
+            if not client:
+                raise ValueError
+            await Source(client, op).run(cleanup=req.cleanup, reviewed=req.message_id)
+            if req.cleanup:
+                await asyncio.to_thread(ledger.retire, op)
+                logger.info(
+                    "fMP4 private stage reclaimed age_s=%d backlog=%d",
+                    time.time() - op["created"],
+                    sum(ledger.pending(s) for s in await asyncio.to_thread(ledger.records)),
+                )
+        except errors.FloodError as exc:
+            seconds = getattr(exc, "seconds", 60)
+            task_scheduler.set_pikpak_cooldown(time.time() + seconds)
+            if not isinstance(exc, errors.FloodPremiumWaitError):
+                client_manager.mark_flood_wait(owner.account_id, seconds)
+            raise HTTPException(409, "Telegram 限流，请稍后重试") from None
+        except Exception:
+            raise HTTPException(409, "暂存核对未完成，请检查原账号、权限和原消息") from None
+    return {"status": "success", "message": "已回收" if req.cleanup else "已核对"}

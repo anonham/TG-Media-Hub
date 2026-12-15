@@ -4,7 +4,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.scheduler import task_scheduler
-from app.models.common import TaskActionResponse
+from app.models.common import StatusOkResponse, TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
     BatchTaskActionResponse,
@@ -19,6 +19,8 @@ from app.models.task import (
     SkipCurrentConflictResponse,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
+    StageAction,
+    StageStatus,
     TaskConcurrencyResponse,
     TaskDeleteResponse,
     TaskListResponse,
@@ -31,6 +33,7 @@ from app.models.task import (
     UpdateTaskConcurrencyRequest,
 )
 from app.services.pikpak_cleanup_service import retry_pending_cleanup
+from app.services.private_stage_service import inspect_stages, review_stage
 from app.services.task_console_service import TaskConsoleService
 from app.services.task_lifecycle_service import TaskLifecycleService, prepare_task_resume
 
@@ -86,6 +89,18 @@ async def get_tasks(
 
     # 默认无过滤参数且未传 page 时返回列表 (100% 向后兼容存量用例与前端)
     return await TaskConsoleService.get_all_async(limit)
+
+
+@router.get("/staging/records", response_model=list[StageStatus])
+async def list_stages(task_id: str | None = None):
+    """只读本地暂存摘要。省略任务 ID 时包括已脱离任务的记录。"""
+    return await inspect_stages(task_id)
+
+
+@router.post("/staging/review", response_model=StatusOkResponse)
+async def review_staging(req: StageAction):
+    """仅核对原暂存来源，或在全部目标确认后独立回收。"""
+    return await review_stage(req)
 
 
 @router.get("/{task_id}", response_model=TaskResponse)

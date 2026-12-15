@@ -30,6 +30,7 @@ vi.mock('@/api', () => ({
     getSkipCandidate: vi.fn(),
     getLogs: vi.fn(),
     updateConcurrency: vi.fn(),
+    listStages: vi.fn().mockResolvedValue({ data: [] }),
     retryCleanup: vi.fn(),
     retryMissing: vi.fn(),
     releaseAssembly: vi.fn(),

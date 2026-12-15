@@ -240,6 +240,9 @@ class Settings:
     PIKPAK_FMP4_SPLIT_FANOUT: int = _optional_int("PIKPAK_FMP4_SPLIT_FANOUT") or 0
     if PIKPAK_FMP4_SPLIT_FANOUT not in (0, 2, 3, 4):
         raise ValueError("PIKPAK_FMP4_SPLIT_FANOUT 仅支持 0、2、3、4")
+    PIKPAK_FMP4_STAGING: bool = os.getenv("PIKPAK_FMP4_STAGING", "false").lower() in ("true", "1", "yes")
+    PIKPAK_FMP4_STAGE_SENDER: str = os.getenv("PIKPAK_FMP4_STAGE_SENDER", "").strip()
+    PIKPAK_FMP4_STAGE_CHANNEL: str = os.getenv("PIKPAK_FMP4_STAGE_CHANNEL", "").strip()
     PIKPAK_FMP4_CONTINUOUS: bool = os.getenv("PIKPAK_FMP4_CONTINUOUS", "false").lower() in ("true", "1", "yes")
     PIKPAK_FMP4_EARLY_CLOSE: str = os.getenv("PIKPAK_FMP4_EARLY_CLOSE", "off").strip().lower()
     if PIKPAK_FMP4_EARLY_CLOSE not in ("off", "observe", "apply"):

@@ -1288,6 +1288,45 @@ def test_validate_required_passes_when_configured():
     settings.validate_required()
 
 
+@pytest.mark.parametrize(
+    ("sender", "channel"),
+    [
+        ("", ""),
+        ("", "-1000000000456"),
+        ("41", ""),
+        ("0", "-1000000000456"),
+        ("-41", "-1000000000456"),
+        ("041", "-1000000000456"),
+        ("４１", "-1000000000456"),
+        (str(2**63), "-1000000000456"),
+        ("41", "-100456"),
+        ("41", "-1000000000000"),
+        ("41", "-10000000004567"),
+        ("41", "-100000000045６"),
+        ("41", "@channel"),
+        ("41", "-1010000000456"),
+    ],
+)
+def test_staging_ids_required_only_when_enabled(monkeypatch, sender, channel):
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", sender)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", channel)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", False)
+    settings.validate_required()
+    assert settings.staging_peer() == 0
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", True)
+    with pytest.raises(RuntimeError, match=r"PIKPAK_FMP4_STAGE_SENDER.*PIKPAK_FMP4_STAGE_CHANNEL") as exc:
+        settings.validate_required()
+    assert all(value not in str(exc.value) for value in (sender, channel) if len(value) > 4)
+
+
+def test_valid_staging_ids(monkeypatch):
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", True)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", "41")
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_CHANNEL", "-1000000000456")
+    settings.validate_required()
+    assert settings.staging_peer() == -1000000000456
+
+
 def test_validate_required_collects_all_missing(monkeypatch):
     """三个必填项全部缺失时, 一次性列出全部缺失键而不是命中第一个即抛"""
     monkeypatch.setattr(settings, "API_ID", None)

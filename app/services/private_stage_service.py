@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 
 from fastapi import HTTPException
@@ -98,7 +99,10 @@ async def perform_review(row: Record, req: StageAction) -> str:
     except errors.FloodError as exc:
         seconds = getattr(exc, "seconds", 60)
         if isinstance(exc, errors.FloodPremiumWaitError):
-            _premium_until[op["sender"]] = time.monotonic() + seconds
+            sender = op["sender"]
+            now = time.monotonic()
+            _premium_until[sender] = max(_premium_until.get(sender, 0), now + seconds)
+            seconds = math.ceil(_premium_until[sender] - now)
         else:
             client_manager.mark_flood_wait(owner.account_id, seconds)
         raise HTTPException(409, "Telegram 限流，请稍后重试", headers={"Retry-After": str(seconds)}) from None

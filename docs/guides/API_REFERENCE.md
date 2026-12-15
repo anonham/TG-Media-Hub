@@ -54,7 +54,7 @@
 | `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。本地目录发布的写权限由 `POST /api/publish/inspect` 检查，PikPak 发布使用 `POST /api/pikpak/inspect` | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
-| `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，保留有未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
+| `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，跳过有未处理私有暂存记录、未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
 | `GET` | `/api/tasks/{task_id}` | 获取指定任务的详细元数据与嵌套 `progress`。`pending_cleanup_ids` 列出已发布、仍待归档或移入回收站的 PikPak 文件 ID | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/retry-missing` | 对有缺卷的 PikPak 发布任务执行「只补缺卷」 | 无请求体。仅允许已停止的 `failed` 任务。存在 fMP4、Raw 或 VSSE 待核对回执，或没有缺卷时返回 409。暂停任务先点「恢复」，已取消任务先点「重试」。恢复排队期间不能补传，只有任务再次进入 `failed` 且仍有缺卷时才能调用 |
 | `POST` | `/api/tasks/{task_id}/release-assembly` | 放弃单卷临时输入，标记为缺卷 | 提交 `file_id`、`volume_key` 和详情中的 `expected_updated_at`（取 `updated_at`）。仅支持已停止的失败、暂停或取消任务。卷号为无前导零的正整数，可带最多两级子卷后缀，每级为 `.1` 至 `.4`，对账也使用同一规则，格式错误返回 422。版本冲突、卷不匹配或仍在运行时返回 409。不会排队或发送 |
@@ -63,7 +63,7 @@
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
 | `GET` | `/api/tasks/staging/records` | 本地私有暂存摘要 | 可选 `task_id`，不传时包括孤儿记录。仅返回记录标识、卷号、阶段、来源异常 `problem`、目标异常 `target_problem`、时长、超期、待回收、依赖数、调用与刷新计数 |
 | `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。仅人工确认原频道未发出且任务已停止时可传 `confirm_absent=true` 解除暂存阻塞，不可与回收或消息 ID 同用。可选 `message_id` 仅提示核对原频道消息。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。返回 status、message，缺记录 404，没有可核对的消息、冲突或无法核验时返回 409。明确核实消息已删除后仍可单独回收 |
-| `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id` |
+| `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id`。关联的私有暂存记录尚未处理时返回 409，先核对并完成回收 |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `POST` | `/api/tasks/{task_id}/steady-resume` | 以稳态模式恢复任务 | - |

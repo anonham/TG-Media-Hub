@@ -64,6 +64,15 @@ def read_private(state, req):
     return Obj(messages=[state.messages.get(mid, types.MessageEmpty(mid, types.PeerChannel(456)))])
 
 
+def private_history(state, *, limit, search=None):
+    if search:
+        assert search == state.posts[0].message
+        if state.fault == "search_failed":
+            raise TimeoutError
+        return [m for m in state.messages.values() if m.message == search][:limit]
+    return [] if state.fault in ("hidden", "older", "search_failed") else list(state.messages.values())[:limit]
+
+
 @pytest.fixture
 def pair(queue_case, monkeypatch):
     case = queue_case
@@ -84,7 +93,7 @@ def pair(queue_case, monkeypatch):
 
     async def read(peer, **kwargs):
         if peer.channel_id == 456:
-            return [] if state.fault == "hidden" else list(state.messages.values())
+            return private_history(state, **kwargs)
         return await target_read(peer, **kwargs)
 
     client.get_messages = read
@@ -420,14 +429,16 @@ async def test_operator_release_and_late_mapping(pair, expired):
     assert any(r["stage"] == op for r in ledger.records())
 
 
-@pytest.mark.parametrize("fault", ["protected", "late", "changed", "permission"])
+@pytest.mark.parametrize("fault", ["protected", "late", "changed", "permission", "older", "search_failed"])
 async def test_operator_cannot_release_ambiguous_match(pair, fault):
     pair.private.fault = "hidden"
     await pair.run()
     row = ledger.records()[0]
     pair.private.fault = ""
     Repo.update_status("task", "failed")
-    if fault == "protected":
+    if fault in ("older", "search_failed"):
+        pair.private.fault = fault
+    elif fault == "protected":
         pair.private.messages[100].noforwards = True
     elif fault == "late":
         await pair.client.observe(types.UpdateMessageID(100, row["stage"]["random_id"]))
@@ -443,7 +454,8 @@ async def test_operator_cannot_release_ambiguous_match(pair, fault):
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-async def test_cancel_during_sending_commit(pair, monkeypatch, timed_out):
+@pytest.mark.parametrize("write_failed", [False, True])
+async def test_cancel_during_sending_commit(pair, monkeypatch, timed_out, write_failed):
     start, go = Event(), Event()
     original = ledger.update
 
@@ -451,6 +463,8 @@ async def test_cancel_during_sending_commit(pair, monkeypatch, timed_out):
         if kwargs.get("phase") == "sending":
             start.set()
             assert go.wait(5)
+            if write_failed:
+                raise RuntimeError("commit failed")
         return original(op, **kwargs)
 
     monkeypatch.setattr(ledger, "update", blocked)
@@ -472,8 +486,22 @@ async def test_cancel_during_sending_commit(pair, monkeypatch, timed_out):
     with pytest.raises(TimeoutError if timed_out else asyncio.CancelledError):
         await task
     assert not pair.private.posts and ledger.records()[0]["phase"] == "prepared"
+    monkeypatch.setattr(ledger, "update", original)
     await pair.run()
     assert len(pair.private.posts) == 1
+
+
+async def test_retired_source_keeps_target_error_until_replacement(pair):
+    await pair.run()
+    pair.private.expire = 2
+    await resume(pair)
+    pair.private.messages.clear()
+    pair.private.expire = 1
+    await pair.run()
+    assert nodes()["3.1"]["stage_retired"]
+    assert (await service.inspect_stages("task"))[0].target_problem == "expired"
+    assert len((await resume(pair)).message_ids) == 6
+    assert not ledger.records()
 
 
 async def test_stale_review_cannot_reopen_deleted_source(pair, monkeypatch):
@@ -512,6 +540,22 @@ async def test_telegram_cooldown_and_stats_isolation(pair, monkeypatch, premium)
         assert service._premium_until[41] > 0
     else:
         mark.assert_called_once_with(7, 9)
+
+
+async def test_concurrent_premium_wait_keeps_later_expiry(pair, monkeypatch):
+    await pair.run()
+    monkeypatch.setattr(service, "_premium_until", {})
+    monkeypatch.setattr(service, "time", Obj(monotonic=lambda: 100))
+
+    def concurrent_wait(peer):
+        service._premium_until[41] = 160
+        raise errors.FloodPremiumWaitError(None, capture=9)
+
+    pair.client.get_entity.side_effect = concurrent_wait
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(StageAction(record_id=ledger.records()[0]["seal"]))
+    assert service._premium_until[41] == 160
+    assert caught.value.headers == {"Retry-After": "60"}
 
 
 @pytest.mark.parametrize("phase", ["prepared", "rejected"])

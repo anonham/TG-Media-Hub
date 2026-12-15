@@ -27,18 +27,9 @@ class SourceUnavailable(Exception):
 
 
 def configured(identity: Record) -> int:
-    raw = settings.PIKPAK_FMP4_STAGE_CHANNEL
-    if (
-        settings.PIKPAK_FMP4_STAGING
-        and str(identity["sender"]) == settings.PIKPAK_FMP4_STAGE_SENDER
-        and raw.startswith("-100")
-        and raw[1:].isascii()
-        and raw[1:].isdigit()
-        and len(raw) <= 20
-    ):
-        peer = int(raw)
-        if peer != identity["peer"] and utils.resolve_id(peer)[1] is types.PeerChannel:
-            return peer
+    peer = settings.staging_peer()
+    if peer and str(identity["sender"]) == settings.PIKPAK_FMP4_STAGE_SENDER and peer != identity["peer"]:
+        return peer
     return 0
 
 
@@ -149,6 +140,10 @@ class Source:
                 if writer.cancelled():
                     raise
                 cancelled = exc
+            except Exception as error:
+                if cancelled is not None:
+                    raise cancelled from error
+                raise
 
     async def start_send(self) -> None:
         cancelled = await self.finish_write(expected="prepared", phase="sending")
@@ -200,7 +195,10 @@ class Source:
     async def release(self) -> None:
         async with asyncio.timeout(30):
             await self.connect()
-            if await self.candidates():
+            # A busy channel may have pushed the post out of the recent history window.
+            if await self.candidates() or await self.rpc(
+                self.client.get_messages, self.peer, search=self.op["caption"], limit=1
+            ):
                 raise SourceUnavailable("identity")
             await asyncio.to_thread(ledger.release, self.op)
 

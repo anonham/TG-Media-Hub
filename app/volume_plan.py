@@ -179,6 +179,40 @@ def discard_media(volume: Record) -> None:
         volume.pop(key, None)
 
 
+def align_roots(left: Record, right: Record, cut: float) -> tuple[Record, Record]:
+    """Move an estimated join once, before either root has any saved work."""
+    a, b = left["spec"], right["spec"]
+    if (
+        any(v["parent"] or v.keys() - {"key", "parent", "spec", "cues"} for v in (left, right))
+        or not b["is_blind"]
+        or a["part_index"] + 1 != b["part_index"]
+        or a["end_sec"] != b["start_sec"]
+        or not a["start_sec"] + MIN_SECONDS <= cut < a["end_sec"]
+        or cut < a["end_sec"] - a["duration_sec"] / 4
+    ):
+        raise ValueError("无法调整已有分卷边界")
+    return (
+        dict(left, spec=dict(a, end_sec=cut, duration_sec=cut - a["start_sec"])),
+        dict(right, spec=dict(b, start_sec=cut, duration_sec=b["end_sec"] - cut, is_blind=False)),
+    )
+
+
+def check_alignment(previous: Record, current: Record, updated: dict[str, Record]) -> set[str]:
+    """Authorize only the exact two-root CAS. No other state may advance in this write."""
+    if previous["identity"].get("continuous_version") != 1 or not previous.get("fanout"):
+        return set()
+    old = previous["volumes"]
+    changed = [v for v in old if v["spec"] != updated.get(v["key"], {}).get("spec")]
+    if not changed:
+        return set()
+    left, right = changed
+    a, b = align_roots(left, right, updated[left["key"]]["spec"]["end_sec"])
+    replacements = {a["key"]: a, b["key"]: b}
+    if current["volumes"] != [replacements.get(v["key"], v) for v in old]:
+        raise ValueError("调整边界时禁止变更其他分卷状态")
+    return set(replacements)
+
+
 def check_transition(previous: Record, current: Record) -> None:
     """A CAS may advance an input or a request but cannot swap its identity."""
     if (

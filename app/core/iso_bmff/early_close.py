@@ -37,6 +37,7 @@ class Video:
     scale: int
     movie_scale: int
     config: str
+    parameter_sets: tuple[bytes, ...] = ()
 
     @classmethod
     def parse(cls, box: bytes) -> "Video":
@@ -63,6 +64,7 @@ class Video:
         if _u32(stsd, 4) != 1 or len(config) < 7 or config[0] != 1 or config[4] & 3 != 3:
             raise ValueError("avcc")
         # Require out-of-band SPS and PPS, four-byte NAL lengths.
+        sets = []
         pos = 6
         for kind in (7, 8):
             count = config[5] & 31 if kind == 7 else config[pos]
@@ -75,8 +77,9 @@ class Video:
                 pos += 2
                 if not size or pos + size > len(config) or config[pos] & 31 != kind:
                     raise ValueError("parameter_sets")
+                sets.append(config[pos : pos + size])
                 pos += size
-        return cls(track, scale, movie, hashlib.sha256(config).hexdigest())
+        return cls(track, scale, movie, hashlib.sha256(config).hexdigest(), tuple(sets))
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ class Run:
     tick: int
     duration: int
     first_size: int
+    sizes: tuple[int, ...] = ()
 
     @classmethod
     def parse(cls, moof: bytes, video: Video, seq: int, payload: int, header: int) -> "Run":
@@ -102,7 +106,7 @@ class Run:
             or _u32(tfhd, 4) != video.track
             or len(tfdt) != 12
             or _u32(tfdt, 0) != 0x1000000
-            or flags not in (0x205, 0xA05)
+            or (flags not in (0x205, 0xA05) and not (count == 1 and flags in (5, 0x805)))
             or not 1 <= count <= MAX_SAMPLES
             or offset != len(moof) + header
             or first != 0x2000000
@@ -110,6 +114,9 @@ class Run:
             raise ValueError("run_layout")
         tick = _u32(tfhd, 8)
         dts = int(struct.unpack_from(">Q", tfdt, 4)[0])
+        if not flags & 0x200:
+            # A one-frame tail may omit trun sizes and use the tfhd default.
+            trun = trun[:16] + tfhd[12:16] + trun[16:]
         stride = 8 if flags & 0x800 else 4
         if not tick or len(trun) != 16 + count * stride:
             raise ValueError("samples")
@@ -117,10 +124,12 @@ class Run:
         total = 0
         # The presentation order must be a permutation of exactly this
         # fragment's decode slots. Reject leading pictures and cross-GOP CTS.
+        sizes = []
         seen = bytearray(count)
         for i in range(count):
             at = 16 + i * stride
             size = _u32(trun, at)
+            sizes.append(size)
             total += size
             cts = _u32(trun, at + 4) if stride == 8 else 0
             slot, rem = divmod(i * tick + cts - delay, tick)
@@ -130,10 +139,10 @@ class Run:
         first_size = _u32(trun, 16)
         if total != payload or first_size > MAX_ACCESS_UNIT or count * tick > 0xFFFFFFFF:
             raise ValueError("payload")
-        return cls(dts, delay, tick, count * tick, first_size)
+        return cls(dts, delay, tick, count * tick, first_size, tuple(sizes))
 
 
-def idr_digest(sample: bytes) -> str:
+def idr_digest(sample: bytes, parameter_sets: tuple[bytes, ...] = ()) -> str:
     pos = 0
     idr = False
     while pos < len(sample):
@@ -144,6 +153,9 @@ def idr_digest(sample: bytes) -> str:
         kind = sample[pos] & 31
         if kind == 5 and sample[pos] & 0x60 and size > 1:
             idr = True
+        elif kind in (7, 8) and not idr and sample[pos : pos + size] in parameter_sets:
+            # Annex B sources often repeat the exact avcC parameter sets.
+            pass
         elif kind not in (6, 9, 12):
             raise ValueError("non_idr_or_inband_config")
         pos += size

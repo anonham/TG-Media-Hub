@@ -24,6 +24,9 @@ class ClosePolicy:
     plan: Fmp4PartPlan
     commit: Commit | None = None  # absent for observation and child verification
     expected: Proof | None = None
+    required: bool = False
+    align: Callable[[float], Awaitable[Fmp4PartPlan]] | None = None
+    aligned: Fmp4PartPlan | None = None
     committing: bool = False
     closed: Fmp4PartPlan | None = None
 
@@ -42,6 +45,7 @@ class BoundaryReader:
         self.video: Video | None = None
         self.first: Proof | None = None
         self.next: Proof | None = None
+        self.origin_ticks = 0
         self.ticks = 0
         self.count = 0
         self.disabled = False
@@ -51,7 +55,7 @@ class BoundaryReader:
     def reject(self, reason: str) -> None:
         self.reason = reason
         self.disabled = True
-        if self.policy.expected:
+        if self.policy.expected or self.policy.required:
             raise UnsafeCut("提前收卷后无法重新验证视频边界 · " + reason)
 
     def init(self, moov: bytes, reserved: bool) -> None:
@@ -86,7 +90,7 @@ class BoundaryReader:
             and track["origin"] == (0, -run.delay)
             and track["scale"] == self.video.scale
             and track["packet"] == run.tick
-            and track["next"] >= run.dts - run.delay + run.tick
+            and track["next"] >= self.origin_ticks + run.dts - run.delay + run.tick
         )
 
     def consider(self, run: Run, sample: bytes, size: int, upcoming: int, limit: int, reserve: int) -> bool:
@@ -94,7 +98,7 @@ class BoundaryReader:
         assert video is not None
         self.probed += len(sample)
         try:
-            digest = idr_digest(sample)
+            digest = idr_digest(sample, video.parameter_sets if self.policy.required or self.policy.expected else ())
         except (ValueError, struct.error) as exc:
             self.reject(str(exc))
             return False

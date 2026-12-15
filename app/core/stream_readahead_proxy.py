@@ -244,6 +244,8 @@ class LocalPagedRangeProxy:
         self._last_provider_error: ChunkProviderError | None = None
 
     def _init_read_window(self) -> None:
+        self._consumer_ready = asyncio.Event()
+        self._consumer_ready.set()
         self.suppress_prefetch = False
         self._speculative: dict[int, set[str]] = {}
         self._unused: dict[int, int] = {}
@@ -264,6 +266,7 @@ class LocalPagedRangeProxy:
     async def end_read(self) -> None:
         """Drain the previous FFmpeg invocation, keeping completed pages for the next one."""
         self._generation += 1
+        self._consumer_ready.set()
         tasks = [*self._shared_page_pool.in_flight.values(), *self._background_tasks]
         for task in tasks:
             task.cancel()
@@ -287,6 +290,14 @@ class LocalPagedRangeProxy:
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
                 task.cancel()
+
+    def pause_consumer(self, paused: bool) -> None:
+        """Hold the next page between uploads without invalidating the live HTTP cursor."""
+        if paused:
+            self._consumer_ready.clear()
+            self.set_backpressure(True)
+        else:
+            self._consumer_ready.set()
 
     def set_backpressure(self, active: bool) -> None:
         self.suppress_prefetch = active
@@ -451,6 +462,7 @@ class LocalPagedRangeProxy:
         if self._closed:
             return
         self._closed = True
+        self._consumer_ready.set()
         caller_cancelled: asyncio.CancelledError | None = None
 
         try:
@@ -1037,6 +1049,9 @@ class LocalPagedRangeProxy:
         cur_offset = req_start
         try:
             while cur_offset <= req_end and generation == self._generation:
+                await self._consumer_ready.wait()
+                if self._closed or generation != self._generation:
+                    break
                 if self.adaptive and (request.transport is None or request.transport.is_closing()):
                     break
                 # 优先消耗 Pinned 内存

@@ -84,6 +84,7 @@ class TransferBudget:
         self.duration = duration
         self.queued = queued
         self.proxy = proxy
+        self.shared_reader = False
         self.history = history
         self.created = time.monotonic()
         self.started: float | None = None
@@ -302,6 +303,13 @@ class TransferBudget:
             return "source"
         return "mux"
 
+    def _resume_source(self, proxy: LocalPagedRangeProxy) -> None:
+        if self.shared_reader:
+            proxy.pause_consumer(False)
+        else:
+            proxy.read_error = None
+        proxy.set_backpressure(False)
+
     async def watch(
         self,
         stream: Coroutine[Any, Any, T],
@@ -312,8 +320,7 @@ class TransferBudget:
         """Only cancel the data plane. Never race uploadMedia or journal writes."""
         proxy = self.proxy
         if proxy:
-            proxy.read_error = None
-            proxy.set_backpressure(False)
+            self._resume_source(proxy)
         task = asyncio.create_task(stream)
         try:
             while not task.done():
@@ -333,7 +340,10 @@ class TransferBudget:
                 task.cancel()
             try:
                 if proxy:
-                    await proxy.end_read()
+                    if self.shared_reader:
+                        proxy.pause_consumer(True)
+                    else:
+                        await proxy.end_read()
             finally:
                 await asyncio.gather(task, return_exceptions=True)
 

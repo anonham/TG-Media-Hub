@@ -146,3 +146,19 @@ async def test_failed_first_binding_does_not_transfer_early_receipts(monkeypatch
     assert not client_observer.early and not spool.path().exists()
     await client_observer.bind(41)
     assert not received
+
+
+def test_readonly_spool_handles_uninitialized_file_and_batches_lookup():
+    spool.path().touch()
+    assert spool.batch(41) == []
+    assert not spool.full(41)
+    assert spool.review_candidates(41, 1, 123) == []
+    assert spool.review_candidates_map([(41, 1, 123)]) == {}
+    spool.save(41, "1:old", ((123, 500),))
+    spool.save(41, "2:other", ((123, 600),))
+    spool.save(41, "unknown", ((456, 700),))
+    mapped = spool.review_candidates_map([(41, 1, 123), (41, 1, 456), (41, 1, 999)])
+    assert mapped == {
+        (41, 1, 123): [("1:old", 500)],
+        (41, 1, 456): [("unknown", 700)],
+    }

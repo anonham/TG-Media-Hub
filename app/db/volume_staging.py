@@ -87,15 +87,36 @@ def _review_evidence(state: Record) -> Record:
     return {**state, "quarantine": hints} if hints else state
 
 
+def _attach_review_evidence(rows: list[Record]) -> list[Record]:
+    if not rows:
+        return []
+    hints_map = receipt_spool.review_candidates_map(
+        (row["stage"]["sender"], row["stage"]["account"], row["stage"]["random_id"]) for row in rows
+    )
+    if not hints_map:
+        return rows
+    return [
+        {**row, "quarantine": hints}
+        if (hints := hints_map.get((row["stage"]["sender"], row["stage"]["account"], row["stage"]["random_id"])))
+        else row
+        for row in rows
+    ]
+
+
 def review_records(task: str | None = None) -> list[Record]:
     # Include archived intents with unresolved evidence without changing their persisted state.
     with db_cursor() as cursor:
-        rows = _rows(cursor)
-    return [
-        view
-        for row in rows
-        if (task is None or any(d["task"] == task for d in row["deps"])) and active(view := _review_evidence(row))
-    ]
+        rows = [row for row in _rows(cursor) if task is None or any(d["task"] == task for d in row["deps"])]
+    return [view for view in _attach_review_evidence(rows) if active(view)]
+
+
+def review_record(record_id: str) -> Record | None:
+    with db_cursor() as cursor:
+        row = next((s for s in _rows(cursor) if s["seal"] == record_id), None)
+    if not row:
+        return None
+    view = _review_evidence(row)
+    return view if active(view) else None
 
 
 def active(state: Record) -> bool:
@@ -109,7 +130,13 @@ def active(state: Record) -> bool:
 
 
 def protected_tasks(cursor: sqlite3.Cursor) -> set[str]:
-    return {d["task"] for s in _rows(cursor) if active(s) for d in s["deps"]}
+    rows = _rows(cursor)
+    protected = {d["task"] for s in rows if active(s) for d in s["deps"]}
+    inactive = [s for s in rows if not active(s) and any(d["task"] not in protected for d in s["deps"])]
+    for view in _attach_review_evidence(inactive):
+        if active(view):
+            protected.update(d["task"] for d in view["deps"])
+    return protected
 
 
 def pending(state: Record) -> bool:

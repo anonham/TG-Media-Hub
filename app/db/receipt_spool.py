@@ -1,7 +1,7 @@
 """Private, database-local retry journal. A replay is idempotent in record_update."""
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -29,6 +29,27 @@ def _open() -> Iterator[sqlite3.Connection]:
         yield db
 
 
+@contextmanager
+def _open_readonly() -> Iterator[sqlite3.Connection | None]:
+    file = path()
+    if not file.exists():
+        yield None
+        return
+    uri = f"{file.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.OperationalError:
+        if not file.exists():
+            yield None
+            return
+        raise
+    with closing(conn) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'").fetchone() is None:
+            yield None
+            return
+        yield db
+
+
 def save(sender: int, scope: str, pairs: tuple[tuple[int, int], ...]) -> None:
     with _open() as db:
         db.executemany("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?)", ((sender, scope, r, m) for r, m in pairs))
@@ -41,16 +62,35 @@ def promote(sender: int, scope: str) -> None:
             db.execute("UPDATE OR REPLACE receipts SET scope='' WHERE sender=? AND scope=?", (sender, scope))
 
 
+def _query_candidates(db: sqlite3.Connection, sender: int, account: int, rid: int) -> list[tuple[str, int]]:
+    return db.execute(
+        "SELECT scope,mid FROM receipts WHERE sender=? AND rid=? "
+        "AND (scope GLOB ? OR scope IN ('unknown','manual')) ORDER BY scope,mid",
+        (sender, rid, f"{account}:*"),
+    ).fetchall()
+
+
 def review_candidates(sender: int, account: int, rid: int) -> list[tuple[str, int]]:
     """Hints only. Never promote a different credential on the strength of a sender ID."""
-    if not path().exists():
-        return []
-    with _open() as db:
-        return db.execute(
-            "SELECT scope,mid FROM receipts WHERE sender=? AND rid=? "
-            "AND (scope GLOB ? OR scope IN ('unknown','manual')) ORDER BY scope,mid",
-            (sender, rid, f"{account}:*"),
-        ).fetchall()
+    with _open_readonly() as db:
+        if db is None:
+            return []
+        return _query_candidates(db, sender, account, rid)
+
+
+def review_candidates_map(keys: Iterable[tuple[int, int, int]]) -> dict[tuple[int, int, int], list[tuple[str, int]]]:
+    """Batch hint lookup over a single read-only connection."""
+    unique = set(keys)
+    if not unique:
+        return {}
+    with _open_readonly() as db:
+        if db is None:
+            return {}
+        result: dict[tuple[int, int, int], list[tuple[str, int]]] = {}
+        for sender, account, rid in unique:
+            if hints := _query_candidates(db, sender, account, rid):
+                result[(sender, account, rid)] = hints
+        return result
 
 
 def reviewed(sender: int, rid: int, hints: list[tuple[str, int]]) -> None:
@@ -64,9 +104,9 @@ def reviewed(sender: int, rid: int, hints: list[tuple[str, int]]) -> None:
 
 
 def batch(sender: int) -> list[tuple[int, int]]:
-    if not path().exists():
-        return []
-    with _open() as db:
+    with _open_readonly() as db:
+        if db is None:
+            return []
         return db.execute(
             "SELECT rid,mid FROM receipts WHERE sender=? AND scope='' LIMIT ?", (sender, BATCH)
         ).fetchall()
@@ -80,9 +120,9 @@ def acknowledge(sender: int, pairs: list[tuple[int, int]]) -> None:
 
 
 def full(sender: int) -> bool:
-    if not path().exists():
-        return False
-    with _open() as db:
+    with _open_readonly() as db:
+        if db is None:
+            return False
         return (
             db.execute(
                 "SELECT 1 FROM receipts WHERE sender=? AND scope='' LIMIT 1 OFFSET ?", (sender, HIGH_WATER - 1)

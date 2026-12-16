@@ -780,9 +780,11 @@ async def test_cleanup_success_survives_failed_backlog_scan(pair, monkeypatch):
     await resume(pair)
     rows = ledger.records()
     req = StageAction(record_id=rows[0]["seal"], cleanup=True)
+    failing = Mock(side_effect=RuntimeError("statistics"))
     with monkeypatch.context() as patch:
-        patch.setattr(ledger, "records", Mock(side_effect=[rows, RuntimeError("statistics")]))
+        patch.setattr(ledger, "records", failing)
         assert (await service.review_stage(req))["message"] == "已回收"
+    failing.assert_called_once_with()
     assert not ledger.records() and len(pair.private.deletes) == 1
 
 
@@ -1368,6 +1370,47 @@ async def test_retire_preserves_intent_when_quarantined_receipt_arrives(pair):
     assert ledger.read(op)["phase"] == "gone"
     (status,) = await service.inspect_stages()
     assert status.problem == "mapping_conflict"
+
+
+async def test_quarantined_receipt_protects_task_and_batches_readonly_spool_reads(pair, monkeypatch):
+    import sqlite3
+
+    from app.db import receipt_spool as spool
+
+    op, req = await conflict(pair)
+    await service.review_stage(req)
+    await service.review_stage(StageAction(record_id=req.record_id, cleanup=True))
+    assert ledger.read(op)["phase"] == "archived" and not ledger.records()
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+    Repo.update_status("task", "completed")
+    spool.save(op["sender"], f"{op['account']}:old", ((op["random_id"], 102),))
+    real_connect = sqlite3.connect
+    opens: list[str] = []
+    chmods = Mock()
+
+    def count_connect(target, *args, **kwargs):
+        if "receipts.sqlite3" in str(target):
+            opens.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spool.sqlite3, "connect", count_connect)
+        patch.setattr(spool, "secure_file_permissions", chmods)
+        assert not Repo.clear_finished()
+        with pytest.raises(TaskDeletionBusyError):
+            Repo.delete("task")
+        assert len(opens) == 2 and all("mode=ro" in target for target in opens)
+        opens.clear()
+        (status,) = await service.inspect_stages("task")
+        assert status.problem == "mapping_conflict" and len(opens) == 1
+        opens.clear()
+        assert ledger.review_record("missing") is None and not opens
+        assert ledger.review_record(status.record_id) is not None and len(opens) == 1
+        chmods.assert_not_called()
+
+    decision = StageAction(record_id=status.record_id, conflict_version=status.conflict_version, confirm_absent=True)
+    await service.review_stage(decision)
+    assert Repo.delete("task")
 
 
 async def test_stage_capacity_pauses_before_sending(pair, monkeypatch):

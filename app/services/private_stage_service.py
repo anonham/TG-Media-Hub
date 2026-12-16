@@ -185,8 +185,7 @@ async def review_stage(req: StageAction) -> Record:
         if not claimed:
             raise HTTPException(409, "暂存正在处理")
         try:
-            rows = await asyncio.to_thread(ledger.review_records)
-            row = next((s for s in rows if s["seal"] == req.record_id), None)
+            row = await asyncio.to_thread(ledger.review_record, req.record_id)
             if not row:
                 raise HTTPException(404, "暂存记录不存在")
             message = await perform_review(row, req)

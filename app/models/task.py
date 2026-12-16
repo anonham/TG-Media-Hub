@@ -156,6 +156,9 @@ class StageStatus(BaseModel):
     phase: str
     problem: str
     target_problem: str
+    conflict_version: str = ""
+    candidate_count: int = 0
+    remaining_copies: int = 0
     age_seconds: int
     overdue: bool
     pending_cleanup: bool
@@ -168,6 +171,7 @@ class StageAction(BaseModel):
     record_id: str = Field(pattern="^[a-f0-9]{64}$")
     cleanup: bool = False
     confirm_absent: bool = False
+    conflict_version: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     message_id: int | None = Field(default=None, gt=0, le=2147483647)
 
 

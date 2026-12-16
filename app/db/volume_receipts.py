@@ -8,7 +8,7 @@ import json
 import sqlite3
 import time
 
-from app.db.database import db_cursor
+from app.db.database import db_cursor, db_immediate_tx
 from app.volume_plan import Record, digest
 
 PREFIX = "_internal.volume_send:"
@@ -83,13 +83,25 @@ def sync_intents(cursor: sqlite3.Cursor, task_id: str, previous: Record, plan: R
 def record_update(sender: int, rid: int, mid: int) -> None:
     if not rid or mid <= 0:
         return
-    # One conditional indexed update. Conflicting evidence is sticky, even out of order.
-    with db_cursor(commit=True) as cursor:
+    # Serialize raw updates with stage review, target confirmation and retirement.
+    key = intent_key(sender, rid)
+    with db_immediate_tx() as cursor:
+        row = cursor.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row[0])
+        previous = state["mid"]
+        if "stage" in state:
+            observed = state.setdefault("observed", [previous] if previous > 0 else [])
+            if mid in observed:
+                return
+            observed.append(mid)
+        elif previous in (mid, CONFLICT):
+            return
+        state["mid"] = mid if previous in (0, mid) else CONFLICT
         cursor.execute(
-            "UPDATE system_settings SET value=json_set(value,'$.mid',"
-            "CASE WHEN json_extract(value,'$.mid')=0 THEN ? ELSE ? END), updated_at=? "
-            "WHERE key=? AND json_extract(value,'$.mid') NOT IN (?,?)",
-            (mid, CONFLICT, time.time(), intent_key(sender, rid), mid, CONFLICT),
+            "UPDATE system_settings SET value=?, updated_at=? WHERE key=?",
+            (json.dumps(state), time.time(), key),
         )
 
 

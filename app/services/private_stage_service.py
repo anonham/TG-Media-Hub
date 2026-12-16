@@ -24,13 +24,17 @@ async def inspect_stages(task_id: str | None = None) -> list[StageStatus]:
     result = []
     for row in rows:
         age = max(0, int(time.time() - row["stage"]["created"]))
+        conflict = ledger.mapping_conflict(row)
         result.append(
             StageStatus(
                 record_id=row["seal"],
                 volume=row["stage"]["volume"],
                 phase="sending" if row["phase"] == "released" and row["mid"] else row["phase"],
                 target_problem=ledger.target_problem(row, task_id),
-                problem="mapping_conflict" if ledger.mapping_conflict(row) else row["problem"],
+                problem="mapping_conflict" if conflict else row["problem"],
+                conflict_version=ledger.evidence(row) if conflict else "",
+                candidate_count=len(ledger.candidates(row)) if conflict else 0,
+                remaining_copies=len(row.get("copies", [])),
                 age_seconds=age,
                 overdue=age >= 7 * 86400,
                 pending_cleanup=ledger.pending(row),
@@ -69,7 +73,16 @@ async def log_backlog(op: Record) -> None:
         logger.warning("暂存已回收，积压统计失败 (%s)", type(exc).__name__)
 
 
-async def perform_review(row: Record, req: StageAction) -> str:
+def validate_action(row: Record, req: StageAction) -> None:
+    if req.conflict_version:
+        if (
+            req.cleanup
+            or req.confirm_absent == bool(req.message_id)
+            or not ledger.mapping_conflict(row)
+            or req.conflict_version != ledger.evidence(row)
+        ):
+            raise ledger.StageConflict("暂存冲突处置条件已变化")
+        return
     if ledger.mapping_conflict(row):
         raise ledger.StageConflict("暂存映射冲突")
     if req.cleanup and not ledger.pending(row):
@@ -78,6 +91,10 @@ async def perform_review(row: Record, req: StageAction) -> str:
         raise HTTPException(409, "没有可核对的暂存消息，请恢复原任务")
     if row["phase"] == "gone" and not req.cleanup:
         raise HTTPException(409, "已确认原消息不存在，请恢复原任务或回收记录")
+
+
+async def perform_review(row: Record, req: StageAction) -> str:
+    validate_action(row, req)
     op = row["stage"]
     owner = client_manager.get_account(op["account"])
     if not owner or owner.is_flood_locked() or _premium_until.get(op["sender"], 0) > time.monotonic():
@@ -87,6 +104,12 @@ async def perform_review(row: Record, req: StageAction) -> str:
         if not client:
             raise HTTPException(409, "原账号不可用")
         source = Source(client, op)
+        if req.conflict_version:
+            try:
+                await source.reconcile(row, req.conflict_version, req.message_id)
+            finally:
+                await source.account_calls()
+            return "已核实冲突，保留所有已验证的暂存消息" if req.message_id else "已核实候选消息均不存在"
         if req.confirm_absent:
             await release_unknown(source, row, req)
             return "已解除暂存阻塞，请重试原任务"
@@ -96,7 +119,7 @@ async def perform_review(row: Record, req: StageAction) -> str:
         if req.cleanup:
             await asyncio.to_thread(ledger.retire, op)
             await log_backlog(op)
-            return "已回收"
+            return "已回收当前消息，请继续核对剩余副本" if row.get("copies") else "已回收"
         return "已确认原消息不存在" if doc is None else "已核对"
     except errors.FloodError as exc:
         seconds = getattr(exc, "seconds", 60)

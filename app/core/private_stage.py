@@ -28,7 +28,12 @@ class SourceUnavailable(Exception):
 
 def configured(identity: Record) -> int:
     peer = settings.staging_peer()
-    if peer and str(identity["sender"]) == settings.PIKPAK_FMP4_STAGE_SENDER and peer != identity["peer"]:
+    if (
+        peer
+        and identity.get("account")
+        and str(identity["sender"]) == settings.PIKPAK_FMP4_STAGE_SENDER
+        and peer != identity["peer"]
+    ):
         return peer
     return 0
 
@@ -191,6 +196,26 @@ class Source:
             if self.op["caption"] in (getattr(msg, "message", "") or "")
             or getattr(getattr(msg, "document", None), "id", None) == self.op["media_id"]
         ]
+
+    async def reconcile(self, state: Record, version: str, selected: int | None) -> None:
+        """Verify all known candidates. A manual selection alone never grants deletion rights."""
+        async with asyncio.timeout(30):
+            await self.connect()
+            found = await self.rpc(self.client.get_messages, self.peer, search=self.op["caption"], limit=101)
+            ids = ledger.candidates(state)
+            if selected:
+                ids.add(selected)
+            for msg in [*found, *await self.candidates()]:
+                if not self.matches(msg):
+                    raise SourceUnavailable("identity")
+                ids.add(msg.id)
+            if len(found) > 100 or len(ids) > 100:
+                raise SourceUnavailable("identity")
+            checked = sorted(ids)
+            live = [mid for mid in checked if await self.exact(mid)]
+            if selected is None and not checked and not state.get("observed"):
+                raise SourceUnavailable("unknown")
+            await asyncio.to_thread(ledger.reconcile, self.op, version, selected, live, checked)
 
     async def release(self) -> None:
         async with asyncio.timeout(30):

@@ -7,6 +7,8 @@ settlement. Once the last target is confirmed, admission closes permanently.
 import json
 import sqlite3
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.volume_receipts import PREFIX, intent_key
@@ -15,6 +17,30 @@ from app.volume_plan import Record, children_by_parent, digest, leaves
 
 class StageConflict(ValueError):
     """The caller must reload the original source before acting on stale evidence."""
+
+
+class StageAccountBusy(ValueError):
+    """The local account is still responsible for a private source."""
+
+
+_removing: set[int] = set()
+
+
+def check_account_removal(cursor: sqlite3.Cursor, account: int) -> None:
+    if any(s["stage"]["account"] == account and active(s) for s in _rows(cursor)):
+        raise StageAccountBusy("该账号仍有私有暂存记录，请先在暂存管理中核对并回收。可暂时停用账号。")
+
+
+@asynccontextmanager
+async def reserve_removal(account: int) -> AsyncIterator[None]:
+    # The client manager serializes removals. Exclude new attachments during disconnect.
+    try:
+        with db_immediate_tx() as cursor:
+            check_account_removal(cursor, account)
+            _removing.add(account)
+        yield
+    finally:
+        _removing.discard(account)
 
 
 def key(op: Record) -> str:
@@ -57,6 +83,8 @@ def records(task: str | None = None) -> list[Record]:
 def active(state: Record) -> bool:
     # Keep manually released intents indexed. A late raw update reopens reconciliation
     # even after file settlement and task deletion.
+    if state["phase"] == "archived":
+        return mapping_conflict(state)
     return not (state["phase"] == "released" and not state["mid"] and pending(state))
 
 
@@ -71,6 +99,8 @@ def pending(state: Record) -> bool:
 def mapping_conflict(state: Record) -> bool:
     """Raw updates may change the mapping even after a source was verified absent."""
     mid, source = state["mid"], state["source"]
+    if state["phase"] == "archived":
+        return mid not in (0, source)
     if state["phase"] in ("prepared", "rejected"):
         return bool(mid or source)
     if state["phase"] == "gone" and source <= 0:
@@ -80,6 +110,55 @@ def mapping_conflict(state: Record) -> bool:
 
 def _can_retire(state: Record) -> bool:
     return pending(state) and state["phase"] in ("gone", "prepared", "rejected") and not mapping_conflict(state)
+
+
+def _finish(cursor: sqlite3.Cursor, state: Record) -> None:
+    # Never delete a second post implicitly. Each copy needs a separate verified cleanup.
+    if state.get("copies"):
+        source = state["copies"].pop(0)
+        state.update(phase="held", source=source, mid=source if source in state["observed"] else 0, problem="")
+    elif state.get("decisions") or (state["phase"] == "gone" and not state["mid"]):
+        # Preserve the sender/random-id index without keeping a live task dependency.
+        state.update(phase="archived", problem="")
+    else:
+        cursor.execute("DELETE FROM system_settings WHERE key=?", (key(state["stage"]),))
+        return
+    _store(cursor, state)
+
+
+def candidates(state: Record) -> set[int]:
+    return {
+        mid for mid in [state["source"], state["mid"], *state.get("observed", []), *state.get("copies", [])] if mid > 0
+    }
+
+
+def evidence(state: Record) -> str:
+    # Include dependencies and previous decisions, but ignore accounting-only writes.
+    return digest({k: v for k, v in state.items() if k not in ("rpc", "refreshed")})
+
+
+def reconcile(op: Record, version: str, selected: int | None, live: list[int], checked: list[int]) -> None:
+    with db_immediate_tx() as cursor:
+        state = _load(cursor, op)
+        if not state or not mapping_conflict(state) or evidence(state) != version:
+            raise StageConflict("暂存证据已变化")
+        if not candidates(state).issubset(checked) or (selected not in live if selected else bool(live)):
+            raise StageConflict("候选消息未核实")
+        history = state.setdefault("decisions", [])
+        history.append(
+            dict(
+                version=version, previous=state["source"], checked=checked, live=live, selected=selected, at=time.time()
+            )
+        )
+        observed = state.setdefault("observed", [state["mid"]] if state["mid"] > 0 else [])
+        state.update(
+            phase="held" if selected else "released",
+            source=selected or 0,
+            mid=selected if selected in observed else 0,
+            copies=[mid for mid in live if mid != selected],
+            problem="",
+        )
+        _store(cursor, state)
 
 
 def reusable(binding: str, peer: int) -> Record | None:
@@ -95,6 +174,11 @@ def reusable(binding: str, peer: int) -> Record | None:
         ):
             return op
     return None
+
+
+def _check_owner(cursor: sqlite3.Cursor, account: int) -> None:
+    if account in _removing or not cursor.execute("SELECT 1 FROM tg_accounts WHERE id=?", (account,)).fetchone():
+        raise StageConflict("暂存原账号已移除或正在移除")
 
 
 def _attach(state: Record | None, op: Record, dep: Record, identity: Record, v: Record) -> Record:
@@ -175,6 +259,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
             raise ValueError("暂存回执缺失")
         dep = dict(task=task, token=plan["token"], volume=v["key"], confirmed=False)
         if not prior.get("stage"):
+            _check_owner(cursor, op["account"])
             state = _attach(state, op, dep, identity, v)
         elif state:
             if {**dep, "confirmed": True} in state["deps"]:
@@ -182,7 +267,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
             _advance(state, dep, v, confirmed)
         if state:
             if _can_retire(state):
-                cursor.execute("DELETE FROM system_settings WHERE key=?", (key(op),))
+                _finish(cursor, state)
             else:
                 _store(cursor, state)
 
@@ -276,4 +361,4 @@ def retire(op: Record) -> None:
         # Read and retire in the same write transaction. Never trust a pre-RPC snapshot.
         if not state or state["phase"] != "gone" or not _can_retire(state):
             raise StageConflict("暂存回收条件已变化")
-        cursor.execute("DELETE FROM system_settings WHERE key=?", (key(op),))
+        _finish(cursor, state)

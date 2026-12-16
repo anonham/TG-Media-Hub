@@ -61,8 +61,8 @@
 | `GET` | `/api/tasks/{task_id}/unconfirmed-parts` | 查询待核对的分卷操作 | fMP4 记录包含稳定卷号 `volume_key` 和操作 `operation`，任务版本由 `updated_at` 给出 |
 | `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
-| `GET` | `/api/tasks/staging/records` | 本地私有暂存摘要 | 可选 `task_id`，不传时包括孤儿记录。仅返回记录标识、卷号、阶段、来源异常 `problem`、目标异常 `target_problem`、时长、超期、待回收、依赖数、调用与刷新计数 |
-| `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。仅人工确认原频道未发出且任务已停止时可传 `confirm_absent=true` 解除暂存阻塞，不可与回收或消息 ID 同用。可选 `message_id` 仅提示核对原频道消息。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。返回 status、message，缺记录 404，没有可核对的消息、冲突或无法核验时返回 409。已确认消息不存在且映射一致时可单独回收。迟到回执与已核对来源冲突时返回 409，保留账本，摘要中 `problem=mapping_conflict` 提示人工核对 |
+| `GET` | `/api/tasks/staging/records` | 本地私有暂存摘要 | 可选 `task_id`，不传时包括孤儿记录。返回冲突版本 `conflict_version`、候选数量 `candidate_count`、其他副本数量 `remaining_copies`、记录标识、卷号、阶段、来源异常 `problem`、目标异常 `target_problem`、时长、超期、待回收、依赖数、调用与刷新计数 |
+| `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。仅人工确认原频道未发出且任务已停止时可传 `confirm_absent=true` 解除暂存阻塞，不可与回收或消息 ID 同用。可选 `message_id` 仅提示核对原频道消息。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。返回 status、message，缺记录 404，没有可核对的消息、冲突或无法核验时返回 409。已确认消息不存在且映射一致时可单独回收。迟到回执与已核对来源冲突时返回 409，保留账本，摘要中 `problem=mapping_conflict` 提示人工核对。处理冲突时传最新 `conflict_version` 和选定的 `message_id`，或传该版本及 `confirm_absent=true` 核实全部候选已不存在。不可同时回收，版本过期返回 409 |
 | `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id`。关联的私有暂存记录尚未处理时返回 409，先核对并完成回收 |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
@@ -90,7 +90,7 @@
 | `GET` | `/api/accounts` | 查询所有配置的 Userbot 账号状态与配额信息 | - |
 | `POST` | `/api/accounts` | 注册新 Userbot 账号，名称与手机号必填 | `{ "account_name": "发布账号", "phone": "+XX XXXXXXXXX", "max_concurrency": 2 }` |
 | `PUT` | `/api/accounts/{account_id}` | 更新账号名称、并发上限、启用状态或默认账号标记 | `{ "max_concurrency": 3, "is_default": true }` |
-| `DELETE` | `/api/accounts/{account_id}` | 注销并移除指定 Userbot 账号 | 路径参数 `account_id` |
+| `DELETE` | `/api/accounts/{account_id}` | 注销并移除指定 Userbot 账号 | 路径参数 `account_id`。仍有待处理的私有暂存时返回 409，可暂时停用 |
 | `POST` | `/api/accounts/{account_id}/send-code` | 向已绑定号码发起验证码登录挑战，返回 `challenge_id` 与投递元数据 | `{}` |
 | `POST` | `/api/accounts/{account_id}/resend-code` | 按 Telegram `next_type` 与冷却期重发该账号登录验证码 | `{ "challenge_id": "..." }` |
 | `POST` | `/api/accounts/{account_id}/verify-code` | 提交 `challenge_id` 与验证码（及可选 2FA 密码）完成账号授权 | `{ "challenge_id": "...", "code": "12345" }` |

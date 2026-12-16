@@ -2,6 +2,7 @@ import sqlite3
 import time
 from typing import Any
 
+from app.db import volume_staging
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.task_repository import _AsyncFace
 from app.db.volume_receipts import PREFIX as _VOLUME_PREFIX
@@ -303,6 +304,7 @@ class AccountRepository:
     @staticmethod
     def delete(account_id: int):
         with db_immediate_tx() as cursor:
+            volume_staging.check_account_removal(cursor, account_id)
             # 级联置空: 显式将绑定该账号的任务 account_id 置 NULL，杜绝悬挂外键
             # 保留调度时所需的原账号，重试/恢复也不能把已移除的账号当作自动选取。
             cursor.execute(

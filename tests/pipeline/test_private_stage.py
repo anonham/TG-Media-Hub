@@ -11,12 +11,15 @@ from fastapi import HTTPException
 from telethon import errors
 from telethon.tl import functions, types
 
+from app.api.accounts import delete_account
 from app.config import settings
 from app.core import private_stage
+from app.core.client_manager import client_manager
+from app.core.pipeline.engines.part_delivery import UnconfirmedPartError
 from app.core.scheduler import RetryableTaskError, UploadCancelledError
 from app.db import volume_receipts
 from app.db import volume_staging as ledger
-from app.db.account_repository import SystemSettingsRepository
+from app.db.account_repository import AccountRepository, SystemSettingsRepository
 from app.db.task_repository import TaskDeletionBusyError
 from app.db.task_repository import TaskQueueRepository as Repo
 from app.models.task import StageAction, TaskResponse
@@ -77,6 +80,7 @@ def private_history(state, *, limit, search=None):
 @pytest.fixture
 def pair(queue_case, monkeypatch):
     case = queue_case
+    case.ctx.account_id = AccountRepository.create("stage", "", "stage.session", 1, "dummy")["id"]
     client = case.client
     monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", True)
     monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGE_SENDER", "41")
@@ -727,3 +731,168 @@ async def test_cleanup_success_survives_failed_backlog_scan(pair, monkeypatch):
         patch.setattr(ledger, "records", Mock(side_effect=[rows, RuntimeError("statistics")]))
         assert (await service.review_stage(req))["message"] == "已回收"
     assert not ledger.records() and len(pair.private.deletes) == 1
+
+
+async def conflict(pair):
+    await pair.run()
+    await resume(pair)
+    row = ledger.records()[0]
+    op = row["stage"]
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    status = (await service.inspect_stages())[0]
+    assert status.candidate_count == 2 and status.problem == "mapping_conflict"
+    return op, StageAction(record_id=row["seal"], conflict_version=status.conflict_version, message_id=100)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("late", [100, 101])
+async def test_absent_unmapped_source_stays_indexed_after_settlement(pair, manual, late):
+    pair.private.fault = "hidden"
+    await pair.run()
+    row = ledger.records()[0]
+    op = row["stage"]
+    req = StageAction(record_id=row["seal"])
+    await service.review_stage(req.model_copy(update={"message_id": 100}))
+    if manual:
+        await resume(pair)
+    pair.private.messages.clear()
+    await service.review_stage(req)
+    if manual:
+        await service.review_stage(req.model_copy(update={"cleanup": True}))
+    else:
+        await resume(pair)
+    assert not ledger.records() and ledger.read(op)["phase"] == "archived"
+    assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+    Repo.update_status("task", "completed")
+    assert Repo.delete("task")
+    await pair.client.observe(types.UpdateMessageID(late, op["random_id"]))
+    assert ledger.read(op)["mid"] == late
+    if late == 100:
+        assert not ledger.records()
+    else:
+        assert (await service.inspect_stages())[0].problem == "mapping_conflict"
+        with pytest.raises(ledger.StageAccountBusy):
+            AccountRepository.delete(op["account"])
+
+
+async def test_conflict_copy_cleanup_is_separate_and_idempotent(pair):
+    op, req = await conflict(pair)
+    other = copy.copy(pair.private.messages[100])
+    other.id = 101
+    pair.private.messages[101] = other
+    with pytest.raises(HTTPException):
+        await service.review_stage(req.model_copy(update={"message_id": None, "confirm_absent": True}))
+    await service.review_stage(req)
+    assert not pair.private.deletes
+    assert (await service.inspect_stages())[0].remaining_copies == 1
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    clean = StageAction(record_id=req.record_id, cleanup=True)
+    await service.review_stage(clean)
+    assert pair.private.deletes == [[100]]
+    assert ledger.read(op)["source"] == 101
+    await service.review_stage(clean)
+    assert not ledger.records() and pair.private.deletes == [[100], [101]]
+    assert ledger.read(op)["decisions"][0]["live"] == [100, 101]
+    await pair.client.observe(types.UpdateMessageID(102, op["random_id"]))
+    assert (await service.inspect_stages())[0].problem == "mapping_conflict"
+
+
+@pytest.mark.parametrize("fault", ["protected", "wrong", "search_failed", "account", "late", "stale", "invalid"])
+async def test_conflict_refuses_unverified_or_stale_selection(pair, monkeypatch, fault):
+    op, req = await conflict(pair)
+    if fault == "protected":
+        pair.private.messages[100].noforwards = True
+    elif fault == "wrong":
+        pair.private.messages[100].document.id += 1
+    elif fault == "account":
+        pair.client.account = 42
+    elif fault == "late":
+        original = ledger.reconcile
+
+        def race(*args):
+            volume_receipts.record_update(op["sender"], op["random_id"], 102)
+            original(*args)
+
+        monkeypatch.setattr(ledger, "reconcile", race)
+    elif fault == "stale":
+        await pair.client.observe(types.UpdateMessageID(102, op["random_id"]))
+    elif fault == "invalid":
+        req = req.model_copy(update={"cleanup": True})
+    else:
+        pair.private.fault = fault
+    with pytest.raises(HTTPException) as caught:
+        await service.review_stage(req)
+    assert caught.value.status_code == 409 and not pair.private.deletes
+    state = ledger.read(op)
+    assert ledger.mapping_conflict(state) and not state.get("decisions")
+    if fault in ("late", "stale"):
+        assert state["observed"] == [100, 101, 102]
+
+
+async def test_confirm_all_absent_preserves_conflict_history(pair):
+    op, req = await conflict(pair)
+    pair.private.messages.clear()
+    await service.review_stage(req.model_copy(update={"message_id": None, "confirm_absent": True}))
+    assert not pair.private.deletes and not ledger.records()
+    assert ledger.read(op)["decisions"][0]["checked"] == [100, 101]
+    assert set(pair.private.reads[-2:]) == {100, 101}
+    await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    assert not ledger.records()
+    await pair.client.observe(types.UpdateMessageID(102, op["random_id"]))
+    assert ledger.records()[0]["mid"] == 102
+
+
+@pytest.mark.parametrize("phase", ["waiting", "settled", "conflict"])
+async def test_stage_owner_protected_before_disconnect_and_in_transaction(pair, monkeypatch, phase):
+    await pair.run()
+    account = pair.ctx.account_id
+    acc = Obj(remove_record=AsyncMock(), session_file="stage.session")
+    monkeypatch.setitem(client_manager._accounts, account, acc)
+    if phase != "waiting":
+        await resume(pair)
+        assert Repo.commit_pikpak_item_published("task", clear_checkpoint_fid="f", add_pending_cleanup_ids=["f"])
+        Repo.update_status("task", "completed")
+    if phase == "conflict":
+        await pair.client.observe(types.UpdateMessageID(101, pair.private.posts[0].random_id))
+    with pytest.raises(HTTPException) as caught:
+        await delete_account(account, delete_session_file=True)
+    assert caught.value.status_code == 409 and "暂存" in caught.value.detail
+    acc.remove_record.assert_not_awaited()
+    with pytest.raises(ledger.StageAccountBusy):
+        AccountRepository.delete(account)
+    assert AccountRepository.get_by_id(account)
+    AccountRepository.update(account, is_active=0)
+    assert not AccountRepository.get_by_id(account)["is_active"]
+    if phase == "settled":
+        await service.review_stage(StageAction(record_id=ledger.records()[0]["seal"], cleanup=True))
+        AccountRepository.delete(account)
+        assert AccountRepository.get_by_id(account) is None
+
+
+async def test_conflict_reopens_during_disconnect_restores_connection(pair, monkeypatch):
+    from app.core.client_manager import TelegramAccountClient
+
+    op, req = await conflict(pair)
+    pair.private.messages.clear()
+    await service.review_stage(req.model_copy(update={"message_id": None, "confirm_absent": True}))
+    account = pair.ctx.account_id
+    acc = TelegramAccountClient(
+        account_id=account, account_name="stage", phone="", session_file="stage.session", api_id=1, api_hash="dummy"
+    )
+    monkeypatch.setitem(client_manager._accounts, account, acc)
+    mock = Mock(is_connected=Mock(return_value=True), connect=AsyncMock())
+    mock.disconnect = AsyncMock(side_effect=lambda: volume_receipts.record_update(op["sender"], op["random_id"], 102))
+    acc.client = mock
+    with pytest.raises(HTTPException) as caught:
+        await delete_account(account, delete_session_file=True)
+    assert caught.value.status_code == 409
+    mock.connect.assert_awaited_once()
+    assert AccountRepository.get_by_id(account) and ledger.records()
+
+
+async def test_removal_reservation_prevents_new_intent(pair):
+    async with ledger.reserve_removal(pair.ctx.account_id):
+        with pytest.raises(UnconfirmedPartError) as error:
+            await pair.run()
+        assert isinstance(error.value.__cause__, ledger.StageConflict)
+    assert not ledger.records() and not pair.private.posts

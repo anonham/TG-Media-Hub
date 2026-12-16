@@ -21,7 +21,19 @@
       </p>
       <p v-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
       <p v-if="row.target_problem" role="alert">目标拒绝了刷新后的媒体引用，请核对目标并重试任务。</p>
-      <template v-if="row.problem !== 'mapping_conflict'">
+      <p v-if="row.remaining_copies">另有 {{ row.remaining_copies }} 条已核实副本，需逐条回收。</p>
+      <template v-if="row.problem === 'mapping_conflict' && row.conflict_version">
+        <p>账本中有 {{ row.candidate_count }} 个候选消息。核查原频道后，填写要保留的消息 ID；仅在全部不存在时留空。</p>
+        <input
+          v-model.number="ids[row.conflict_version]"
+          type="number"
+          min="1"
+          aria-label="候选暂存消息 ID"
+          placeholder="候选暂存消息 ID"
+        />
+        <n-button size="small" type="warning" :disabled="busy" @click="confirmConflict(row)">处理回执冲突</n-button>
+      </template>
+      <template v-else-if="row.problem !== 'mapping_conflict'">
         <input
           v-if="row.phase === 'sending'"
           v-model.number="ids[row.record_id]"
@@ -96,6 +108,25 @@ async function load() {
     busy.value = false
   }
 }
+function confirmConflict(row: StageStatus) {
+  const version = row.conflict_version
+  if (!version) return
+  const id = ids.value[version]
+  if (String(id ?? '') && (!Number.isSafeInteger(id) || !id || id < 1 || id > 2147483647)) {
+    message.error('请填写有效的正整数消息 ID')
+    return
+  }
+  dialog.warning({
+    title: '处理回执冲突',
+    content: id
+      ? '将核对指定消息和其他候选消息，保留全部匹配的副本。本次操作不会删除消息。'
+      : '请先核查原频道完整记录。仅在已确认所有候选消息都不存在时继续，系统会再次回读核实。',
+    positiveText: id ? '核对并保留' : '确认全部不存在',
+    negativeText: '取消',
+    onPositiveClick: () => review(row, false, false, version, id || undefined),
+  })
+}
+
 function confirmCleanup(row: StageStatus) {
   dialog.warning({
     title: '仅回收这条私有暂存？',
@@ -116,17 +147,19 @@ function confirmRelease(row: StageStatus) {
     onPositiveClick: () => review(row, false, true),
   })
 }
-async function review(row: StageStatus, cleanup: boolean, release = false) {
+async function review(row: StageStatus, cleanup: boolean, release = false, version?: string, selected?: number) {
   if (busy.value) return
   busy.value = true
   try {
-    const { data } = release
-      ? await tasksApi.releaseStage(row.record_id)
-      : await tasksApi.reviewStage(
-          row.record_id,
-          cleanup,
-          row.phase === 'sending' ? ids.value[row.record_id] || undefined : undefined,
-        )
+    const { data } = version
+      ? await tasksApi.reconcileStage(row.record_id, version, selected)
+      : release
+        ? await tasksApi.releaseStage(row.record_id)
+        : await tasksApi.reviewStage(
+            row.record_id,
+            cleanup,
+            row.phase === 'sending' ? ids.value[row.record_id] || undefined : undefined,
+          )
     message.success(data.message || '核对完成')
   } catch (error) {
     message.error(errDetail(error, '暂存核对失败'))

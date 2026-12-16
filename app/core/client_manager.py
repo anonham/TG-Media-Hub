@@ -22,6 +22,7 @@ from app.core.entity_resolver import is_private_channel_identifier, parse_chat_i
 from app.core.session_errors import is_session_invalid_error
 from app.core.volume_updates import observe_message_ids
 from app.db.account_repository import AccountRepository, BotRepository
+from app.db.volume_staging import StageAccountBusy, reserve_removal
 
 logger = logging.getLogger(__name__)
 
@@ -742,9 +743,18 @@ class TelegramAccountClient:
     async def remove_record(self, *, retain_session: bool) -> None:
         """Serialize removal with session handover until the database record is gone."""
         async with self._get_lock():
+            connected = self.client and self.client.is_connected()
             await self._disconnect_locked()
             try:
                 _delete_account_record_sync(self.account_id, self.session_file, retain_session=retain_session)
+            except StageAccountBusy:
+                # A late receipt can reactivate a closed intent during disconnect.
+                if connected and self.client:
+                    try:
+                        await self.client.connect()
+                    except Exception as exc:
+                        logger.warning("保留暂存账号后重连失败 (%s)", type(exc).__name__)
+                raise
             except SessionHandoverRecoveryError:
                 self.client = None
                 self._mark_session_unavailable()
@@ -2362,7 +2372,7 @@ class ClientManager:
 
     async def remove_account(self, account_id: int, delete_session_file: bool = False):
         """动态移除并卸载 Userbot 账号，支持可选清理本地 Session 文件"""
-        async with self._get_lock():
+        async with self._get_lock(), reserve_removal(account_id):
             session_file_name: str | None
             acc = self._accounts.get(account_id)
             if acc is not None:

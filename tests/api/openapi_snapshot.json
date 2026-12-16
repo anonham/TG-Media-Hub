@@ -5132,6 +5132,18 @@
             "title": "Confirm Absent",
             "type": "boolean"
           },
+          "conflict_version": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Version"
+          },
           "message_id": {
             "anyOf": [
               {
@@ -5163,6 +5175,16 @@
             "title": "Age Seconds",
             "type": "integer"
           },
+          "candidate_count": {
+            "default": 0,
+            "title": "Candidate Count",
+            "type": "integer"
+          },
+          "conflict_version": {
+            "default": "",
+            "title": "Conflict Version",
+            "type": "string"
+          },
           "dependencies": {
             "title": "Dependencies",
             "type": "integer"
@@ -5189,6 +5211,11 @@
           },
           "refreshes": {
             "title": "Refreshes",
+            "type": "integer"
+          },
+          "remaining_copies": {
+            "default": 0,
+            "title": "Remaining Copies",
             "type": "integer"
           },
           "rpc_calls": {
@@ -7006,6 +7033,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "description": "账号仍有待处理的私有暂存"
           },
           "422": {
             "content": {

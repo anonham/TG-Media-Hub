@@ -4,7 +4,9 @@ import { dialog } from '@/utils/discreteApi'
 import { tasksApi } from '@/api'
 import PrivateStagePanel from '../drawer/PrivateStagePanel.vue'
 
-vi.mock('@/api', () => ({ tasksApi: { listStages: vi.fn(), reviewStage: vi.fn(), releaseStage: vi.fn() } }))
+vi.mock('@/api', () => ({
+  tasksApi: { listStages: vi.fn(), reviewStage: vi.fn(), releaseStage: vi.fn(), reconcileStage: vi.fn() },
+}))
 vi.mock('@/utils/discreteApi', () => ({ dialog: { warning: vi.fn() }, message: { success: vi.fn(), error: vi.fn() } }))
 
 it('separates source review from cleanup and reloads only staging records', async () => {
@@ -106,6 +108,34 @@ it('keeps conflicting receipts visible without offering deletion or release', as
   expect(wrapper.text()).toContain('人工核对原频道')
   expect(wrapper.findAll('button').map((button) => button.text())).toEqual(['刷新记录'])
   expect(wrapper.find('input').exists()).toBe(false)
+})
+
+it.each([100, undefined])('binds conflict decisions to the displayed evidence and selection %s', async (id) => {
+  const row = {
+    record_id: 'opaque',
+    phase: 'gone',
+    problem: 'mapping_conflict',
+    pending_cleanup: true,
+    conflict_version: 'evidence',
+    candidate_count: 2,
+    volume: '3.1',
+    remaining_copies: 1,
+  }
+  vi.mocked(tasksApi.listStages).mockResolvedValue({ data: [row] } as Awaited<ReturnType<typeof tasksApi.listStages>>)
+  vi.mocked(tasksApi.reconcileStage).mockResolvedValue({ data: { status: 'success' } } as Awaited<
+    ReturnType<typeof tasksApi.reconcileStage>
+  >)
+  const wrapper = mount(PrivateStagePanel)
+  await flushPromises()
+  expect(wrapper.text()).toContain('2 个候选')
+  expect(wrapper.text()).toContain('另有 1 条')
+  expect(wrapper.text()).not.toContain('仅回收暂存')
+  if (id) await wrapper.get('input').setValue(String(id))
+  await wrapper.findAll('button')[1]!.trigger('click')
+  const options = vi.mocked(dialog.warning).mock.calls.at(-1)![0]
+  expect(options.positiveText).toBe(id ? '核对并保留' : '确认全部不存在')
+  await (options.onPositiveClick as () => Promise<void>)()
+  expect(tasksApi.reconcileStage).toHaveBeenLastCalledWith('opaque', 'evidence', id)
 })
 
 it('refreshes an initially empty drawer and hides actions without a source', async () => {

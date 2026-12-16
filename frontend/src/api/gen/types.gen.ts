@@ -3388,6 +3388,10 @@ export type StageAction = {
      */
     confirm_absent?: boolean;
     /**
+     * Conflict Version
+     */
+    conflict_version?: string | null;
+    /**
      * Message Id
      */
     message_id?: number | null;
@@ -3405,6 +3409,14 @@ export type StageStatus = {
      * Age Seconds
      */
     age_seconds: number;
+    /**
+     * Candidate Count
+     */
+    candidate_count?: number;
+    /**
+     * Conflict Version
+     */
+    conflict_version?: string;
     /**
      * Dependencies
      */
@@ -3433,6 +3445,10 @@ export type StageStatus = {
      * Refreshes
      */
     refreshes: number;
+    /**
+     * Remaining Copies
+     */
+    remaining_copies?: number;
     /**
      * Rpc Calls
      */
@@ -4655,6 +4671,10 @@ export type DeleteAccountApiAccountsAccountIdDeleteData = {
 };
 
 export type DeleteAccountApiAccountsAccountIdDeleteErrors = {
+    /**
+     * 账号仍有待处理的私有暂存
+     */
+    409: unknown;
     /**
      * Validation Error
      */

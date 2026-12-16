@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import time
+from typing import Any
 
 from fastapi import HTTPException
 from telethon import errors
@@ -105,6 +106,15 @@ def validate_action(row: Record, req: StageAction) -> None:
         raise HTTPException(409, "已确认原消息不存在，请恢复原任务或回收记录")
 
 
+def check_rejected_reference(doc: Any, rejected_ref: str | None) -> None:
+    if not rejected_ref:
+        return
+    if doc is None:
+        raise HTTPException(409, "原暂存消息已不存在，请核对暂存记录")
+    if reference_digest(reference(doc)) != rejected_ref:
+        raise HTTPException(409, "原暂存引用已变化，请先普通重试")
+
+
 async def perform_review(row: Record, req: StageAction, *, rejected_ref: str | None = None) -> str:
     validate_action(row, req)
     op = row["stage"]
@@ -129,8 +139,7 @@ async def perform_review(row: Record, req: StageAction, *, rejected_ref: str | N
         doc = await source.run(cleanup=req.cleanup and not verify_only, reviewed=req.message_id)
         if verify_only and doc is not None:
             raise HTTPException(409, "指定副本仍存在，未删除任何消息")
-        if rejected_ref and (doc is None or reference_digest(reference(doc)) != rejected_ref):
-            raise HTTPException(409, "原暂存引用已变化，请先普通重试")
+        check_rejected_reference(doc, rejected_ref)
         if doc is None and (await asyncio.to_thread(ledger.read, op))["phase"] != "gone":
             raise HTTPException(409, "没有可核对的暂存消息，请刷新记录")
         if req.cleanup:

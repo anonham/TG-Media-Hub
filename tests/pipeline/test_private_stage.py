@@ -204,6 +204,29 @@ async def test_invite_checked_without_join_only_for_new_posts(pair, monkeypatch,
     assert bool(pair.private.posts) == (channel_id == 789)
 
 
+@pytest.mark.parametrize("destination", ["", str(PEER), "same", "other", "unresolved", "user"])
+async def test_new_stage_checks_configured_transit_identity(pair, monkeypatch, destination):
+    transit = {"same": "@same", "other": "@other", "unresolved": "@missing", "user": "@user"}.get(
+        destination, destination
+    )
+    SystemSettingsRepository.set("transit_chat_id", transit)
+
+    async def entity(peer):
+        if peer == PEER:
+            return pair.private.channel
+        if peer == "@same":
+            return pair.private.channel
+        if peer == "@other":
+            return types.Channel(789, "other", types.ChatPhotoEmpty(), None, broadcast=True, access_hash=10)
+        if peer == "@user":
+            return types.User(id=789)
+        raise ValueError("unresolved")
+
+    monkeypatch.setattr(pair.client, "get_entity", entity)
+    await pair.run()
+    assert bool(pair.private.posts) == (destination in ("", "other"))
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_existing_stage_ignores_new_transit_invite(pair, monkeypatch, enabled):
     await pair.run()
@@ -1127,6 +1150,25 @@ async def test_stage_gap_claim_precedes_ledger_read(pair, monkeypatch):
             await TaskLifecycleService.stage_gap("task", req)
         assert caught.value.status_code == 409
     read.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_stage_gap_distinguishes_missing_source_from_changed_reference(pair, missing):
+    req = await rejected_stage(pair)
+    message = pair.private.messages[100]
+    if missing:
+        pair.private.messages.clear()
+    else:
+        message.document.file_reference = b"new-reference"
+        pair.private.fresh_ref = b"new-reference"
+        # The exact read returns the current reference without modifying the plan.
+        pair.private.reads.extend([100, 100])
+    before = params()
+    with pytest.raises(HTTPException) as caught:
+        await TaskLifecycleService.stage_gap("task", req)
+    expected = "原暂存消息已不存在，请核对暂存记录" if missing else "原暂存引用已变化，请先普通重试"
+    assert caught.value.status_code == 409 and caught.value.detail == expected
+    assert params() == before and not pair.private.deletes
 
 
 async def test_manual_stage_gap_preserves_source_until_replacement(pair):

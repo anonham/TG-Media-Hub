@@ -60,6 +60,18 @@ def test_stage_gap_distinguishes_missing_task_from_conflict():
     assert response.json() == {"detail": "任务不存在"}
     TaskQueueRepository.create("unavailable", "pikpak_publish", {})
     TaskQueueRepository.update_status("unavailable", "failed")
+    payload["expected_updated_at"] = TaskQueueRepository.get_by_id("unavailable")["updated_at"]
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "分卷不存在或仍有目标回执待核对"}
+
+    payload["expected_updated_at"] -= 1
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "请停止任务并刷新详情后重试"}
+
+    TaskQueueRepository.update_status("unavailable", "running")
+    payload["expected_updated_at"] = TaskQueueRepository.get_by_id("unavailable")["updated_at"]
     response = client.post(route, headers=auth_headers(), json=payload)
     assert response.status_code == 409
     assert response.json() == {"detail": "请停止任务并刷新详情后重试"}

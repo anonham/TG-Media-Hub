@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Keep accepted writes alive across handler cancellation and session replacement.
 _writers: dict[asyncio.Task[None], int] = {}
+# Retain every failed receipt until it has been written. Dropping IDs after a
+# fixed limit makes safe recovery impossible once the database becomes healthy.
 _failed: dict[int, set[tuple[int, int]]] = {}
 
 
@@ -32,7 +34,7 @@ async def drain_receipts(sender: int | None) -> None:
         failed = _failed.get(sender)
         if not failed:
             return
-        if retried or (0, 0) in failed:
+        if retried:
             raise StageAccountBusy("账号仍有未写入的分卷回执，请检查数据库后重试")
         retried = True
         VolumeUpdates().schedule(sender, tuple(failed))
@@ -68,10 +70,7 @@ class VolumeUpdates:
                 if not failed:
                     del _failed[sender]
         except Exception as exc:
-            failed = _failed.setdefault(sender, set())
-            # Bound memory even during a prolonged database outage. Never silently
-            # authorize deletion if a failed write could not be queued for retry.
-            failed.add((rid, mid) if len(failed) < 2048 else (0, 0))
+            _failed.setdefault(sender, set()).add((rid, mid))
             logger.warning("分卷映射写入失败，保留发送意图供回读 (%s)", type(exc).__name__)
 
     def start_drain(self, sender: int) -> None:

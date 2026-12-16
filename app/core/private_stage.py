@@ -179,6 +179,12 @@ class Source:
             if not isinstance(chat, (types.Channel, types.Chat)):
                 raise SourceUnavailable("identity")
             parsed = utils.get_peer_id(chat)
+        elif isinstance(parsed, str) and parsed:
+            # Resolve aliases before comparing them with the private channel.
+            chat = await self.rpc(self.client.get_entity, parsed)
+            if not isinstance(chat, (types.Channel, types.Chat)):
+                raise SourceUnavailable("identity")
+            parsed = utils.get_peer_id(chat)
         if str(parsed) in (str(peer), str(utils.resolve_id(peer)[0])):
             raise SourceUnavailable("identity")
 

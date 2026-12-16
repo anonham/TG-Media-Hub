@@ -881,14 +881,119 @@ async def test_conflict_reopens_during_disconnect_restores_connection(pair, monk
         account_id=account, account_name="stage", phone="", session_file="stage.session", api_id=1, api_hash="dummy"
     )
     monkeypatch.setitem(client_manager._accounts, account, acc)
-    mock = Mock(is_connected=Mock(return_value=True), connect=AsyncMock())
+    acc.auth_state = "AUTHENTICATED"
+    mock = Mock(
+        is_connected=Mock(side_effect=[True, True, False, True]),
+        connect=AsyncMock(),
+        is_user_authorized=AsyncMock(return_value=False),
+    )
     mock.disconnect = AsyncMock(side_effect=lambda: volume_receipts.record_update(op["sender"], op["random_id"], 102))
     acc.client = mock
     with pytest.raises(HTTPException) as caught:
         await delete_account(account, delete_session_file=True)
     assert caught.value.status_code == 409
     mock.connect.assert_awaited_once()
+    mock.is_user_authorized.assert_awaited_once()
+    assert not acc.is_ready() and acc.auth_state == "UNAUTHENTICATED"
     assert AccountRepository.get_by_id(account) and ledger.records()
+
+
+@pytest.mark.parametrize("mode", ["buffered", "cancelled", "failed"])
+async def test_removal_drains_accepted_receipts_before_final_check(pair, monkeypatch, mode):
+    from app.core import volume_updates
+    from app.core.client_manager import TelegramAccountClient
+
+    op, req = await conflict(pair)
+    await service.review_stage(req)
+    await service.review_stage(StageAction(record_id=req.record_id, cleanup=True))
+    assert ledger.read(op)["phase"] == "archived" and not ledger.records()
+    account = pair.ctx.account_id
+    acc = TelegramAccountClient(
+        account_id=account,
+        account_name="stage",
+        phone="",
+        session_file="stage.session",
+        api_id=1,
+        api_hash="dummy",
+        user_id=op["sender"],
+    )
+    monkeypatch.setitem(client_manager._accounts, account, acc)
+    acc.client = pair.client
+    pair.client.is_connected = Mock(return_value=False)
+    observer = volume_updates.observe_message_ids(pair.client)
+    started, release = Event(), Event()
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(5)
+        if mode == "failed":
+            raise OSError("busy")
+        volume_receipts.record_update(*args)
+
+    monkeypatch.setattr(volume_updates, "record_update", blocked)
+    update = types.UpdateMessageID(102, op["random_id"])
+    if mode == "buffered":
+        observer.sender = None
+        await observer.receive(update)
+        observer.start_drain(op["sender"])
+    else:
+        handler = asyncio.create_task(observer.receive(update))
+    assert await asyncio.to_thread(started.wait, 5)
+    if mode != "buffered":
+        handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+    removing = asyncio.create_task(delete_account(account, delete_session_file=True))
+    await asyncio.sleep(0)
+    assert not removing.done()
+    release.set()
+    with pytest.raises(HTTPException) as exc:
+        await removing
+    assert exc.value.status_code == 409 and AccountRepository.get_by_id(account)
+    if mode == "failed":
+        monkeypatch.setattr(volume_updates, "record_update", volume_receipts.record_update)
+        with pytest.raises(HTTPException) as retry:
+            await delete_account(account, delete_session_file=True)
+        assert retry.value.status_code == 409
+    assert ledger.mapping_conflict(ledger.read(op))
+
+
+@pytest.mark.parametrize("decision", ["release", "reconcile"])
+async def test_manual_decision_drains_outside_rpc_timeout(pair, monkeypatch, decision):
+    if decision == "release":
+        pair.private.fault = "absent"
+        await pair.run()
+        Repo.update_status("task", "failed")
+        op = ledger.records()[0]["stage"]
+        req = StageAction(record_id=ledger.read(op)["seal"], confirm_absent=True)
+    else:
+        op, req = await conflict(pair)
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(asyncio, "timeout", lambda delay: deadline)
+    started, release = Event(), Event()
+    original = getattr(ledger, decision)
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(5)
+        original(*args)
+
+    monkeypatch.setattr(ledger, decision, blocked)
+    review = asyncio.create_task(service.review_stage(req))
+    assert await asyncio.to_thread(started.wait, 5)
+    with pytest.raises(RuntimeError, match="finished"):
+        deadline.reschedule(None)
+    review.cancel()
+    await asyncio.sleep(0)
+    review.cancel()
+    await asyncio.sleep(0)
+    assert not review.done()
+    with pytest.raises(HTTPException, match="暂存正在处理"):
+        await service.review_stage(req)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await review
+    assert ledger.read(op)["phase"] == ("held" if decision == "reconcile" else "released")
 
 
 async def test_removal_reservation_prevents_new_intent(pair):

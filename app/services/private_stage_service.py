@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from telethon import errors
 
 from app.core.client_manager import client_manager
-from app.core.private_stage import Source
+from app.core.private_stage import Source, commit_decision
 from app.core.scheduler import task_scheduler
 from app.db import volume_staging as ledger
 from app.db.task_cleanup_claims import claim_idle_tasks
@@ -117,7 +117,7 @@ async def perform_review(row: Record, req: StageAction) -> str:
         if doc is None and (await asyncio.to_thread(ledger.read, op))["phase"] != "gone":
             raise HTTPException(409, "没有可核对的暂存消息，请刷新记录")
         if req.cleanup:
-            await asyncio.to_thread(ledger.retire, op)
+            await commit_decision(ledger.retire, op)
             await log_backlog(op)
             return "已回收当前消息，请继续核对剩余副本" if row.get("copies") else "已回收"
         return "已确认原消息不存在" if doc is None else "已核对"
@@ -144,7 +144,7 @@ async def mark_stage_gap(task: str, req: StageGapRequest, plan: Record) -> None:
                 raise ledger.StageConflict("请先核对暂存记录")
             # Recheck the actual source and protection flags before relinquishing the reference.
             await perform_review(row, StageAction(record_id=row["seal"]))
-            await asyncio.to_thread(ledger.mark_gap, task, req.file_id, req.volume_key, req.expected_updated_at, row)
+            await commit_decision(ledger.mark_gap, task, req.file_id, req.volume_key, req.expected_updated_at, row)
     except HTTPException:
         raise
     except Exception as exc:

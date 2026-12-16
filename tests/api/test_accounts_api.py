@@ -21,6 +21,17 @@ def auth_headers():
     return headers
 
 
+def test_delete_account_reports_staging_conflict_over_http():
+    from app.db.volume_staging import StageAccountBusy
+
+    account = AccountRepository.create("stage", "", "stage.session", 1, "dummy")
+    with patch.object(client_manager, "remove_account", side_effect=StageAccountBusy("暂存仍有回执待核对")):
+        response = client.delete(f"/api/accounts/{account['id']}?delete_session_file=true", headers=auth_headers())
+    assert response.status_code == 409
+    assert response.json() == {"detail": "暂存仍有回执待核对"}
+    assert AccountRepository.get_by_id(account["id"])
+
+
 def test_list_and_create_account():
     # 1. 列表查询
     resp = client.get("/api/accounts", headers=auth_headers())

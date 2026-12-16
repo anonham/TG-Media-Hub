@@ -4,7 +4,7 @@ import asyncio
 import logging
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from telethon import errors, utils
@@ -73,6 +73,29 @@ def private_channel(channel: Any, peer: int) -> bool:
     return bool(channel.creator or (rights and rights.post_messages and rights.delete_messages))
 
 
+async def drain_write(write: Coroutine[Any, Any, Any]) -> asyncio.CancelledError | None:
+    writer = asyncio.create_task(write)
+    cancelled = None
+    while True:
+        try:
+            await asyncio.shield(writer)
+            return cancelled
+        except asyncio.CancelledError as exc:
+            if writer.cancelled():
+                raise
+            cancelled = exc
+        except Exception as error:
+            if cancelled is not None:
+                raise cancelled from error
+            raise
+
+
+async def commit_decision(fn: Callable[..., Any], *args: Any) -> None:
+    """Never release the review claim while a SQLite decision can still commit."""
+    if cancelled := await drain_write(asyncio.to_thread(fn, *args)):
+        raise cancelled
+
+
 class Source:
     def __init__(self, client: Any, op: Record, check: Callable[[], None] = lambda: None):
         self.client = client
@@ -135,20 +158,7 @@ class Source:
 
     async def finish_write(self, **changes: Any) -> asyncio.CancelledError | None:
         """Drain the SQLite writer through repeated cancellation before deciding whether to send."""
-        writer = asyncio.create_task(self.save(**changes))
-        cancelled = None
-        while True:
-            try:
-                await asyncio.shield(writer)
-                return cancelled
-            except asyncio.CancelledError as exc:
-                if writer.cancelled():
-                    raise
-                cancelled = exc
-            except Exception as error:
-                if cancelled is not None:
-                    raise cancelled from error
-                raise
+        return await drain_write(self.save(**changes))
 
     async def start_send(self) -> None:
         cancelled = await self.finish_write(expected="prepared", phase="sending")
@@ -185,7 +195,7 @@ class Source:
             return
         for update in getattr(result, "updates", []):
             if isinstance(update, types.UpdateMessageID) and update.random_id == op["random_id"]:
-                await asyncio.to_thread(volume_receipts.record_update, op["sender"], op["random_id"], update.id)
+                await commit_decision(volume_receipts.record_update, op["sender"], op["random_id"], update.id)
 
     async def candidates(self) -> list[Any]:
         recent = await self.rpc(self.client.get_messages, self.peer, limit=100)
@@ -215,7 +225,7 @@ class Source:
             live = [mid for mid in checked if await self.exact(mid)]
             if selected is None and not checked and not state.get("observed"):
                 raise SourceUnavailable("unknown")
-            await asyncio.to_thread(ledger.reconcile, self.op, version, selected, live, checked)
+        await commit_decision(ledger.reconcile, self.op, version, selected, live, checked)
 
     async def release(self) -> None:
         async with asyncio.timeout(30):
@@ -225,7 +235,7 @@ class Source:
                 self.client.get_messages, self.peer, search=self.op["caption"], limit=1
             ):
                 raise SourceUnavailable("identity")
-            await asyncio.to_thread(ledger.release, self.op)
+        await commit_decision(ledger.release, self.op)
 
     async def resolve(self, state: Record, reviewed: int | None) -> Any:
         mid = state["source"] or state["mid"]

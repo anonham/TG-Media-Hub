@@ -20,7 +20,7 @@ from app.core.account_selection import preferred_channel_account, probe_account_
 from app.core.connection_manager import connection_manager
 from app.core.entity_resolver import is_private_channel_identifier, parse_chat_identifier, resolve_entity
 from app.core.session_errors import is_session_invalid_error
-from app.core.volume_updates import observe_message_ids
+from app.core.volume_updates import VolumeUpdates, drain_receipts, observe_message_ids
 from app.db.account_repository import AccountRepository, BotRepository
 from app.db.volume_staging import StageAccountBusy, reserve_removal
 
@@ -696,41 +696,44 @@ class TelegramAccountClient:
                     await self._close_client_and_session(self.client)
                 self.client = self._open_session_client(session_base, require_session_file=require_session_file)
 
-            active_client = self.client
-            if active_client is None:
-                return
-            observe_message_ids(active_client).sender = None
-            try:
-                async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if require_session_file else None):
-                    if not active_client.is_connected():
-                        await active_client.connect()
+            await self._verify_connection_locked(require_session_file)
 
-                    if await active_client.is_user_authorized():
-                        await self._handle_authorized_connect()
-                    else:
-                        self.auth_state = "UNAUTHENTICATED"
-                        self._authenticated_before_flood = False
-                        AccountRepository.update_status(self.account_id, "unauthenticated")
-                        await self._close_client_and_session(active_client)
-                        if self.client is active_client:
-                            self.client = None
-            except Exception as e:
-                logger.warning("账号 [%s] 连接或授权校验异常: %s", self.account_name, e)
-                await asyncio.shield(self._close_client_and_session(active_client))
-                if self.client is active_client:
-                    self.client = None
-                if is_session_invalid_error(e):
-                    self.invalidate_session(str(e))
+    async def _verify_connection_locked(self, bounded: bool) -> None:
+        active_client = self.client
+        if active_client is None:
+            return
+        observe_message_ids(active_client).sender = None
+        try:
+            async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if bounded else None):
+                if not active_client.is_connected():
+                    await active_client.connect()
+
+                if await active_client.is_user_authorized():
+                    await self._handle_authorized_connect()
                 else:
                     self.auth_state = "UNAUTHENTICATED"
                     self._authenticated_before_flood = False
                     AccountRepository.update_status(self.account_id, "unauthenticated")
+                    await self._close_client_and_session(active_client)
+                    if self.client is active_client:
+                        self.client = None
+        except Exception as e:
+            logger.warning("账号 [%s] 连接或授权校验异常: %s", self.account_name, e)
+            await asyncio.shield(self._close_client_and_session(active_client))
+            if self.client is active_client:
+                self.client = None
+            if is_session_invalid_error(e):
+                self.invalidate_session(str(e))
+            else:
+                self.auth_state = "UNAUTHENTICATED"
+                self._authenticated_before_flood = False
+                AccountRepository.update_status(self.account_id, "unauthenticated")
 
     async def disconnect(self):
         async with self._get_lock():
             await self._disconnect_locked()
 
-    async def _disconnect_locked(self) -> None:
+    async def _disconnect_locked(self, *, removing: bool = False) -> None:
         if self._handover_recovery_task is not None:
             self._handover_recovery_task.cancel()
             self._handover_recovery_task = None
@@ -738,22 +741,24 @@ class TelegramAccountClient:
             try:
                 await self.client.disconnect()
             except Exception as e:
+                if removing:
+                    raise StageAccountBusy("账号断开失败，请稍后重试删除") from e
                 logger.debug("断开账号 [%s] 客户端异常: %s", self.account_name, e)
 
     async def remove_record(self, *, retain_session: bool) -> None:
         """Serialize removal with session handover until the database record is gone."""
         async with self._get_lock():
             connected = self.client and self.client.is_connected()
-            await self._disconnect_locked()
+            observer = getattr(self.client, "_volume_updates", None)
+            await self._disconnect_locked(removing=True)
             try:
+                await drain_receipts(self.user_id or (observer.sender if isinstance(observer, VolumeUpdates) else None))
                 _delete_account_record_sync(self.account_id, self.session_file, retain_session=retain_session)
-            except StageAccountBusy:
-                # A late receipt can reactivate a closed intent during disconnect.
+            except (StageAccountBusy, asyncio.CancelledError):
                 if connected and self.client:
-                    try:
-                        await self.client.connect()
-                    except Exception as exc:
-                        logger.warning("保留暂存账号后重连失败 (%s)", type(exc).__name__)
+                    self.auth_state = "UNAUTHENTICATED"
+                    self._authenticated_before_flood = False
+                    await self._verify_connection_locked(bounded=True)
                 raise
             except SessionHandoverRecoveryError:
                 self.client = None
@@ -2382,6 +2387,7 @@ class ClientManager:
             else:
                 db_acc = AccountRepository.get_by_id(account_id)
                 session_file_name = db_acc.get("session_file") if db_acc else None
+                await drain_receipts(db_acc.get("user_id") if db_acc else None)
                 _delete_account_record_sync(account_id, session_file_name, retain_session=not delete_session_file)
 
             if delete_session_file and session_file_name:

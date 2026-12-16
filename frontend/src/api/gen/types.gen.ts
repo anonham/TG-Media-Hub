@@ -3402,6 +3402,24 @@ export type StageAction = {
 };
 
 /**
+ * StageGapRequest
+ */
+export type StageGapRequest = {
+    /**
+     * Expected Updated At
+     */
+    expected_updated_at: number;
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Volume Key
+     */
+    volume_key: string;
+};
+
+/**
  * StageStatus
  */
 export type StageStatus = {
@@ -4536,6 +4554,10 @@ export type VolumeGap = {
      * Reason
      */
     reason: string;
+    /**
+     * Stage Expired
+     */
+    stage_expired?: boolean;
     /**
      * Start
      */
@@ -7227,6 +7249,40 @@ export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses = {
 };
 
 export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponse = SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses[keyof SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses];
+
+export type StageGapApiTasksTaskIdStageGapPostData = {
+    body: StageGapRequest;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/stage-gap';
+};
+
+export type StageGapApiTasksTaskIdStageGapPostErrors = {
+    /**
+     * 任务状态冲突或已有活跃的相同下载任务
+     */
+    409: TaskRetryConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StageGapApiTasksTaskIdStageGapPostError = StageGapApiTasksTaskIdStageGapPostErrors[keyof StageGapApiTasksTaskIdStageGapPostErrors];
+
+export type StageGapApiTasksTaskIdStageGapPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskActionResponse;
+};
+
+export type StageGapApiTasksTaskIdStageGapPostResponse = StageGapApiTasksTaskIdStageGapPostResponses[keyof StageGapApiTasksTaskIdStageGapPostResponses];
 
 export type SteadyResumeTaskApiTasksTaskIdSteadyResumePostData = {
     body?: never;

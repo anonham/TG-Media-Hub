@@ -34,6 +34,7 @@ vi.mock('@/api', () => ({
     retryCleanup: vi.fn(),
     retryMissing: vi.fn(),
     releaseAssembly: vi.fn(),
+    markStageGap: vi.fn(),
     list: vi.fn(),
   },
 }))
@@ -163,6 +164,31 @@ describe('Task components drawer and batch regressions', () => {
     expect(failedTable?.text()).toContain('网络超时')
     expect(failedTable?.text()).not.toContain('notes')
     expect(wrapper.text()).toContain('共 55 条，仅显示前 1 条')
+    wrapper.unmount()
+  })
+
+  it('requires confirmation before marking one expired staged leaf and never queues an upload', async () => {
+    const store = useTaskStore()
+    const row = assemblyTask()
+    const leaf = { ...row.volume_gaps![0]!, assembly: false, waiting: true, stage_expired: true }
+    store.tasks = [{ ...row, volume_gaps: [leaf] }]
+    vi.spyOn(store, 'loadTasks').mockResolvedValue()
+    const wrapper = mountDrawer(row.id)
+    const find = () => wrapper.findAll('button').find((b) => b.text() === '暂存卷转为缺卷')
+    await find()!.trigger('click')
+    expect(tasksApi.markStageGap).not.toHaveBeenCalled()
+    const options = vi.mocked(dialog.warning).mock.calls.at(-1)![0]
+    expect(options.content).toContain('保留原暂存')
+    await options.onPositiveClick!(new MouseEvent('click'))
+    expect(tasksApi.markStageGap).toHaveBeenCalledExactlyOnceWith(row.id, {
+      file_id: 'f',
+      volume_key: '2.1',
+      expected_updated_at: 1000,
+    })
+    expect(tasksApi.retryMissing).not.toHaveBeenCalled()
+    store.tasks = [{ ...row, volume_gaps: [leaf, { ...leaf, volume: '2.2', pending: true }] }]
+    await flushPromises()
+    expect(find()).toBeUndefined()
     wrapper.unmount()
   })
 

@@ -5169,6 +5169,32 @@
         "title": "StageAction",
         "type": "object"
       },
+      "StageGapRequest": {
+        "properties": {
+          "expected_updated_at": {
+            "title": "Expected Updated At",
+            "type": "number"
+          },
+          "file_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "File Id",
+            "type": "string"
+          },
+          "volume_key": {
+            "pattern": "^[1-9][0-9]*(?:\\.[1-4]){0,2}$",
+            "title": "Volume Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "volume_key",
+          "expected_updated_at"
+        ],
+        "title": "StageGapRequest",
+        "type": "object"
+      },
       "StageStatus": {
         "properties": {
           "age_seconds": {
@@ -6788,6 +6814,11 @@
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "stage_expired": {
+            "default": false,
+            "title": "Stage Expired",
+            "type": "boolean"
           },
           "start": {
             "title": "Start",
@@ -11907,6 +11938,75 @@
           }
         ],
         "summary": "Skip Current File",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/stage-gap": {
+      "post": {
+        "description": "仅将刷新后仍被目标拒绝的指定卷标为缺卷。保留暂存依赖，不自动重传。",
+        "operationId": "stage_gap_api_tasks__task_id__stage_gap_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageGapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRetryConflictResponse"
+                }
+              }
+            },
+            "description": "任务状态冲突或已有活跃的相同下载任务"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Stage Gap",
         "tags": [
           "Tasks"
         ]

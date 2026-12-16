@@ -20,7 +20,9 @@
         {{ row.rpc_calls }} · 过期后刷新 {{ row.refreshes }}
       </p>
       <p v-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
-      <p v-if="row.target_problem" role="alert">目标拒绝了刷新后的媒体引用，请核对目标并重试任务。</p>
+      <p v-if="row.target_problem" role="alert">
+        目标拒绝了刷新后的媒体引用。可重试任务，或在任务详情中将该卷转为缺卷后手动补传。
+      </p>
       <p v-if="row.remaining_copies">另有 {{ row.remaining_copies }} 条已核实副本，需逐条回收。</p>
       <template v-if="row.problem === 'mapping_conflict' && row.conflict_version">
         <p>账本中有 {{ row.candidate_count }} 个候选消息。核查原频道后，填写要保留的消息 ID；仅在全部不存在时留空。</p>

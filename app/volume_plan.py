@@ -465,6 +465,17 @@ def _check_receipt(leaf: Record, messages: set[int]) -> None:
         messages.add(msg["id"])
 
 
+def stage_repairable(v: Record) -> bool:
+    """Only a definitive rejection after a successful refresh can authorize manual repair."""
+    return bool(
+        v.get("stage_target_problem") == "expired"
+        and v.get("stage")
+        and v.get("media")
+        and not v["media"].get("protected")
+        and not any(v.get(k) for k in ("stage_retired", "message", "pending", "assembly", "gap", "needs_cut"))
+    )
+
+
 def _reason(v: Record) -> str:
     if v.get("pending"):
         return "回执待核对"
@@ -476,11 +487,11 @@ def _reason(v: Record) -> str:
             "requested": "组装结果未知，尚未发帖",
             "repair": "分块缺失，组装待处理，尚未发帖",
         }[state["phase"]]
+    if stage_repairable(v):
+        return "目标拒绝刷新后的引用，可重试或手动转为缺卷"
     if v.get("waiting"):
         return "已有媒体，等待验证"
-    if v.get("directory"):
-        return "目录待更新，请普通重试"
-    return str(v["gap"])
+    return "目录待更新，请普通重试" if v.get("directory") else str(v["gap"])
 
 
 def gaps(plan: Record) -> list[Record]:
@@ -499,7 +510,8 @@ def gaps(plan: Record) -> list[Record]:
             start=v["spec"]["start_sec"],
             end=v["spec"]["end_sec"],
             reason=_reason(v),
-            waiting=bool(v.get("waiting") and not v.get("pending")),
+            waiting=bool((v.get("waiting") or stage_repairable(v)) and not v.get("pending")),
+            **({"stage_expired": True} if stage_repairable(v) else {}),
             confirmed=progress.get(v["key"].split(".")[0], (0, 0))[0],
             total=progress.get(v["key"].split(".")[0], (0, 0))[1],
             directory=v["key"] in directories,
@@ -508,7 +520,12 @@ def gaps(plan: Record) -> list[Record]:
             card_id=v.get("card", {}).get("id"),
         )
         for v in plan["volumes"]
-        if v.get("gap") or v.get("pending") or v.get("assembly") or v.get("waiting") or v["key"] in directories
+        if v.get("gap")
+        or v.get("pending")
+        or v.get("assembly")
+        or v.get("waiting")
+        or stage_repairable(v)
+        or v["key"] in directories
     ]
 
 

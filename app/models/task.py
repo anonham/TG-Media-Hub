@@ -144,6 +144,7 @@ class VolumeGap(BaseModel):
     pending: bool
     assembly: bool = False
     waiting: bool = False
+    stage_expired: bool = False
     confirmed: int = 0
     total: int = 0
     directory: bool = False
@@ -323,6 +324,12 @@ _VOLUME_KEY_PATTERN = r"^[1-9][0-9]*(?:\.[1-4]){0,2}$"
 
 
 class ReleaseAssemblyRequest(BaseModel):
+    file_id: str = Field(min_length=1, pattern=r"\S")
+    volume_key: str = Field(pattern=_VOLUME_KEY_PATTERN)
+    expected_updated_at: float = Field(allow_inf_nan=False)
+
+
+class StageGapRequest(BaseModel):
     file_id: str = Field(min_length=1, pattern=r"\S")
     volume_key: str = Field(pattern=_VOLUME_KEY_PATTERN)
     expected_updated_at: float = Field(allow_inf_nan=False)

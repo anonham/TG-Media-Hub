@@ -13,8 +13,8 @@ from app.core.private_stage import Source
 from app.core.scheduler import task_scheduler
 from app.db import volume_staging as ledger
 from app.db.task_cleanup_claims import claim_idle_tasks
-from app.models.task import StageAction, StageStatus
-from app.volume_plan import Record
+from app.models.task import StageAction, StageGapRequest, StageStatus
+from app.volume_plan import Record, stage_repairable
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +131,25 @@ async def perform_review(row: Record, req: StageAction) -> str:
         else:
             client_manager.mark_flood_wait(owner.account_id, seconds)
         raise HTTPException(409, "Telegram 限流，请稍后重试", headers={"Retry-After": str(seconds)}) from None
+
+
+async def mark_stage_gap(task: str, req: StageGapRequest, plan: Record) -> None:
+    leaf = next((v for v in plan["volumes"] if v["key"] == req.volume_key), None)
+    if not leaf or not stage_repairable(leaf):
+        raise HTTPException(409, "此卷没有刷新后仍被拒绝的暂存引用")
+    try:
+        row = await asyncio.to_thread(ledger.read, leaf["stage"])
+        with claim_idle_tasks([row["seal"]]) as claimed:
+            if not claimed or not ledger.repair_source(row, task, plan["token"], req.volume_key):
+                raise ledger.StageConflict("请先核对暂存记录")
+            # Recheck the actual source and protection flags before relinquishing the reference.
+            await perform_review(row, StageAction(record_id=row["seal"]))
+            await asyncio.to_thread(ledger.mark_gap, task, req.file_id, req.volume_key, req.expected_updated_at, row)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("暂存卷转为缺卷失败 (%s)", type(exc).__name__)
+        raise HTTPException(409, "请核对原暂存消息、目标回执和任务版本后重试") from None
 
 
 async def review_stage(req: StageAction) -> Record:

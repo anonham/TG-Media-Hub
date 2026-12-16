@@ -22,8 +22,9 @@ from app.db import volume_staging as ledger
 from app.db.account_repository import AccountRepository, SystemSettingsRepository
 from app.db.task_repository import TaskDeletionBusyError
 from app.db.task_repository import TaskQueueRepository as Repo
-from app.models.task import StageAction, TaskResponse
+from app.models.task import StageAction, StageGapRequest, TaskResponse
 from app.services import private_stage_service as service
+from app.services.task_lifecycle_service import TaskLifecycleService
 from app.volume_plan import card_binding
 from pipeline import test_volume_recovery as recovery
 from pipeline.test_volume_recovery import Telegram, nodes, params, pipe, repair
@@ -896,3 +897,86 @@ async def test_removal_reservation_prevents_new_intent(pair):
             await pair.run()
         assert isinstance(error.value.__cause__, ledger.StageConflict)
     assert not ledger.records() and not pair.private.posts
+
+
+async def rejected_stage(pair):
+    await pair.run()
+    pair.private.expire = 2
+    await resume(pair)
+    Repo.update_status("task", "failed")
+    task = Repo.get_by_id("task")
+    assert TaskResponse.model_validate(task).volume_gaps[0].stage_expired
+    return StageGapRequest(file_id="f", volume_key="3.1", expected_updated_at=task["updated_at"])
+
+
+async def test_manual_stage_gap_preserves_source_until_replacement(pair):
+    req = await rejected_stage(pair)
+    op = nodes()["3.1"]["stage"]
+    sibling = nodes()["3.2"]["message"]
+    posts = len(pair.client.requests)
+    pair.reads.clear()
+    await TaskLifecycleService.stage_gap("task", req)
+    assert not pair.reads and len(pair.client.requests) == posts
+    assert nodes()["3.1"]["stage_retired"] and nodes()["3.1"]["gap"]
+    assert not ledger.pending(ledger.read(op))
+    clean = StageAction(record_id=ledger.read(op)["seal"], cleanup=True)
+    with pytest.raises(HTTPException):
+        await service.review_stage(clean)
+    with pytest.raises(HTTPException):
+        await TaskLifecycleService.stage_gap("task", req)
+    assert not pair.private.deletes and len(pair.private.posts) == 1
+    assert len((await resume(pair)).message_ids) == 6
+    assert pair.reads == ["part003-01"] and nodes()["3.2"]["message"] == sibling
+    assert nodes()["3.1"]["message"]["media_id"] != op["media_id"]
+    assert ledger.pending(ledger.read(op)) and not pair.private.deletes
+    assert not (await service.inspect_stages())[0].target_problem
+    await service.review_stage(clean)
+    assert pair.private.deletes == [[100]] and not ledger.records()
+
+
+@pytest.mark.parametrize(
+    "fault", ["stale", "running", "sibling", "conflict", "protected", "target", "race", "permission"]
+)
+async def test_stage_gap_requires_definitive_rejection_and_current_identity(pair, monkeypatch, fault):
+    req = await rejected_stage(pair)
+    op = nodes()["3.1"]["stage"]
+    if fault == "stale":
+        req.expected_updated_at -= 1
+    elif fault == "running":
+        Repo.update_status("task", "running")
+        req.expected_updated_at = Repo.get_by_id("task")["updated_at"]
+    elif fault == "sibling":
+        req.volume_key = "3.2"
+    elif fault == "conflict":
+        await pair.client.observe(types.UpdateMessageID(101, op["random_id"]))
+    elif fault == "target":
+        pair.private.fault = "target"
+        await pair.run()
+        assert nodes()["3.1"]["pending"]
+        req.expected_updated_at = Repo.get_by_id("task")["updated_at"]
+    elif fault == "race":
+        original = ledger.mark_gap
+
+        def racing(*args):
+            volume_receipts.record_update(op["sender"], op["random_id"], 101)
+            original(*args)
+
+        monkeypatch.setattr(ledger, "mark_gap", racing)
+    elif fault == "protected":
+        pair.private.messages[100].noforwards = True
+    else:
+        pair.private.channel.creator = False
+    before = params()
+    with pytest.raises(HTTPException) as caught:
+        await TaskLifecycleService.stage_gap("task", req)
+    assert caught.value.status_code == 409 and params() == before
+    assert not ledger.pending(ledger.read(op)) and not pair.private.deletes
+
+
+async def test_stage_gap_cannot_discard_usable_staged_media(pair):
+    await pair.run()
+    Repo.update_status("task", "failed")
+    req = StageGapRequest(file_id="f", volume_key="3.1", expected_updated_at=Repo.get_by_id("task")["updated_at"])
+    with pytest.raises(HTTPException):
+        await TaskLifecycleService.stage_gap("task", req)
+    assert nodes()["3.1"]["media"] and not nodes()["3.1"].get("gap")

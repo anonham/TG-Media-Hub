@@ -57,6 +57,7 @@
 | `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，跳过有未处理私有暂存记录、未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
 | `GET` | `/api/tasks/{task_id}` | 获取指定任务的详细元数据与嵌套 `progress`。`pending_cleanup_ids` 列出已发布、仍待归档或移入回收站的 PikPak 文件 ID | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/retry-missing` | 对有缺卷的 PikPak 发布任务执行「只补缺卷」 | 无请求体。仅允许已停止的 `failed` 任务。存在 fMP4、Raw 或 VSSE 待核对回执，或没有缺卷时返回 409。暂停任务先点「恢复」，已取消任务先点「重试」。恢复排队期间不能补传，只有任务再次进入 `failed` 且仍有缺卷时才能调用 |
+| `POST` | `/api/tasks/{task_id}/stage-gap` | 将目标刷新后仍拒绝的暂存卷标为缺卷 | 传 `file_id`、`volume_key`、`expected_updated_at`。只接受已停止任务中 `stage_expired=true` 的卷。重新核验原消息和依赖，回执待核对、身份或版本变化返回 409。保留暂存，不自动排队或上传 |
 | `POST` | `/api/tasks/{task_id}/release-assembly` | 放弃单卷临时输入，标记为缺卷 | 提交 `file_id`、`volume_key` 和详情中的 `expected_updated_at`（取 `updated_at`）。仅支持已停止的失败、暂停或取消任务。卷号为无前导零的正整数，可带最多两级子卷后缀，每级为 `.1` 至 `.4`，对账也使用同一规则，格式错误返回 422。版本冲突、卷不匹配或仍在运行时返回 409。不会排队或发送 |
 | `GET` | `/api/tasks/{task_id}/unconfirmed-parts` | 查询待核对的分卷操作 | fMP4 记录包含稳定卷号 `volume_key` 和操作 `operation`，任务版本由 `updated_at` 给出 |
 | `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |

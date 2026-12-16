@@ -20,6 +20,7 @@ from app.models.task import (
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
     StageAction,
+    StageGapRequest,
     StageStatus,
     TaskConcurrencyResponse,
     TaskDeleteResponse,
@@ -158,6 +159,12 @@ async def resume_task(
 async def steady_resume_task(task_id: str):
     """[Milestone 4] 专属低速稳态恢复接口: 锁定最低安全档位 (单预取通道/单并发/20s发送延迟/金丝雀单块模式)"""
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
+
+
+@router.post("/{task_id}/stage-gap", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)
+async def stage_gap(task_id: str, req: StageGapRequest):
+    """仅将刷新后仍被目标拒绝的指定卷标为缺卷。保留暂存依赖，不自动重传。"""
+    return await TaskLifecycleService.stage_gap(task_id, req)
 
 
 @router.post("/{task_id}/release-assembly", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)

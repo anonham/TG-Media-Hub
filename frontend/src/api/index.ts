@@ -46,6 +46,7 @@ import {
   steadyResumeTaskApiTasksTaskIdSteadyResumePost,
   getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet,
   reconcilePartApiTasksTaskIdUnconfirmedPartsPost,
+  stageGapApiTasksTaskIdStageGapPost,
   releaseAssemblyApiTasksTaskIdReleaseAssemblyPost,
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
@@ -115,6 +116,7 @@ import type {
   BatchTaskActionRequest,
   ReconcilePartRequest,
   ReleaseAssemblyRequest,
+  StageGapRequest,
   SkipCurrentFileRequest,
   PrecheckAccessRequest,
   UpdateTaskConcurrencyRequest,
@@ -351,6 +353,9 @@ export const tasksApi = {
   },
   getUnconfirmedParts(taskId: string) {
     return getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet({ path: { task_id: taskId }, throwOnError: true })
+  },
+  markStageGap(taskId: string, body: StageGapRequest) {
+    return stageGapApiTasksTaskIdStageGapPost({ path: { task_id: taskId }, body, timeout: 45000, throwOnError: true })
   },
   releaseAssembly(taskId: string, body: ReleaseAssemblyRequest) {
     return releaseAssemblyApiTasksTaskIdReleaseAssemblyPost({ path: { task_id: taskId }, body, throwOnError: true })

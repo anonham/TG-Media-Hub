@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.volume_receipts import PREFIX, intent_key
-from app.volume_plan import Record, children_by_parent, digest, leaves
+from app.volume_plan import Record, children_by_parent, digest, discard_media, gaps, leaves, stage_repairable, validate
 
 
 class StageConflict(ValueError):
@@ -270,6 +270,54 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
                 _finish(cursor, state)
             else:
                 _store(cursor, state)
+
+
+def repair_source(state: Record, task: str, token: str, volume: str) -> bool:
+    dep = dict(task=task, token=token, volume=volume, confirmed=False)
+    return (
+        dep in state["deps"]
+        and state.get("target_errors", {}).get(digest(dep)) == "expired"
+        and state["phase"] == "held"
+        and state["source"] > 0
+        and not state["problem"]
+        and not mapping_conflict(state)
+    )
+
+
+def mark_gap(task: str, file_id: str, volume: str, updated: float, verified: Record) -> None:
+    """Retire one unusable reference without releasing its delivery obligation."""
+    with db_immediate_tx() as cursor:
+        row = cursor.execute(
+            "SELECT params_json FROM task_queue WHERE id=? AND updated_at=? AND task_type='pikpak_publish' "
+            "AND status IN ('failed','paused','cancelled')",
+            (task, updated),
+        ).fetchone()
+        if not row:
+            raise StageConflict("任务已变化")
+        params = json.loads(row[0])
+        plans = params["volume_plans"]
+        plan = plans[file_id]
+        validate(plan)
+        v = next(v for v in plan["volumes"] if v["key"] == volume)
+        state = _load(cursor, verified["stage"])
+        if (
+            not state
+            or evidence(state) != evidence(verified)
+            or not repair_source(state, task, plan["token"], volume)
+            or not stage_repairable(v)
+            or v["stage"] != state["stage"]
+            or any(item.get("pending") for entry in plans.values() for item in entry["volumes"])
+        ):
+            raise StageConflict("暂存凭据或目标回执已变化")
+        discard_media(v)
+        v.update(gap="刷新后的引用仍被目标拒绝，等待手动补传", attempt=params.get("volume_repair_id", ""))
+        plan["revision"] += 1
+        validate(plan)
+        params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
+        cursor.execute(
+            "UPDATE task_queue SET params_json=?, updated_at=? WHERE id=?",
+            (json.dumps(params, ensure_ascii=False), time.time(), task),
+        )
 
 
 def read(op: Record) -> Record:

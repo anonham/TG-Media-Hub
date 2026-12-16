@@ -29,6 +29,8 @@ from app.volume_plan import (
     discard_media,
     media_binding,
     operation_binding,
+    reference,
+    reference_digest,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,12 +62,6 @@ class PendingAssembly(UnconfirmedPartError):
 
 class RefreshUpload(Exception):
     """Telegram explicitly rejected an expired reference with no recoverable source."""
-
-
-def reference(media: Any, source: int = 0) -> Record:
-    return dict(
-        id=media.id, access_hash=media.access_hash, ref=base64.b64encode(media.file_reference).decode(), source=source
-    )
 
 
 def input_media(ref: Record, photo: bool) -> Any:
@@ -166,7 +162,7 @@ class VolumeDelivery:
             receipt["binding"] = v["binding"]
             v.pop("gap", None)
             v.pop("waiting", None)
-            v.pop("stage_target_problem", None)
+            v.pop("stage_rejected_ref", None)
             if msg.id == op["edit"]:
                 v.pop("card", None)
         v.pop("card_due", None)
@@ -346,6 +342,8 @@ class VolumeDelivery:
                 raise PendingReceipt("原引用过期，等待手动补传")
             return False
         v["media"].update(reference(doc))
+        if v.get("stage_rejected_ref") != reference_digest(v["media"]):
+            v.pop("stage_rejected_ref", None)
         await self.save()
         if expired:
             await asyncio.to_thread(volume_staging.update, op, refresh=True)
@@ -439,7 +437,7 @@ class VolumeDelivery:
             v["append_only"] = True
         v.pop("pending")
         if staged_retry and isinstance(exc, _EXPIRED):
-            v["stage_target_problem"] = "expired"
+            v["stage_rejected_ref"] = reference_digest(v["media"])
         await self.save()
         return refused
 

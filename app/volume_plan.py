@@ -1,5 +1,6 @@
 """Versioned fMP4 journal. Only the compact, public view survives file completion."""
 
+import base64
 import hashlib
 import json
 import math
@@ -465,12 +466,23 @@ def _check_receipt(leaf: Record, messages: set[int]) -> None:
         messages.add(msg["id"])
 
 
+def reference(media: Any, source: int = 0) -> Record:
+    return dict(
+        id=media.id, access_hash=media.access_hash, ref=base64.b64encode(media.file_reference).decode(), source=source
+    )
+
+
+def reference_digest(media: Record) -> str:
+    return digest([media["id"], media["access_hash"], media["ref"]])
+
+
 def stage_repairable(v: Record) -> bool:
     """Only a definitive rejection after a successful refresh can authorize manual repair."""
     return bool(
-        v.get("stage_target_problem") == "expired"
+        v.get("stage_rejected_ref")
         and v.get("stage")
         and v.get("media")
+        and v["stage_rejected_ref"] == reference_digest(v["media"])
         and not v["media"].get("protected")
         and not any(v.get(k) for k in ("stage_retired", "message", "pending", "assembly", "gap", "needs_cut"))
     )

@@ -14,7 +14,7 @@ from app.core.scheduler import task_scheduler
 from app.db import volume_staging as ledger
 from app.db.task_cleanup_claims import claim_idle_tasks
 from app.models.task import StageAction, StageGapRequest, StageStatus
-from app.volume_plan import Record, stage_repairable
+from app.volume_plan import Record, digest, reference, reference_digest, stage_repairable
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,16 @@ async def inspect_stages(task_id: str | None = None) -> list[StageStatus]:
                 conflict_version=ledger.evidence(row) if conflict else "",
                 candidate_count=len(ledger.candidates(row)) if conflict else 0,
                 remaining_copies=len(row.get("copies", [])),
+                manual_cleanup_id=row["source"]
+                if (
+                    row["phase"] == "held"
+                    and not row["mid"]
+                    and row["source"]
+                    and not conflict
+                    and ledger.pending(row)
+                    and row["problem"] in ("", "unknown")
+                )
+                else None,
                 age_seconds=age,
                 overdue=age >= 7 * 86400,
                 pending_cleanup=ledger.pending(row),
@@ -85,6 +95,8 @@ def validate_action(row: Record, req: StageAction) -> None:
         return
     if ledger.mapping_conflict(row):
         raise ledger.StageConflict("暂存映射冲突")
+    if req.cleanup and req.message_id is not None and row["source"] != req.message_id:
+        raise HTTPException(409, "当前暂存副本已变化，请刷新记录")
     if req.cleanup and not ledger.pending(row):
         raise HTTPException(409, "暂存仍有未交付依赖")
     if row["phase"] in ("prepared", "rejected") or (row["phase"] == "released" and not row["mid"]):
@@ -93,7 +105,7 @@ def validate_action(row: Record, req: StageAction) -> None:
         raise HTTPException(409, "已确认原消息不存在，请恢复原任务或回收记录")
 
 
-async def perform_review(row: Record, req: StageAction) -> str:
+async def perform_review(row: Record, req: StageAction, *, rejected_ref: str | None = None) -> str:
     validate_action(row, req)
     op = row["stage"]
     owner = client_manager.get_account(op["account"])
@@ -113,7 +125,12 @@ async def perform_review(row: Record, req: StageAction) -> str:
         if req.confirm_absent:
             await release_unknown(source, row, req)
             return "已解除暂存阻塞，请重试原任务"
-        doc = await source.run(cleanup=req.cleanup, reviewed=req.message_id)
+        verify_only = req.cleanup and req.message_id is not None
+        doc = await source.run(cleanup=req.cleanup and not verify_only, reviewed=req.message_id)
+        if verify_only and doc is not None:
+            raise HTTPException(409, "指定副本仍存在，未删除任何消息")
+        if rejected_ref and (doc is None or reference_digest(reference(doc)) != rejected_ref):
+            raise HTTPException(409, "原暂存引用已变化，请先普通重试")
         if doc is None and (await asyncio.to_thread(ledger.read, op))["phase"] != "gone":
             raise HTTPException(409, "没有可核对的暂存消息，请刷新记录")
         if req.cleanup:
@@ -138,12 +155,14 @@ async def mark_stage_gap(task: str, req: StageGapRequest, plan: Record) -> None:
     if not leaf or not stage_repairable(leaf):
         raise HTTPException(409, "此卷没有刷新后仍被拒绝的暂存引用")
     try:
-        row = await asyncio.to_thread(ledger.read, leaf["stage"])
-        with claim_idle_tasks([row["seal"]]) as claimed:
-            if not claimed or not ledger.repair_source(row, task, plan["token"], req.volume_key):
+        with claim_idle_tasks([digest(leaf["stage"])]) as claimed:
+            if not claimed:
+                raise ledger.StageConflict("暂存正在处理")
+            row = await asyncio.to_thread(ledger.read, leaf["stage"])
+            if not ledger.repair_source(row, task, plan["token"], leaf):
                 raise ledger.StageConflict("请先核对暂存记录")
             # Recheck the actual source and protection flags before relinquishing the reference.
-            await perform_review(row, StageAction(record_id=row["seal"]))
+            await perform_review(row, StageAction(record_id=row["seal"]), rejected_ref=leaf["stage_rejected_ref"])
             await commit_decision(ledger.mark_gap, task, req.file_id, req.volume_key, req.expected_updated_at, row)
     except HTTPException:
         raise

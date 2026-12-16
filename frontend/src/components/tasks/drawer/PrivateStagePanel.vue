@@ -19,7 +19,12 @@
         已留存 {{ Math.floor(row.age_seconds / 3600) }} 小时 · 未交付依赖 {{ row.dependencies }} · RPC
         {{ row.rpc_calls }} · 过期后刷新 {{ row.refreshes }}
       </p>
-      <p v-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
+      <p v-if="row.manual_cleanup_id" role="alert">
+        消息
+        {{ row.manual_cleanup_id }}
+        缺少原始发送回执，应用不能自动删除。所有依赖已交付，请在原频道核实此消息确由本系统创建后手动移除，再核验缺失。无法确认时请保留。
+      </p>
+      <p v-else-if="row.problem" role="alert">{{ reasons[row.problem] || '请人工核对原消息' }}</p>
       <p v-if="row.target_problem" role="alert">
         目标拒绝了刷新后的媒体引用。可重试任务，或在任务详情中将该卷转为缺卷后手动补传。
       </p>
@@ -58,7 +63,15 @@
           @click="confirmRelease(row)"
           >确认未发出</n-button
         >
-        <n-button v-if="row.pending_cleanup" size="small" type="warning" :disabled="busy" @click="confirmCleanup(row)"
+        <n-button v-if="row.manual_cleanup_id" size="small" :disabled="busy" @click="review(row, true)"
+          >核验副本已移除</n-button
+        >
+        <n-button
+          v-else-if="row.pending_cleanup"
+          size="small"
+          type="warning"
+          :disabled="busy"
+          @click="confirmCleanup(row)"
           >仅回收暂存</n-button
         >
       </template>
@@ -160,7 +173,11 @@ async function review(row: StageStatus, cleanup: boolean, release = false, versi
         : await tasksApi.reviewStage(
             row.record_id,
             cleanup,
-            row.phase === 'sending' ? ids.value[row.record_id] || undefined : undefined,
+            cleanup
+              ? (row.manual_cleanup_id ?? undefined)
+              : row.phase === 'sending'
+                ? ids.value[row.record_id] || undefined
+                : undefined,
           )
     message.success(data.message || '核对完成')
   } catch (error) {

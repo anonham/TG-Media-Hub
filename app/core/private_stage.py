@@ -117,10 +117,6 @@ class Source:
         user = await self.rpc(self.client.get_me)
         if user.id != op["sender"] or getattr(user, "bot", False) or op["peer"] == op["target"]:
             raise SourceUnavailable("identity")
-        transit = await SystemSettingsRepository.get_str_async("transit_chat_id", settings.TRANSIT_CHAT_ID)
-        parsed = parse_chat_identifier(transit)
-        if str(parsed).startswith("+") or str(parsed) in (str(op["peer"]), str(utils.resolve_id(op["peer"])[0])):
-            raise SourceUnavailable("identity")
         channel = await self.rpc(self.client.get_entity, op["peer"])
         if not private_channel(channel, op["peer"]):
             raise SourceUnavailable("permission")
@@ -170,7 +166,24 @@ class Source:
             await self.finish_write(expected="sending", phase="prepared")
             raise
 
+    async def check_new_destination(self) -> None:
+        # Transit settings govern new posts only. Existing obligations stay pinned
+        # to the original private channel and sender, even after reconfiguration.
+        transit = await SystemSettingsRepository.get_str_async("transit_chat_id", settings.TRANSIT_CHAT_ID)
+        parsed = parse_chat_identifier(transit)
+        peer = self.op["peer"]
+        if str(parsed).startswith("+"):
+            # Check an invite without joining, importing, or logging it.
+            result = await self.rpc(self.client, functions.messages.CheckChatInviteRequest(str(parsed)[1:]))
+            chat = getattr(result, "chat", None)
+            if not isinstance(chat, (types.Channel, types.Chat)):
+                raise SourceUnavailable("identity")
+            parsed = utils.get_peer_id(chat)
+        if str(parsed) in (str(peer), str(utils.resolve_id(peer)[0])):
+            raise SourceUnavailable("identity")
+
     async def send(self, media: Any) -> None:
+        await self.check_new_destination()
         # Probe read access before creating an extra message. Only the prepared -> sending
         # winner can issue the RPC. After an ambiguous outcome we only ever read.
         await self.rpc(self.client.get_messages, self.peer, limit=1)

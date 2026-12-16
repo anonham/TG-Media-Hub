@@ -5215,6 +5215,17 @@
             "title": "Dependencies",
             "type": "integer"
           },
+          "manual_cleanup_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Cleanup Id"
+          },
           "overdue": {
             "title": "Overdue",
             "type": "boolean"

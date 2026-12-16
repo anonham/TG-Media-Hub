@@ -63,7 +63,7 @@ def read_private(state, req):
     mid = req.id[0].id
     state.reads.append(mid)
     if mid in state.messages and len(state.reads) > 2:
-        state.messages[mid].document.file_reference = b"post-expiry"
+        state.messages[mid].document.file_reference = getattr(state, "fresh_ref", b"post-expiry")
     if state.fault == "timeout":
         raise TimeoutError
     return Obj(messages=[state.messages.get(mid, types.MessageEmpty(mid, types.PeerChannel(456)))])
@@ -184,6 +184,35 @@ async def test_admission(pair, monkeypatch, mode):
         assert len(result.message_ids) == len(pair.client.uploads) == 6
         pair.client.get_entity.assert_not_awaited()
         assert not ledger.records()
+
+
+@pytest.mark.parametrize("channel_id", [456, 789, None])
+async def test_invite_checked_without_join_only_for_new_posts(pair, monkeypatch, channel_id):
+    SystemSettingsRepository.set("transit_chat_id", "https://t.me/+PrivateExample")
+    rpc = Telegram.__call__
+    checks = []
+
+    async def check(self, req):
+        if isinstance(req, functions.messages.CheckChatInviteRequest):
+            checks.append(req.hash)
+            return Obj(chat=types.Channel(channel_id, "channel", types.ChatPhotoEmpty(), None) if channel_id else None)
+        return await rpc(self, req)
+
+    monkeypatch.setattr(Telegram, "__call__", check)
+    await pair.run()
+    assert checks == ["PrivateExample"]
+    assert bool(pair.private.posts) == (channel_id == 789)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_existing_stage_ignores_new_transit_invite(pair, monkeypatch, enabled):
+    await pair.run()
+    SystemSettingsRepository.set("transit_chat_id", "https://t.me/+ChangedInvite")
+    SystemSettingsRepository.set("enable_transit_acceleration", str(enabled).lower())
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", False)
+    assert len((await resume(pair)).message_ids) == 6
+    await service.review_stage(StageAction(record_id=ledger.records()[0]["seal"], cleanup=True))
+    assert pair.private.deletes == [[100]] and not ledger.records()
 
 
 async def test_source_refresh_and_independent_reclaim(pair, monkeypatch):
@@ -776,6 +805,43 @@ async def test_absent_unmapped_source_stays_indexed_after_settlement(pair, manua
             AccountRepository.delete(op["account"])
 
 
+@pytest.mark.parametrize("selected", [100, 102])
+@pytest.mark.parametrize("late", [True, False])
+async def test_unmapped_copy_requires_manual_absence_or_raw_receipt(pair, selected, late):
+    op, req = await conflict(pair)
+    copy_msg = copy.copy(pair.private.messages[100])
+    copy_msg.id = 102
+    pair.private.messages[102] = copy_msg
+    await service.review_stage(req.model_copy(update={"message_id": selected}))
+    clean = StageAction(record_id=req.record_id, cleanup=True)
+    if selected == 100:
+        await service.review_stage(clean)
+    status = (await service.inspect_stages())[0]
+    assert status.manual_cleanup_id == 102 and status.pending_cleanup
+    assert not ledger.read(op)["mid"]
+    verify = clean.model_copy(update={"message_id": 102})
+    with pytest.raises(HTTPException):
+        await service.review_stage(clean)
+    with pytest.raises(HTTPException):
+        await service.review_stage(verify.model_copy(update={"message_id": 100}))
+    if late:
+        await pair.client.observe(types.UpdateMessageID(102, op["random_id"]))
+        assert (await service.inspect_stages())[0].manual_cleanup_id is None
+    with pytest.raises(HTTPException):
+        await service.review_stage(verify)
+    assert [102] not in pair.private.deletes
+    if late:
+        await service.review_stage(clean)
+        assert [102] in pair.private.deletes
+    else:
+        del pair.private.messages[102]
+        await service.review_stage(verify)
+        assert [102] not in pair.private.deletes
+    if selected == 102:
+        await service.review_stage(clean)
+    assert not ledger.records() and ledger.read(op)["phase"] == "archived"
+
+
 async def test_conflict_copy_cleanup_is_separate_and_idempotent(pair):
     op, req = await conflict(pair)
     other = copy.copy(pair.private.messages[100])
@@ -1014,9 +1080,45 @@ async def rejected_stage(pair):
     return StageGapRequest(file_id="f", volume_key="3.1", expected_updated_at=task["updated_at"])
 
 
+@pytest.mark.parametrize("retry", [True, False])
+async def test_rejection_cannot_authorize_a_different_reference(pair, retry):
+    req = await rejected_stage(pair)
+    pair.private.fresh_ref = b"different"
+    if retry:
+        pair.client.action = errors.BadRequestError(None, "OTHER")
+        with pytest.raises(errors.BadRequestError):
+            await pair.run()
+        assert pair.private.attempted[-1] == b"different"
+        assert not nodes()["3.1"].get("pending")
+        assert not (await service.inspect_stages("task"))[0].target_problem
+        Repo.update_status("task", "failed")
+        task = Repo.get_by_id("task")
+        req.expected_updated_at = task["updated_at"]
+        assert not any(v.stage_expired for v in TaskResponse.model_validate(task).volume_gaps)
+    with pytest.raises(HTTPException) as caught:
+        await TaskLifecycleService.stage_gap("task", req)
+    assert caught.value.status_code == 409
+    assert nodes()["3.1"]["media"] and not nodes()["3.1"].get("gap")
+    assert not pair.private.deletes
+
+
+async def test_stage_gap_claim_precedes_ledger_read(pair, monkeypatch):
+    req = await rejected_stage(pair)
+    row = ledger.records()[0]
+    read = Mock(wraps=ledger.read)
+    monkeypatch.setattr(ledger, "read", read)
+    with service.claim_idle_tasks([row["seal"]]) as claimed:
+        assert claimed
+        with pytest.raises(HTTPException) as caught:
+            await TaskLifecycleService.stage_gap("task", req)
+        assert caught.value.status_code == 409
+    read.assert_not_called()
+
+
 async def test_manual_stage_gap_preserves_source_until_replacement(pair):
     req = await rejected_stage(pair)
     op = nodes()["3.1"]["stage"]
+    SystemSettingsRepository.set("transit_chat_id", "https://t.me/+NewTransit")
     sibling = nodes()["3.2"]["message"]
     posts = len(pair.client.requests)
     pair.reads.clear()

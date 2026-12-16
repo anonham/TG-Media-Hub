@@ -222,8 +222,8 @@ def _advance(state: Record, dep: Record, v: Record, confirmed: bool) -> None:
     index = state["deps"].index(dep)
     # The source can be shared. A rejected target belongs to only one dependency.
     errors = state.setdefault("target_errors", {})
-    if not confirmed and v.get("stage_target_problem") == "expired":
-        errors[digest(dep)] = "expired"
+    if not confirmed and v.get("stage_rejected_ref"):
+        errors[digest(dep)] = v["stage_rejected_ref"]
     else:
         errors.pop(digest(dep), None)
     state["deps"][index]["confirmed"] = confirmed
@@ -248,7 +248,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
         if not op:
             continue
         confirmed = all(x.get("message") for x in leaves(groups, v))
-        if prior.get("stage") and not confirmed and prior.get("stage_target_problem") == v.get("stage_target_problem"):
+        if prior.get("stage") and not confirmed and prior.get("stage_rejected_ref") == v.get("stage_rejected_ref"):
             continue
         state = _load(cursor, op)
         if prior.get("stage") and not state:
@@ -272,11 +272,12 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
                 _store(cursor, state)
 
 
-def repair_source(state: Record, task: str, token: str, volume: str) -> bool:
-    dep = dict(task=task, token=token, volume=volume, confirmed=False)
+def repair_source(state: Record, task: str, token: str, leaf: Record) -> bool:
+    dep = dict(task=task, token=token, volume=leaf["key"], confirmed=False)
     return (
-        dep in state["deps"]
-        and state.get("target_errors", {}).get(digest(dep)) == "expired"
+        stage_repairable(leaf)
+        and dep in state["deps"]
+        and state.get("target_errors", {}).get(digest(dep)) == leaf["stage_rejected_ref"]
         and state["phase"] == "held"
         and state["source"] > 0
         and not state["problem"]
@@ -303,8 +304,7 @@ def mark_gap(task: str, file_id: str, volume: str, updated: float, verified: Rec
         if (
             not state
             or evidence(state) != evidence(verified)
-            or not repair_source(state, task, plan["token"], volume)
-            or not stage_repairable(v)
+            or not repair_source(state, task, plan["token"], v)
             or v["stage"] != state["stage"]
             or any(item.get("pending") for entry in plans.values() for item in entry["volumes"])
         ):

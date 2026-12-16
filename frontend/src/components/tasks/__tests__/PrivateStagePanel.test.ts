@@ -164,3 +164,35 @@ it('refreshes an initially empty drawer and hides actions without a source', asy
   expect(wrapper.text()).not.toContain('核对原消息')
   expect(wrapper.text()).not.toContain('仅回收暂存')
 })
+
+it('identifies an unmapped copy and verifies absence without authorizing deletion', async () => {
+  const row = {
+    record_id: 'copy',
+    volume: '3.1',
+    phase: 'held',
+    target_problem: '',
+    problem: 'unknown',
+    pending_cleanup: true,
+    manual_cleanup_id: 102,
+    dependencies: 0,
+    age_seconds: 0,
+    overdue: false,
+    refreshes: 0,
+    rpc_calls: 1,
+  }
+  vi.mocked(tasksApi.listStages).mockResolvedValue({ data: [row] } as Awaited<ReturnType<typeof tasksApi.listStages>>)
+  vi.mocked(tasksApi.reviewStage).mockResolvedValue({ data: { status: 'ok' } } as Awaited<
+    ReturnType<typeof tasksApi.reviewStage>
+  >)
+  const wrapper = mount(PrivateStagePanel)
+  await flushPromises()
+  expect(wrapper.text()).toContain('消息 102 缺少原始发送回执')
+  expect(wrapper.text()).not.toContain('仅回收暂存')
+  await wrapper
+    .findAll('button')
+    .find((b) => b.text() === '核验副本已移除')!
+    .trigger('click')
+  await flushPromises()
+  expect(tasksApi.reviewStage).toHaveBeenCalledWith('copy', true, 102)
+  wrapper.unmount()
+})

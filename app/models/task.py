@@ -160,6 +160,7 @@ class StageStatus(BaseModel):
     conflict_version: str = ""
     candidate_count: int = 0
     remaining_copies: int = 0
+    manual_cleanup_id: int | None = None
     age_seconds: int
     overdue: bool
     pending_cleanup: bool

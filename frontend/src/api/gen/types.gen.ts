@@ -3440,6 +3440,10 @@ export type StageStatus = {
      */
     dependencies: number;
     /**
+     * Manual Cleanup Id
+     */
+    manual_cleanup_id?: number | null;
+    /**
      * Overdue
      */
     overdue: boolean;

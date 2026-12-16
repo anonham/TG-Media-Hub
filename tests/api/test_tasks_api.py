@@ -52,6 +52,19 @@ def test_get_tasks_empty():
     assert isinstance(response.json(), list)
 
 
+def test_stage_gap_distinguishes_missing_task_from_conflict():
+    payload = {"file_id": "f", "volume_key": "3.1", "expected_updated_at": 123}
+    route = "/api/tasks/unavailable/stage-gap"
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 404
+    assert response.json() == {"detail": "任务不存在"}
+    TaskQueueRepository.create("unavailable", "pikpak_publish", {})
+    TaskQueueRepository.update_status("unavailable", "failed")
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "请停止任务并刷新详情后重试"}
+
+
 def test_task_control_routes():
     # 手动创建一个测试任务 (模拟协程存活: 注册控制信号表 + 调度器运行集合)
     task_id = "test_ctrl_1"

@@ -186,9 +186,23 @@ describe('Task components drawer and batch regressions', () => {
       expected_updated_at: 1000,
     })
     expect(tasksApi.retryMissing).not.toHaveBeenCalled()
-    store.tasks = [{ ...row, volume_gaps: [leaf, { ...leaf, volume: '2.2', pending: true }] }]
+    store.tasks = [{ ...row, volume_gaps: [{ ...leaf, waiting: false, stage_expired: false }] }]
     await flushPromises()
     expect(find()).toBeUndefined()
+    expect(wrapper.findAll('button').some((b) => b.text() === '只补缺卷')).toBe(true)
+    expect(tasksApi.retryMissing).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('blocks staged repair while a sibling has a pending receipt', async () => {
+    const store = useTaskStore()
+    const row = assemblyTask()
+    const leaf = { ...row.volume_gaps![0]!, assembly: false, waiting: true, stage_expired: true }
+    store.tasks = [{ ...row, volume_gaps: [leaf, { ...leaf, volume: '2.2', pending: true, stage_expired: false }] }]
+    const wrapper = mountDrawer(row.id)
+    await flushPromises()
+    expect(wrapper.text()).toContain('请核对频道消息')
+    expect(wrapper.text()).not.toContain('暂存卷转为缺卷')
     wrapper.unmount()
   })
 

@@ -936,7 +936,8 @@ async def test_stage_owner_protected_before_disconnect_and_in_transaction(pair, 
         assert AccountRepository.get_by_id(account) is None
 
 
-async def test_conflict_reopens_during_disconnect_restores_connection(pair, monkeypatch):
+@pytest.mark.parametrize("identity", [None, 41, 42])
+async def test_conflict_during_disconnect_rechecks_session_identity(pair, monkeypatch, identity):
     from app.core.client_manager import TelegramAccountClient
 
     op, req = await conflict(pair)
@@ -947,11 +948,17 @@ async def test_conflict_reopens_during_disconnect_restores_connection(pair, monk
         account_id=account, account_name="stage", phone="", session_file="stage.session", api_id=1, api_hash="dummy"
     )
     monkeypatch.setitem(client_manager._accounts, account, acc)
+    AccountRepository.commit_verified_login(
+        account, user_id=op["sender"], username=None, first_name="", dc_id=2, is_premium=False
+    )
+    acc.user_id = op["sender"]
     acc.auth_state = "AUTHENTICATED"
     mock = Mock(
         is_connected=Mock(side_effect=[True, True, False, True]),
         connect=AsyncMock(),
-        is_user_authorized=AsyncMock(return_value=False),
+        session=Obj(dc_id=2),
+        is_user_authorized=AsyncMock(return_value=identity is not None),
+        get_me=AsyncMock(return_value=Obj(id=identity)),
     )
     mock.disconnect = AsyncMock(side_effect=lambda: volume_receipts.record_update(op["sender"], op["random_id"], 102))
     acc.client = mock
@@ -960,8 +967,15 @@ async def test_conflict_reopens_during_disconnect_restores_connection(pair, monk
     assert caught.value.status_code == 409
     mock.connect.assert_awaited_once()
     mock.is_user_authorized.assert_awaited_once()
-    assert not acc.is_ready() and acc.auth_state == "UNAUTHENTICATED"
-    assert AccountRepository.get_by_id(account) and ledger.records()
+    if identity is not None:
+        mock.get_me.assert_awaited_once()
+    else:
+        mock.get_me.assert_not_awaited()
+    if identity == op["sender"]:
+        assert acc.is_ready() and acc.auth_state == "AUTHENTICATED"
+    else:
+        assert not acc.is_ready() and acc.auth_state == "UNAUTHENTICATED"
+    assert AccountRepository.get_by_id(account)["user_id"] == op["sender"] and ledger.records()
 
 
 @pytest.mark.parametrize("mode", ["buffered", "cancelled", "failed"])

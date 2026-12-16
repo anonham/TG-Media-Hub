@@ -161,7 +161,14 @@ async def steady_resume_task(task_id: str):
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
 
 
-@router.post("/{task_id}/stage-gap", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)
+@router.post(
+    "/{task_id}/stage-gap",
+    response_model=TaskActionResponse,
+    responses={
+        404: {"model": SkipCurrentConflictResponse, "description": "任务不存在"},
+        409: {"model": SkipCurrentConflictResponse, "description": "任务版本、状态、目标回执或暂存身份冲突"},
+    },
+)
 async def stage_gap(task_id: str, req: StageGapRequest):
     """仅将刷新后仍被目标拒绝的指定卷标为缺卷。保留暂存依赖，不自动重传。"""
     return await TaskLifecycleService.stage_gap(task_id, req)

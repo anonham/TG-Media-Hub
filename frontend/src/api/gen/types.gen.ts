@@ -7268,9 +7268,13 @@ export type StageGapApiTasksTaskIdStageGapPostData = {
 
 export type StageGapApiTasksTaskIdStageGapPostErrors = {
     /**
-     * 任务状态冲突或已有活跃的相同下载任务
+     * 任务不存在
      */
-    409: TaskRetryConflictResponse;
+    404: SkipCurrentConflictResponse;
+    /**
+     * 任务版本、状态、目标回执或暂存身份冲突
+     */
+    409: SkipCurrentConflictResponse;
     /**
      * Validation Error
      */

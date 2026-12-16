@@ -818,9 +818,10 @@ class TaskLifecycleService:
     @staticmethod
     async def stage_gap(task_id: str, req: StageGapRequest) -> TaskActionResponse:
         task = await TaskQueueRepository.get_by_id_async(task_id)
+        if not task:
+            raise HTTPException(404, "任务不存在")
         if (
-            not task
-            or task["task_type"] != "pikpak_publish"
+            task["task_type"] != "pikpak_publish"
             or task["status"] not in ("failed", "paused", "cancelled")
             or task["updated_at"] != req.expected_updated_at
             or task_scheduler.is_task_running(task_id)

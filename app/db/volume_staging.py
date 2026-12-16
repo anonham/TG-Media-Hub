@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from app.db import receipt_spool
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.volume_receipts import PREFIX, intent_key
 from app.volume_plan import Record, children_by_parent, digest, discard_media, gaps, leaves, stage_repairable, validate
@@ -80,9 +81,28 @@ def records(task: str | None = None) -> list[Record]:
         return [s for s in _rows(cursor) if active(s) and (task is None or any(d["task"] == task for d in s["deps"]))]
 
 
+def _review_evidence(state: Record) -> Record:
+    op = state["stage"]
+    hints = receipt_spool.review_candidates(op["sender"], op["account"], op["random_id"])
+    return {**state, "quarantine": hints} if hints else state
+
+
+def review_records(task: str | None = None) -> list[Record]:
+    # Include archived intents with unresolved evidence without changing their persisted state.
+    with db_cursor() as cursor:
+        rows = _rows(cursor)
+    return [
+        view
+        for row in rows
+        if (task is None or any(d["task"] == task for d in row["deps"])) and active(view := _review_evidence(row))
+    ]
+
+
 def active(state: Record) -> bool:
     # Keep manually released intents indexed. A late raw update reopens reconciliation
     # even after file settlement and task deletion.
+    if state.get("quarantine"):
+        return True
     if state["phase"] == "archived":
         return mapping_conflict(state)
     return not (state["phase"] == "released" and not state["mid"] and pending(state))
@@ -98,6 +118,8 @@ def pending(state: Record) -> bool:
 
 def mapping_conflict(state: Record) -> bool:
     """Raw updates may change the mapping even after a source was verified absent."""
+    if state.get("quarantine"):
+        return True
     mid, source = state["mid"], state["source"]
     if state["phase"] == "archived":
         return mid not in (0, source)
@@ -127,7 +149,7 @@ def _finish(cursor: sqlite3.Cursor, state: Record) -> None:
 
 
 def candidates(state: Record) -> set[int]:
-    return {
+    return {mid for _, mid in state.get("quarantine", [])} | {
         mid for mid in [state["source"], state["mid"], *state.get("observed", []), *state.get("copies", [])] if mid > 0
     }
 
@@ -140,9 +162,12 @@ def evidence(state: Record) -> str:
 def reconcile(op: Record, version: str, selected: int | None, live: list[int], checked: list[int]) -> None:
     with db_immediate_tx() as cursor:
         state = _load(cursor, op)
-        if not state or not mapping_conflict(state) or evidence(state) != version:
+        if not state:
             raise StageConflict("暂存证据已变化")
-        if not candidates(state).issubset(checked) or (selected not in live if selected else bool(live)):
+        view = _review_evidence(state)
+        if not mapping_conflict(view) or evidence(view) != version:
+            raise StageConflict("暂存证据已变化")
+        if not candidates(view).issubset(checked) or (selected not in live if selected else bool(live)):
             raise StageConflict("候选消息未核实")
         history = state.setdefault("decisions", [])
         history.append(
@@ -159,6 +184,7 @@ def reconcile(op: Record, version: str, selected: int | None, live: list[int], c
             problem="",
         )
         _store(cursor, state)
+    receipt_spool.reviewed(op["sender"], op["random_id"], view.get("quarantine", []))
 
 
 def reusable(binding: str, peer: int) -> Record | None:
@@ -169,7 +195,7 @@ def reusable(binding: str, peer: int) -> Record | None:
             and op["peer"] == peer
             and state["phase"] == "held"
             and not state["problem"]
-            and not mapping_conflict(state)
+            and not mapping_conflict(_review_evidence(state))
             and not pending(state)
         ):
             return op
@@ -266,7 +292,7 @@ def sync(cursor: sqlite3.Cursor, task: str, previous: Record, plan: Record) -> N
                 continue
             _advance(state, dep, v, confirmed)
         if state:
-            if _can_retire(state):
+            if _can_retire(_review_evidence(state)):
                 _finish(cursor, state)
             else:
                 _store(cursor, state)
@@ -407,6 +433,6 @@ def retire(op: Record) -> None:
     with db_immediate_tx() as cursor:
         state = _load(cursor, op)
         # Read and retire in the same write transaction. Never trust a pre-RPC snapshot.
-        if not state or state["phase"] != "gone" or not _can_retire(state):
+        if not state or state["phase"] != "gone" or not _can_retire(_review_evidence(state)):
             raise StageConflict("暂存回收条件已变化")
         _finish(cursor, state)

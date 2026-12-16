@@ -27,6 +27,13 @@ class SourceUnavailable(Exception):
     """A read or identity check failed. Never infer deletion from this."""
 
 
+async def require_send_capacity(sender: int) -> None:
+    try:
+        await check_receipt_capacity(sender)
+    except ledger.StageAccountBusy as exc:
+        raise UploadPausedError(str(exc)) from exc
+
+
 def configured(identity: Record) -> int:
     peer = settings.staging_peer()
     if (
@@ -190,7 +197,7 @@ class Source:
             raise SourceUnavailable("identity")
 
     async def send(self, media: Any) -> None:
-        await check_receipt_capacity(self.op["sender"])
+        await require_send_capacity(self.op["sender"])
         await self.check_new_destination()
         # Probe read access before creating an extra message. Only the prepared -> sending
         # winner can issue the RPC. After an ambiguous outcome we only ever read.

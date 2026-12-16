@@ -1301,3 +1301,82 @@ async def test_stage_gap_cannot_discard_usable_staged_media(pair):
     with pytest.raises(HTTPException):
         await TaskLifecycleService.stage_gap("task", req)
     assert nodes()["3.1"]["media"] and not nodes()["3.1"].get("gap")
+
+
+@pytest.mark.parametrize("key", [b"original", None])
+async def test_quarantine_review_after_session_change(pair, key):
+    from app.core.volume_updates import VolumeUpdates, drain_receipts, session_scope
+    from app.db import receipt_spool as spool
+
+    op, req = await conflict(pair)
+    original = copy.copy(pair.private.messages[100])
+    await service.review_stage(req)
+    await service.review_stage(StageAction(record_id=req.record_id, cleanup=True))
+    sender, rid = op["sender"], op["random_id"]
+    scope = session_scope(op["account"], Obj(session=Obj(auth_key=Obj(key=key))))
+    observer = VolumeUpdates()
+    observer.verifying = (sender, scope)
+    await observer.receive(types.UpdateMessageID(102, rid))
+    observer.quarantine()
+    with pytest.raises(ledger.StageAccountBusy):
+        await drain_receipts(sender)
+    replacement = VolumeUpdates()
+    replacement.verifying = (sender, session_scope(op["account"], Obj(session=Obj(auth_key=Obj(key=b"new")))))
+    await replacement.bind(sender)
+    (status,) = await service.inspect_stages()
+    assert ledger.read(op)["phase"] == "archived" and status.problem == "mapping_conflict"
+    decision = StageAction(record_id=status.record_id, conflict_version=status.conflict_version, confirm_absent=True)
+    pair.client.account = sender + 1
+    with pytest.raises(HTTPException) as wrong:
+        await service.review_stage(decision)
+    pair.client.account = sender
+    spool.save(sender, scope, ((rid, 103),))
+    with pytest.raises(HTTPException) as stale:
+        await service.review_stage(decision)
+    assert wrong.value.status_code == 409 and stale.value.status_code == 409
+    (status,) = await service.inspect_stages()
+    decision = decision.model_copy(update={"conflict_version": status.conflict_version})
+    if key:
+        original.id = 102
+        pair.private.messages[102] = original
+        decision = decision.model_copy(update={"confirm_absent": False, "message_id": 102})
+    await service.review_stage(decision)
+    await drain_receipts(sender)
+    assert not spool.review_candidates(sender, op["account"], rid) and not ledger.read(op)["mid"]
+    assert pair.private.deletes == [[100]]
+    if key:
+        (status,) = await service.inspect_stages()
+        assert status.manual_cleanup_id == 102
+        with pytest.raises(ledger.StageAccountBusy):
+            async with ledger.reserve_removal(op["account"]):
+                pass
+        pair.private.messages.pop(102)
+        await service.review_stage(StageAction(record_id=status.record_id, cleanup=True, message_id=102))
+    assert not await service.inspect_stages()
+
+
+async def test_retire_preserves_intent_when_quarantined_receipt_arrives(pair):
+    from app.db import receipt_spool as spool
+
+    await pair.run()
+    op = nodes()["3.1"]["stage"]
+    assert len((await resume(pair)).message_ids) == 6
+    await asyncio.to_thread(ledger.update, op, expected="held", phase="gone", source=100, problem="deleted")
+    spool.save(op["sender"], f"{op['account']}:manual", ((op["random_id"], 102),))
+    with pytest.raises(ledger.StageConflict):
+        ledger.retire(op)
+    assert ledger.read(op)["phase"] == "gone"
+    (status,) = await service.inspect_stages()
+    assert status.problem == "mapping_conflict"
+
+
+async def test_stage_capacity_pauses_before_sending(pair, monkeypatch):
+    from app.core.scheduler import UploadPausedError
+    from app.db import receipt_spool
+
+    op = await conflict(pair)
+    source = private_stage.Source(pair.client, op[0])
+    monkeypatch.setattr(receipt_spool, "full", lambda _: True)
+    with pytest.raises(UploadPausedError):
+        await source.send(None)
+    assert len(pair.private.posts) == 1

@@ -704,8 +704,7 @@ class TelegramAccountClient:
             return
         observer = observe_message_ids(active_client)
         observer.sender = None
-        if self.user_id:
-            observer.verifying = (self.user_id, session_scope(self.account_id, active_client))
+        observer.verifying = (self.user_id, session_scope(self.account_id, active_client)) if self.user_id else None
         try:
             async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if bounded else None):
                 if not active_client.is_connected():

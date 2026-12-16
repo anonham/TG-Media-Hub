@@ -1625,7 +1625,7 @@ def test_staging_routes_return_redacted_status_and_documented_errors(monkeypatch
         rpc=0,
         refreshed=0,
     )
-    monkeypatch.setattr(volume_staging, "records", lambda task=None: [row] if task in (None, "t") else [])
+    monkeypatch.setattr(volume_staging, "review_records", lambda task=None: [row] if task in (None, "t") else [])
     response = client.get("/api/tasks/staging/records?task_id=t", headers=auth_headers())
     assert response.status_code == 200 and response.json()[0]["phase"] == phase
     assert response.json()[0]["problem"] == problem

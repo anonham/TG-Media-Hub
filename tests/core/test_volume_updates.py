@@ -41,8 +41,11 @@ async def test_receipt_overflow_can_recover_without_losing_evidence(monkeypatch)
     with pytest.raises(updates.StageAccountBusy):
         await updates.drain_receipts(41)
     assert len(received) == spool.BATCH
-    while spool.batch(41):
+    for _ in range((2050 + spool.BATCH - 1) // spool.BATCH):
+        if not spool.batch(41):
+            break
         await updates._start_replay(41)
+    assert not spool.batch(41)
     assert received == {(41, rid, rid + 10) for rid in range(1, 2051)}
     await updates.check_receipt_capacity(41)
     assert spool.batch(42) == [(9000, 9001)]
@@ -100,3 +103,46 @@ async def test_failed_verification_requires_same_session_and_sender(monkeypatch)
     await retry.bind(41)
     await updates.drain_receipts(41)
     assert received == [(41, 123, 456)]
+
+
+async def test_failed_first_binding_does_not_transfer_early_receipts(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from telethon.tl.types import UpdateMessageID
+
+    from app.core.client_manager import TelegramAccountClient
+
+    received = []
+    monkeypatch.setattr(updates, "record_update", lambda *args: received.append(args))
+    observer = updates.VolumeUpdates()
+    await observer.receive(UpdateMessageID(456, 123))
+    observer.quarantine()
+    await observer.bind(41)
+    assert not received and not observer.early and not spool.path().exists()
+
+    acc = TelegramAccountClient(
+        account_id=9,
+        account_name="first",
+        phone="",
+        session_file="first.session",
+        api_id=1,
+        api_hash="dummy",
+        user_id=None,
+    )
+    client = Mock(
+        is_connected=Mock(return_value=True),
+        disconnect=AsyncMock(),
+        is_user_authorized=AsyncMock(return_value=True),
+    )
+    client_observer = updates.observe_message_ids(client)
+
+    async def fail_get_me():
+        await client_observer.receive(UpdateMessageID(789, 321))
+        raise RuntimeError("verify timeout")
+
+    client.get_me = AsyncMock(side_effect=fail_get_me)
+    acc.client = client
+    await acc._verify_connection_locked(bounded=False)
+    assert not client_observer.early and not spool.path().exists()
+    await client_observer.bind(41)
+    assert not received

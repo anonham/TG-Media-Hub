@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 async def inspect_stages(task_id: str | None = None) -> list[StageStatus]:
-    rows = await asyncio.to_thread(ledger.records, task_id)
+    rows = await asyncio.to_thread(ledger.review_records, task_id)
     result = []
     for row in rows:
         age = max(0, int(time.time() - row["stage"]["created"]))
@@ -185,7 +185,7 @@ async def review_stage(req: StageAction) -> Record:
         if not claimed:
             raise HTTPException(409, "暂存正在处理")
         try:
-            rows = await asyncio.to_thread(ledger.records)
+            rows = await asyncio.to_thread(ledger.review_records)
             row = next((s for s in rows if s["seal"] == req.record_id), None)
             if not row:
                 raise HTTPException(404, "暂存记录不存在")

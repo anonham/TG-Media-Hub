@@ -26,7 +26,7 @@ _blocked: dict[int, int] = {}
 def session_scope(account: int, client: Any) -> str:
     key = getattr(getattr(getattr(client, "session", None), "auth_key", None), "key", None)
     if not isinstance(key, bytes) or not key:
-        return ""
+        return f"{account}:manual"
     return f"{account}:{hashlib.sha256(key).hexdigest()}"
 
 
@@ -101,7 +101,7 @@ async def drain_receipts(sender: int | None) -> None:
         except Exception as exc:
             raise StageAccountBusy("回执核对暂不可用，请稍后重试") from exc
         if busy:
-            raise StageAccountBusy("账号仍有未核实的分卷回执，请重新连接并检查数据库后重试")
+            raise StageAccountBusy("账号仍有未核实的分卷回执，请重连原会话或在私有暂存中处理回执冲突，再重试")
     # A late handler may have been accepted during an await above.
     if sender in _writers.values() or sender in _blocked:
         raise StageAccountBusy("分卷回执仍在写入，请稍后重试")
@@ -163,9 +163,13 @@ class VolumeUpdates:
             _retry(sender)
 
     def quarantine(self) -> None:
-        if self.verifying and self.early:
+        if not self.verifying:
+            # First binding failed. No established owner can claim these IDs.
+            self.early.clear()
+            return
+        if self.early:
             sender, scope = self.verifying
-            task = asyncio.create_task(self._save(sender, scope or "unknown", tuple(self.early)))
+            task = asyncio.create_task(self._save(sender, scope or "manual", tuple(self.early)))
             self._track(sender, task)
             self.early.clear()
 

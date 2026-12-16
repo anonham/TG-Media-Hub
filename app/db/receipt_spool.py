@@ -36,9 +36,31 @@ def save(sender: int, scope: str, pairs: tuple[tuple[int, int], ...]) -> None:
 
 def promote(sender: int, scope: str) -> None:
     # Only a verified session may release its quarantined observations.
-    if scope and path().exists():
+    if scope and scope not in ("unknown", "manual") and not scope.endswith(":manual") and path().exists():
         with _open() as db:
             db.execute("UPDATE OR REPLACE receipts SET scope='' WHERE sender=? AND scope=?", (sender, scope))
+
+
+def review_candidates(sender: int, account: int, rid: int) -> list[tuple[str, int]]:
+    """Hints only. Never promote a different credential on the strength of a sender ID."""
+    if not path().exists():
+        return []
+    with _open() as db:
+        return db.execute(
+            "SELECT scope,mid FROM receipts WHERE sender=? AND rid=? "
+            "AND (scope GLOB ? OR scope IN ('unknown','manual')) ORDER BY scope,mid",
+            (sender, rid, f"{account}:*"),
+        ).fetchall()
+
+
+def reviewed(sender: int, rid: int, hints: list[tuple[str, int]]) -> None:
+    # The main journal commits first. A crash can require another review, never lose evidence.
+    if hints:
+        with _open() as db:
+            db.executemany(
+                "DELETE FROM receipts WHERE sender=? AND scope=? AND rid=? AND mid=?",
+                ((sender, scope, rid, mid) for scope, mid in hints),
+            )
 
 
 def batch(sender: int) -> list[tuple[int, int]]:

@@ -19,7 +19,7 @@ from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
 from app.core.telethon_errors import is_telethon_retry_exhausted
-from app.core.volume_updates import check_receipt_capacity, observe_message_ids
+from app.core.volume_updates import observe_message_ids
 from app.db import volume_receipts, volume_staging
 from app.volume_plan import (
     Record,
@@ -277,7 +277,7 @@ class VolumeDelivery:
             # Persist the refresh with the original target intent still attached.
             await self.refresh_stage(v, expired=False)
         _raise_if_control_signal(self.context)
-        v.pop("pending")
+        # Keep the reviewed intent until prepare_request replaces it.
         try:
             await self.deliver(v, op["caption"], card=op["kind"] == "card", replay=True)
         except RefreshUpload:
@@ -368,8 +368,6 @@ class VolumeDelivery:
         return True
 
     async def prepare_request(self, v: Record, op: Record, *, replay: bool) -> None:
-        if op["random_id"]:
-            await check_receipt_capacity(op["sender"])
         op["sent_at"] = time.time()
         op["binding"] = operation_binding(self.plan, v, op)
         v["pending"] = op
@@ -450,8 +448,32 @@ class VolumeDelivery:
             return await self.refresh_stage(v, expired=True)
         return not refreshed and await self.refresh(ref, card)
 
+    async def prepare_send(
+        self, v: Record, ref: Record, card: bool, kind: str, caption: str, edit: int, *, replay: bool
+    ) -> Any:
+        if not edit:
+            await private_stage.require_send_capacity(self.identity["sender"])
+        request, rid = self.make_request(v, ref, card, kind, caption, edit)
+        await self.prepare_request(
+            v,
+            dict(
+                sender=self.identity["sender"],
+                peer=self.identity["peer"],
+                key=v["key"],
+                media_id=ref["id"],
+                caption=caption,
+                kind=kind,
+                edit=edit,
+                random_id=rid,
+                **({"poster": dict(ref)} if card else {}),
+            ),
+            replay=replay,
+        )
+        await self.check_replay(v, replay, rid)
+        return request
+
     async def deliver(self, v: Record, caption: str, *, card: bool = False, replay: bool = False) -> None:
-        if v.get("pending"):
+        if v.get("pending") and not replay:
             await self.reconcile(v)
             return
         _raise_if_control_signal(self.context)
@@ -465,23 +487,7 @@ class VolumeDelivery:
         refreshed = False
         while True:
             _raise_if_control_signal(self.context)
-            request, rid = self.make_request(v, ref, card, kind, caption, edit)
-            await self.prepare_request(
-                v,
-                dict(
-                    sender=self.identity["sender"],
-                    peer=self.identity["peer"],
-                    key=v["key"],
-                    media_id=ref["id"],
-                    caption=caption,
-                    kind=kind,
-                    edit=edit,
-                    random_id=rid,
-                    **({"poster": dict(ref)} if card else {}),
-                ),
-                replay=replay,
-            )
-            await self.check_replay(v, replay, rid)
+            request = await self.prepare_send(v, ref, card, kind, caption, edit, replay=replay)
             try:
                 result = await self.client(request)
             except (errors.RandomIdDuplicateError, errors.MessageNotModifiedError):

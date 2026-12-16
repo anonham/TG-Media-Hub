@@ -13,6 +13,7 @@ from telethon.tl import functions, types
 from app.config import settings
 from app.core.entity_resolver import parse_chat_identifier
 from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.core.volume_updates import check_receipt_capacity
 from app.db import volume_receipts
 from app.db import volume_staging as ledger
 from app.db.account_repository import SystemSettingsRepository
@@ -189,6 +190,7 @@ class Source:
             raise SourceUnavailable("identity")
 
     async def send(self, media: Any) -> None:
+        await check_receipt_capacity(self.op["sender"])
         await self.check_new_destination()
         # Probe read access before creating an extra message. Only the prepared -> sending
         # winner can issue the RPC. After an ambiguous outcome we only ever read.

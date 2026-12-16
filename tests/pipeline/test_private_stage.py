@@ -1001,6 +1001,64 @@ async def test_conflict_during_disconnect_rechecks_session_identity(pair, monkey
     assert AccountRepository.get_by_id(account)["user_id"] == op["sender"] and ledger.records()
 
 
+async def test_unverified_late_conflict_survives_client_replacement(pair, monkeypatch):
+    from app.core.client_manager import TelegramAccountClient
+    from app.core.volume_updates import observe_message_ids
+
+    op, req = await conflict(pair)
+    await service.review_stage(req)
+    await service.review_stage(StageAction(record_id=req.record_id, cleanup=True))
+    assert ledger.read(op)["phase"] == "archived" and not ledger.records()
+    account = pair.ctx.account_id
+    sender = op["sender"]
+    AccountRepository.commit_verified_login(
+        account, user_id=sender, username=None, first_name="", dc_id=2, is_premium=False
+    )
+    acc = TelegramAccountClient(
+        account_id=account,
+        account_name="stage",
+        phone="",
+        session_file="stage.session",
+        api_id=1,
+        api_hash="dummy",
+        user_id=sender,
+    )
+    monkeypatch.setitem(client_manager._accounts, account, acc)
+
+    def client():
+        return Mock(
+            is_connected=Mock(return_value=True),
+            disconnect=AsyncMock(),
+            session=Obj(dc_id=2, auth_key=Obj(key=b"synthetic-session")),
+            is_user_authorized=AsyncMock(return_value=True),
+            get_me=AsyncMock(return_value=Obj(id=sender)),
+        )
+
+    first = client()
+
+    async def timeout_with_update():
+        await observe_message_ids(first).receive(types.UpdateMessageID(102, op["random_id"]))
+        raise RuntimeError("transient rpc timeout")
+
+    first.get_me.side_effect = timeout_with_update
+    acc.client = first
+    await acc.connect()
+    assert acc.client is None
+    with pytest.raises(HTTPException) as caught:
+        await delete_account(account, delete_session_file=True)
+    assert caught.value.status_code == 409 and "回执" in caught.value.detail
+    assert AccountRepository.get_by_id(account) and not ledger.records()
+
+    replacement = client()
+    acc.client = replacement
+    await acc.connect()
+    await observe_message_ids(replacement).bind(sender)
+    assert ledger.mapping_conflict(ledger.read(op))
+    with pytest.raises(HTTPException) as conflict_error:
+        await delete_account(account, delete_session_file=True)
+    assert conflict_error.value.status_code == 409 and "暂存" in conflict_error.value.detail
+
+
 @pytest.mark.parametrize("mode", ["buffered", "cancelled", "failed"])
 async def test_removal_drains_accepted_receipts_before_final_check(pair, monkeypatch, mode):
     from app.core import volume_updates

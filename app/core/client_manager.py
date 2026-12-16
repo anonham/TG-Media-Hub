@@ -20,7 +20,7 @@ from app.core.account_selection import preferred_channel_account, probe_account_
 from app.core.connection_manager import connection_manager
 from app.core.entity_resolver import is_private_channel_identifier, parse_chat_identifier, resolve_entity
 from app.core.session_errors import is_session_invalid_error
-from app.core.volume_updates import VolumeUpdates, drain_receipts, observe_message_ids
+from app.core.volume_updates import VolumeUpdates, drain_receipts, observe_message_ids, session_scope
 from app.db.account_repository import AccountRepository, BotRepository
 from app.db.volume_staging import StageAccountBusy, reserve_removal
 
@@ -638,7 +638,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
-        observe_message_ids(client).start_drain(me.id)
+        observe_message_ids(client).start_drain(me.id, verified_scope=session_scope(self.account_id, client))
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium
@@ -702,7 +702,10 @@ class TelegramAccountClient:
         active_client = self.client
         if active_client is None:
             return
-        observe_message_ids(active_client).sender = None
+        observer = observe_message_ids(active_client)
+        observer.sender = None
+        if self.user_id:
+            observer.verifying = (self.user_id, session_scope(self.account_id, active_client))
         try:
             async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if bounded else None):
                 if not active_client.is_connected():
@@ -728,6 +731,9 @@ class TelegramAccountClient:
                 self.auth_state = "UNAUTHENTICATED"
                 self._authenticated_before_flood = False
                 AccountRepository.update_status(self.account_id, "unauthenticated")
+
+        finally:
+            observer.quarantine()
 
     async def disconnect(self):
         async with self._get_lock():
@@ -1082,7 +1088,8 @@ class TelegramAccountClient:
             system_lang_code=lc,
         )
         try:
-            observe_message_ids(new_client)
+            observer = observe_message_ids(new_client)
+            observer.verifying = (expected_user_id, session_scope(self.account_id, new_client))
             await new_client.connect()
             replacement_identity = await new_client.get_me() if await new_client.is_user_authorized() else None
             ok, _, reason = self.validate_remote_identity(
@@ -1092,6 +1099,7 @@ class TelegramAccountClient:
                 raise ValueError(reason)
         except BaseException:
             await asyncio.shield(self._close_client_and_session(new_client))
+            observe_message_ids(new_client).quarantine()
             raise
         return new_client, None
 
@@ -1107,6 +1115,9 @@ class TelegramAccountClient:
     ) -> None:
         if activated_client is not None:
             await self._close_client_and_session(activated_client)
+            observer = getattr(activated_client, "_volume_updates", None)
+            if isinstance(observer, VolumeUpdates):
+                observer.quarantine()
         if persisted_session is not None:
             close_fn = getattr(persisted_session, "close", None)
             if callable(close_fn):
@@ -1342,7 +1353,9 @@ class TelegramAccountClient:
             if committed_phone and write_phone:
                 self.phone = committed_phone
             self.client = activated_client
-            observe_message_ids(activated_client).start_drain(me.id)
+            observe_message_ids(activated_client).start_drain(
+                me.id, verified_scope=session_scope(self.account_id, activated_client)
+            )
             self._pending_login = None
             self.auth_state = "AUTHENTICATED"
             self._authenticated_before_flood = True

@@ -19,7 +19,7 @@ from app.core.pipeline.models import PublishContext
 from app.core.pipeline.placeholder import load_static_poster
 from app.core.scheduler import UploadCancelledError, UploadPausedError
 from app.core.telethon_errors import is_telethon_retry_exhausted
-from app.core.volume_updates import observe_message_ids
+from app.core.volume_updates import check_receipt_capacity, observe_message_ids
 from app.db import volume_receipts, volume_staging
 from app.volume_plan import (
     Record,
@@ -368,6 +368,8 @@ class VolumeDelivery:
         return True
 
     async def prepare_request(self, v: Record, op: Record, *, replay: bool) -> None:
+        if op["random_id"]:
+            await check_receipt_capacity(op["sender"])
         op["sent_at"] = time.time()
         op["binding"] = operation_binding(self.plan, v, op)
         v["pending"] = op

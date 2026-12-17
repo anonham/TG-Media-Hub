@@ -92,6 +92,7 @@ SQLite 在默认模式下并发写入容易触发 `sqlite3.OperationalError: dat
 | 沙箱目录 | 默认路径 | 隔离机制与权限 | 职责说明 |
 | :--- | :--- | :--- | :--- |
 | **会话与凭据** | `data/` | POSIX `0600` / `0700` | 存放 Userbot 的 `.session` 密钥、单实例锁 `tg_service.lock` 与核心数据库 `tg_service.db` |
+| **分卷回执** | `data/tg_service.db.receipts.sqlite3` | POSIX `0600` | 按需创建，随主库和会话一起备份恢复。主库写入失败时每批重试最多 64 条，单账号已验证、待写入主库的回执达到 2048 条时暂停新分卷发送，不计隔离回执。原会话验证后可恢复隔离回执。更换会话或缺少指纹时，在私有暂存中处理关联回执冲突，核实前禁止删除账号。 |
 | **上传断点元数据** | `data/upload_meta/` | 任务沙箱隔离 + 2h TTL | 存放 FastTelethon 分块在途上传进度（`.upload.meta`），过期自动自愈重传 |
 | **取证捕获目录** | `data/e2e_capture/` | 按 `<task_id>/<item_id>/` 隔离 | 仅在 `E2E_CAPTURE_MODE=true` 时启用，留存源快照、切分产物与 TG 镜像供离线对比 |
 | **本地下载存储** | `downloads/` | 双约束存储配额 + 三重守卫 | 存放受限频道下载媒体与 `.part`/`.meta` 下载断点，支持 HTTP 206 流式预览 |

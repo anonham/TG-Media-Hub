@@ -30,7 +30,12 @@ from app.core.task_strategy import StrategyRegistry
 from app.db.account_repository import AccountRepository
 from app.db.download_repository import DownloadBreakpointRepository
 from app.db.publish_repository import PlaceholderSlotRepository, PublishHistoryRepository
-from app.db.task_repository import DuplicateDownloadTaskError, TaskDeletionBusyError, TaskQueueRepository
+from app.db.task_repository import (
+    DuplicateDownloadTaskError,
+    TaskDeletionBusyError,
+    TaskQueueRepository,
+    TaskStagingBusyError,
+)
 from app.models.common import TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
@@ -44,11 +49,13 @@ from app.models.task import (
     ReleaseAssemblyRequest,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
+    StageGapRequest,
     UnconfirmedPart,
     UnconfirmedPartsResponse,
     UpdateTaskConcurrencyRequest,
 )
 from app.services.forward_service import ForwardService
+from app.services.private_stage_service import mark_stage_gap
 from app.services.storage_service import StorageService
 from app.services.upload_meta_gc import gc_task_meta
 from app.volume_plan import Record, gaps, validate
@@ -809,6 +816,29 @@ class TaskLifecycleService:
         )
 
     @staticmethod
+    async def stage_gap(task_id: str, req: StageGapRequest) -> TaskActionResponse:
+        task = await TaskQueueRepository.get_by_id_async(task_id)
+        if not task:
+            raise HTTPException(404, "任务不存在")
+        if (
+            task["task_type"] != "pikpak_publish"
+            or task["status"] not in ("failed", "paused", "cancelled")
+            or task["updated_at"] != req.expected_updated_at
+            or task_scheduler.is_task_running(task_id)
+        ):
+            raise HTTPException(409, "请停止任务并刷新详情后重试")
+        params = task["params"]
+        plans = _validated_plans(params)
+        if (
+            req.file_id not in plans
+            or _unconfirmed_checkpoints(params)
+            or any(v.get("pending") for p in plans.values() for v in p["volumes"])
+        ):
+            raise HTTPException(409, "分卷不存在或仍有目标回执待核对")
+        await mark_stage_gap(task_id, req, plans[req.file_id])
+        return TaskActionResponse(task_id=task_id)
+
+    @staticmethod
     async def release_assembly(task_id: str, req: ReleaseAssemblyRequest) -> TaskActionResponse:
         if task_scheduler.is_task_running(task_id) or not await TaskQueueRepository.release_assembly_async(
             task_id, req.file_id, req.volume_key, req.expected_updated_at
@@ -1028,6 +1058,8 @@ class TaskLifecycleService:
             deleted = await TaskQueueRepository.delete_async(
                 task_id, allowed_statuses=("completed", "cancelled", "failed", "paused")
             )
+        except TaskStagingBusyError as exc:
+            raise HTTPException(status_code=409, detail="任务仍有私有暂存，请先核对暂存记录") from exc
         except TaskDeletionBusyError as exc:
             raise HTTPException(status_code=409, detail="任务正在清理或删除，请稍后重试") from exc
         if not deleted:

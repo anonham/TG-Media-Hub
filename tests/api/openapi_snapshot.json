@@ -5120,6 +5120,170 @@
         "title": "SkipCurrentFileRequest",
         "type": "object"
       },
+      "StageAction": {
+        "properties": {
+          "cleanup": {
+            "default": false,
+            "title": "Cleanup",
+            "type": "boolean"
+          },
+          "confirm_absent": {
+            "default": false,
+            "title": "Confirm Absent",
+            "type": "boolean"
+          },
+          "conflict_version": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Version"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "record_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Record Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id"
+        ],
+        "title": "StageAction",
+        "type": "object"
+      },
+      "StageGapRequest": {
+        "properties": {
+          "expected_updated_at": {
+            "title": "Expected Updated At",
+            "type": "number"
+          },
+          "file_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "File Id",
+            "type": "string"
+          },
+          "volume_key": {
+            "pattern": "^[1-9][0-9]*(?:\\.[1-4]){0,2}$",
+            "title": "Volume Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "volume_key",
+          "expected_updated_at"
+        ],
+        "title": "StageGapRequest",
+        "type": "object"
+      },
+      "StageStatus": {
+        "properties": {
+          "age_seconds": {
+            "title": "Age Seconds",
+            "type": "integer"
+          },
+          "candidate_count": {
+            "default": 0,
+            "title": "Candidate Count",
+            "type": "integer"
+          },
+          "conflict_version": {
+            "default": "",
+            "title": "Conflict Version",
+            "type": "string"
+          },
+          "dependencies": {
+            "title": "Dependencies",
+            "type": "integer"
+          },
+          "manual_cleanup_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Cleanup Id"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "pending_cleanup": {
+            "title": "Pending Cleanup",
+            "type": "boolean"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "problem": {
+            "title": "Problem",
+            "type": "string"
+          },
+          "record_id": {
+            "title": "Record Id",
+            "type": "string"
+          },
+          "refreshes": {
+            "title": "Refreshes",
+            "type": "integer"
+          },
+          "remaining_copies": {
+            "default": 0,
+            "title": "Remaining Copies",
+            "type": "integer"
+          },
+          "rpc_calls": {
+            "title": "Rpc Calls",
+            "type": "integer"
+          },
+          "target_problem": {
+            "title": "Target Problem",
+            "type": "string"
+          },
+          "volume": {
+            "title": "Volume",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id",
+          "volume",
+          "phase",
+          "problem",
+          "target_problem",
+          "age_seconds",
+          "overdue",
+          "pending_cleanup",
+          "dependencies",
+          "rpc_calls",
+          "refreshes"
+        ],
+        "title": "StageStatus",
+        "type": "object"
+      },
       "StatusOkResponse": {
         "properties": {
           "message": {
@@ -6662,6 +6826,11 @@
             "title": "Reason",
             "type": "string"
           },
+          "stage_expired": {
+            "default": false,
+            "title": "Stage Expired",
+            "type": "boolean"
+          },
           "start": {
             "title": "Start",
             "type": "number"
@@ -6906,6 +7075,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "description": "账号仍有待处理的私有暂存"
           },
           "422": {
             "content": {
@@ -10816,6 +10988,134 @@
         ]
       }
     },
+    "/api/tasks/staging/records": {
+      "get": {
+        "description": "只读本地暂存摘要。省略任务 ID 时包括已脱离任务的记录。",
+        "operationId": "list_stages_api_tasks_staging_records_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/StageStatus"
+                  },
+                  "title": "Response List Stages Api Tasks Staging Records Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "List Stages",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/staging/review": {
+      "post": {
+        "description": "仅核对原暂存来源，或在全部目标确认后独立回收。",
+        "operationId": "review_staging_api_tasks_staging_review_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusOkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "暂存记录不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRetryErrorResponse"
+                }
+              }
+            },
+            "description": "暂存状态、依赖或原账号核验冲突"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Review Staging",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
     "/api/tasks/{task_id}": {
       "delete": {
         "operationId": "delete_task_api_tasks__task_id__delete",
@@ -11649,6 +11949,85 @@
           }
         ],
         "summary": "Skip Current File",
+        "tags": [
+          "Tasks"
+        ]
+      }
+    },
+    "/api/tasks/{task_id}/stage-gap": {
+      "post": {
+        "description": "仅将刷新后仍被目标拒绝的指定卷标为缺卷。保留暂存依赖，不自动重传。",
+        "operationId": "stage_gap_api_tasks__task_id__stage_gap_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageGapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentConflictResponse"
+                }
+              }
+            },
+            "description": "任务不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipCurrentConflictResponse"
+                }
+              }
+            },
+            "description": "任务版本、状态、目标回执或暂存身份冲突"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ConsoleApiKey": [],
+            "ConsoleTwoFactor": []
+          }
+        ],
+        "summary": "Stage Gap",
         "tags": [
           "Tasks"
         ]

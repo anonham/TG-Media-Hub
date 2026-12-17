@@ -3128,3 +3128,31 @@ async def test_early_close_small_checkpoint_with_reuse(case, monkeypatch, tmp_pa
         assert [x[:2] for x in attempts] == [(0, 8), (4, 8)]
         assert chunks.count(prefix) == sent
         assert sum(getattr(file, "id", None) == prefix for file in case.client.uploads) == int(stop == "assembled")
+
+
+async def test_receipt_capacity_preserves_reviewed_retry(case, monkeypatch):
+    from app.db import receipt_spool
+    from app.models.task import ReconcilePartRequest
+
+    case.client.hidden = True
+    case.client.action = TimeoutError()
+    assert (await case.run()).pending_volumes == ["1"]
+    Repo.update_status("task", "failed")
+    preview = await TaskLifecycleService.get_unconfirmed_parts("task")
+    await TaskLifecycleService.reconcile_part(
+        "task",
+        ReconcilePartRequest(
+            file_id="f", part_index=1, volume_key="1", msg_id=None, expected_updated_at=preview.updated_at
+        ),
+    )
+    original = first_volume()
+    count = len(case.client.requests)
+    with monkeypatch.context() as patch:
+        patch.setattr(receipt_spool, "full", lambda _: True)
+        with pytest.raises(tg.UploadPausedError):
+            await case.run()
+    assert len(case.client.requests) == count
+    assert first_volume()["pending"] == original["pending"]
+    assert first_volume()["request"] == original["request"]
+    assert sorted((await case.run()).message_ids) == list(range(100, 105))
+    assert case.client.requests[-1].random_id == original["pending"]["random_id"]

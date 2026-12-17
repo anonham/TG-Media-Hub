@@ -4,7 +4,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.scheduler import task_scheduler
-from app.models.common import TaskActionResponse
+from app.models.common import StatusOkResponse, TaskActionResponse
 from app.models.task import (
     BatchTaskActionRequest,
     BatchTaskActionResponse,
@@ -19,6 +19,9 @@ from app.models.task import (
     SkipCurrentConflictResponse,
     SkipCurrentFileCandidate,
     SkipCurrentFileRequest,
+    StageAction,
+    StageGapRequest,
+    StageStatus,
     TaskConcurrencyResponse,
     TaskDeleteResponse,
     TaskListResponse,
@@ -31,6 +34,7 @@ from app.models.task import (
     UpdateTaskConcurrencyRequest,
 )
 from app.services.pikpak_cleanup_service import retry_pending_cleanup
+from app.services.private_stage_service import inspect_stages, review_stage
 from app.services.task_console_service import TaskConsoleService
 from app.services.task_lifecycle_service import TaskLifecycleService, prepare_task_resume
 
@@ -88,6 +92,25 @@ async def get_tasks(
     return await TaskConsoleService.get_all_async(limit)
 
 
+@router.get("/staging/records", response_model=list[StageStatus])
+async def list_stages(task_id: str | None = None):
+    """只读本地暂存摘要。省略任务 ID 时包括已脱离任务的记录。"""
+    return await inspect_stages(task_id)
+
+
+@router.post(
+    "/staging/review",
+    response_model=StatusOkResponse,
+    responses={
+        404: {"model": CleanupRetryErrorResponse, "description": "暂存记录不存在"},
+        409: {"model": CleanupRetryErrorResponse, "description": "暂存状态、依赖或原账号核验冲突"},
+    },
+)
+async def review_staging(req: StageAction):
+    """仅核对原暂存来源，或在全部目标确认后独立回收。"""
+    return await review_stage(req)
+
+
 @router.get("/{task_id}", response_model=TaskResponse)
 async def get_task(task_id: str):
     """获取单个任务详情与参数元数据 (用于全景抽屉与深层链接)"""
@@ -136,6 +159,19 @@ async def resume_task(
 async def steady_resume_task(task_id: str):
     """[Milestone 4] 专属低速稳态恢复接口: 锁定最低安全档位 (单预取通道/单并发/20s发送延迟/金丝雀单块模式)"""
     return await TaskLifecycleService.resume_task(task_id, mode="steady", sched=task_scheduler)
+
+
+@router.post(
+    "/{task_id}/stage-gap",
+    response_model=TaskActionResponse,
+    responses={
+        404: {"model": SkipCurrentConflictResponse, "description": "任务不存在"},
+        409: {"model": SkipCurrentConflictResponse, "description": "任务版本、状态、目标回执或暂存身份冲突"},
+    },
+)
+async def stage_gap(task_id: str, req: StageGapRequest):
+    """仅将刷新后仍被目标拒绝的指定卷标为缺卷。保留暂存依赖，不自动重传。"""
+    return await TaskLifecycleService.stage_gap(task_id, req)
 
 
 @router.post("/{task_id}/release-assembly", response_model=TaskActionResponse, responses=_TASK_REQUEUE_CONFLICT)

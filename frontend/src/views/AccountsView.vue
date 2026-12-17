@@ -10,6 +10,10 @@
       </div>
     </div>
 
+    <n-modal v-model:show="showStages" preset="card" title="私有暂存管理" style="width: min(680px, 94vw)">
+      <p>账号仍有暂存义务时不能删除。请先完成交付和回收，或暂时停用账号。</p>
+      <PrivateStagePanel v-if="showStages" />
+    </n-modal>
     <!-- 1. Userbot 账号管理 -->
     <div v-show="activeTab === 'userbots'" class="userbots-section">
       <div class="card glass-card">
@@ -19,6 +23,7 @@
             <p class="section-desc">管理突破限制下载与大文件（>2000 MiB (1.95 GiB)）上传的 Telegram 用户凭证连接池</p>
           </div>
           <div class="action-btn-group">
+            <n-button size="small" round @click="showStages = true">暂存管理</n-button>
             <n-button type="primary" size="small" round @click="showAddAccountModal = true"> ➕ 添加 Userbot </n-button>
             <n-button
               secondary
@@ -372,6 +377,7 @@
 import { computed, reactive, ref, watch, onMounted } from 'vue'
 import { NTabs, NTab, NButton, NTag, NModal, NForm, NFormItem, NInput, NInputNumber, NSwitch } from 'naive-ui'
 
+import PrivateStagePanel from '@/components/tasks/drawer/PrivateStagePanel.vue'
 import TelegramChallengePanel from '@/components/auth/TelegramChallengePanel.vue'
 import { useAccountStore } from '@/stores/accountStore'
 import { useSettingStore } from '@/stores/settingStore'
@@ -385,6 +391,7 @@ const settingStore = useSettingStore()
 const activeTab = ref('userbots')
 
 // 弹窗状态
+const showStages = ref(false)
 const showAddAccountModal = ref(false)
 const submittingAccount = ref(false)
 const newAccountForm = ref({
@@ -579,7 +586,7 @@ async function handleUpdateAccount() {
 function confirmDeleteAccount(acc: AccountResponse) {
   dialog.warning({
     title: '确认删除 Userbot 账号',
-    content: `确定要从连接池中卸载账号 "${acc.account_name}" 吗？`,
+    content: `若有未处理的暂存记录，请先打开「暂存管理」。确定要从连接池中卸载账号 "${acc.account_name}" 吗？`,
     positiveText: '确认删除',
     negativeText: '取消',
     onPositiveClick: async () => {

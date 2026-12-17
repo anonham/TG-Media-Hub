@@ -52,6 +52,31 @@ def test_get_tasks_empty():
     assert isinstance(response.json(), list)
 
 
+def test_stage_gap_distinguishes_missing_task_from_conflict():
+    payload = {"file_id": "f", "volume_key": "3.1", "expected_updated_at": 123}
+    route = "/api/tasks/unavailable/stage-gap"
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 404
+    assert response.json() == {"detail": "任务不存在"}
+    TaskQueueRepository.create("unavailable", "pikpak_publish", {})
+    TaskQueueRepository.update_status("unavailable", "failed")
+    payload["expected_updated_at"] = TaskQueueRepository.get_by_id("unavailable")["updated_at"]
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "分卷不存在或仍有目标回执待核对"}
+
+    payload["expected_updated_at"] -= 1
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "请停止任务并刷新详情后重试"}
+
+    TaskQueueRepository.update_status("unavailable", "running")
+    payload["expected_updated_at"] = TaskQueueRepository.get_by_id("unavailable")["updated_at"]
+    response = client.post(route, headers=auth_headers(), json=payload)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "请停止任务并刷新详情后重试"}
+
+
 def test_task_control_routes():
     # 手动创建一个测试任务 (模拟协程存活: 注册控制信号表 + 调度器运行集合)
     task_id = "test_ctrl_1"
@@ -1579,3 +1604,43 @@ def test_unconfirmed_part_contract_ignores_malformed_entries_and_preserves_them(
     checkpoints["valid"]["delivered"]["2"] = 200
     checkpoints["valid"]["manual_delivered"] = {"2": 200}
     assert actual == checkpoints
+
+
+@pytest.mark.parametrize(
+    ("phase", "mid", "source", "problem"),
+    [("prepared", 0, 0, ""), ("gone", 1234567, 7654321, "mapping_conflict")],
+)
+def test_staging_routes_return_redacted_status_and_documented_errors(monkeypatch, phase, mid, source, problem):
+    from app.db import volume_staging
+
+    op = {"volume": "1.1", "created": time.time(), "peer": -1000000000123, "caption": "private-marker"}
+    row = dict(
+        seal="a" * 64,
+        stage=op,
+        phase=phase,
+        mid=mid,
+        source=source,
+        deps=[dict(task="t", confirmed=phase == "gone")],
+        problem="",
+        rpc=0,
+        refreshed=0,
+    )
+    monkeypatch.setattr(volume_staging, "review_records", lambda task=None: [row] if task in (None, "t") else [])
+    monkeypatch.setattr(volume_staging, "review_record", lambda rid: row if rid == row["seal"] else None)
+    response = client.get("/api/tasks/staging/records?task_id=t", headers=auth_headers())
+    assert response.status_code == 200 and response.json()[0]["phase"] == phase
+    assert response.json()[0]["problem"] == problem
+    assert "private-marker" not in response.text and str(op["peer"]) not in response.text
+    assert not {"mid", "source"} & response.json()[0].keys()
+    if problem:
+        assert str(mid) not in response.text and str(source) not in response.text
+        cleanup = client.post(
+            "/api/tasks/staging/review", json={"record_id": row["seal"], "cleanup": True}, headers=auth_headers()
+        )
+        assert cleanup.status_code == 409 and "人工核对" in cleanup.json()["detail"]
+        assert str(mid) not in cleanup.text and str(source) not in cleanup.text
+    for record_id, code in [("a" * 64, 409), ("b" * 64, 404)]:
+        response = client.post("/api/tasks/staging/review", json={"record_id": record_id}, headers=auth_headers())
+        assert response.status_code == code and isinstance(response.json()["detail"], str)
+    responses = app.openapi()["paths"]["/api/tasks/staging/review"]["post"]["responses"]
+    assert {"404", "409"} <= responses.keys()

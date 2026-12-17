@@ -54,14 +54,17 @@
 | `POST` | `/api/tasks/precheck-access` | 任务提交前检查账号能否解析并访问目标频道。本地目录发布的写权限由 `POST /api/publish/inspect` 检查，PikPak 发布使用 `POST /api/pikpak/inspect` | `{ "chat_identifier": "-100...", "account_id": 1 }` |
 | `POST` | `/api/tasks/queue/pause` | 全局暂停任务派发调度队列 | - |
 | `POST` | `/api/tasks/queue/resume` | 全局恢复任务派发调度队列。同键下载冲突的任务保持暂停，并在 `skipped_conflicts` 中返回任务 ID 和冲突详情 | - |
-| `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，保留有未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
+| `DELETE` | `/api/tasks` | 清理已完成、已失败或已取消的历史任务，跳过有未处理私有暂存记录、未结算 fMP4 计划或 Raw/VSSE 分卷回执的任务 | - |
 | `GET` | `/api/tasks/{task_id}` | 获取指定任务的详细元数据与嵌套 `progress`。`pending_cleanup_ids` 列出已发布、仍待归档或移入回收站的 PikPak 文件 ID | 路径参数 `task_id` |
 | `POST` | `/api/tasks/{task_id}/retry-missing` | 对有缺卷的 PikPak 发布任务执行「只补缺卷」 | 无请求体。仅允许已停止的 `failed` 任务。存在 fMP4、Raw 或 VSSE 待核对回执，或没有缺卷时返回 409。暂停任务先点「恢复」，已取消任务先点「重试」。恢复排队期间不能补传，只有任务再次进入 `failed` 且仍有缺卷时才能调用 |
+| `POST` | `/api/tasks/{task_id}/stage-gap` | 将目标刷新后仍拒绝的暂存卷标为缺卷 | 传 `file_id`、`volume_key`、`expected_updated_at`。只接受已停止任务中 `stage_expired=true` 的卷。任务不存在返回 404。重新核验原消息和依赖，回执待核对、身份、引用或版本变化返回 409。保留暂存，不自动排队或上传 |
 | `POST` | `/api/tasks/{task_id}/release-assembly` | 放弃单卷临时输入，标记为缺卷 | 提交 `file_id`、`volume_key` 和详情中的 `expected_updated_at`（取 `updated_at`）。仅支持已停止的失败、暂停或取消任务。卷号为无前导零的正整数，可带最多两级子卷后缀，每级为 `.1` 至 `.4`，对账也使用同一规则，格式错误返回 422。版本冲突、卷不匹配或仍在运行时返回 409。不会排队或发送 |
 | `GET` | `/api/tasks/{task_id}/unconfirmed-parts` | 查询待核对的分卷操作 | fMP4 记录包含稳定卷号 `volume_key` 和操作 `operation`，任务版本由 `updated_at` 给出 |
 | `POST` | `/api/tasks/{task_id}/unconfirmed-parts` | 提交人工核对结果 | 提交 `file_id`、`part_index`、`expected_updated_at`、`msg_id`，有 `volume_key` 时原样传回。确认未送达才可传 `msg_id: null`。fMP4 在恢复时回读核验 |
 | `POST` | `/api/tasks/{task_id}/retry-cleanup` | 对已完成的 PikPak 任务重试原清理操作。每次最多处理 10 个文件，有待核验的归档记录时先核验原操作 | 无请求体。返回本次尝试数 `attempted`、已确认数 `resolved` 和剩余 `pending_cleanup_ids`。任务不存在返回 404，任务不适用或正在清理返回 409 |
-| `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id` |
+| `GET` | `/api/tasks/staging/records` | 本地私有暂存摘要 | 可选 `task_id`，不传时包括孤儿记录。返回冲突版本 `conflict_version`、候选数量 `candidate_count`、其他副本数量 `remaining_copies`、依赖全部交付后需人工核验的消息 ID `manual_cleanup_id`、记录标识、卷号、阶段、来源异常 `problem`、目标异常 `target_problem`、时长、超期、待回收、依赖数、调用与刷新计数 |
+| `POST` | `/api/tasks/staging/review` | 独立核对或回收一条私有暂存 | 传 `record_id`。仅人工确认原频道未发出且任务已停止时可传 `confirm_absent=true` 解除暂存阻塞，不可与回收或消息 ID 同用。普通核对时可传 `message_id` 指定原频道消息。尚无来源及发送映射时，精确核验通过后将该 ID 保存为来源，不授予删除权限。`cleanup` 默认 false，true 仅允许所有依赖已确认时回收。传 `cleanup=true` 和 `message_id=manual_cleanup_id` 核验指定副本已移除后清理该副本的本地记录，其他副本继续待处理。仍存在或副本已变化返回 409，不会发出删帖请求。返回 status、message，缺记录 404，没有可核对的消息、冲突或无法核验时返回 409。已确认消息不存在且映射一致时可单独回收。迟到回执与已核对来源冲突时返回 409，保留账本，摘要中 `problem=mapping_conflict` 提示人工核对。处理冲突时传最新 `conflict_version` 和选定的 `message_id`，或传该版本及 `confirm_absent=true` 核实全部候选已不存在。不可同时回收，版本过期返回 409 |
+| `DELETE` | `/api/tasks/{task_id}` | 删除指定任务（手动级联清理日志与非活跃占位槽，解绑保留转发防重账本） | 路径参数 `task_id`。关联的私有暂存记录尚未处理时返回 409，先核对并完成回收 |
 | `POST` | `/api/tasks/{task_id}/pause` | 暂停正在排队或执行中的任务 | - |
 | `POST` | `/api/tasks/{task_id}/resume` | 恢复任务。下载重新入队时如已有其他活跃任务处理相同目标，返回 HTTP `409` 与 `detail.code=duplicate_download_task` | - |
 | `POST` | `/api/tasks/{task_id}/steady-resume` | 以稳态模式恢复任务 | - |
@@ -88,7 +91,7 @@
 | `GET` | `/api/accounts` | 查询所有配置的 Userbot 账号状态与配额信息 | - |
 | `POST` | `/api/accounts` | 注册新 Userbot 账号，名称与手机号必填 | `{ "account_name": "发布账号", "phone": "+XX XXXXXXXXX", "max_concurrency": 2 }` |
 | `PUT` | `/api/accounts/{account_id}` | 更新账号名称、并发上限、启用状态或默认账号标记 | `{ "max_concurrency": 3, "is_default": true }` |
-| `DELETE` | `/api/accounts/{account_id}` | 注销并移除指定 Userbot 账号 | 路径参数 `account_id` |
+| `DELETE` | `/api/accounts/{account_id}` | 注销并移除指定 Userbot 账号 | 路径参数 `account_id`。仍有待处理的私有暂存时返回 409，可暂时停用 |
 | `POST` | `/api/accounts/{account_id}/send-code` | 向已绑定号码发起验证码登录挑战，返回 `challenge_id` 与投递元数据 | `{}` |
 | `POST` | `/api/accounts/{account_id}/resend-code` | 按 Telegram `next_type` 与冷却期重发该账号登录验证码 | `{ "challenge_id": "..." }` |
 | `POST` | `/api/accounts/{account_id}/verify-code` | 提交 `challenge_id` 与验证码（及可选 2FA 密码）完成账号授权 | `{ "challenge_id": "...", "code": "12345" }` |

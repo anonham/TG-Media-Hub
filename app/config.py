@@ -1,6 +1,7 @@
 import logging
 import mimetypes
 import os
+import re
 from typing import ClassVar
 
 
@@ -85,6 +86,20 @@ class Settings:
     # 4-Bot 轮询 Token 池(逗号分隔, 支持覆盖环境变量 TG_BOT_TOKENS)
     BOT_TOKENS: ClassVar[list[str]] = [t.strip() for t in os.getenv("TG_BOT_TOKENS", "").split(",") if t.strip()]
 
+    def staging_peer(self) -> int:
+        """Return the marked channel ID only for a complete, enabled staging configuration."""
+        sender = self.PIKPAK_FMP4_STAGE_SENDER
+        channel = self.PIKPAK_FMP4_STAGE_CHANNEL
+        if (
+            self.PIKPAK_FMP4_STAGING
+            and re.fullmatch(r"[1-9][0-9]{0,18}", sender)
+            and int(sender) < 2**63
+            and re.fullmatch(r"-100[0-9]{10}", channel)
+            and int(channel[4:]) > 0
+        ):
+            return int(channel)
+        return 0
+
     def validate_required(self) -> None:
         """启动期一次性校验必填 Telegram 凭证: 收集全部缺失键后统一抛出, 而不是命中第一个即中断"""
         missing = [
@@ -110,6 +125,11 @@ class Settings:
             )
         if self.SECRET_KEY and self.SECRET_KEY == self.API_KEY:
             raise RuntimeError("SECRET_KEY 与 API_KEY 必须独立配置")
+        if self.PIKPAK_FMP4_STAGING and not self.staging_peer():
+            raise RuntimeError(
+                "启用 PIKPAK_FMP4_STAGING 时必须同时配置 PIKPAK_FMP4_STAGE_SENDER（正整数用户 ID）"
+                "和 PIKPAK_FMP4_STAGE_CHANNEL（-100 后接 10 位数字的有效频道 ID）"
+            )
         if self.SPLIT_STRATEGY not in self.ALLOWED_SPLIT_STRATEGIES:
             raise RuntimeError(f"非法切片策略: {self.SPLIT_STRATEGY}，允许的选项: {self.ALLOWED_SPLIT_STRATEGIES}")
         if self.WAL_CHECKPOINT_INTERVAL_SECONDS <= 0:
@@ -240,6 +260,9 @@ class Settings:
     PIKPAK_FMP4_SPLIT_FANOUT: int = _optional_int("PIKPAK_FMP4_SPLIT_FANOUT") or 0
     if PIKPAK_FMP4_SPLIT_FANOUT not in (0, 2, 3, 4):
         raise ValueError("PIKPAK_FMP4_SPLIT_FANOUT 仅支持 0、2、3、4")
+    PIKPAK_FMP4_STAGING: bool = os.getenv("PIKPAK_FMP4_STAGING", "false").lower() in ("true", "1", "yes")
+    PIKPAK_FMP4_STAGE_SENDER: str = os.getenv("PIKPAK_FMP4_STAGE_SENDER", "").strip()
+    PIKPAK_FMP4_STAGE_CHANNEL: str = os.getenv("PIKPAK_FMP4_STAGE_CHANNEL", "").strip()
     PIKPAK_FMP4_CONTINUOUS: bool = os.getenv("PIKPAK_FMP4_CONTINUOUS", "false").lower() in ("true", "1", "yes")
     PIKPAK_FMP4_EARLY_CLOSE: str = os.getenv("PIKPAK_FMP4_EARLY_CLOSE", "off").strip().lower()
     if PIKPAK_FMP4_EARLY_CLOSE not in ("off", "observe", "apply"):

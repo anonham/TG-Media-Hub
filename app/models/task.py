@@ -144,10 +144,37 @@ class VolumeGap(BaseModel):
     pending: bool
     assembly: bool = False
     waiting: bool = False
+    stage_expired: bool = False
     confirmed: int = 0
     total: int = 0
     directory: bool = False
     card_id: int | None = None
+
+
+class StageStatus(BaseModel):
+    record_id: str
+    volume: str
+    phase: str
+    problem: str
+    target_problem: str
+    conflict_version: str = ""
+    candidate_count: int = 0
+    remaining_copies: int = 0
+    manual_cleanup_id: int | None = None
+    age_seconds: int
+    overdue: bool
+    pending_cleanup: bool
+    dependencies: int
+    rpc_calls: int
+    refreshes: int
+
+
+class StageAction(BaseModel):
+    record_id: str = Field(pattern="^[a-f0-9]{64}$")
+    cleanup: bool = False
+    confirm_absent: bool = False
+    conflict_version: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    message_id: int | None = Field(default=None, gt=0, le=2147483647)
 
 
 class TaskResponse(BaseModel):
@@ -298,6 +325,12 @@ _VOLUME_KEY_PATTERN = r"^[1-9][0-9]*(?:\.[1-4]){0,2}$"
 
 
 class ReleaseAssemblyRequest(BaseModel):
+    file_id: str = Field(min_length=1, pattern=r"\S")
+    volume_key: str = Field(pattern=_VOLUME_KEY_PATTERN)
+    expected_updated_at: float = Field(allow_inf_nan=False)
+
+
+class StageGapRequest(BaseModel):
     file_id: str = Field(min_length=1, pattern=r"\S")
     volume_key: str = Field(pattern=_VOLUME_KEY_PATTERN)
     expected_updated_at: float = Field(allow_inf_nan=False)

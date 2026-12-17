@@ -1,5 +1,6 @@
 """Versioned fMP4 journal. Only the compact, public view survives file completion."""
 
+import base64
 import hashlib
 import json
 import math
@@ -175,6 +176,9 @@ def unfinished_directories(plan: Record) -> list[str]:
 
 
 def discard_media(volume: Record) -> None:
+    if volume.get("stage"):
+        # Keep the obligation until the replacement range is delivered.
+        volume["stage_retired"] = True
     for key in ("media", "binding", "ranges", "waiting"):
         volume.pop(key, None)
 
@@ -263,6 +267,20 @@ def _check_boundary(plan: Record, volume: Record) -> None:
             raise ValueError("提前收卷证据无效")
 
 
+def _check_stage(plan: Record, volume: Record) -> None:
+    if (stage := volume.get("stage")) and not volume.get("stage_retired"):
+        if (
+            stage["binding"] != volume.get("binding")
+            or stage["media_id"] != volume["media"]["id"]
+            or stage["volume"] != volume["key"]
+            or stage["account"] != plan["identity"]["account"]
+            or stage["target"] != plan["identity"]["peer"]
+            or stage["sender"] != plan["identity"]["sender"]
+            or stage["peer"] == stage["target"]
+        ):
+            raise ValueError("暂存与原卷身份冲突")
+
+
 def _check_operation(plan: Record, volume: Record) -> None:
     _check_boundary(plan, volume)
     if "source_end" in volume:
@@ -278,6 +296,7 @@ def _check_operation(plan: Record, volume: Record) -> None:
         not volume.get("media") or not volume["parent"] or volume.get("message") or volume.get("gap")
     ):
         raise ValueError("等待验证的子卷缺少媒体或状态冲突")
+    _check_stage(plan, volume)
     if "assembly" in volume:
         state = volume["assembly"]
         if (
@@ -447,6 +466,28 @@ def _check_receipt(leaf: Record, messages: set[int]) -> None:
         messages.add(msg["id"])
 
 
+def reference(media: Any, source: int = 0) -> Record:
+    return dict(
+        id=media.id, access_hash=media.access_hash, ref=base64.b64encode(media.file_reference).decode(), source=source
+    )
+
+
+def reference_digest(media: Record) -> str:
+    return digest([media["id"], media["access_hash"], media["ref"]])
+
+
+def stage_repairable(v: Record) -> bool:
+    """Only a definitive rejection after a successful refresh can authorize manual repair."""
+    return bool(
+        v.get("stage_rejected_ref")
+        and v.get("stage")
+        and v.get("media")
+        and v["stage_rejected_ref"] == reference_digest(v["media"])
+        and not v["media"].get("protected")
+        and not any(v.get(k) for k in ("stage_retired", "message", "pending", "assembly", "gap", "needs_cut"))
+    )
+
+
 def _reason(v: Record) -> str:
     if v.get("pending"):
         return "回执待核对"
@@ -458,11 +499,11 @@ def _reason(v: Record) -> str:
             "requested": "组装结果未知，尚未发帖",
             "repair": "分块缺失，组装待处理，尚未发帖",
         }[state["phase"]]
+    if stage_repairable(v):
+        return "目标拒绝刷新后的引用，可重试或手动转为缺卷"
     if v.get("waiting"):
         return "已有媒体，等待验证"
-    if v.get("directory"):
-        return "目录待更新，请普通重试"
-    return str(v["gap"])
+    return "目录待更新，请普通重试" if v.get("directory") else str(v["gap"])
 
 
 def gaps(plan: Record) -> list[Record]:
@@ -481,7 +522,8 @@ def gaps(plan: Record) -> list[Record]:
             start=v["spec"]["start_sec"],
             end=v["spec"]["end_sec"],
             reason=_reason(v),
-            waiting=bool(v.get("waiting") and not v.get("pending")),
+            waiting=bool((v.get("waiting") or stage_repairable(v)) and not v.get("pending")),
+            **({"stage_expired": True} if stage_repairable(v) else {}),
             confirmed=progress.get(v["key"].split(".")[0], (0, 0))[0],
             total=progress.get(v["key"].split(".")[0], (0, 0))[1],
             directory=v["key"] in directories,
@@ -490,7 +532,12 @@ def gaps(plan: Record) -> list[Record]:
             card_id=v.get("card", {}).get("id"),
         )
         for v in plan["volumes"]
-        if v.get("gap") or v.get("pending") or v.get("assembly") or v.get("waiting") or v["key"] in directories
+        if v.get("gap")
+        or v.get("pending")
+        or v.get("assembly")
+        or v.get("waiting")
+        or stage_repairable(v)
+        or v["key"] in directories
     ]
 
 

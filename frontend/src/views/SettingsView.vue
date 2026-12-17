@@ -149,6 +149,7 @@
           <span style="margin-left: 12px">正在读取系统动态配置...</span>
         </div>
         <template v-else>
+          <PrivateStagePanel v-if="currentTab === 'pikpak'" />
           <SettingDynamicCards
             :cards="currentSettingCards"
             :form-values="formValues"
@@ -168,6 +169,7 @@
 </template>
 
 <script setup lang="ts">
+import PrivateStagePanel from '@/components/tasks/drawer/PrivateStagePanel.vue'
 // 系统配置中心主视图: 页面骨架 + 界面偏好真值编辑 + 保存守卫;
 // 静态元数据/校验规则在 utils/settingsMetadata.ts, 动态卡渲染器/中转诊断看板/关于面板
 // 内聚于 components/settings/ 三子组件。

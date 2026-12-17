@@ -20,8 +20,9 @@ from app.core.account_selection import preferred_channel_account, probe_account_
 from app.core.connection_manager import connection_manager
 from app.core.entity_resolver import is_private_channel_identifier, parse_chat_identifier, resolve_entity
 from app.core.session_errors import is_session_invalid_error
-from app.core.volume_updates import observe_message_ids
+from app.core.volume_updates import VolumeUpdates, drain_receipts, observe_message_ids, session_scope
 from app.db.account_repository import AccountRepository, BotRepository
+from app.db.volume_staging import StageAccountBusy, reserve_removal
 
 logger = logging.getLogger(__name__)
 
@@ -637,7 +638,7 @@ class TelegramAccountClient:
         self._authenticated_before_flood = True
         self.dc_id = dc_id
         self.user_id = me.id
-        observe_message_ids(client).start_drain(me.id)
+        observe_message_ids(client).start_drain(me.id, verified_scope=session_scope(self.account_id, client))
         self.username = username
         self.first_name = first_name
         self.is_premium = is_premium
@@ -695,41 +696,49 @@ class TelegramAccountClient:
                     await self._close_client_and_session(self.client)
                 self.client = self._open_session_client(session_base, require_session_file=require_session_file)
 
-            active_client = self.client
-            if active_client is None:
-                return
-            observe_message_ids(active_client).sender = None
-            try:
-                async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if require_session_file else None):
-                    if not active_client.is_connected():
-                        await active_client.connect()
+            await self._verify_connection_locked(require_session_file)
 
-                    if await active_client.is_user_authorized():
-                        await self._handle_authorized_connect()
-                    else:
-                        self.auth_state = "UNAUTHENTICATED"
-                        self._authenticated_before_flood = False
-                        AccountRepository.update_status(self.account_id, "unauthenticated")
-                        await self._close_client_and_session(active_client)
-                        if self.client is active_client:
-                            self.client = None
-            except Exception as e:
-                logger.warning("账号 [%s] 连接或授权校验异常: %s", self.account_name, e)
-                await asyncio.shield(self._close_client_and_session(active_client))
-                if self.client is active_client:
-                    self.client = None
-                if is_session_invalid_error(e):
-                    self.invalidate_session(str(e))
+    async def _verify_connection_locked(self, bounded: bool) -> None:
+        active_client = self.client
+        if active_client is None:
+            return
+        observer = observe_message_ids(active_client)
+        observer.sender = None
+        observer.verifying = (self.user_id, session_scope(self.account_id, active_client)) if self.user_id else None
+        try:
+            async with asyncio.timeout(CONNECT_VERIFY_TIMEOUT_SECONDS if bounded else None):
+                if not active_client.is_connected():
+                    await active_client.connect()
+
+                if await active_client.is_user_authorized():
+                    await self._handle_authorized_connect()
                 else:
                     self.auth_state = "UNAUTHENTICATED"
                     self._authenticated_before_flood = False
                     AccountRepository.update_status(self.account_id, "unauthenticated")
+                    await self._close_client_and_session(active_client)
+                    if self.client is active_client:
+                        self.client = None
+        except Exception as e:
+            logger.warning("账号 [%s] 连接或授权校验异常: %s", self.account_name, e)
+            await asyncio.shield(self._close_client_and_session(active_client))
+            if self.client is active_client:
+                self.client = None
+            if is_session_invalid_error(e):
+                self.invalidate_session(str(e))
+            else:
+                self.auth_state = "UNAUTHENTICATED"
+                self._authenticated_before_flood = False
+                AccountRepository.update_status(self.account_id, "unauthenticated")
+
+        finally:
+            observer.quarantine()
 
     async def disconnect(self):
         async with self._get_lock():
             await self._disconnect_locked()
 
-    async def _disconnect_locked(self) -> None:
+    async def _disconnect_locked(self, *, removing: bool = False) -> None:
         if self._handover_recovery_task is not None:
             self._handover_recovery_task.cancel()
             self._handover_recovery_task = None
@@ -737,14 +746,25 @@ class TelegramAccountClient:
             try:
                 await self.client.disconnect()
             except Exception as e:
+                if removing:
+                    raise StageAccountBusy("账号断开失败，请稍后重试删除") from e
                 logger.debug("断开账号 [%s] 客户端异常: %s", self.account_name, e)
 
     async def remove_record(self, *, retain_session: bool) -> None:
         """Serialize removal with session handover until the database record is gone."""
         async with self._get_lock():
-            await self._disconnect_locked()
+            connected = self.client and self.client.is_connected()
+            observer = getattr(self.client, "_volume_updates", None)
+            await self._disconnect_locked(removing=True)
             try:
+                await drain_receipts(self.user_id or (observer.sender if isinstance(observer, VolumeUpdates) else None))
                 _delete_account_record_sync(self.account_id, self.session_file, retain_session=retain_session)
+            except (StageAccountBusy, asyncio.CancelledError):
+                if connected and self.client:
+                    self.auth_state = "UNAUTHENTICATED"
+                    self._authenticated_before_flood = False
+                    await self._verify_connection_locked(bounded=True)
+                raise
             except SessionHandoverRecoveryError:
                 self.client = None
                 self._mark_session_unavailable()
@@ -1067,7 +1087,8 @@ class TelegramAccountClient:
             system_lang_code=lc,
         )
         try:
-            observe_message_ids(new_client)
+            observer = observe_message_ids(new_client)
+            observer.verifying = (expected_user_id, session_scope(self.account_id, new_client))
             await new_client.connect()
             replacement_identity = await new_client.get_me() if await new_client.is_user_authorized() else None
             ok, _, reason = self.validate_remote_identity(
@@ -1077,6 +1098,7 @@ class TelegramAccountClient:
                 raise ValueError(reason)
         except BaseException:
             await asyncio.shield(self._close_client_and_session(new_client))
+            observe_message_ids(new_client).quarantine()
             raise
         return new_client, None
 
@@ -1092,6 +1114,9 @@ class TelegramAccountClient:
     ) -> None:
         if activated_client is not None:
             await self._close_client_and_session(activated_client)
+            observer = getattr(activated_client, "_volume_updates", None)
+            if isinstance(observer, VolumeUpdates):
+                observer.quarantine()
         if persisted_session is not None:
             close_fn = getattr(persisted_session, "close", None)
             if callable(close_fn):
@@ -1327,7 +1352,9 @@ class TelegramAccountClient:
             if committed_phone and write_phone:
                 self.phone = committed_phone
             self.client = activated_client
-            observe_message_ids(activated_client).start_drain(me.id)
+            observe_message_ids(activated_client).start_drain(
+                me.id, verified_scope=session_scope(self.account_id, activated_client)
+            )
             self._pending_login = None
             self.auth_state = "AUTHENTICATED"
             self._authenticated_before_flood = True
@@ -2362,7 +2389,7 @@ class ClientManager:
 
     async def remove_account(self, account_id: int, delete_session_file: bool = False):
         """动态移除并卸载 Userbot 账号，支持可选清理本地 Session 文件"""
-        async with self._get_lock():
+        async with self._get_lock(), reserve_removal(account_id):
             session_file_name: str | None
             acc = self._accounts.get(account_id)
             if acc is not None:
@@ -2372,6 +2399,7 @@ class ClientManager:
             else:
                 db_acc = AccountRepository.get_by_id(account_id)
                 session_file_name = db_acc.get("session_file") if db_acc else None
+                await drain_receipts(db_acc.get("user_id") if db_acc else None)
                 _delete_account_record_sync(account_id, session_file_name, retain_session=not delete_session_file)
 
             if delete_session_file and session_file_name:

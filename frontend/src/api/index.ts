@@ -36,6 +36,8 @@ import {
   getSettingsApiSettingsGet,
   updateSettingsApiSettingsPut,
   verifyTransitSettingsApiSettingsVerifyTransitPost,
+  listStagesApiTasksStagingRecordsGet,
+  reviewStagingApiTasksStagingReviewPost,
   getTasksApiTasksGet,
   getTaskApiTasksTaskIdGet,
   getTaskLogsApiTasksTaskIdLogsGet,
@@ -44,6 +46,7 @@ import {
   steadyResumeTaskApiTasksTaskIdSteadyResumePost,
   getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet,
   reconcilePartApiTasksTaskIdUnconfirmedPartsPost,
+  stageGapApiTasksTaskIdStageGapPost,
   releaseAssemblyApiTasksTaskIdReleaseAssemblyPost,
   getSkipCandidateApiTasksTaskIdSkipCurrentGet,
   skipCurrentFileApiTasksTaskIdSkipCurrentPost,
@@ -113,6 +116,7 @@ import type {
   BatchTaskActionRequest,
   ReconcilePartRequest,
   ReleaseAssemblyRequest,
+  StageGapRequest,
   SkipCurrentFileRequest,
   PrecheckAccessRequest,
   UpdateTaskConcurrencyRequest,
@@ -350,6 +354,9 @@ export const tasksApi = {
   getUnconfirmedParts(taskId: string) {
     return getUnconfirmedPartsApiTasksTaskIdUnconfirmedPartsGet({ path: { task_id: taskId }, throwOnError: true })
   },
+  markStageGap(taskId: string, body: StageGapRequest) {
+    return stageGapApiTasksTaskIdStageGapPost({ path: { task_id: taskId }, body, timeout: 45000, throwOnError: true })
+  },
   releaseAssembly(taskId: string, body: ReleaseAssemblyRequest) {
     return releaseAssemblyApiTasksTaskIdReleaseAssemblyPost({ path: { task_id: taskId }, body, throwOnError: true })
   },
@@ -370,6 +377,30 @@ export const tasksApi = {
   },
   retryMissing(taskId: string) {
     return retryMissingApiTasksTaskIdRetryMissingPost({ path: { task_id: taskId }, throwOnError: true })
+  },
+  listStages(taskId?: string) {
+    return listStagesApiTasksStagingRecordsGet({ query: { task_id: taskId }, throwOnError: true })
+  },
+  reconcileStage(record_id: string, conflict_version: string, message_id?: number) {
+    return reviewStagingApiTasksStagingReviewPost({
+      body: { record_id, conflict_version, message_id, confirm_absent: message_id === undefined },
+      timeout: 45000,
+      throwOnError: true,
+    })
+  },
+  releaseStage(record_id: string) {
+    return reviewStagingApiTasksStagingReviewPost({
+      body: { record_id, confirm_absent: true },
+      timeout: 45000,
+      throwOnError: true,
+    })
+  },
+  reviewStage(record_id: string, cleanup: boolean, message_id?: number) {
+    return reviewStagingApiTasksStagingReviewPost({
+      body: { record_id, cleanup, message_id },
+      timeout: 45000,
+      throwOnError: true,
+    })
   },
   retryCleanup(taskId: string) {
     // Each provider verification can exceed the default 30s HTTP timeout.

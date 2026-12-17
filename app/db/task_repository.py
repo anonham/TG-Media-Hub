@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Coroutine, Sequence
 from contextlib import AbstractContextManager, ExitStack
 from typing import Any, ClassVar, Literal
 
+from app.db import volume_staging
 from app.db.database import db_cursor, db_immediate_tx
 from app.db.publish_repository import SLOT_ACTIVE_STATES_SQL
 from app.db.task_cleanup_claims import claim_idle_tasks
@@ -38,6 +39,10 @@ class DuplicateDownloadTaskError(Exception):
 
 class TaskDeletionBusyError(Exception):
     """An active cleanup or deletion already holds the task claim."""
+
+
+class TaskStagingBusyError(TaskDeletionBusyError):
+    """A private source still needs reconciliation or cleanup."""
 
 
 class _ManualSkipHistoryConflict(Exception):
@@ -945,6 +950,10 @@ class TaskQueueRepository:
                     if v["key"] not in aligned:
                         check_transition(v, updated[v["key"]])
             sync_intents(cursor, task_id, previous or {}, plan)
+            if any("stage" in v for v in plan["volumes"]) or any(
+                "stage" in v for v in (previous or {}).get("volumes", [])
+            ):
+                volume_staging.sync(cursor, task_id, previous or {}, plan)
             plans[file_id] = {**plan, "revision": revision + 1}
             params["volume_gaps"] = [gap for entry in plans.values() for gap in gaps(entry)]
             cursor.execute(
@@ -1540,6 +1549,8 @@ class TaskQueueRepository:
             if not claimed:
                 raise TaskDeletionBusyError(task_id)
             cursor = stack.enter_context(db_immediate_tx())
+            if task_id in volume_staging.protected_tasks(cursor):
+                raise TaskStagingBusyError(task_id)
             if allowed_statuses is None or "completed" in allowed_statuses:
                 _preserve_completed_download_history(cursor, [task_id])
             if allowed_statuses is not None:
@@ -1565,6 +1576,7 @@ class TaskQueueRepository:
         excluded = {str(tid) for tid in (exclude_ids or ()) if tid}
         # Keep the claims until the SQL transaction has committed or rolled back.
         with ExitStack() as claims, db_immediate_tx() as cursor:
+            excluded.update(volume_staging.protected_tasks(cursor))
             cursor.execute(
                 "SELECT id FROM task_queue WHERE status IN ('completed', 'cancelled', 'failed') "
                 "AND CASE WHEN json_valid(params_json) THEN "

@@ -111,8 +111,20 @@
               <n-button
                 v-if="gap.assembly && ['failed', 'paused', 'cancelled'].includes(task.status)"
                 size="small"
-                @click="releaseAssembly(gap.file_id, gap.volume, gap.name)"
+                @click="markGap(gap.file_id, gap.volume, gap.name, 'assembly')"
                 >转为缺卷</n-button
+              >
+              <n-button
+                v-if="
+                  gap.stage_expired &&
+                  !task.volume_gaps.some((item) => item.pending) &&
+                  !receiptPanel?.hasPending &&
+                  ['failed', 'paused', 'cancelled'].includes(task.status)
+                "
+                size="small"
+                type="warning"
+                @click="markGap(gap.file_id, gap.volume, gap.name, 'stage')"
+                >暂存卷转为缺卷</n-button
               >
             </p>
           </details>
@@ -159,6 +171,11 @@
             }}
           </n-button>
         </section>
+        <PrivateStagePanel
+          v-if="show && task.task_type === 'pikpak_publish'"
+          :key="task.id + task.status"
+          :task-id="task.id"
+        />
         <UnconfirmedPartsPanel
           ref="receiptPanel"
           v-if="show && task.task_type === 'pikpak_publish' && ['failed', 'paused', 'cancelled'].includes(task.status)"
@@ -254,6 +271,7 @@ import type { NormalizedTask } from '@/utils/taskNormalizer'
 import TaskLogTerminal from '@/components/console/TaskLogTerminal.vue'
 import TaskRealtimeMetricsTab from '@/components/tasks/drawer/TaskRealtimeMetricsTab.vue'
 import TaskParamsMetadataTab from '@/components/tasks/drawer/TaskParamsMetadataTab.vue'
+import PrivateStagePanel from './drawer/PrivateStagePanel.vue'
 import UnconfirmedPartsPanel from '@/components/tasks/drawer/UnconfirmedPartsPanel.vue'
 import TaskDiagnosisTab from '@/components/tasks/drawer/TaskDiagnosisTab.vue'
 
@@ -494,19 +512,27 @@ async function handleReconciled(taskId: string) {
 
 const receiptPanel = ref<{ hasPending: boolean } | null>(null)
 const volumeRetries = ref(new Set<string>())
-function releaseAssembly(fileId: string, volume: string, name: string) {
+function markGap(fileId: string, volume: string, name: string, kind: 'assembly' | 'stage') {
+  const staged = kind === 'stage'
   if (!task.value) return
   const { id, updated_at } = task.value
   const session = drawerSession
   dialog.warning({
-    title: '放弃此卷的临时上传记录？',
-    content: name + ' · 第 ' + volume + ' 卷将标为缺卷。之后补传需要重新读取并上传这一卷。',
+    title: staged ? '将此暂存卷转为缺卷？' : '放弃此卷的临时上传记录？',
+    content: staged
+      ? name +
+        ' · 第 ' +
+        volume +
+        ' 卷的引用刷新后仍被目标拒绝。可先普通重试。转为缺卷后保留原暂存，不自动上传，之后点「只补缺卷」会重新读取并上传缺卷。'
+      : name + ' · 第 ' + volume + ' 卷将标为缺卷。之后补传需要重新读取并上传这一卷。',
     positiveText: '转为缺卷',
     negativeText: '保留记录',
     onPositiveClick: async () => {
       if (!isCurrentDrawer(id, session)) return
       try {
-        await tasksApi.releaseAssembly(id, { file_id: fileId, volume_key: volume, expected_updated_at: updated_at })
+        const request = { file_id: fileId, volume_key: volume, expected_updated_at: updated_at }
+        if (staged) await tasksApi.markStageGap(id, request)
+        else await tasksApi.releaseAssembly(id, request)
         if (isCurrentDrawer(id, session)) message.success('已标为缺卷，尚未重传')
       } catch (err) {
         if (isCurrentDrawer(id, session)) message.error(errDetail(err))

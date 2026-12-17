@@ -9,6 +9,7 @@ from app.api.auth import login_attempt_rate_limiter, sensitive_action_rate_limit
 from app.config import settings
 from app.core.client_manager import (
     SessionHandoverRecoveryError,
+    StageAccountBusy,
     canonical_phone_number,
     client_manager,
     normalize_phone_number,
@@ -519,7 +520,9 @@ async def update_account(account_id: int, req: AccountUpdateRequest):
     )
 
 
-@accounts_router.delete("/{account_id}", response_model=AccountDeleteResponse)
+@accounts_router.delete(
+    "/{account_id}", response_model=AccountDeleteResponse, responses={409: {"description": "账号仍有待处理的私有暂存"}}
+)
 async def delete_account(account_id: int, delete_session_file: bool = False):
     """卸载并删除账号 (支持可选参数 delete_session_file 清理本地 session 文件)"""
     db_acc = AccountAdminService.get_account_record(account_id)
@@ -535,6 +538,8 @@ async def delete_account(account_id: int, delete_session_file: bool = False):
 
     try:
         await client_manager.remove_account(account_id, delete_session_file=delete_session_file)
+    except StageAccountBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SessionHandoverRecoveryError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"status": "deleted", "account_id": account_id}

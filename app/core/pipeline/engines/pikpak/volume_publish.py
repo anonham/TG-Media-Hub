@@ -912,6 +912,8 @@ class VolumePublisher:
         if v.get("media") and not v.get("waiting") and not v.get("message") and not v.get("pending"):
             v["waiting"] = True
             await self.save()
+        if v.get("waiting") and not v.get("stage_retired"):
+            await self.delivery.retain(v)
 
     async def stage_child(self, v: Record) -> list[Record]:
         try:

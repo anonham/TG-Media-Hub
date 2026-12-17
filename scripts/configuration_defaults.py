@@ -86,6 +86,8 @@ def check_configuration_doc_parity(root: Path) -> list[str]:
         "TG_BOT_TOKENS": "**是**",
         "API_KEY": "公网部署",
         "CONSOLE_REQUIRE_API_KEY": "公网反代",
+        "PIKPAK_FMP4_STAGE_SENDER": "启用暂存时",
+        "PIKPAK_FMP4_STAGE_CHANNEL": "启用暂存时",
     }
     for number, line in enumerate(lines, 1):
         row = line.strip()

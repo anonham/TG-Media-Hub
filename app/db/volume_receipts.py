@@ -8,7 +8,7 @@ import json
 import sqlite3
 import time
 
-from app.db.database import db_cursor
+from app.db.database import db_cursor, db_immediate_tx
 from app.volume_plan import Record, digest
 
 PREFIX = "_internal.volume_send:"
@@ -16,7 +16,7 @@ CONFLICT = -1
 UNTRUSTED = -2
 
 
-def _key(sender: int, rid: int) -> str:
+def intent_key(sender: int, rid: int) -> str:
     return f"{PREFIX}{sender}:{rid}"
 
 
@@ -24,7 +24,7 @@ def _intents(task_id: str, plan: Record) -> dict[str, Record]:
     result: dict[str, Record] = {}
     for v in plan.get("volumes", []):
         if (op := v.get("pending")) and op["random_id"]:
-            key = _key(op["sender"], op["random_id"])
+            key = intent_key(op["sender"], op["random_id"])
             if key in result:
                 raise ValueError("分卷发送标识重复")
             result[key] = dict(
@@ -54,7 +54,7 @@ def sync_intents(cursor: sqlite3.Cursor, task_id: str, previous: Record, plan: R
     for v in previous.get("volumes", []):
         if not (op := v.get("pending")) or not op["random_id"]:
             continue
-        key = _key(op["sender"], op["random_id"])
+        key = intent_key(op["sender"], op["random_id"])
         if key in after:
             continue
         current = next(x for x in plan["volumes"] if x["key"] == v["key"])
@@ -83,18 +83,30 @@ def sync_intents(cursor: sqlite3.Cursor, task_id: str, previous: Record, plan: R
 def record_update(sender: int, rid: int, mid: int) -> None:
     if not rid or mid <= 0:
         return
-    # One conditional indexed update. Conflicting evidence is sticky, even out of order.
-    with db_cursor(commit=True) as cursor:
+    # Serialize raw updates with stage review, target confirmation and retirement.
+    key = intent_key(sender, rid)
+    with db_immediate_tx() as cursor:
+        row = cursor.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row[0])
+        previous = state["mid"]
+        if "stage" in state:
+            observed = state.setdefault("observed", [previous] if previous > 0 else [])
+            if mid in observed:
+                return
+            observed.append(mid)
+        elif previous in (mid, CONFLICT):
+            return
+        state["mid"] = mid if previous in (0, mid) else CONFLICT
         cursor.execute(
-            "UPDATE system_settings SET value=json_set(value,'$.mid',"
-            "CASE WHEN json_extract(value,'$.mid')=0 THEN ? ELSE ? END), updated_at=? "
-            "WHERE key=? AND json_extract(value,'$.mid') NOT IN (?,?)",
-            (mid, CONFLICT, time.time(), _key(sender, rid), mid, CONFLICT),
+            "UPDATE system_settings SET value=?, updated_at=? WHERE key=?",
+            (json.dumps(state), time.time(), key),
         )
 
 
 def lookup(task_id: str, plan: Record, op: Record) -> int:
-    key = _key(op["sender"], op["random_id"])
+    key = intent_key(op["sender"], op["random_id"])
     with db_cursor() as cursor:
         row = cursor.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
     if not row:

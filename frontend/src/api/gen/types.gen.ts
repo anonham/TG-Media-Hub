@@ -3376,6 +3376,116 @@ export type SkipCurrentFileRequest = {
 };
 
 /**
+ * StageAction
+ */
+export type StageAction = {
+    /**
+     * Cleanup
+     */
+    cleanup?: boolean;
+    /**
+     * Confirm Absent
+     */
+    confirm_absent?: boolean;
+    /**
+     * Conflict Version
+     */
+    conflict_version?: string | null;
+    /**
+     * Message Id
+     */
+    message_id?: number | null;
+    /**
+     * Record Id
+     */
+    record_id: string;
+};
+
+/**
+ * StageGapRequest
+ */
+export type StageGapRequest = {
+    /**
+     * Expected Updated At
+     */
+    expected_updated_at: number;
+    /**
+     * File Id
+     */
+    file_id: string;
+    /**
+     * Volume Key
+     */
+    volume_key: string;
+};
+
+/**
+ * StageStatus
+ */
+export type StageStatus = {
+    /**
+     * Age Seconds
+     */
+    age_seconds: number;
+    /**
+     * Candidate Count
+     */
+    candidate_count?: number;
+    /**
+     * Conflict Version
+     */
+    conflict_version?: string;
+    /**
+     * Dependencies
+     */
+    dependencies: number;
+    /**
+     * Manual Cleanup Id
+     */
+    manual_cleanup_id?: number | null;
+    /**
+     * Overdue
+     */
+    overdue: boolean;
+    /**
+     * Pending Cleanup
+     */
+    pending_cleanup: boolean;
+    /**
+     * Phase
+     */
+    phase: string;
+    /**
+     * Problem
+     */
+    problem: string;
+    /**
+     * Record Id
+     */
+    record_id: string;
+    /**
+     * Refreshes
+     */
+    refreshes: number;
+    /**
+     * Remaining Copies
+     */
+    remaining_copies?: number;
+    /**
+     * Rpc Calls
+     */
+    rpc_calls: number;
+    /**
+     * Target Problem
+     */
+    target_problem: string;
+    /**
+     * Volume
+     */
+    volume: string;
+};
+
+/**
  * StatusOkResponse
  */
 export type StatusOkResponse = {
@@ -4449,6 +4559,10 @@ export type VolumeGap = {
      */
     reason: string;
     /**
+     * Stage Expired
+     */
+    stage_expired?: boolean;
+    /**
      * Start
      */
     start: number;
@@ -4583,6 +4697,10 @@ export type DeleteAccountApiAccountsAccountIdDeleteData = {
 };
 
 export type DeleteAccountApiAccountsAccountIdDeleteErrors = {
+    /**
+     * 账号仍有待处理的私有暂存
+     */
+    409: unknown;
     /**
      * Validation Error
      */
@@ -6598,6 +6716,71 @@ export type ResumeQueueApiTasksQueueResumePostResponses = {
 
 export type ResumeQueueApiTasksQueueResumePostResponse = ResumeQueueApiTasksQueueResumePostResponses[keyof ResumeQueueApiTasksQueueResumePostResponses];
 
+export type ListStagesApiTasksStagingRecordsGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Task Id
+         */
+        task_id?: string | null;
+    };
+    url: '/api/tasks/staging/records';
+};
+
+export type ListStagesApiTasksStagingRecordsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListStagesApiTasksStagingRecordsGetError = ListStagesApiTasksStagingRecordsGetErrors[keyof ListStagesApiTasksStagingRecordsGetErrors];
+
+export type ListStagesApiTasksStagingRecordsGetResponses = {
+    /**
+     * Response List Stages Api Tasks Staging Records Get
+     *
+     * Successful Response
+     */
+    200: Array<StageStatus>;
+};
+
+export type ListStagesApiTasksStagingRecordsGetResponse = ListStagesApiTasksStagingRecordsGetResponses[keyof ListStagesApiTasksStagingRecordsGetResponses];
+
+export type ReviewStagingApiTasksStagingReviewPostData = {
+    body: StageAction;
+    path?: never;
+    query?: never;
+    url: '/api/tasks/staging/review';
+};
+
+export type ReviewStagingApiTasksStagingReviewPostErrors = {
+    /**
+     * 暂存记录不存在
+     */
+    404: CleanupRetryErrorResponse;
+    /**
+     * 暂存状态、依赖或原账号核验冲突
+     */
+    409: CleanupRetryErrorResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReviewStagingApiTasksStagingReviewPostError = ReviewStagingApiTasksStagingReviewPostErrors[keyof ReviewStagingApiTasksStagingReviewPostErrors];
+
+export type ReviewStagingApiTasksStagingReviewPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: StatusOkResponse;
+};
+
+export type ReviewStagingApiTasksStagingReviewPostResponse = ReviewStagingApiTasksStagingReviewPostResponses[keyof ReviewStagingApiTasksStagingReviewPostResponses];
+
 export type DeleteTaskApiTasksTaskIdDeleteData = {
     body?: never;
     path: {
@@ -7070,6 +7253,44 @@ export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses = {
 };
 
 export type SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponse = SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses[keyof SkipCurrentFileApiTasksTaskIdSkipCurrentPostResponses];
+
+export type StageGapApiTasksTaskIdStageGapPostData = {
+    body: StageGapRequest;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/stage-gap';
+};
+
+export type StageGapApiTasksTaskIdStageGapPostErrors = {
+    /**
+     * 任务不存在
+     */
+    404: SkipCurrentConflictResponse;
+    /**
+     * 任务版本、状态、目标回执或暂存身份冲突
+     */
+    409: SkipCurrentConflictResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StageGapApiTasksTaskIdStageGapPostError = StageGapApiTasksTaskIdStageGapPostErrors[keyof StageGapApiTasksTaskIdStageGapPostErrors];
+
+export type StageGapApiTasksTaskIdStageGapPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskActionResponse;
+};
+
+export type StageGapApiTasksTaskIdStageGapPostResponse = StageGapApiTasksTaskIdStageGapPostResponses[keyof StageGapApiTasksTaskIdStageGapPostResponses];
 
 export type SteadyResumeTaskApiTasksTaskIdSteadyResumePostData = {
     body?: never;

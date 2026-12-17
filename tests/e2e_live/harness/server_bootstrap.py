@@ -23,6 +23,7 @@ def main() -> None:
 
     check_empty(scratch)
     import sqlite3
+    import time
     from contextlib import closing
 
     from app.config import settings
@@ -31,7 +32,8 @@ def main() -> None:
         raise SystemExit("Unexpected runtime configuration")
     with closing(sqlite3.connect(settings.DB_PATH)) as db, db:
         db.execute(
-            "UPDATE system_settings SET value=? WHERE key='default_target_channel'", (settings.DEFAULT_TARGET_CHANNEL,)
+            "UPDATE system_settings SET value=?,updated_at=? WHERE key='default_target_channel'",
+            (settings.DEFAULT_TARGET_CHANNEL, int(time.time())),
         )
     run_py = Path(__file__).resolve().parents[3] / "run.py"
     sys.argv = [str(run_py), *sys.argv[2:]]

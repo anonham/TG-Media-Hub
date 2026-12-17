@@ -2,6 +2,7 @@ import logging
 import mimetypes
 import os
 import re
+from pathlib import Path
 from typing import ClassVar
 
 
@@ -51,7 +52,21 @@ def _load_dotenv(path: str) -> None:
 
 # Process-only override. Isolated instances must never inherit checkout credentials.
 _runtime_dir = os.getenv("TG_RUNTIME_DIR", "").strip()
-if not _runtime_dir:
+if _runtime_dir:
+    _root = Path(__file__).resolve().parents[1]
+    _runtime = Path(_runtime_dir).resolve()
+    if _root.is_relative_to(_runtime) or any(
+        _runtime.is_relative_to((_root / name).resolve()) for name in ("data", "downloads")
+    ):
+        raise ValueError("TG_RUNTIME_DIR overlaps deployment storage")
+    _runtime_dir = str(_runtime)
+    # Override container defaults too. Never pass a shared provider directory to the CLI.
+    for _key, _name in (("PIKPAK_DIR", ".pikpak"), ("PIKPAK_META_DIR", "upload_meta")):
+        _provider = _runtime / _name
+        if _provider.resolve() != _provider:
+            raise ValueError("Provider state escapes TG_RUNTIME_DIR")
+        os.environ[_key] = str(_provider)
+else:
     _load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 

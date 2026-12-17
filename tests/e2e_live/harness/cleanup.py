@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .evidence import evidence_dir
 from .receipts import has_other_owner, inventory_for
 
 if TYPE_CHECKING:
@@ -65,7 +66,7 @@ class CleanupLedger:
         for attempt in range(4):
             if self._db_path is not None:
                 report = inventory_for(self._db_path, task_id)
-                report.save(self._db_path.parent.with_suffix(".inventory.jsonl"))
+                report.save(evidence_dir(self._db_path) / "inventory.jsonl")
                 if "active" in report.holds and attempt < 3:
                     await asyncio.sleep(1)
                     continue

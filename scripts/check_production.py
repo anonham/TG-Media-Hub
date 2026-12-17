@@ -19,6 +19,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
 attempts = []
 def offline(event, args):
+    # ctypes.util.find_library reads the local loader cache while importing Telethon.
+    if (sys.platform == "linux" and event == "subprocess.Popen"
+            and args[0] == "/sbin/ldconfig" and args[1] == ["/sbin/ldconfig", "-p"]):
+        return
     if event=="socket.connect" and args[1][0] in ("127.0.0.1","::1"):
         return
     if event in {"socket.connect","socket.getaddrinfo","subprocess.Popen"}:

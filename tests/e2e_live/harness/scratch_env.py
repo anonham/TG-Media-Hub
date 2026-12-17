@@ -1,6 +1,7 @@
 """Fresh scratch only. Never discover a deployment, its lock, accounts or database."""
 
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -32,10 +33,14 @@ def check_empty(dest: Path) -> None:
 
 
 def new_database(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+    _initialize_database(dest)
+
+
+def _initialize_database(dest: Path) -> None:
     from app.config import settings
     from app.db.database import init_db
 
-    dest.mkdir(parents=True, exist_ok=False, mode=0o700)
     db_path = dest / "tg_service.db"
     # Leave credential seeding to the isolated server.
     with patch.multiple(settings, API_ID=None, API_HASH=None, BOT_TOKENS=[], DEFAULT_TARGET_CHANNEL=""):
@@ -60,16 +65,22 @@ def _session_key(file: Path):
 @contextmanager
 def managed_scratch(dest: Path, target: str):
     """Legacy tests require two independently authorized, offline test seeds under one lease."""
-    if (
-        not (env_gate.is_enabled() or env_gate.enabled("E2E_UI"))
-        or not target
-        or target in ("telegram", "-1009000000010")
-    ):
+    if not (env_gate.is_enabled() or env_gate.enabled("E2E_UI")):
         raise RuntimeError("Explicit test target required")
+    target = env_gate.require_channel(target)
+    peers = {target}
+    for key in ("E2E_LIVE_FORWARD_TARGET", "E2E_STAGE_CHANNEL"):
+        if raw := os.environ.get(key):
+            peer = env_gate.require_channel(raw)
+            if peer in peers:
+                raise RuntimeError("Overlapping test channels")
+            peers.add(peer)
     if any(os.environ.get(k) for k in ("E2E_LIVE_BASE_URL", "E2E_UI_BACKEND_URL", "E2E_UI_BASE_URL")):
         raise RuntimeError("Attach cannot prove session and ledger isolation")
     if not all(os.environ.get(k) for k in ("E2E_TG_API_ID", "E2E_TG_API_HASH", "E2E_TG_BOT_TOKENS", "E2E_SENDER")):
         raise RuntimeError("Explicit test credentials required")
+    if not re.fullmatch("[1-9][0-9]{0,17}", os.environ["E2E_SENDER"]):
+        raise RuntimeError("Invalid sender identity")
     tests = env_gate.REPO_ROOT / "tests"
     private = tests / "e2e_live/private"
     if (
@@ -81,15 +92,32 @@ def managed_scratch(dest: Path, target: str):
     lock = private / "sessions.lock"
     lock.touch(exist_ok=False)
     try:
-        new_database(dest)
-        sender, reader = private / "sender.session", private / "reader.session"
-        if _session_key(sender) == _session_key(reader):
-            raise RuntimeError("Reader and sender must not share authorization")
-        shutil.copyfile(sender, dest / "userbot_session.session")
-        shutil.copyfile(reader, dest / "reader.session")
-        check_empty(dest)
+        dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+        try:
+            _prepare(dest, private)
+        except BaseException:
+            shutil.rmtree(dest)
+            raise
         yield dest
         if not env_gate.keep_scratch() and not (dest / "retain").exists():
             shutil.rmtree(dest)
     finally:
         lock.unlink()
+
+
+def _prepare(dest: Path, private: Path):
+    _initialize_database(dest)
+    sender, reader = private / "sender.session", private / "reader.session"
+    if _session_key(sender) == _session_key(reader):
+        raise RuntimeError("Reader and sender must not share authorization")
+    shutil.copyfile(sender, dest / "userbot_session.session")
+    shutil.copyfile(reader, dest / "reader.session")
+    check_empty(dest)
+
+
+def verified_account(db_path: Path) -> int:
+    with closing(connect_ro(db_path)) as db:
+        rows = db.execute("SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1").fetchall()
+    if len(rows) != 1 or str(rows[0][1]) != os.environ.get("E2E_SENDER") or not rows[0][1]:
+        raise RuntimeError("Unexpected test sender")
+    return rows[0][0]

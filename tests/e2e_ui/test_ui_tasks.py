@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 from e2e_live.harness.cleanup import published_message_ids
+from e2e_live.harness.evidence import evidence_dir
 from e2e_live.harness.receipts import inventory_for
 from playwright.async_api import Page, expect
 
@@ -185,7 +186,7 @@ async def _cleanup_live_tasks(
         try:
             if db_path is not None:
                 report = inventory_for(db_path, tid)
-                report.save(db_path.parent.with_suffix(".inventory.jsonl"))
+                report.save(evidence_dir(db_path) / "inventory.jsonl")
                 if report.holds or any(r.kind == "stage" for r in report.rows):
                     raise RuntimeError("Retain unresolved task")
             if db_path is not None and mark is not None:

@@ -2,6 +2,7 @@
 
 import ipaddress
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -89,25 +90,17 @@ def sample_dir() -> Path | None:
     return Path(raw) if raw else None
 
 
-def chat_ref_from_link(link: str) -> str:
-    """把 TEST_CHANNEL_LINK 形态的值归一为 API/Telethon 通用的 chat 引用。
+def require_channel(target: str) -> str:
+    match = re.fullmatch(r"https://t\.me/c/([0-9]{10})(?:/[0-9]+)?/?", target)
+    if match:
+        target = "-100" + match[1]
+    if not re.fullmatch(r"-100[0-9]{10}", target) or target in ("-1000000000000", "-1009000000010"):
+        raise RuntimeError("Explicit test target required")
+    return target
 
-    - https://t.me/c/<internal>/... → -100<internal> (私密频道数字 ID)
-    - https://t.me/<username>       → <username>
-    - 已是 -100... / @username / 其他形态 → 原样返回
-    """
-    text = (link or "").strip()
-    if text.startswith(("-", "@")):
-        return text
-    marker = "t.me/"
-    idx = text.find(marker)
-    if idx == -1:
-        return text
-    tail = text[idx + len(marker) :].strip("/")
-    if tail.startswith("c/"):
-        internal = tail[2:].split("/")[0]
-        return f"-100{internal}"
-    return tail.split("/")[0]
+
+def chat_ref_from_link(link: str) -> str:
+    return require_channel(link.strip()) if link.strip() else ""
 
 
 # Switches enabling real clients must come from the invoking process, never a file.

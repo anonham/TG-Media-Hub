@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from e2e_live.harness import api_client, db_readonly, pikpak_probe, samples
+from e2e_live.harness import api_client, db_readonly, env_gate, pikpak_probe, samples
 from e2e_live.harness import tg_reader as tg_reader_mod
 from e2e_live.harness.tg_reader import is_photo_message
 
@@ -109,6 +109,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
             "未配置专用转发目标 E2E_LIVE_FORWARD_TARGET (#58 同源转发防护要求源/目标为不同频道, "
             "且禁止对共享 TRANSIT_CHAT_ID 登记水位清理)"
         )
+    forward_target = env_gate.require_channel(forward_target)
     try:
         target_entity = await tg_reader.resolve_chat(forward_target)
     except tg_reader_mod.ChatUnresolvableError as exc:

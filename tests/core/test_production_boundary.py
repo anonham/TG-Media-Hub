@@ -158,6 +158,21 @@ def test_exclusive_test_seeds_and_no_attach(tmp_path, monkeypatch):
             pytest.fail("lease already in use")
     assert not dest.exists()
     assert not (private / "sessions.lock").exists()
+    original_copy = scratch_env.shutil.copyfile
+
+    def fail_reader(source, output):
+        if source.name == "reader.session":
+            raise OSError("Reader copy failed")
+        return original_copy(source, output)
+
+    monkeypatch.setattr(scratch_env.shutil, "copyfile", fail_reader)
+    with pytest.raises(OSError, match="Reader copy"), scratch_env.managed_scratch(dest, target):
+        pytest.fail("unexpected successful setup")
+    assert not dest.exists() and not (private / "sessions.lock").exists()
+    assert (private / "sender.session").exists()
+    monkeypatch.setenv("E2E_LIVE_FORWARD_TARGET", "https://t.me/c/1234567890/1")
+    with pytest.raises(RuntimeError, match="Overlapping"), scratch_env.managed_scratch(dest, target):
+        pytest.fail("overlapping channels")
 
 
 def test_isolated_runtime_never_adopts_hardens_or_deletes_legacy_sessions(tmp_path, monkeypatch):
@@ -177,3 +192,80 @@ def test_isolated_runtime_never_adopts_hardens_or_deletes_legacy_sessions(tmp_pa
     assert legacy.read_bytes() == b"fixture"
     monkeypatch.setattr(settings, "TG_RUNTIME_DIR", "")
     assert _resolve_session_target_sync("synthetic.session") == str(tmp_path / "synthetic")
+
+
+@pytest.mark.parametrize(
+    "target", ["@username", "https://example.org/t.me/c/1234567890", "-1000000000000", "-1009000000010", "1"]
+)
+def test_channel_scope(target):
+    assert env_gate.require_channel("https://t.me/c/1234567890/3") == "-1001234567890"
+    with pytest.raises(RuntimeError, match="target"):
+        env_gate.require_channel(target)
+
+
+def test_runtime_aliases_and_container_defaults(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.py").write_bytes((ROOT / "app/config.py").read_bytes())
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("tg_service.lock", "tg_service.db", "userbot_session.session"):
+        (data / name).write_bytes(b"decoy")
+    env = dict(env_gate.isolated_env(), PIKPAK_DIR="/app/data/.pikpak", PIKPAK_META_DIR="/app/data/upload_meta")
+    for value in (".", "data", "scratch/../data/sub", "downloads"):
+        result = subprocess.run(
+            [sys.executable, "-c", "import app.config"],
+            cwd=tmp_path,
+            env=dict(env, TG_RUNTIME_DIR=value),
+            capture_output=True,
+        )
+        assert result.returncode and b"overlaps deployment" in result.stderr
+    probe = """
+from app.config import settings as s
+from pathlib import Path
+import os
+dest = Path.cwd() / "scratch"
+assert Path(s.LOCK_PATH).parent == Path(s.DB_PATH).parent == dest
+assert Path(os.environ["PIKPAK_DIR"]) == dest / ".pikpak"
+assert Path(s.PIKPAK_META_DIR) == dest / "upload_meta"
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=dict(env, TG_RUNTIME_DIR="scratch"), check=True)
+    assert [path.read_bytes() for path in data.iterdir()] == [b"decoy"] * 3
+
+
+def test_loader_probe_rejects_other_commands_and_network(tmp_path):
+    from scripts.check_production import PROBE
+
+    guard = PROBE.split("sys.addaudithook(offline)")[0]
+    checks = """
+sys.platform = 'linux'
+offline('subprocess.Popen', ('/sbin/ldconfig', ['/sbin/ldconfig', '-p']))
+for event,args in [
+    ('subprocess.Popen', ('/sbin/ldconfig', ['/sbin/ldconfig'])),
+    ('subprocess.Popen', ('/other', ['/sbin/ldconfig', '-p'])),
+    ('socket.connect', (None, ('192.0.2.1', 443))),
+    ('socket.getaddrinfo', ('example.invalid',))
+]:
+    try:
+        offline(event, args)
+    except RuntimeError:
+        continue
+    raise AssertionError(event)
+"""
+    subprocess.run([sys.executable, "-I", "-c", guard + checks], cwd=tmp_path, check=True)
+
+
+def test_inventory_rejects_shared_files(tmp_path):
+    from e2e_live.harness.receipts import Inventory
+
+    path = tmp_path / "private" / "inventory.jsonl"
+    Inventory().save(path)
+    if os.name != "nt":
+        assert path.parent.stat().st_mode & 0o077 == path.stat().st_mode & 0o077 == 0
+        path.chmod(0o644)
+        with pytest.raises(ValueError, match="Unsafe"):
+            Inventory().save(path)
+        path.chmod(0o600)
+    os.link(path, tmp_path / "alias")
+    with pytest.raises(ValueError, match="Unsafe"):
+        Inventory().save(path)

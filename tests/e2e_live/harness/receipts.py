@@ -10,6 +10,7 @@ from app.db.volume_staging import mapping_conflict, pending
 from app.volume_plan import digest
 
 from .db_readonly import connect_ro
+from .evidence import append_record
 
 
 @dataclass(frozen=True)
@@ -34,8 +35,7 @@ class Inventory:
 
     def save(self, path: Path):
         record = dict(status=self.status, holds=sorted(self.holds), rows=[asdict(row) for row in self.rows])
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record) + "\n")
+        append_record(path, record)
 
     def add_plan(self, task, plan, account):
         identity = plan["identity"]

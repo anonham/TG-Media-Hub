@@ -106,6 +106,7 @@ class LiveServer:
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"服务器进程提前退出 (code={self.proc.returncode})\n{self.log_tail()}")
             if _probe_ready(self.base_url):
+                scratch_env.verified_account(self.data_dir / "tg_service.db")
                 return
             time.sleep(1.0)
         raise RuntimeError(f"服务器 {timeout}s 内未就绪\n{self.log_tail()}")

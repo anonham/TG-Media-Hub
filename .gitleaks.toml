@@ -8,6 +8,13 @@ useDefault = true
 [[rules]]
 id = "generic-api-key"
 [[rules.allowlists]]
+description = "Synthetic fMP4 marker and negative control"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_acceptance_offline\.py$''']
+regexes = ['^0123456789ab$', '^abcd12345678$']
+
+[[rules.allowlists]]
 description = "固定示例 docs/guides/DEPLOYMENT.md"
 condition = "AND"
 regexTarget = "secret"

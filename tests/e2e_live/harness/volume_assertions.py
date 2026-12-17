@@ -2,10 +2,6 @@
 
 import re
 
-from app.core.pipeline.engines.pikpak.volume_delivery import link
-from app.core.pipeline.engines.pikpak.volume_publish import caption
-from app.core.stream_splitter import format_part_caption
-
 from .receipts import Inventory
 from .tg_reader import is_document_message, is_video_message
 
@@ -21,7 +17,8 @@ def _check_card(msg, row, children, marker):
     if children:
         assert text.startswith(f"📋 分卷目录 · 已补齐 {len(children)}/{len(children)}\n")
         links = re.findall(r"https://t\.me/c/\d+/\d+", text)
-        assert links == [link(int(row.peer), child.mid) for child in children]
+        assert row.peer.startswith("-100")
+        assert links == [f"https://t.me/c/{int(row.peer[4:])}/{child.mid}" for child in children]
         for line, child, url in zip(text.splitlines()[-len(children) - 1 : -1], children, links, strict=True):
             assert line.startswith((f"第 {child.volume} 卷 · ", f"{child.volume} · ")) and line.endswith(url)
     else:
@@ -31,10 +28,13 @@ def _check_card(msg, row, children, marker):
 def _check_volume(msg, row, children, total, name, marker):
     assert is_video_message(msg) and msg.document.id == row.media
     root = int(row.volume.split(".")[0])
-    spec = dict(part_index=root, total_parts=total)
-    group = [dict(key=v.volume, spec=spec) for v in children]
-    v = dict(key=row.volume, spec=spec)
-    assert msg.message == caption(v, name, group if "." in row.volume else None) + marker
+    # Fixed public format. The publisher is deliberately not imported as the test oracle.
+    label = f"{root:02d}/{total:02d}"
+    if children:
+        label += f" · {children.index(row) + 1}/{len(children)}"
+        if any(len(_order(child.volume)) > 2 for child in children):
+            label += f" · 第 {row.volume} 卷"
+    assert msg.message == f"[{label}] {name[:380]}{marker}"
 
 
 def _validate_children(videos):
@@ -87,4 +87,4 @@ def assert_legacy(msgs, name, *, peer, video, count=2):
     for i, msg in enumerate(sorted(msgs, key=lambda m: m.id), 1):
         assert msg.chat_id == peer
         assert is_video_message(msg) if video else is_document_message(msg)
-        assert msg.message == format_part_caption(name, i, count)
+        assert msg.message == (name if count == 1 else f"[{i}/{count}] {name}")

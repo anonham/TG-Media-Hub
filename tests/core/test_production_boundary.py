@@ -188,6 +188,8 @@ def test_isolated_runtime_never_adopts_hardens_or_deletes_legacy_sessions(tmp_pa
     main._harden_session_permissions_sync()
     assert str(legacy) not in secured
     assert _resolve_session_target_sync("synthetic.session") == str(Path(settings.DATA_DIR) / "synthetic")
+    for relative in ("sub/synthetic.session", r"sub\synthetic.session", "../synthetic"):
+        assert _resolve_session_target_sync(relative) == str(Path(settings.DATA_DIR) / "synthetic")
     _remove_session_files_sync(1, "synthetic.session")
     assert legacy.read_bytes() == b"fixture"
     monkeypatch.setattr(settings, "TG_RUNTIME_DIR", "")
@@ -269,3 +271,49 @@ def test_inventory_rejects_shared_files(tmp_path):
     os.link(path, tmp_path / "alias")
     with pytest.raises(ValueError, match="Unsafe"):
         Inventory().save(path)
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"), [("false", "0"), ("no", "0"), ("0", "0"), ("YES", "1"), ("true", "1"), ("1", "1")]
+)
+def test_test_config_comments_and_switches(tmp_path, flag, expected):
+    cfg = tmp_path / ".env"
+    cfg.write_text(
+        f"E2E_UI_HEADLESS={flag} # browser\nE2E_MAX_BYTES=100 # limit\nTEST_SAMPLE_FOLDER='a # b' # comment\nE2E_TG_API_HASH=\"synthetic#hash\"\n",
+        encoding="utf-8",
+    )
+    assert env_gate.load_config(cfg) == dict(
+        E2E_UI_HEADLESS=expected, E2E_MAX_BYTES="100", TEST_SAMPLE_FOLDER="a # b", E2E_TG_API_HASH="synthetic#hash"
+    )
+    cfg.write_text("E2E_UI_HEADLESS='false' trailing", encoding="utf-8")
+    with pytest.raises(ValueError, match="quoted"):
+        env_gate.load_config(cfg)
+
+
+@pytest.mark.parametrize("link", [b"1", b"2"])
+def test_layer_rejects_links_even_after_valid_file(tmp_path, link):
+    import io
+    import json
+    import tarfile
+
+    from scripts.check_production import check_image
+
+    def put(archive, name, data):
+        file = tarfile.TarInfo(name)
+        file.size = len(data)
+        archive.addfile(file, io.BytesIO(data))
+
+    layer = io.BytesIO()
+    with tarfile.open(fileobj=layer, mode="w") as tar:
+        put(tar, "app/run.py", b"")
+        alias = tarfile.TarInfo("app/run.py")
+        alias.type = link
+        alias.linkname = "other.py"
+        tar.addfile(alias)
+    path = tmp_path / "image.tar"
+    with tarfile.open(path, "w") as archive:
+        put(archive, "manifest.json", json.dumps([dict(Config="config", Layers=["layer.tar"])]).encode())
+        put(archive, "config", json.dumps(dict(config=dict(User="65532:65532", Cmd=["python", "run.py"]))).encode())
+        put(archive, "layer.tar", layer.getvalue())
+    with pytest.raises(ValueError, match="Non-regular"):
+        check_image(path)

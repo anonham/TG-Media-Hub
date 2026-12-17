@@ -10,7 +10,7 @@
 
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效，替换 data 目录，下载写入其 downloads 子目录，并跳过根 .env |
+| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效。跳过根 .env，数据库、会话、锁和下载移入独立目录。该目录下的 .pikpak 与 upload_meta 覆盖容器及环境中的 PikPak 路径。拒绝仓库根目录、默认 data 或 downloads 及其子目录 |
 | `TG_API_ID` | `int` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 编号（在 [my.telegram.org](https://my.telegram.org) 申请） |
 | `TG_API_HASH` | `str` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 密匙 |
 | `TG_BOT_TOKENS` | `str` | **是** | `""` | `app/core/client_manager.py` | 辅助 Bot 令牌列表，逗号分隔（推荐配置 4 个 Bot）。用于正式媒体发布轮换与小文件分流 |
@@ -129,16 +129,16 @@
 
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| `TEST_CHANNEL_LINK` | `str` | 否 | `""` | `tests/e2e_live/` | 测试频道链接 |
+| `TEST_CHANNEL_LINK` | `str` | 否 | `""` | `tests/e2e_live/` | 专用频道的 -100 数字 ID 或私密频道链接 |
 | `TEST_SAMPLE_FOLDER` | `str` | 否 | `""` | `tests/e2e_live/` | 本地样本目录 |
-| `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `tests/e2e_live/` | 捕获取证 |
-| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `tests/e2e_live/` | 捕获目录，启动器固定在 scratch 内 |
+| `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/config.py` 与 `tests/e2e_live/` | 业务捕获默认关闭。测试启动器仅在显式启用时向子进程传入开关 |
+| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/config.py` 与 `app/core/e2e_capture.py` | 独立运行时可用进程环境覆盖，默认位于 DATA_DIR 下。测试启动器固定使用 scratch/e2e_capture，不转发路径覆盖 |
 | `E2E_TG_API_ID` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API ID |
 | `E2E_TG_API_HASH` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API Hash |
 | `E2E_TG_BOT_TOKENS` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 Bot 池 |
 | `E2E_TG_DEFAULT_PHONE` | `str` | 否 | `""` | `tests/e2e_live/` | 专用绑定号码 |
 | `E2E_PIKPAK_TOKEN` | `str` | 否 | `""` | `tests/e2e_live/` | 专用源凭据 |
-| `E2E_SENDER` | `str` | 否 | `""` | `tests/e2e_live/` | 显式发送身份 |
+| `E2E_SENDER` | `str` | 否 | `""` | `tests/e2e_live/` | 专用发送者的 Telegram 用户数字 ID，须与启动后的默认账号一致 |
 | `E2E_STAGE_CHANNEL` | `str` | 否 | `""` | `tests/e2e_live/` | 独立暂存频道 |
 | `E2E_SCENARIO` | `str` | 否 | `""` | `tests/e2e_live/` | B / C / D / E |
 | `E2E_MAX_BYTES` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮字节预算 |

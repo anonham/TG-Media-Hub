@@ -74,6 +74,7 @@ def check_image(archive: Path):
         "usr/local/bin/ffmpeg",
         "usr/local/bin/ffprobe",
     }
+    missing = required.copy()
     with tarfile.open(archive) as outer:
         manifest = outer.extractfile("manifest.json")
         [image] = json.load(manifest)
@@ -84,13 +85,19 @@ def check_image(archive: Path):
             with tarfile.open(fileobj=outer.extractfile(layer), mode="r|*") as files:
                 for entry in files:
                     name = entry.name.removeprefix("./")
+                    if ".." in name.split("/") or name.startswith("/"):
+                        raise ValueError("Invalid archive path")
+                    if (name in required or name == "app" or name.startswith("app/")) and not entry.isfile():
+                        if entry.isdir() and name not in required:
+                            continue
+                        raise ValueError(f"Non-regular runtime input: {name}")
                     if entry.isdir():
                         continue
                     if name.startswith("app/") and not _allowed(name):
                         raise ValueError(f"Unexpected application file in layer: {name}")
-                    required.discard(name)
-    if required:
-        raise ValueError(f"Missing runtime files: {sorted(required)}")
+                    missing.discard(name)
+    if missing:
+        raise ValueError(f"Missing runtime files: {sorted(missing)}")
 
 
 def _allowed(name):

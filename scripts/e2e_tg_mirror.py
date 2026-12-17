@@ -5,8 +5,8 @@ scripts/e2e_tg_mirror.py — E2E 捕获证据 E3 回下载 CLI (计划 D4/E3/E9)
 从发布群组按 manifest 逐卷 msg_id 回下载到 tg_mirror/, 流式 sha256 回写 manifest。
 
 用法:
-    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json>
-    uv run python scripts/e2e_tg_mirror.py --task <task_id>          # 扫描全部 item
+    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json> --session <reader.session>
+    uv run python scripts/e2e_tg_mirror.py --task <task_id> --session <reader.session>  # 需设置 E2E_CAPTURE_DIR
     --session 必须显式指定专用测试会话，凭据取 E2E_TG_API_ID / E2E_TG_API_HASH 或显式参数。
 
 语义:
@@ -203,9 +203,13 @@ def _collect_manifest_paths(args) -> list:
 async def _amain(args) -> int:
     from telethon import TelegramClient
 
-    api_id = args.api_id or int(os.environ.get("E2E_TG_API_ID") or "0")
+    try:
+        api_id = args.api_id if args.api_id is not None else int(os.environ.get("E2E_TG_API_ID") or "0")
+    except ValueError:
+        print("[e2e-mirror] Invalid E2E_TG_API_ID")
+        return 2
     api_hash = args.api_hash or os.environ.get("E2E_TG_API_HASH")
-    if not api_id or not api_hash:
+    if api_id <= 0 or not api_hash:
         print("[e2e-mirror] 缺少 E2E_TG_API_ID/E2E_TG_API_HASH (env 或 --api-id/--api-hash)")
         return 2
     if not args.session or not await asyncio.to_thread(Path(args.session).is_file) or os.environ.get("CI"):
@@ -243,8 +247,8 @@ def main() -> None:
     group.add_argument("--manifest", help="单 item manifest.json 路径")
     group.add_argument("--task", help="task_id (扫描 E2E_CAPTURE_DIR/<task_id>/*/manifest.json)")
     parser.add_argument("--session", required=True, help="独占测试 session 文件路径")
-    parser.add_argument("--api-id", type=int, default=None)
-    parser.add_argument("--api-hash", default=None)
+    parser.add_argument("--api-id", type=int, default=None, help="专用测试 API ID (默认 E2E_TG_API_ID)")
+    parser.add_argument("--api-hash", default=None, help="专用测试 API Hash (默认 E2E_TG_API_HASH)")
     args = parser.parse_args()
     if args.task and not os.environ.get("E2E_CAPTURE_DIR"):
         parser.error("--task requires explicit E2E_CAPTURE_DIR")

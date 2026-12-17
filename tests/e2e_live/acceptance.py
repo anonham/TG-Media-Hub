@@ -34,6 +34,7 @@ class Counters:
     confirmed_payload: int = 0
     retransmit: int = 0
     retries: int = 0
+    dropped_acks: int = 0
     rpc: int = 0
     messages: int = 0
     verification_download: int = 0
@@ -92,11 +93,14 @@ def _simulate(meter, scenario, injected, candidate):
     if injected:
         with patch.object(rpc, "acknowledge", return_value=None):
             rpc.upload(128)
-        c.retries += 1
-        c.retransmit += 128
+        c.dropped_acks += 1
         meter.reserve(read=128)
         c.repeated_read += 128
-    rpc.upload(896)
+    rpc.upload(128)
+    if injected:
+        c.retries += 1
+        c.retransmit += 128
+    rpc.upload(768)
     if scenario == "C" and candidate:
         meter.reserve(messages=1)
         c.rpc += 1
@@ -169,7 +173,9 @@ def compare(config, root: Path, commit: str, *, simulate=_simulate):
             return False
         finally:
             counts = meter.count
-            report.update(metrics=asdict(counts), triggered=injected and bool(counts.retries), extra_rpc=counts.retries)
+            report.update(
+                metrics=asdict(counts), triggered=injected and bool(counts.dropped_acks), extra_rpc=counts.retries
+            )
             (root / f"{arm}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if counts.pending:
             return False

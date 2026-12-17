@@ -34,10 +34,15 @@ class Inventory:
     status: str = "missing"
     account: int = 0
     stage_targets: set[str] = field(default_factory=set)
+    task: str = ""
 
     def save(self, path: Path):
         record = dict(
-            status=self.status, account=self.account, holds=sorted(self.holds), rows=[asdict(row) for row in self.rows]
+            task=self.task,
+            status=self.status,
+            account=self.account,
+            holds=sorted(self.holds),
+            rows=[asdict(row) for row in self.rows],
         )
         append_record(path, record)
 
@@ -151,7 +156,7 @@ def _read_task(db, task, inventory):
 
 
 def inventory_for(path: Path, task: str) -> Inventory:
-    result = Inventory()
+    result = Inventory(task=task)
     with closing(connect_ro(path)) as db:
         db.execute("BEGIN")
         _read_task(db, task, result)

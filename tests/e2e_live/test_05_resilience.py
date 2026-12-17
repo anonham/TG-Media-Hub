@@ -187,7 +187,10 @@ def test_network_outage_resilience_manual_placeholder() -> None:
 @pytest.mark.usefixtures("managed_live_server")
 def test_session_path_normalization_and_account_cleanup(live_api, live_db, scratch_data_dir) -> None:
     """Only inspect isolated session files, never scan the checkout."""
-    assert (scratch_data_dir / "userbot_session.session").is_file()
+    default = db_readonly.fetch_one(live_db, "SELECT session_file FROM tg_accounts WHERE is_default=1")
+    assert default and default["session_file"] == "userbot_session.session"
+    session = scratch_data_dir / default["session_file"]
+    assert session.resolve().parent == scratch_data_dir.resolve() and session.is_file()
 
     # ---- 备用账号删除 (非默认; scratch 隔离副本, 真实 data/ 零触碰) ----
     listing = live_api.get("/api/accounts")

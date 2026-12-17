@@ -184,10 +184,12 @@ graph TD
 
 ### 5.1 E2E 捕获模式 (`E2E_CAPTURE_MODE`)
 在进行切片发布时，若需对切片产物进行逐字节比对取证，经授权后可在 `tests/e2e_live/.env` 中开启捕获模式：
-```bash
+```dotenv
 E2E_CAPTURE_MODE=true
-E2E_CAPTURE_DIR=data/e2e_capture
 ```
+
+自启测试服务固定将捕获文件写到本轮 `<scratch>/e2e_capture/`。测试模板中的 `E2E_CAPTURE_DIR` 不会改变子进程路径。需要保留证据时在测试配置中设置 `E2E_LIVE_KEEP_SCRATCH=true`。独立运行的应用由 `app/config.py` 读取捕获路径，默认使用 `DATA_DIR/e2e_capture`。
+
 开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并通过辅助脚本回拉 **Telegram 消息镜像 (E3)**：
 ```bash
 # E3 是真实下载，另需明确授权、独占测试会话及 E2E_TG_API_ID 和 E2E_TG_API_HASH
@@ -196,7 +198,7 @@ uv run python scripts/e2e_tg_mirror.py --manifest <manifest> --session <reader.s
 uv run python scripts/e2e_compare.py --manifest <manifest>
 ```
 
-使用 --task 时需显式设置进程环境 E2E_CAPTURE_DIR。捕获续写另由 #74 跟踪。
+独立脚本使用 `--task` 时需将进程环境 `E2E_CAPTURE_DIR` 显式设为对应测试轮次的捕获目录。捕获续写另由 #74 跟踪。
 
 ### 5.2 核心日志关键词速查
 | 日志关键词 | 含义 |

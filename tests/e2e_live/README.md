@@ -42,13 +42,17 @@ uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline 
 
 停止写入后仅给 recover 传本轮授权回执集合。readback 必须独立确认账号、频道、消息和媒体，返回 match、absent 或未决。暂存走业务回收回调，普通删除回调只在明确成功时返回 True。未结算、冲突、未知、依赖或清理失败均保留现场。用相同 scope、数据库和 `resume=True` 重开，复核已消失的消息，重试清理不再发布。旧 raw / VSSE 只持久化末条 ID，形态检查不授权回收其余消息。已结算的分卷映射未保存发送标记，需在结算前另存 token 才能独立核对其值。
 
+恢复时先停止写入者。账本加独占锁后重新加载最新记录，遇到回执库不可读或热日志时停止，由隔离数据库的所有者完成恢复后重试。暂存消息已消失仍须由依赖服务确认释放，`retire_stage(row, remote_absent=True)` 只处理业务依赖，不重复远端删除。服务已提交、账本尚未确认时，保留的归档行或 `confirm_retired(row)` 返回的独立持久化证明可确认完成。查不到暂存行本身不能证明清理成功。
+
 ## 旧版 live 和 UI 套件
 
 仅供**另行授权的单项测试**。使用 `uv sync` 安装开发依赖。测试模板复制为 `tests/e2e_live/.env`，填写测试专用身份和目标，留空 E2E_SCENARIO。真实测试还要求进程开关 `E2E_LIVE=1` 或 `E2E_UI=1` 及 `pytest --e2e-config`，禁用 xdist 和 CI。用 pytest 的具体文件和函数节点选择用例。不得为 #85 运行整套旧测试。旧的自动恢复演练与空库要求冲突，已停用。仅 Mock UI 可用 `E2E_UI_MOCKED=1` 单独运行。
 
 自启只使用 `tests/e2e_live/private/` 中独立授权、已关闭且专供本套件的 sender.session 与 reader.session。严禁业务数据、同一授权的副本或其他进程并用。两者用 sessions.lock 独占，遗留锁需先人工排除冲突。每轮在 tests/.tmp 或 tests/tmp 新建目录和数据库，持久化关闭自动恢复，在启动前和子进程内复查。UI 还需独占本机 8500 和 5173 端口。不会自动停服或读取业务锁。
 
-旧套件默认清理已登记任务及消息。`E2E_LIVE_KEEP_MSGS=true` 只保留消息，任务仍会清理。`E2E_LIVE_KEEP_SCRATCH=true` 保留工作目录，取证时应开启。出现清理冲突需保留 scratch 和同级 inventory.jsonl，人工复核。测试配置、会话、样本和证据只放在被忽略的私有位置。
+专用目标使用 `-100` 加十位数字或 `https://t.me/c/<十位数字>/<消息号>`，发布、转发和暂存频道必须不同。启动就绪前核对默认账号与测试配置的 `E2E_SENDER`。不要使用用户名或公共链接。
+
+旧套件默认清理已登记任务及消息。`E2E_LIVE_KEEP_MSGS=true` 只保留消息，任务仍会清理。`E2E_LIVE_KEEP_SCRATCH=true` 保留工作目录，取证时应开启。清理冲突或异常会保留 scratch。同级私有目录 `<scratch>.evidence/` 内分别保存回执快照、删除任务前的候选清单与待清理消息。候选清单只供复核，不能直接用作删除授权。测试配置、会话、样本和证据只放在被忽略的私有位置。
 
 新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块实验独立验证，默认关闭。
 
@@ -56,9 +60,9 @@ uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline 
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，
 本地超限按 走 skip + 占位卡）。harness 以低阈值注入启动（§9.0 提速裁决，
-上传是 live 链路绝对瓶颈）：
+上传是 live 链路绝对瓶颈）。将下列值写入显式加载的测试配置文件。
 
-```bat
+```dotenv
 E2E_LIVE_MAX_FILE_SIZE_MB=8
 E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=12
 ```

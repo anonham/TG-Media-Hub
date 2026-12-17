@@ -74,7 +74,8 @@ def _read_defaults(root: Path) -> dict[str, tuple[str, str]]:
                 value = Path(value).relative_to(sandbox).as_posix()
             kind = type(value).__name__ if value is not None else ("int" if key == "TG_API_ID" else "str")
             display = str(value).lower() if isinstance(value, bool) else str(value)
-            if key in test_keys and display != test_values.get(key, ""):
+            expected = str(int(value)) if isinstance(value, bool) else display
+            if key in test_keys and expected != test_values.get(key, ""):
                 raise ValueError(f"Test default mismatch: {key}")
             defaults[key] = (kind, display if display else '""')
         return defaults

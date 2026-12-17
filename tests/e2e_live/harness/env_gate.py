@@ -162,10 +162,20 @@ def load_config(path: Path) -> dict[str, str]:
         if not sep or key not in DEFAULTS or key in seen:
             raise ValueError("Unknown or duplicate test setting")
         seen.add(key)
-        value = value.strip().strip('"').strip("'")
+        value = value.strip()
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            end = next((i for i in range(1, len(value)) if value[i] == quote and value[i - 1] != "\\"), None)
+            if end is None or value[end + 1 :].strip().split("#", 1)[0].strip():
+                raise ValueError(f"Invalid quoted setting: {key}")
+            value = value[1:end]
+        else:
+            value = value.partition("#")[0].strip()
         default = DEFAULTS[key]
-        if isinstance(default, bool) and value.lower() not in (*_TRUTHY, "0", "false", "no"):
-            raise ValueError(key)
+        if isinstance(default, bool):
+            if value.lower() not in (*_TRUTHY, "0", "false", "no"):
+                raise ValueError(key)
+            value = "1" if value.lower() in _TRUTHY else "0"
         if type(default) is int and not value.isdecimal():
             raise ValueError(key)
         if value:

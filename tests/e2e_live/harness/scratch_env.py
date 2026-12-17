@@ -53,7 +53,7 @@ def _initialize_database(dest: Path) -> None:
 
 
 def _session_key(file: Path):
-    if file.is_symlink() or file.stat().st_nlink != 1 or any(file.parent.glob(file.name + "-*")):
+    if not file.is_file() or file.is_symlink() or file.stat().st_nlink != 1 or any(file.parent.glob(file.name + "-*")):
         raise RuntimeError("Session must be dedicated and closed")
     with closing(connect_ro(file)) as db:
         rows = db.execute("SELECT auth_key FROM sessions").fetchall()

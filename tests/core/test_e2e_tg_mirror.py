@@ -199,3 +199,10 @@ async def test_mirror_disambiguates_paths_and_preserves_verified_evidence_on_fai
     assert replaced["status"] == "ok"
     assert "last_attempt_error" not in replaced
     assert (tmp_path / replaced["path"]).read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("api_id", ["invalid", "0", "-1"])
+async def test_invalid_api_id_returns_usage_error(api_id, monkeypatch):
+    monkeypatch.setenv("E2E_TG_API_ID", api_id)
+    args = types.SimpleNamespace(api_id=None, api_hash="dummy")
+    assert await _load_mirror_module()._amain(args) == 2

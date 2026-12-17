@@ -127,3 +127,42 @@ def test_new_database_rejects_existing_directory(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         scratch_env.new_database(dest)
     assert sentinel.read_bytes() == b"owned elsewhere"
+
+
+async def test_retry_discards_uncommitted_candidates(monkeypatch):
+    from e2e_live.harness import cleanup
+
+    seed_receipts(monkeypatch)
+    ledger = CleanupLedger(db_path=Path(settings.DB_PATH))
+    ledger.register_watermark("chat", 100)
+    ledger.register_task("ours")
+    api = MagicMock()
+    api.post.return_value = response(409)
+    api.delete.side_effect = [response(409), response(200)]
+    reader = AsyncMock()
+    reader.resolve_chat.return_value = "entity"
+
+    async def late_change(_):
+        with db_cursor(commit=True) as cursor:
+            cursor.execute("DELETE FROM publish_history WHERE tg_message_id=103")
+
+    monkeypatch.setattr(cleanup.asyncio, "sleep", late_change)
+    await ledger.flush_async(api, reader)
+    ledger.check_finished()
+    reader.delete_messages.assert_awaited_once_with("entity", [101])
+
+
+async def test_ui_repeated_resolution_failure_preserves_retry_set(monkeypatch):
+    from e2e_ui import test_ui_tasks as ui
+
+    state = {"registry": [], "target_chat": "chat", "mark": 100, "owned_ids": {101}}
+    monkeypatch.setattr(ui, "_live_state", state)
+    reader = AsyncMock()
+    reader.resolve_chat.side_effect = RuntimeError("resolution failed")
+    db = Path(settings.DB_PATH)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="resolution failed"):
+            await ui._cleanup_live_tasks(reader, "chat", db)
+    assert (db.parent / "retain").exists()
+    assert state["owned_ids"] == {101}
+    reader.delete_messages.assert_not_awaited()

@@ -28,7 +28,12 @@ def main() -> None:
 
     from app.config import settings
 
-    if Path(settings.DATA_DIR) != scratch or settings.AUTO_RESUME_TASKS_ON_STARTUP:
+    if (
+        Path(settings.DATA_DIR) != scratch
+        or Path(settings.LOCK_PATH).resolve() != scratch / "tg_service.lock"
+        or Path(settings.DB_PATH).resolve() != scratch / "tg_service.db"
+        or settings.AUTO_RESUME_TASKS_ON_STARTUP
+    ):
         raise SystemExit("Unexpected runtime configuration")
     with closing(sqlite3.connect(settings.DB_PATH)) as db, db:
         db.execute(

@@ -251,7 +251,12 @@ def test_public_examples(tmp_path, scenario, injection):
         assert all(secret not in raw for secret in (TARGET, STAGE, "never-print", "/synthetic"))
         report = json.loads(raw)
         assert report["offline"] and report["triggered"] == (injection == "mock_ack")
+        assert report["metrics"]["rpc"] == 4 + int(injection == "mock_ack") + int(
+            scenario == "C" and arm == "candidate"
+        )
         assert report["metrics"]["wire_bytes"] is None
+        assert report["metrics"]["upload_payload"] == (1024 if injection == "mock_ack" else 896)
+        assert report["metrics"]["retransmit"] == (128 if injection == "mock_ack" else 0)
         assert report["metrics"]["confirmed_payload"] == 896
         assert report["metrics"]["verification_download"] == 896
 
@@ -414,3 +419,32 @@ def test_legacy_sender_must_match(settled, monkeypatch):
         cur.execute("UPDATE task_queue SET account_id=NULL WHERE id='ours'")
     with pytest.raises(RuntimeError, match="sender"):
         published_message_ids(settled, "ours", TARGET, 100)
+
+
+@pytest.mark.parametrize(("budget", "reread", "retry"), [(1152, 0, 0), (1280, 128, 0), (1408, 128, 128)])
+def test_budget_interruption_never_charges_unattempted_retry(tmp_path, budget, reread, retry):
+    root = tmp_path / "proof"
+    config = dict(CONFIG, E2E_MAX_BYTES=str(budget), E2E_INJECTION="mock_ack")
+    assert not compare(config, root, "a" * 40)
+    report = json.loads((root / "baseline.json").read_text())
+    counts = report["metrics"]
+    assert report["triggered"] and counts["dropped_acks"] == 1
+    assert counts["repeated_read"] == reread
+    assert counts["upload_payload"] == 128 + retry
+    assert counts["retransmit"] == counts["confirmed_payload"] == retry
+    assert counts["retries"] == int(bool(retry))
+
+
+def test_nested_caption_golden_values():
+    keys = ("1.1.1", "1.1.2", "1.2")
+    rows = [replace(FIRST, kind="message", volume=k, mid=101 + i) for i, k in enumerate(keys)]
+    texts = [
+        f"[01/01 · 1/3 · 第 1.1.1 卷] movie\n#{TOKEN}_1_1_1",
+        f"[01/01 · 2/3 · 第 1.1.2 卷] movie\n#{TOKEN}_1_1_2",
+        f"[01/01 · 3/3 · 第 1.2 卷] movie\n#{TOKEN}_1_2",
+    ]
+    msgs = [message(r, t) for r, t in zip(rows, texts, strict=True)]
+    assert_delivery(msgs, Inventory(rows), "ours", TARGET, 72, "movie")
+    msgs[0].message = texts[0].replace("01/01", "1/1")
+    with pytest.raises(AssertionError):
+        assert_delivery(msgs, Inventory(rows), "ours", TARGET, 72, "movie")

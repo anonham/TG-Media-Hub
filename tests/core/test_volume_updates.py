@@ -162,3 +162,39 @@ def test_readonly_spool_handles_uninitialized_file_and_batches_lookup():
         (41, 1, 123): [("1:old", 500)],
         (41, 1, 456): [("unknown", 700)],
     }
+
+
+def test_spool_reads_recover_hot_rollback_journal(tmp_path, monkeypatch):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    src = tmp_path / "src.sqlite3"
+    src_journal = tmp_path / "src.sqlite3-journal"
+    with closing(sqlite3.connect(src)) as db:
+        db.execute(
+            "CREATE TABLE receipts (sender INTEGER, scope TEXT, rid INTEGER, mid INTEGER,"
+            " PRIMARY KEY(sender, scope, rid, mid)) WITHOUT ROWID"
+        )
+        db.executemany("INSERT INTO receipts VALUES (41, '', ?, ?)", ((i, i + 10) for i in range(1, 500)))
+        db.execute("INSERT INTO receipts VALUES (41, '1:old', 999, 1001)")
+        db.commit()
+        db.execute("PRAGMA cache_size = 1")
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany("INSERT INTO receipts VALUES (41, '', ?, ?)", ((i, i + 10) for i in range(500, 1000)))
+        assert src_journal.exists() and src_journal.stat().st_size > 0
+        dst = spool.path()
+        dst_journal = dst.with_name(f"{dst.name}-journal")
+        shutil.copy2(src, dst)
+        shutil.copy2(src_journal, dst_journal)
+        db.rollback()
+
+    chmods = Mock()
+    monkeypatch.setattr(spool, "secure_file_permissions", chmods)
+    assert len(spool.batch(41)) == spool.BATCH
+    assert not dst_journal.exists()
+    assert not spool.full(41)
+    assert spool.review_candidates(41, 1, 999) == [("1:old", 1001)]
+    assert spool.review_candidates_map([(41, 1, 999)]) == {(41, 1, 999): [("1:old", 1001)]}
+    chmods.assert_not_called()

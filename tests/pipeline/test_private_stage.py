@@ -1372,7 +1372,7 @@ async def test_retire_preserves_intent_when_quarantined_receipt_arrives(pair):
     assert status.problem == "mapping_conflict"
 
 
-async def test_quarantined_receipt_protects_task_and_batches_readonly_spool_reads(pair, monkeypatch):
+async def test_quarantined_receipt_protects_task_and_batches_spool_reads(pair, monkeypatch):
     import sqlite3
 
     from app.db import receipt_spool as spool
@@ -1399,7 +1399,7 @@ async def test_quarantined_receipt_protects_task_and_batches_readonly_spool_read
         assert not Repo.clear_finished()
         with pytest.raises(TaskDeletionBusyError):
             Repo.delete("task")
-        assert len(opens) == 2 and all("mode=ro" in target for target in opens)
+        assert len(opens) == 2 and all("mode=rw" in target for target in opens)
         opens.clear()
         (status,) = await service.inspect_stages("task")
         assert status.problem == "mapping_conflict" and len(opens) == 1

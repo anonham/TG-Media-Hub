@@ -170,11 +170,11 @@ def channel_stage(live_gate, scratch_data_dir, target_chat, live_cleanup) -> dic
             await reader.connect()
             chat = await reader.resolve_chat(target_chat)
             media1 = await reader.send_media(chat, stage_dir / "e2e_live_sample_a.jpg")
-            live_cleanup.register_message(target_chat, int(media1.id))
+            live_cleanup.register_setup(target_chat, int(media1.id))
             media2 = await reader.send_media(chat, stage_dir / "e2e_live_sample_b.jpg")
-            live_cleanup.register_message(target_chat, int(media2.id))
+            live_cleanup.register_setup(target_chat, int(media2.id))
             note = await reader.send_text(chat, "E2E-LIVE 非媒体消息 (range 跳过计数锚点)")
-            live_cleanup.register_message(target_chat, int(note.id))
+            live_cleanup.register_setup(target_chat, int(note.id))
             return {
                 "chat_ref": target_chat,
                 "media1_id": int(media1.id),

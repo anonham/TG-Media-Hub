@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 from e2e_live.harness import env_gate
-from e2e_live.harness.cleanup import published_message_ids, save_candidates, save_pending
+from e2e_live.harness.cleanup import TaskDeletion, save_pending
 from e2e_live.harness.evidence import evidence_dir
 from e2e_live.harness.receipts import inventory_for
 from playwright.async_api import Page, expect
@@ -253,17 +253,20 @@ async def _delete_task_row_async(
     code = 0
     for attempt in range(4):
         ids = []
+        intent = None
         if db_path is not None:
             report = inventory_for(db_path, tid)
             report.save(evidence_dir(db_path) / "inventory.jsonl")
             if report.holds or any(r.kind in ("stage", "gone-stage") for r in report.rows):
                 raise RuntimeError("Retain unresolved task")
             if mark is not None and not env_gate.keep_messages():
-                ids = published_message_ids(db_path, tid, ui_target_chat, mark)
-                save_candidates(db_path, tid, {ui_target_chat: ids})
+                intent = TaskDeletion(db_path, tid, {ui_target_chat: mark})
+                ids = intent.prepare(report)[ui_target_chat]
         code, _ = await asyncio.to_thread(_http_request_sync, "DELETE", f"/api/tasks/{tid}")
         if code in (200, 204, 404):
             return True, "", ids
+        if intent and code in (400, 409):
+            intent.reject()
         if attempt < 3:
             await asyncio.sleep(5.0)
     return False, f"HTTP {code}", []

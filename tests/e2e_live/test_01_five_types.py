@@ -36,7 +36,7 @@ def test_download_link_real_chain(channel_stage, live_api, live_db, live_cleanup
     resp = live_api.post("/api/download/link", json={"links": link, "threads": 4})
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, media_id)])
 
     final = live_api.wait_terminal(task_id, timeout=600)
     assert final["status"] == "completed", final.get("error_detail")
@@ -80,7 +80,7 @@ def test_download_range_skips_non_media(channel_stage, live_api, live_cleanup) -
     )
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, start_id), (chat_ref, end_id)])
 
     final = live_api.wait_terminal(task_id, timeout=600)
     assert final["status"] == "completed", final.get("error_detail")
@@ -138,7 +138,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
     )
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, media_id)])
 
     final = live_api.wait_terminal(task_id, timeout=900)
     pikpak_probe.completed_or_env_skip(live_api, final)

@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .evidence import append_record, evidence_dir, replace_record
+from .evidence import append_record, check_file, evidence_dir, private_dir, replace_record
 from .receipts import has_other_owner, inventory_for
 from .scratch_env import verified_account
 
@@ -54,6 +56,42 @@ def save_candidates(db: Path, task: str, messages: dict[str, list[int]]):
     append_record(evidence_dir(db) / "candidates.jsonl", dict(task=task, messages=messages))
 
 
+class TaskDeletion:
+    """One scoped intent per task. Only a missing task can resume an uncertain DELETE."""
+
+    def __init__(self, db: Path, task: str, marks: dict[str, int]):
+        self.db, self.task, self.marks = db, task, marks
+        self.path = evidence_dir(db) / (hashlib.sha256(task.encode()).hexdigest() + ".json")
+
+    def prepare(self, report):
+        private_dir(self.path.parent)
+        check_file(self.path)
+        if report.holds or any(r.kind in ("stage", "gone-stage") for r in report.rows):
+            raise RuntimeError("Retain unresolved task")
+        binding = dict(
+            database=str(self.db.resolve()), task=self.task, marks=self.marks, sender=os.environ.get("E2E_SENDER")
+        )
+        if report.status == "missing" and self.path.exists():
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            if saved["binding"] != binding or saved["account"] != verified_account(self.db):
+                raise RuntimeError("Foreign cleanup intent")
+            messages = saved["messages"]
+            for peer, ids in messages.items():
+                if any(mid <= self.marks[peer] or has_other_owner(self.db, self.task, peer, mid) for mid in ids):
+                    raise RuntimeError("Conflicting cleanup intent")
+            return messages
+        messages = {peer: published_message_ids(self.db, self.task, peer, mark) for peer, mark in self.marks.items()}
+        if any(messages.values()):
+            replace_record(self.path, dict(binding=binding, account=verified_account(self.db), messages=messages))
+        else:
+            self.reject()
+        save_candidates(self.db, self.task, messages)
+        return messages
+
+    def reject(self):
+        self.path.unlink(missing_ok=True)
+
+
 def save_pending(db: Path, messages: dict[str, list[int]]):
     replace_record(evidence_dir(db) / "pending.json", dict(messages=messages))
 
@@ -63,6 +101,7 @@ class CleanupLedger:
 
     def __init__(self, keep_messages: bool = False, keep_dirs: bool = False, db_path: Path | None = None) -> None:
         self._messages: dict[str, list[int]] = {}
+        self._setup: dict[tuple[str, int], set[str]] = {}
         self._watermarks: dict[str, int] = {}
         self._db_path = db_path
         self._tasks: dict[str, dict[str, int]] = {}
@@ -73,11 +112,17 @@ class CleanupLedger:
     def register_message(self, chat_ref: str, msg_id: int) -> None:
         self._messages.setdefault(chat_ref, []).append(msg_id)
 
+    def register_setup(self, chat_ref: str, msg_id: int):
+        self.register_message(chat_ref, msg_id)
+        self._setup[(chat_ref, msg_id)] = set()
+
     def register_watermark(self, chat_ref: str, max_id: int) -> None:
         """记录起始水位，防止清理复用的旧卡片。水位本身不能确认归属。"""
         self._watermarks[chat_ref] = max_id
 
-    def register_task(self, task_id: str) -> None:
+    def register_task(self, task_id: str, *, sources=()) -> None:
+        for source in sources:
+            self._setup[source].add(task_id)
         self._tasks.setdefault(task_id, self._watermarks.copy())
 
     def register_dir(self, path: Path) -> None:
@@ -89,6 +134,7 @@ class CleanupLedger:
         if cancelled.status_code not in (404, 409):
             cancelled.raise_for_status()
         for attempt in range(4):
+            intent = None
             candidates = {}
             if self._db_path is not None:
                 report = inventory_for(self._db_path, task_id)
@@ -99,11 +145,12 @@ class CleanupLedger:
                 if report.holds or any(r.kind in ("stage", "gone-stage") for r in report.rows):
                     raise RuntimeError("Retain scratch for review")
             if self._db_path is not None and not self._keep_messages:
-                for chat_ref, mark in marks.items():
-                    candidates[chat_ref] = published_message_ids(self._db_path, task_id, chat_ref, mark)
-                save_candidates(self._db_path, task_id, candidates)
+                intent = TaskDeletion(self._db_path, task_id, marks)
+                candidates = intent.prepare(report)
             deleted = api.delete(f"/api/tasks/{task_id}")
             # A cancelled executor can briefly hold the task row while finishing.
+            if intent and deleted.status_code in (400, 409):
+                intent.reject()
             if deleted.status_code in (400, 409) and attempt < 3:
                 await asyncio.sleep(1)
                 continue
@@ -131,28 +178,35 @@ class CleanupLedger:
 
         if self._db_path is not None and not self._keep_messages:
             save_pending(self._db_path, self._messages)
-        if self._tasks:
-            return
+        await self._flush_messages(reader)
+        self.flush_dirs()
 
+    async def _flush_messages(self, reader):
         # 3. 消息删除 (集合去重)
         if reader is not None and self._messages and not self._keep_messages:
             for chat_ref, msg_ids in list(self._messages.items()):
-                unique_ids = sorted(set(msg_ids))
+                unique_ids = sorted(
+                    mid
+                    for mid in set(msg_ids)
+                    if not self._tasks
+                    or ((chat_ref, mid) in self._setup and not self._setup[(chat_ref, mid)].intersection(self._tasks))
+                )
                 if not unique_ids:
                     continue
                 try:
                     chat_entity = await reader.resolve_chat(chat_ref)
                     await reader.delete_messages(chat_entity, unique_ids)
-                    del self._messages[chat_ref]
+                    remaining = set(msg_ids) - set(unique_ids)
+                    if remaining:
+                        self._messages[chat_ref] = sorted(remaining)
+                    else:
+                        del self._messages[chat_ref]
                     if self._db_path is not None:
                         save_pending(self._db_path, self._messages)
                 except Exception as exc:
                     logger.warning("清理频道消息失败 (chat=%s, ids=%s): %s", chat_ref, unique_ids, exc)
         elif self._messages and not self._keep_messages:
             logger.warning("缺少 reader，保留未清理的测试消息: %s", self._messages)
-
-        # 4. 目录清理
-        self.flush_dirs()
 
     def check_finished(self) -> None:
         messages = {} if self._keep_messages else self._messages

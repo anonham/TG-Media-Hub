@@ -166,3 +166,54 @@ async def test_ui_repeated_resolution_failure_preserves_retry_set(monkeypatch):
     assert (db.parent / "retain").exists()
     assert state["owned_ids"] == {101}
     reader.delete_messages.assert_not_awaited()
+
+
+@pytest.mark.parametrize("ui_mode", [False, True])
+async def test_lost_delete_ack(monkeypatch, ui_mode):
+    from e2e_ui import test_ui_tasks as ui
+
+    seed_receipts(monkeypatch)
+    db = Path(settings.DB_PATH)
+
+    def lost(*args):
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE publish_history SET task_id=NULL WHERE task_id='ours'")
+            cur.execute("DELETE FROM task_queue WHERE id='ours'")
+        raise TimeoutError
+
+    if ui_mode:
+        monkeypatch.setattr(ui, "_http_request_sync", lost)
+        with pytest.raises(TimeoutError):
+            await ui._delete_task_row_async("ours", db, "chat", 100)
+        monkeypatch.setattr(ui, "_http_request_sync", lambda *a: (404, {}))
+        assert await ui._delete_task_row_async("ours", db, "chat", 100) == (True, "", [101, 103])
+    else:
+        api = MagicMock()
+        api.post.return_value = response(404)
+        api.delete.side_effect = lost
+        ledger = CleanupLedger(db_path=db)
+        ledger.register_watermark("chat", 100)
+        ledger.register_task("ours")
+        reader = AsyncMock()
+        reader.resolve_chat.return_value = "entity"
+        await ledger.flush_async(api, reader)
+        reader.delete_messages.assert_not_awaited()
+        api.delete.side_effect = None
+        api.delete.return_value = response(404)
+        await ledger.flush_async(api, reader)
+        reader.delete_messages.assert_awaited_once_with("entity", [101, 103])
+        ledger.check_finished()
+
+
+async def test_unrelated_setup_cleanup():
+    ledger = CleanupLedger()
+    ledger.register_setup("peer", 1)
+    ledger.register_setup("peer", 2)
+    ledger.register_message("peer", 3)
+    ledger.register_task("active", sources=[("peer", 1)])
+    reader = AsyncMock()
+    reader.resolve_chat.return_value = "entity"
+    await ledger.flush_async(reader=reader)
+    reader.delete_messages.assert_awaited_once_with("entity", [2])
+    with pytest.raises(RuntimeError, match="active"):
+        ledger.check_finished()

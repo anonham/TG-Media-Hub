@@ -214,7 +214,7 @@ def test_runtime_aliases_and_container_defaults(tmp_path):
     for name in ("tg_service.lock", "tg_service.db", "userbot_session.session"):
         (data / name).write_bytes(b"decoy")
     env = dict(env_gate.isolated_env(), PIKPAK_DIR="/app/data/.pikpak", PIKPAK_META_DIR="/app/data/upload_meta")
-    for value in (".", "data", "scratch/../data/sub", "downloads"):
+    for value in (".", "data", "scratch/../data/sub", "downloads", "static/runtime"):
         result = subprocess.run(
             [sys.executable, "-c", "import app.config"],
             cwd=tmp_path,
@@ -317,3 +317,43 @@ def test_layer_rejects_links_even_after_valid_file(tmp_path, link):
         put(archive, "layer.tar", layer.getvalue())
     with pytest.raises(ValueError, match="Non-regular"):
         check_image(path)
+
+
+@pytest.mark.parametrize(
+    "name", ["downloads", "logs", "e2e_capture", "tg_service.db", "userbot_session.session", "tg_service.lock"]
+)
+def test_runtime_child_alias(tmp_path, name):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.py").write_bytes((ROOT / "app/config.py").read_bytes())
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    target = tmp_path / "decoy"
+    link = scratch / name
+    if "." in name:
+        target.write_bytes(b"fixture")
+        os.link(target, link)
+    else:
+        target.mkdir()
+        if os.name == "nt":
+            subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path scratch/"
+                    + name
+                    + " -Target (Resolve-Path decoy).Path | Out-Null",
+                ],
+                cwd=tmp_path,
+                check=True,
+            )
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.config"],
+        cwd=tmp_path,
+        env=dict(env_gate.isolated_env(), TG_RUNTIME_DIR="scratch"),
+        capture_output=True,
+    )
+    assert result.returncode and b"Unsafe runtime" in result.stderr

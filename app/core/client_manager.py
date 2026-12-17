@@ -149,6 +149,8 @@ def _resolve_session_target_sync(raw_session_file: str) -> str:
     if session_base.endswith(".session"):
         session_base = session_base[:-8]
     data_session = os.path.join(settings.DATA_DIR, f"{session_base}.session")
+    if settings.TG_RUNTIME_DIR:
+        return os.path.join(settings.DATA_DIR, session_base)
     base_session = os.path.join(settings.BASE_DIR, f"{session_base}.session")
     if (
         os.path.exists(data_session)
@@ -164,7 +166,7 @@ def _remove_session_files_sync(account_id: int, session_file_name: str) -> None:
     clean_name = os.path.basename(session_file_name)
     if not clean_name.endswith(".session"):
         clean_name = f"{clean_name}.session"
-    for target_dir in (settings.DATA_DIR, settings.BASE_DIR):
+    for target_dir in settings.session_dirs:
         session_path = os.path.join(target_dir, clean_name)
         if os.path.exists(session_path):
             os.remove(session_path)

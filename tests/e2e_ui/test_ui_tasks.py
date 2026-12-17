@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shutil
 import time
 import urllib.error
 import urllib.request
@@ -24,9 +23,10 @@ from typing import Any
 
 import pytest
 from e2e_live.harness.cleanup import published_message_ids
+from e2e_live.harness.receipts import inventory_for
 from playwright.async_api import Page, expect
 
-from .conftest import _reader_creds, _userbot_session_candidates
+from .conftest import _reader_creds
 from .helpers import (
     BACKEND_BASE_URL,
     MOBILE_DOM_PROBE_JS,
@@ -183,6 +183,11 @@ async def _cleanup_live_tasks(
     remaining_ids: list[str] = []
     for tid in task_ids:
         try:
+            if db_path is not None:
+                report = inventory_for(db_path, tid)
+                report.save(db_path.parent.with_suffix(".inventory.jsonl"))
+                if report.holds or any(r.kind == "stage" for r in report.rows):
+                    raise RuntimeError("Retain unresolved task")
             if db_path is not None and mark is not None:
                 ids = published_message_ids(db_path, tid, ui_target_chat, mark)
                 _live_state["owned_ids"].update(ids)
@@ -203,7 +208,7 @@ async def _cleanup_live_tasks(
 
     # 保留失败的 ID，供会话级清理重试。外部服务没有对应的 scratch 回执。
     owned = _live_state["owned_ids"]
-    if owned and tg_reader is not None:
+    if owned and tg_reader is not None and not remaining_ids:
         chat_entity = await tg_reader.resolve_chat(ui_target_chat)
         await tg_reader.delete_messages(chat_entity, sorted(owned))
         owned.clear()
@@ -214,6 +219,8 @@ async def _cleanup_live_tasks(
         _live_state["mark"] = None
 
     if cleanup_errors:
+        if db_path is not None:
+            (db_path.parent / "retain").touch()
         raise RuntimeError("实网任务/频道消息清理未完全成功: " + "; ".join(cleanup_errors))
 
 
@@ -248,21 +255,17 @@ async def _fallback_cleanup_async(ui_scratch_dir: Path, db_path: Path | None) ->
 
     chat_ref = _live_state["target_chat"]
     reader = None
-    session_copy = ui_scratch_dir / "ui_fallback_cleanup.session"
     try:
         if db_path is not None:
-            candidates = _userbot_session_candidates(ui_scratch_dir)
             creds = _reader_creds()
-            if candidates and creds is not None:
-                shutil.copy2(candidates[0], session_copy)
-                reader = tg_reader_mod.TgReader(session_copy, *creds)
+            if creds:
+                reader = tg_reader_mod.TgReader(ui_scratch_dir / "reader.session", *creds)
     finally:
         try:
             await _cleanup_live_tasks(reader, chat_ref, db_path)
         finally:
             if reader is not None:
                 await reader.aclose()
-                session_copy.unlink(missing_ok=True)
 
 
 def _is_last_live_test(request: pytest.FixtureRequest) -> bool:

@@ -8,11 +8,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .db_readonly import connect_ro
+from .receipts import has_other_owner, inventory_for
 
 if TYPE_CHECKING:
     from .api_client import LiveApiClient
@@ -22,20 +21,15 @@ logger = logging.getLogger(__name__)
 
 
 def published_message_ids(db_path: Path, task_id: str, chat_ref: str, after: int) -> list[int]:
-    """Only receipts from this task and destination can authorize a deletion."""
-    with closing(connect_ro(db_path)) as conn:
-        rows = conn.execute(
-            """
-            SELECT tg_message_id FROM publish_history
-             WHERE task_id = :task AND target_chat_id = :chat AND tg_message_id > :mark
-            UNION SELECT placeholder_msg_id FROM placeholder_slots
-             WHERE task_id = :task AND target_chat_id = :chat AND placeholder_msg_id > :mark
-            UNION SELECT real_msg_id FROM placeholder_slots
-             WHERE task_id = :task AND target_chat_id = :chat AND real_msg_id > :mark
-            """,
-            {"task": task_id, "chat": chat_ref, "mark": after},
-        )
-        return [row[0] for row in rows]
+    """Conservative legacy cleanup. #85 requires separate direct-send evidence in RoundLedger."""
+    report = inventory_for(db_path, task_id)
+    if report.holds:
+        raise RuntimeError("Unresolved delivery or dependency")
+    blocked = {(r.peer, r.mid) for r in report.rows if r.kind in ("edit", "stage", "retired-stage", "unknown")}
+    ids = {r.mid for r in report.rows if r.peer == chat_ref and r.mid > after and (r.peer, r.mid) not in blocked}
+    if any(has_other_owner(db_path, task_id, chat_ref, mid) for mid in ids):
+        raise RuntimeError("Conflicting owners")
+    return sorted(ids)
 
 
 class CleanupLedger:
@@ -69,6 +63,14 @@ class CleanupLedger:
         if cancelled.status_code not in (404, 409):
             cancelled.raise_for_status()
         for attempt in range(4):
+            if self._db_path is not None:
+                report = inventory_for(self._db_path, task_id)
+                report.save(self._db_path.parent.with_suffix(".inventory.jsonl"))
+                if "active" in report.holds and attempt < 3:
+                    await asyncio.sleep(1)
+                    continue
+                if report.holds or any(r.kind == "stage" for r in report.rows):
+                    raise RuntimeError("Retain scratch for review")
             if self._db_path is not None and not self._keep_messages:
                 for chat_ref, mark in marks.items():
                     for msg_id in published_message_ids(self._db_path, task_id, chat_ref, mark):
@@ -96,6 +98,9 @@ class CleanupLedger:
                     del self._tasks[task_id]
                 except Exception as exc:
                     logger.warning("清理任务行失败 (task=%s): %s", task_id, exc)
+
+        if self._tasks:
+            return
 
         # 3. 消息删除 (集合去重)
         if reader is not None and self._messages and not self._keep_messages:
@@ -125,7 +130,7 @@ class CleanupLedger:
         self.flush_dirs()
 
     def flush_dirs(self) -> None:
-        if self._keep_dirs:
+        if self._keep_dirs or self._tasks or (self._messages and not self._keep_messages):
             return
         for path in list(self._dirs):
             shutil.rmtree(path, ignore_errors=True)

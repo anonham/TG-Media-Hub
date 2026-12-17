@@ -13,6 +13,25 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
+from e2e_live.harness import env_gate
+
+# app.config reads dotenv and creates directories at import time, including in spawned interpreters.
+_RUN_DIR = Path(_TESTS_DIR) / ".tmp" / f"run_{uuid.uuid4().hex}"
+for _line in (Path(_TESTS_DIR).parent / ".env.example").read_text(encoding="utf-8").splitlines():
+    _key, _, _ = _line.lstrip("# ").partition("=")
+    if _key.isidentifier() and _key.isupper():
+        os.environ.pop(_key, None)
+for _key in (*env_gate.DEFAULTS, "E2E_CONFIG_LOADED", "TG_API_KEY"):
+    os.environ.pop(_key, None)
+os.environ.update(
+    TG_RUNTIME_DIR=str(_RUN_DIR),
+    TG_API_ID="1",
+    TG_API_HASH="dummy",
+    TG_BOT_TOKENS="1:dummy",
+    API_KEY="testkey",
+    PIKPAK_DIR=str(_RUN_DIR / ".pikpak"),
+)
+
 from app.config import settings
 from app.core.pipeline.models import BreathingPolicy, PublishContext
 from app.db.database import init_db
@@ -58,7 +77,6 @@ PublishContext.__init__ = _patched_publish_context_init
 # 否则首个测试模块导入即触发 app/main.py 的 configure_logging(), dictConfig 单次 guard 下
 # RotatingFileHandler 会向真实 data/logs/app.log 落盘。落点沿用 tmp_dir 同款 os.makedirs 模式
 # (继承父目录 ACL, 避免 tempfile.mkdtemp 在 Windows 沙箱下的严格 ACL 问题)。
-_RUN_DIR = Path(_TESTS_DIR) / ".tmp" / f"run_{uuid.uuid4().hex}"
 _TEST_LOG_DIR = str(_RUN_DIR / "logs")
 os.makedirs(_TEST_LOG_DIR, exist_ok=True)
 settings.LOG_DIR = _TEST_LOG_DIR
@@ -70,8 +88,25 @@ from app.services.executor_registry import register_default_executors
 register_default_executors()
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--e2e-config", action="store_true", help="Load tests/e2e_live/.env for explicitly selected legacy tests"
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Register StarletteDeprecationWarning filter only when the installed Starlette defines it."""
+    if config.getoption("--e2e-config"):
+        if (
+            os.environ.get("CI")
+            or os.environ.get("PYTEST_XDIST_WORKER")
+            or not any(os.environ.get(k) == "1" for k in ("E2E_LIVE", "E2E_UI"))
+        ):
+            raise pytest.UsageError("Explicit E2E switch required outside CI and xdist")
+        values = env_gate.load_config(Path(_TESTS_DIR) / "e2e_live/.env")
+        if values.get("E2E_SCENARIO"):
+            raise pytest.UsageError("Use the dedicated scenario runner, never the legacy pytest suite")
+        os.environ.update(values, E2E_CONFIG_LOADED="1")
     import starlette.exceptions as starlette_exc
 
     if hasattr(starlette_exc, "StarletteDeprecationWarning"):

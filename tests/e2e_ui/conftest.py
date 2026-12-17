@@ -30,7 +30,7 @@ _REPO_ROOT = _PACKAGE_DIR.parents[1]
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """门控纪律: 默认自动全部 skip，Mocked UI 套件支持 E2E_UI_MOCKED=1 或 E2E_UI=1; Live UI 套件要求 E2E_UI=1."""
-    is_ui_enabled = os.environ.get("E2E_UI") == "1"
+    is_ui_enabled = env_gate.enabled("E2E_UI")
     is_mocked_enabled = is_ui_enabled or os.environ.get("E2E_UI_MOCKED") == "1"
     is_xdist = bool(os.environ.get("PYTEST_XDIST_WORKER"))
 
@@ -76,7 +76,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) ->
 @pytest.fixture(scope="session")
 def ui_gate() -> None:
     """会话级双重门禁兜底."""
-    if os.environ.get("E2E_UI") != "1" and os.environ.get("E2E_UI_MOCKED") != "1":
+    if not env_gate.enabled("E2E_UI") and os.environ.get("E2E_UI_MOCKED") != "1":
         pytest.skip("E2E_UI 或 E2E_UI_MOCKED 未设置 (默认 skip)")
     if os.environ.get("PYTEST_XDIST_WORKER"):
         pytest.skip("UI E2E 套件禁止 xdist")
@@ -160,11 +160,14 @@ async def _teardown_bound(coro: Any, limit: float) -> None:
 
 @pytest.fixture(scope="session")
 def ui_scratch_dir(ui_gate: None) -> Iterator[Path]:
-    """scratch DATA_DIR: 克隆真实 data/ 至 tests/tmp/ 并预置种子文件与观测目录."""
+    """scratch DATA_DIR: 新建空库至 tests/tmp/ 并预置种子文件与观测目录."""
     stamp = uuid.uuid4().hex
     dest = _REPO_ROOT / "tests" / "tmp" / f"e2e_ui_{stamp}"
-    scratch_env.clone_source_data(dest)
+    with scratch_env.managed_scratch(dest, resolve_ui_target_chat()):
+        yield from _seed_ui(dest, stamp)
 
+
+def _seed_ui(dest: Path, stamp: str) -> Iterator[Path]:
     downloads = dest / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     base = local_samples.ensure_v3_base()
@@ -192,7 +195,6 @@ def ui_scratch_dir(ui_gate: None) -> Iterator[Path]:
     yield dest
 
     if not env_gate.keep_scratch():
-        shutil.rmtree(dest, ignore_errors=True)
         for folder_path in folders.values():
             shutil.rmtree(folder_path, ignore_errors=True)
 
@@ -257,7 +259,7 @@ def ui_frontend_server(ui_backend_server: Any, ui_scratch_dir: Path) -> Iterator
 
     pnpm_bin = shutil.which("pnpm") or shutil.which("pnpm.cmd") or "pnpm"
     cmd = [pnpm_bin, "run", "dev", "--", "--port", str(port), "--strictPort"]
-    vite_env = os.environ.copy()
+    vite_env = env_gate.isolated_env()
     vite_env["VITE_BACKEND_URL"] = str(ui_backend_server.base_url)
     vite_log_path = ui_scratch_dir / "vite_stdout.log"
     with open(vite_log_path, "wb") as log_file:
@@ -299,7 +301,7 @@ _PLACEHOLDER_CHATS = {"", "telegram", "-1009000000010"}
 
 
 def resolve_ui_target_chat() -> str:
-    """按优先级解析测试频道引用: E2E_UI_TARGET_CHAT -> E2E_LIVE_TARGET_CHAT -> .env TEST_CHANNEL_LINK."""
+    """按优先级解析测试频道引用: E2E_UI_TARGET_CHAT -> E2E_LIVE_TARGET_CHAT -> 测试模板 TEST_CHANNEL_LINK."""
     raw = os.environ.get("E2E_UI_TARGET_CHAT", "").strip() or (env_gate.target_chat() or "")
     chat_ref = env_gate.chat_ref_from_link(raw)
     if chat_ref in _PLACEHOLDER_CHATS:
@@ -313,40 +315,18 @@ def ui_target_chat(ui_gate: None) -> str:
     chat_ref = resolve_ui_target_chat()
     if not chat_ref:
         pytest.fail(
-            "未配置有效的 UI E2E 测试频道 (Fail Closed): 请在 .env 中设置真实的 TEST_CHANNEL_LINK，"
+            "未配置有效的 UI E2E 测试频道 (Fail Closed): 请在 tests/e2e_live/.env 中设置真实的 TEST_CHANNEL_LINK，"
             "或通过环境变量 E2E_UI_TARGET_CHAT / E2E_LIVE_TARGET_CHAT 显式指定"
         )
     return chat_ref
 
 
 def _reader_creds() -> tuple[int, str] | None:
-    from app import config as app_config
-
-    s = app_config.settings
-    if not s.API_ID or not s.API_HASH:
+    api_id = os.environ.get("E2E_TG_API_ID")
+    api_hash = os.environ.get("E2E_TG_API_HASH")
+    if not api_id or not api_hash:
         return None
-    return s.API_ID, s.API_HASH
-
-
-def _userbot_session_candidates(scratch_data_dir: Path) -> list[Path]:
-    candidates: list[Path] = []
-    warm = scratch_data_dir / "_live_reader_warm.session"
-    if warm.exists():
-        candidates.append(warm)
-    default = scratch_env.find_session_file(scratch_data_dir)
-    if default is not None:
-        candidates.append(default)
-    reserved = {
-        "live_reader.session",
-        "live_cleanup.session",
-        "live_stage.session",
-        "_live_reader_warm.session",
-    }
-    for item in sorted(scratch_data_dir.glob("*.session")):
-        if item.name in reserved or item.name.startswith("bot_pool"):
-            continue
-        candidates.append(item)
-    return candidates
+    return int(api_id), api_hash
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -354,48 +334,17 @@ async def tg_reader(ui_gate: None, ui_scratch_dir: Path, ui_target_chat: str) ->
     """函数级 Telethon 只读客户端，支持测试频道消息水位捕获与清理."""
     from e2e_live.harness import tg_reader as tg_reader_mod
 
-    candidates = _userbot_session_candidates(ui_scratch_dir)
-    if not candidates:
-        pytest.skip("scratch 无可用 session 文件")
     creds = _reader_creds()
     if creds is None:
         pytest.skip("TG_API_ID/TG_API_HASH 缺失")
 
-    warm_file = ui_scratch_dir / "_live_reader_warm.session"
-    chosen_candidate: Path | None = warm_file if warm_file.exists() else None
-
-    if chosen_candidate is None:
-        for cand in candidates:
-            test_copy = ui_scratch_dir / f"ui_test_probe_{cand.stem}_{int(time.time() * 1000)}.session"
-            shutil.copy2(cand, test_copy)
-            probe_reader = tg_reader_mod.TgReader(test_copy, *creds)
-            try:
-                await probe_reader.connect()
-                await probe_reader.resolve_chat(ui_target_chat)
-                chosen_candidate = cand
-                shutil.copy2(test_copy, warm_file)
-                break
-            except Exception:
-                continue
-            finally:
-                await probe_reader.aclose()
-                if test_copy.exists():
-                    test_copy.unlink(missing_ok=True)
-
-    if chosen_candidate is None:
-        pytest.skip(f"无任何 userbot 会话可解析测试频道 {ui_target_chat}")
-
-    session_copy = ui_scratch_dir / f"ui_reader_{int(time.time() * 1000)}.session"
-    shutil.copy2(warm_file if warm_file.exists() else chosen_candidate, session_copy)
-    reader = tg_reader_mod.TgReader(session_copy, *creds)
+    reader = tg_reader_mod.TgReader(ui_scratch_dir / "reader.session", *creds)
     await reader.connect()
     try:
         yield reader
     finally:
         # 收尾硬化: Telethon 断连在传输异常时可能永久挂起 — 超时后放弃 (残留 session 文件随后清理)
         await _teardown_bound(reader.aclose(), 15.0)
-        if session_copy.exists():
-            session_copy.unlink(missing_ok=True)
 
 
 # ── 纯异步 Playwright 夹具族 (Session 级浏览器复用 + Function 级 Context 隔离) ──────────

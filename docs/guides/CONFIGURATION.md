@@ -10,6 +10,7 @@
 
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
+| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效，替换 data 目录，下载写入其 downloads 子目录，并跳过根 .env |
 | `TG_API_ID` | `int` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 编号（在 [my.telegram.org](https://my.telegram.org) 申请） |
 | `TG_API_HASH` | `str` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 密匙 |
 | `TG_BOT_TOKENS` | `str` | **是** | `""` | `app/core/client_manager.py` | 辅助 Bot 令牌列表，逗号分隔（推荐配置 4 个 Bot）。用于正式媒体发布轮换与小文件分流 |
@@ -98,10 +99,6 @@
 | `PIKPAK_UPLOAD_IN_FLIGHT` | `int` | 否 | `1` | `app/core/pipeline/engines.py` | PikPak 单连接在途未确认分块数（稳健档：1） |
 | `PIKPAK_PREFETCH_CONCURRENCY` | `int` | 否 | `3` | `app/core/pipeline/engines.py` | HTTP Range 预拉取并发协程数 |
 | `PIKPAK_PROXY_URL` | `str` | 否 | `None` | `app/services/pikpak_service.py`、`app/core/cdn_transport.py` | PikPak CLI 和控制面 CDN 探测的可选 HTTP/SOCKS5 代理地址。启用代理时跳过远程封面图片下载，发布可继续。发布时的原样上传和 MPEG-TS 整文件重封装均直连 CDN 读取媒体，并忽略环境代理。 |
-| `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/core/e2e_capture.py` | E2E 捕获/取证模式：开启后为超限流式切片发布逐条目留存三份证据（源快照 / 切分产物 / TG 镜像）到 `E2E_CAPTURE_DIR`，供离线对比（`scripts/e2e_tg_mirror.py` + `scripts/e2e_compare.py`）。生产模式语义与零盘承诺完全不变；改开关需重启服务；磁盘成本约 3 倍源体积/条目，手动清理 |
-| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/core/e2e_capture.py` | 捕获证据根目录，布局 `<task_id>/<item_id>/`（manifest.json + source/ + parts/ + tg_mirror/） |
-| `TEST_CHANNEL_LINK` | `str` | 否 | `None` | `tests/e2e_live/` / `tests/e2e_ui/` | E2E 测试专用目标频道链接（运行时不参与业务） |
-| `TEST_SAMPLE_FOLDER` | `str` | 否 | `None` | `tests/` | 本地测试专用样本目录路径（运行时不参与业务） |
 
 ---
 
@@ -125,3 +122,44 @@
    若未配置 `SECRET_KEY`，系统使用 `DATA_DIR/.web_2fa_secret` 中的持久化密钥。轮换 `API_KEY` 后，已签发的 Web 2FA JWT 仍在原 24 小时有效期内有效。轮换显式签名密钥，或更换或删除持久化密钥文件使服务改用新密钥后，旧 JWT 将无法通过验签，需重新完成 2FA。
 4. **`PIKPAK_RING_BUFFER_MB` 与容器内存限额（`mem_limit`）联合规划**：
    应用在容器内不对宿主机或 cgroup 内存配额做隐式硬编码假设。VSSE / Provider 上传（`SlidingWindowRingBuffer`）与 PikPak fMP4 分卷代理（`LocalPagedRangeProxy` 共享页池，常规页 `2 MiB`，不超过 `32 MiB` 的源使用 `256 KiB` 页）均按生效的 `pikpak_ring_buffer_mb` 逐实例独立分配 L1 缓存（叠加在 Python / FFmpeg 约 `200~250 MiB` 基础 RSS 之上）。在 `1024 MiB`（`1 GiB`）等紧凑容器限额且并发任务数 $\ge 2$ 的场景下，请优先在控制台「系统设置」将 `pikpak_ring_buffer_mb` 下调至 `16~32`（按第 2 条优先级规则，`.env` 中的 `PIKPAK_RING_BUFFER_MB` 仅在首次建库时作为种子生效，已有部署改 `.env` 不会覆盖库内值；而在 `.env` 中设 `PIKPAK_ENABLE_RING_BUFFER=false` 可在重建容器后直接生效）并控制并发，避免触发 OOM Kill（详见 [生产部署指南](DEPLOYMENT.md) §1.3）。
+
+## 独立测试配置
+
+以下仅列 [测试模板](../../tests/e2e_live/.env.example)。开关 E2E_LIVE、E2E_UI 只能由进程显式提供。取证模块随业务打包，默认关闭，启用后磁盘开销约三倍源大小。详见 [测试指南](../testing/E2E_GUIDE.md)。
+
+| 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| `TEST_CHANNEL_LINK` | `str` | 否 | `""` | `tests/e2e_live/` | 测试频道链接 |
+| `TEST_SAMPLE_FOLDER` | `str` | 否 | `""` | `tests/e2e_live/` | 本地样本目录 |
+| `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `tests/e2e_live/` | 捕获取证 |
+| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `tests/e2e_live/` | 捕获目录，启动器固定在 scratch 内 |
+| `E2E_TG_API_ID` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API ID |
+| `E2E_TG_API_HASH` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API Hash |
+| `E2E_TG_BOT_TOKENS` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 Bot 池 |
+| `E2E_TG_DEFAULT_PHONE` | `str` | 否 | `""` | `tests/e2e_live/` | 专用绑定号码 |
+| `E2E_PIKPAK_TOKEN` | `str` | 否 | `""` | `tests/e2e_live/` | 专用源凭据 |
+| `E2E_SENDER` | `str` | 否 | `""` | `tests/e2e_live/` | 显式发送身份 |
+| `E2E_STAGE_CHANNEL` | `str` | 否 | `""` | `tests/e2e_live/` | 独立暂存频道 |
+| `E2E_SCENARIO` | `str` | 否 | `""` | `tests/e2e_live/` | B / C / D / E |
+| `E2E_MAX_BYTES` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮字节预算 |
+| `E2E_MAX_SECONDS` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮时间预算 |
+| `E2E_MAX_MESSAGES` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮消息预算 |
+| `E2E_EVIDENCE_DIR` | `str` | 否 | `""` | `tests/e2e_live/` | 私有证据目录 |
+| `E2E_INJECTION` | `str` | 否 | `none` | `tests/e2e_live/` | 模拟注入点 |
+| `E2E_LIVE_TARGET_CHAT` | `str` | 否 | `""` | `tests/e2e_live/` | 发布目标 |
+| `E2E_LIVE_SAMPLE_DIR` | `str` | 否 | `""` | `tests/e2e_live/` | 样本目录 |
+| `E2E_LIVE_PIKPAK_REMOTE_DIR` | `str` | 否 | `""` | `tests/e2e_live/` | 远端样本目录 |
+| `E2E_LIVE_FORWARD_TARGET` | `str` | 否 | `""` | `tests/e2e_live/` | 转发目标 |
+| `E2E_LIVE_LOCAL_SAMPLES` | `str` | 否 | `""` | `tests/e2e_live/` | 合成样本根 |
+| `E2E_LIVE_DATA_DIR` | `str` | 否 | `""` | `tests/e2e_live/` | 独立数据目录 |
+| `E2E_LIVE_KEEP_SCRATCH` | `bool` | 否 | `false` | `tests/e2e_live/` | 保留现场 |
+| `E2E_LIVE_KEEP_MSGS` | `bool` | 否 | `false` | `tests/e2e_live/` | 保留消息 |
+| `E2E_LIVE_CAPTURE` | `bool` | 否 | `false` | `tests/e2e_live/` | 启用捕获 |
+| `E2E_LIVE_MAX_FILE_SIZE_MB` | `int` | 否 | `64` | `tests/e2e_live/` | 普通阈值 MiB |
+| `E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB` | `int` | 否 | `128` | `tests/e2e_live/` | Premium 阈值 MiB |
+| `E2E_LIVE_HOST` | `str` | 否 | `127.0.0.1` | `tests/e2e_live/` | 回环地址 |
+| `E2E_LIVE_BASE_URL` | `str` | 否 | `""` | `tests/e2e_live/` | 外部后端 |
+| `E2E_UI_TARGET_CHAT` | `str` | 否 | `""` | `tests/e2e_live/` | UI 目标 |
+| `E2E_UI_BACKEND_URL` | `str` | 否 | `""` | `tests/e2e_live/` | UI 后端 |
+| `E2E_UI_BASE_URL` | `str` | 否 | `""` | `tests/e2e_live/` | UI 前端 |
+| `E2E_UI_HEADLESS` | `bool` | 否 | `true` | `tests/e2e_live/` | 无头浏览器 |

@@ -38,7 +38,19 @@ def _read_defaults(root: Path) -> dict[str, tuple[str, str]]:
             shutil.copyfile(root / source, sandbox / source)
         settings = runpy.run_path(str(sandbox / config))["settings"]
         gate = runpy.run_path(str(sandbox / harness))
-        auxiliary = {"TEST_CHANNEL_LINK": gate["target_chat"](), "TEST_SAMPLE_FOLDER": gate["sample_dir"]()}
+        auxiliary = dict(gate["DEFAULTS"])
+        auxiliary.update(
+            E2E_LIVE_HOST=gate["server_host"](),
+            E2E_LIVE_MAX_FILE_SIZE_MB=gate["max_file_size_mb"](),
+            E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=gate["premium_max_file_size_mb"](),
+            E2E_CAPTURE_MODE=settings.E2E_CAPTURE_MODE,
+            E2E_CAPTURE_DIR=settings.E2E_CAPTURE_DIR,
+        )
+        template = root / "tests/e2e_live/.env.example"
+        test_values = gate["load_config"](template)
+        test_keys = set(re.findall(r"^([A-Z][A-Z0-9_]+)=", template.read_text(encoding="utf-8"), re.MULTILINE))
+        if test_keys != auxiliary.keys():
+            raise ValueError(f"Test template mismatch: {test_keys ^ auxiliary.keys()}")
 
         dockerfile = (root / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
         docker_env = {}
@@ -50,6 +62,9 @@ def _read_defaults(root: Path) -> dict[str, tuple[str, str]]:
         example = (root / ".env.example").read_text(encoding="utf-8")
         keys = set(re.findall(r"^[ \t#]*([A-Z][A-Z0-9_]+)=", example, re.MULTILINE))
         keys.discard("TG_API_KEY")  # Removed alias, documented outside the defaults table.
+        if keys & test_keys:
+            raise ValueError(f"Test settings in production template: {keys & test_keys}")
+        keys.update(test_keys)
         defaults = {}
         for key in sorted(keys):
             value = auxiliary[key] if key in auxiliary else getattr(settings, SETTING_NAMES.get(key, key))
@@ -59,6 +74,8 @@ def _read_defaults(root: Path) -> dict[str, tuple[str, str]]:
                 value = Path(value).relative_to(sandbox).as_posix()
             kind = type(value).__name__ if value is not None else ("int" if key == "TG_API_ID" else "str")
             display = str(value).lower() if isinstance(value, bool) else str(value)
+            if key in test_keys and display != test_values.get(key, ""):
+                raise ValueError(f"Test default mismatch: {key}")
             defaults[key] = (kind, display if display else '""')
         return defaults
 

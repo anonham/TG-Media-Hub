@@ -35,7 +35,7 @@ def is_document_message(message: Any) -> bool:
 
 
 class TgReader:
-    """复用 scratch 克隆 session 的只读 Telethon 客户端; connect() 由用例按需调用。"""
+    """使用独占测试 session 的只读 Telethon 客户端; connect() 由用例按需调用。"""
 
     def __init__(self, session_file: Path, api_id: int, api_hash: str) -> None:
         self._session_file = session_file
@@ -57,7 +57,7 @@ class TgReader:
         await client.connect()
         if not await client.is_user_authorized():
             await client.disconnect()
-            raise RuntimeError(f"session 未授权: {self._session_file} (克隆源或源服务状态异常)")
+            raise RuntimeError(f"session 未授权: {self._session_file} (测试会话状态异常)")
         self._client = client
 
     async def aclose(self) -> None:
@@ -71,7 +71,7 @@ class TgReader:
 
     @property
     def session_file(self) -> Path:
-        """本实例独占的会话文件路径 (E2E-LIVE-17 mirror 子进程据此复制会话束)。"""
+        """本实例独占的会话文件路径 (E2E-LIVE-17 断开后可交给 mirror 子进程)。"""
         return self._session_file
 
     async def _call(self, fn: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:

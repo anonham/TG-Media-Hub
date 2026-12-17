@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import runpy
 import shutil
 import subprocess
@@ -130,6 +131,7 @@ def config_reference(tmp_path):
         "docs/guides/CONFIGURATION.md",
         "app/config.py",
         "tests/e2e_live/harness/env_gate.py",
+        "tests/e2e_live/.env.example",
         ".env.example",
         "Dockerfile",
     ):
@@ -340,7 +342,7 @@ def test_e2e_compare_task_continues_after_invalid_manifest(tmp_path):
     invalid.write_text("null", encoding="utf-8")
     valid.write_text(json.dumps({"parts": [], "item_id": "keep-me"}), encoding="utf-8")
     with (
-        patch.object(mod.settings, "E2E_CAPTURE_DIR", str(tmp_path)),
+        patch.dict(os.environ, E2E_CAPTURE_DIR=str(tmp_path)),
         patch.object(sys, "argv", ["e2e_compare.py", "--task", root.name]),
         pytest.raises(SystemExit) as exc_info,
     ):
@@ -357,7 +359,7 @@ def test_e2e_compare_exits_two_on_task_scan_error(tmp_path, capsys, error):
     root = tmp_path / "task1"
     root.mkdir()
     with (
-        patch.object(mod.settings, "E2E_CAPTURE_DIR", str(tmp_path)),
+        patch.dict(os.environ, E2E_CAPTURE_DIR=str(tmp_path)),
         patch.object(mod.os, "listdir", side_effect=error),
         patch.object(sys, "argv", ["e2e_compare.py", "--task", root.name]),
         pytest.raises(SystemExit) as exc_info,

@@ -49,7 +49,10 @@ def _load_dotenv(path: str) -> None:
                 os.environ[key] = value
 
 
-_load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+# Process-only override. Isolated instances must never inherit checkout credentials.
+_runtime_dir = os.getenv("TG_RUNTIME_DIR", "").strip()
+if not _runtime_dir:
+    _load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 
 def _optional_str(name: str) -> str | None:
@@ -150,8 +153,15 @@ class Settings:
 
     # 路径与存储配置
     BASE_DIR: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    DOWNLOAD_DIR: str = os.path.join(BASE_DIR, "downloads")
-    DATA_DIR: str = os.path.join(BASE_DIR, "data")
+    TG_RUNTIME_DIR: str = _runtime_dir
+
+    @property
+    def session_dirs(self) -> tuple[str, ...]:
+        """Only ordinary deployments may adopt legacy checkout sessions."""
+        return (self.DATA_DIR,) if self.TG_RUNTIME_DIR else (self.DATA_DIR, self.BASE_DIR)
+
+    DATA_DIR: str = os.path.abspath(_runtime_dir) if _runtime_dir else os.path.join(BASE_DIR, "data")
+    DOWNLOAD_DIR: str = os.path.join(DATA_DIR if _runtime_dir else BASE_DIR, "downloads")
     DB_PATH: str = os.path.join(DATA_DIR, "tg_service.db")
     LOCK_PATH: str = os.path.join(DATA_DIR, "tg_service.lock")
     LOG_DIR: str = os.path.join(DATA_DIR, "logs")

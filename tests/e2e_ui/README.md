@@ -10,20 +10,12 @@
 
 ## 2. 触发方式与环境变量
 
-在仓库根目录下运行：
+仅模拟套件可在常规 CI 运行。真实 UI 需单独授权，按 [隔离与配置指南](../e2e_live/README.md) 准备专用凭据、目标和会话。仅支持自启，不允许 attach。浏览器模式和 UI 目标写在 tests/e2e_live/.env 中。
 
 ```bash
-# 1. 执行全量 UI 测试 (默认无头 Headless 模式)
-E2E_UI=1 uv run pytest tests/e2e_ui/ -v
-
-# 2. 运行单模块 (例如核心导航与表单保持)
-E2E_UI=1 uv run pytest tests/e2e_ui/test_ui_core.py -v
-
-# 3. 开启浏览器可视化窗口 (有头模式，便于实时调试观察)
-E2E_UI=1 E2E_UI_HEADLESS=0 uv run pytest tests/e2e_ui/ -v
-
-# 4. 指定外部前端/后端地址或显式指定测试频道 (默认从 .env 读取 TEST_CHANNEL_LINK)
-E2E_UI=1 E2E_UI_BASE_URL=http://127.0.0.1:5173 E2E_UI_TARGET_CHAT=-100xxxxxxxxxx uv run pytest tests/e2e_ui/ -v
+E2E_UI_MOCKED=1 uv run pytest tests/e2e_ui/test_ui_mocked.py
+# 仅限已授权的具体 UI 模块
+E2E_UI=1 uv run pytest --e2e-config tests/e2e_ui/test_ui_core.py -v
 ```
 
 ## 3. 测试用例矩阵与映射关系

@@ -924,9 +924,10 @@ def test_live_server_uses_same_loopback_for_child_and_probe(tmp_path, monkeypatc
     from e2e_live.harness import scratch_env, server_proc
 
     monkeypatch.setenv("TG_API_KEY", "legacy_test_key_should_not_leak")
-    monkeypatch.setattr(server_proc, "_read_bytes_guarded", lambda _path: None)
     subprocess_start = MagicMock()
     monkeypatch.setattr(server_proc.subprocess, "Popen", subprocess_start)
+    tmp_path = tmp_path / "scratch"
+    scratch_env.new_database(tmp_path)
     server = server_proc.LiveServer(tmp_path, 8500, host)
     server.start()
 

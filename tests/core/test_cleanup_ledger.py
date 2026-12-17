@@ -100,7 +100,7 @@ def test_telethon_session_is_confined(tmp_dir):
     assert isinstance(TelegramClient(MemorySession(), 1, "dummy").session, MemorySession)
 
 
-def test_scratch_clone_rejects_existing_directory(tmp_path, monkeypatch):
+def test_new_database_rejects_existing_directory(tmp_path, monkeypatch):
     from e2e_live.harness import scratch_env
 
     src = tmp_path / "source"
@@ -111,7 +111,5 @@ def test_scratch_clone_rejects_existing_directory(tmp_path, monkeypatch):
     sentinel = dest / "user.session"
     sentinel.write_bytes(b"owned elsewhere")
     with pytest.raises(FileExistsError):
-        scratch_env.clone_source_data(dest)
-    with pytest.raises(ValueError, match="scratch"):
-        scratch_env.clone_source_data(src / "nested")
+        scratch_env.new_database(dest)
     assert sentinel.read_bytes() == b"owned elsewhere"

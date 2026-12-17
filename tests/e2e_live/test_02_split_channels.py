@@ -2,7 +2,7 @@
 E2E-FMP4-01/06, E2E-CFG-10 与 E2E-FLOW-01 客观半边)。
 
 前置 (F10 缺失即 skip, 不算失败):
-- PikPak logged_in (scratch 克隆库内含真实登录态);
+- PikPak logged_in (独立测试配置);
 - E2E_LIVE_PIKPAK_REMOTE_DIR 指向网盘测试目录, 内置附录 B 小样本:
   e2e_F1s.mp4 / e2e_F2s.mp4 / e2e_F3s.mkv / e2e_F6s.mp4 (约 12.5 MiB, 制备命令见
   tests/e2e_live/README.md)。harness 以低阈值注入启动 (,
@@ -26,8 +26,6 @@ import ctypes
 import ctypes.wintypes
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -35,10 +33,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from telethon import utils
 
 from e2e_live.harness import api_client, env_gate, pikpak_probe
 from e2e_live.harness import tg_reader as tg_reader_mod
-from e2e_live.harness.tg_reader import is_document_message, is_video_message
+from e2e_live.harness.receipts import inventory_for
+from e2e_live.harness.volume_assertions import assert_delivery, assert_legacy
 
 pytestmark = [pytest.mark.e2e_live]
 
@@ -313,37 +313,22 @@ def _logs_text(live_api: api_client.LiveApiClient, task_id: str) -> str:
     return pikpak_probe.logs_text(live_api, task_id)
 
 
-def _assert_volume_messages(
-    msgs: list[Any], sample_name: str, *, expect_video: bool, exact_count: int | None = 2
-) -> None:
-    """频道分卷形态断言: 分卷为 "[i/n] 文件名" caption 的消息, n 内部一致。
-
-    raw 通道多分卷无视频属性 (裸 document); VSSE/fMP4 分卷带视频属性与
-    supports_streaming=True (可播视频形态)。
-    exact_count=None 时容忍 fMP4 动态重规划 (PartOversizeError → 2→3 卷), 只要求
-    n >= 2 且 caption 集合与实际卷数自洽。
-    """
-    videos = [m for m in msgs if is_video_message(m)]
-    documents = [m for m in msgs if is_document_message(m)]
-    pool = videos if expect_video else documents
-    n = len(pool)
-    if exact_count is not None:
-        assert n == exact_count, (
-            f"应恰 {exact_count} 条分卷消息 ({'视频' if expect_video else '裸 document'} 形态), 实得 {n}; "
-            f"captions={[(m.text or '')[:60] for m in msgs]}"
+def _check_fmp4(msgs, task_ids, scratch, chat):
+    remaining = {m.id: m for m in msgs}
+    assert len(remaining) == len(msgs)
+    for task in task_ids:
+        inventory = inventory_for(scratch / "tg_service.db", task)
+        ids = [r.mid for r in inventory.rows if r.kind in ("message", "card")]
+        assert set(ids) <= remaining.keys()
+        assert_delivery(
+            [remaining.pop(mid) for mid in ids],
+            inventory,
+            task,
+            utils.get_peer_id(chat),
+            int(os.environ["E2E_SENDER"]),
+            F3S,
         )
-    else:
-        assert n >= 2, (
-            f"应 ≥2 条分卷消息 ({'视频' if expect_video else '裸 document'} 形态), 实得 {n}; "
-            f"captions={[(m.text or '')[:60] for m in msgs]}"
-        )
-    got = {(m.text or "").strip() for m in pool}
-    expected = {f"[{i}/{n}] {sample_name}" for i in range(1, n + 1)}
-    assert got == expected, f"分卷 caption 应为 '[i/n] 文件名' (n={n}): 期望 {expected}, 实得 {got}"
-    if expect_video:
-        assert not documents or all((m.text or "").strip() not in expected for m in documents), (
-            f"分卷不应以裸 document 形态出现: {[(m.text or '')[:60] for m in documents]}"
-        )
+    assert not remaining
 
 
 async def _resolve_chat_or_skip(tg_reader: tg_reader_mod.TgReader, target_chat: str) -> Any:
@@ -392,7 +377,7 @@ async def test_vsse_faststart_split_publish(
     assert "VSSE 分卷发布成功: Part 1/2" in logs and "VSSE 分卷发布成功: Part 2/2" in logs, logs[-2000:]
     assert "⚡ [CIRCUIT BREAKER]" not in logs, "faststart 主样本不应触发熔断降级"
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    _assert_volume_messages(msgs, F1S, expect_video=True)
+    assert_legacy(msgs, F1S, peer=utils.get_peer_id(chat), video=True)
 
 
 async def test_vsse_rear_moov_split_publish(
@@ -430,7 +415,7 @@ async def test_vsse_rear_moov_split_publish(
     assert "⚡ [CIRCUIT BREAKER]" not in logs, "rear-moov 样本不应触发熔断降级"
     assert "VSSE pre-flight 校验未通过" not in logs, "rear-moov 样本不应被 preflight 改道 fMP4"
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    _assert_volume_messages(msgs, F2S, expect_video=True)
+    assert_legacy(msgs, F2S, peer=utils.get_peer_id(chat), video=True)
 
 
 async def test_vsse_hevc_whitelist_publish(
@@ -468,7 +453,7 @@ async def test_vsse_hevc_whitelist_publish(
     assert "VSSE pre-flight 校验未通过" not in logs, "HEVC/AC3 以外的白名单组合不应被 preflight 改道"
     assert "安全降级至 raw" not in logs, "HEVC 不应触发 raw 物理分卷降级"
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    _assert_volume_messages(msgs, F6S, expect_video=True)
+    assert_legacy(msgs, F6S, peer=utils.get_peer_id(chat), video=True)
 
 
 async def test_fmp4_mkv_ac3_publish(
@@ -508,7 +493,7 @@ async def test_fmp4_mkv_ac3_publish(
     # 动态重规划 (PartOversizeError → 2→3 卷) 属设计行为, 卷数容忍。
     assert "⚡ [CIRCUIT BREAKER]" not in logs, "fmp4_universal 直连路由不应出现 VSSE 熔断"
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    _assert_volume_messages(msgs, F3S, expect_video=True, exact_count=None)
+    _check_fmp4(msgs, [task_id], scratch_data_dir, chat)
 
 
 async def test_raw_split_document_form(
@@ -546,7 +531,7 @@ async def test_raw_split_document_form(
     assert "🎬 fMP4 切片完成" not in logs, "raw 策略不应产生 fMP4 封装日志"
     assert "⚡ [CIRCUIT BREAKER]" not in logs
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    _assert_volume_messages(msgs, F1S, expect_video=False)
+    assert_legacy(msgs, F1S, peer=utils.get_peer_id(chat), video=False)
 
 
 async def test_ffmpeg_global_concurrency_cap(
@@ -589,24 +574,7 @@ async def test_ffmpeg_global_concurrency_cap(
     # 卷级证据以频道消息为准 ("🎬 fMP4 切片完成" 只写应用 logger, 见 LIVE-10); 3 任务
     # 各 ≥2 卷 (容忍动态重规划 2→3) → 频道 ≥6 条 "[i/n] e2e_F3s.mkv"
     msgs = await tg_reader.collect_messages_after(chat, mark)
-    volumes = [
-        m for m in msgs if is_video_message(m) and re.match(r"^\[\d+/\d+\] e2e_F3s\.mkv$", (m.text or "").strip())
-    ]
-    assert len(volumes) >= 6, (
-        f"3 任务应有 ≥6 条 F3s 分卷消息 (容忍重规划), 实得 {len(volumes)}; "
-        f"captions={[(m.text or '')[:40] for m in msgs]}"
-    )
-
-
-def _copy_session_bundle(src: Path, dst: Path) -> None:
-    """复制 Telethon 会话文件及伴生 journal/wal (mirror 子进程需要完整实体缓存)。"""
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        source = Path(str(src) + suffix)
-        target = Path(str(dst) + suffix)
-        if target.exists():
-            target.unlink()
-        if source.exists():
-            shutil.copy2(source, target)
+    _check_fmp4(msgs, task_ids, scratch_data_dir, chat)
 
 
 async def test_capture_linkage_vsse_byte_fidelity(
@@ -647,11 +615,9 @@ async def test_capture_linkage_vsse_byte_fidelity(
     assert len(manifests) == 1, f"单文件任务应恰 1 个 item manifest, 实得 {manifests} (root={capture_root})"
     manifest = manifests[0]
 
-    # E3 回下载: 显式 --manifest/--session (settings 路径族 BASE_DIR 派生不读 env,
-    # 子进程无法经环境重定向, 会话用 reader 副本束, 不触碰真实 data/)
-    mirror_session = scratch_data_dir / "live_mirror.session"
-    _copy_session_bundle(tg_reader.session_file, mirror_session)
-    from app import config as app_config
+    # Transfer the dedicated reader session only after disconnecting.
+    await tg_reader.aclose()
+    mirror_session = tg_reader.session_file
 
     mirror = subprocess.run(
         [
@@ -663,9 +629,9 @@ async def test_capture_linkage_vsse_byte_fidelity(
             str(mirror_session),
         ],
         env={
-            **os.environ,
-            "TG_API_ID": str(app_config.settings.API_ID),
-            "TG_API_HASH": app_config.settings.API_HASH or "",
+            **env_gate.isolated_env(),
+            "E2E_TG_API_ID": os.environ["E2E_TG_API_ID"],
+            "E2E_TG_API_HASH": os.environ["E2E_TG_API_HASH"],
         },
         cwd=str(env_gate.REPO_ROOT),
         capture_output=True,
@@ -680,6 +646,7 @@ async def test_capture_linkage_vsse_byte_fidelity(
     compare = subprocess.run(
         [sys.executable, str(env_gate.REPO_ROOT / "scripts" / "e2e_compare.py"), "--manifest", str(manifest)],
         cwd=str(env_gate.REPO_ROOT),
+        env=env_gate.isolated_env(),
         capture_output=True,
         text=True,
         timeout=600,

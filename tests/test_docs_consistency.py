@@ -36,7 +36,16 @@ def test_g1_env_example_matches_config():
     example_keys = set(re.findall(r"^[#\s]*([A-Z0-9_]+)=", example_content, re.MULTILINE))
 
     # All keys accessed in config.py must be present/documented in .env.example
-    missing_in_example = config_keys - example_keys
+    from pathlib import Path
+
+    from e2e_live.harness.env_gate import DEFAULTS
+
+    template = Path(PROJECT_ROOT) / "tests/e2e_live/.env.example"
+    test_keys = set(re.findall(r"^([A-Z0-9_]+)=", template.read_text(encoding="utf-8"), re.MULTILINE))
+    assert test_keys == DEFAULTS.keys()
+    assert not example_keys & test_keys
+    assert config_keys & test_keys == {"E2E_CAPTURE_MODE", "E2E_CAPTURE_DIR"}
+    missing_in_example = config_keys - example_keys - test_keys
     assert not missing_in_example, (
         f"Environment variables in app/config.py missing from .env.example: {sorted(missing_in_example)}"
     )
@@ -46,10 +55,8 @@ def test_g1_env_example_matches_config():
         "PIKPAK_DIR",
         "PIKPAK_NO_LOG",
         "PIKPAK_NO_UPDATE_NOTIFIER",
-        "TEST_CHANNEL_LINK",
-        "TEST_SAMPLE_FOLDER",
     }
-    unexpected_in_example = example_keys - config_keys - known_auxiliary_keys
+    unexpected_in_example = example_keys ^ ((config_keys - test_keys) | known_auxiliary_keys)
     assert not unexpected_in_example, (
         f"Undocumented/unexpected keys found in .env.example: {sorted(unexpected_in_example)}"
     )
@@ -59,7 +66,7 @@ def test_g1_env_example_matches_config():
     assert os.path.exists(cfg_doc), "docs/guides/CONFIGURATION.md not found"
     with open(cfg_doc, encoding="utf-8") as f_cfg:
         cfg_doc_content = f_cfg.read()
-    missing_in_cfg_doc = [k for k in sorted(example_keys) if f"`{k}`" not in cfg_doc_content]
+    missing_in_cfg_doc = [k for k in sorted(example_keys | test_keys) if f"`{k}`" not in cfg_doc_content]
     assert not missing_in_cfg_doc, (
         f"Environment variables in .env.example missing from docs/guides/CONFIGURATION.md: {missing_in_cfg_doc}"
     )

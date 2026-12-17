@@ -7,8 +7,7 @@ scripts/e2e_tg_mirror.py — E2E 捕获证据 E3 回下载 CLI (计划 D4/E3/E9)
 用法:
     uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json>
     uv run python scripts/e2e_tg_mirror.py --task <task_id>          # 扫描全部 item
-    可选: --session <path> (默认 data/<USERBOT_SESSION_NAME>.session)
-          --api-id / --api-hash (默认取 .env 的 TG_API_ID/TG_API_HASH)
+    --session 必须显式指定专用测试会话，凭据取 E2E_TG_API_ID / E2E_TG_API_HASH 或显式参数。
 
 语义:
 - 仅回下载 status=sent 的卷 (failed/discarded 无消息可回);
@@ -24,10 +23,6 @@ import os
 import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from app.config import settings
 
 _HASH_CHUNK = 1024 * 1024
 _ERROR_MAX_LEN = 500
@@ -190,7 +185,7 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
 def _collect_manifest_paths(args) -> list:
     if args.manifest:
         return [args.manifest]
-    root = os.path.join(settings.E2E_CAPTURE_DIR, str(args.task))
+    root = os.path.join(os.environ["E2E_CAPTURE_DIR"], str(args.task))
     if not os.path.isdir(root):
         print(f"[e2e-mirror] 任务目录不存在: {root}")
         sys.exit(2)
@@ -208,17 +203,21 @@ def _collect_manifest_paths(args) -> list:
 async def _amain(args) -> int:
     from telethon import TelegramClient
 
-    api_id = args.api_id or settings.API_ID
-    api_hash = args.api_hash or settings.API_HASH
+    api_id = args.api_id or int(os.environ.get("E2E_TG_API_ID") or "0")
+    api_hash = args.api_hash or os.environ.get("E2E_TG_API_HASH")
     if not api_id or not api_hash:
-        print("[e2e-mirror] 缺少 TG_API_ID/TG_API_HASH (env 或 --api-id/--api-hash)")
+        print("[e2e-mirror] 缺少 E2E_TG_API_ID/E2E_TG_API_HASH (env 或 --api-id/--api-hash)")
         return 2
-    session = args.session or os.path.join(settings.DATA_DIR, settings.USERBOT_SESSION_NAME + ".session")
+    if not args.session or not await asyncio.to_thread(Path(args.session).is_file) or os.environ.get("CI"):
+        return 2
+    session = args.session
 
     any_fail = False
     client = TelegramClient(session, api_id, api_hash)
-    await client.start()
+    await client.connect()
     try:
+        if not await client.is_user_authorized():
+            return 2
         for manifest_path in _collect_manifest_paths(args):
             print(f"\n[e2e-mirror] 回下载: {manifest_path}")
             try:
@@ -243,10 +242,12 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--manifest", help="单 item manifest.json 路径")
     group.add_argument("--task", help="task_id (扫描 E2E_CAPTURE_DIR/<task_id>/*/manifest.json)")
-    parser.add_argument("--session", help="Telethon session 文件路径 (默认 data/ 下默认 userbot)")
+    parser.add_argument("--session", required=True, help="独占测试 session 文件路径")
     parser.add_argument("--api-id", type=int, default=None)
     parser.add_argument("--api-hash", default=None)
     args = parser.parse_args()
+    if args.task and not os.environ.get("E2E_CAPTURE_DIR"):
+        parser.error("--task requires explicit E2E_CAPTURE_DIR")
     sys.exit(asyncio.run(_amain(args)))
 
 

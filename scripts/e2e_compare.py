@@ -5,7 +5,7 @@ scripts/e2e_compare.py — E2E 捕获证据离线对比 CLI (计划 D5, 断言 A
 用法:
     uv run python scripts/e2e_compare.py --manifest <manifest.json 路径>
     uv run python scripts/e2e_compare.py --task <task_id>            # 扫描
-        settings.E2E_CAPTURE_DIR/<task_id>/*/manifest.json 逐个比对
+        E2E_CAPTURE_DIR/<task_id>/*/manifest.json 逐个比对
 
 输出: 各 manifest 同目录 compare_report.md (人读) + compare_report.json (机读);
 退出码: 0 = 无 FAIL 级断言 (SKIP 降级不算失败), 1 = 存在 FAIL, 2 = 用法/IO 错误。
@@ -19,7 +19,6 @@ from pydantic import ValidationError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.config import settings
 from app.core.e2e_compare import run_compare
 
 
@@ -34,7 +33,10 @@ def _format_validation_error(err: ValidationError) -> str:
 def _collect_manifest_paths(args) -> list:
     if args.manifest:
         return [args.manifest]
-    root = os.path.join(settings.E2E_CAPTURE_DIR, str(args.task))
+    if not os.environ.get("E2E_CAPTURE_DIR"):
+        print("--task requires explicit E2E_CAPTURE_DIR")
+        sys.exit(2)
+    root = os.path.join(os.environ["E2E_CAPTURE_DIR"], str(args.task))
     if not os.path.isdir(root):
         print(f"[e2e-compare] 任务目录不存在: {root}")
         sys.exit(2)

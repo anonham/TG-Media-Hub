@@ -87,7 +87,9 @@ def check_image(archive: Path):
                     name = entry.name.removeprefix("./")
                     if ".." in name.split("/") or name.startswith("/"):
                         raise ValueError("Invalid archive path")
-                    if (name in required or name == "app" or name.startswith("app/")) and not entry.isfile():
+                    if name.rstrip("/") == "app" and not entry.isdir():
+                        raise ValueError("Non-regular application root")
+                    if (name in required or name.startswith("app/")) and not entry.isfile():
                         if entry.isdir() and name not in required:
                             continue
                         raise ValueError(f"Non-regular runtime input: {name}")

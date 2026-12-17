@@ -123,7 +123,7 @@ class RoundLedger:
         started = key in self.data["retiring"]
         kinds = self._confirm_ownership(row, retiring=started)
         if not kinds or "retired-stage" in kinds:
-            if not started or state != "absent" or len(kinds) > 1:
+            if state != "absent" or len(kinds) > 1 or (not kinds and not started):
                 raise RuntimeError("Unconfirmed stage retirement")
             if not kinds and (confirm_retired is None or await confirm_retired(row) is not True):
                 raise RuntimeError("Missing retirement proof")

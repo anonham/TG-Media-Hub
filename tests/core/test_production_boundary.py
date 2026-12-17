@@ -290,7 +290,7 @@ def test_test_config_comments_and_switches(tmp_path, flag, expected):
         env_gate.load_config(cfg)
 
 
-@pytest.mark.parametrize("link", [b"1", b"2"])
+@pytest.mark.parametrize("link", [b"0", b"1", b"2"])
 def test_layer_rejects_links_even_after_valid_file(tmp_path, link):
     import io
     import json
@@ -306,7 +306,7 @@ def test_layer_rejects_links_even_after_valid_file(tmp_path, link):
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w") as tar:
         put(tar, "app/run.py", b"")
-        alias = tarfile.TarInfo("app/run.py")
+        alias = tarfile.TarInfo("app" if link == b"0" else "app/run.py")
         alias.type = link
         alias.linkname = "other.py"
         tar.addfile(alias)
@@ -357,3 +357,34 @@ def test_runtime_child_alias(tmp_path, name):
         capture_output=True,
     )
     assert result.returncode and b"Unsafe runtime" in result.stderr
+
+
+def test_literal_windows_folder(tmp_path):
+    cfg = tmp_path / "cfg"
+    cfg.write_text("TEST_SAMPLE_FOLDER='C:\\Samples\\' # literal", encoding="utf-8")
+    assert env_gate.load_config(cfg)["TEST_SAMPLE_FOLDER"] == "C:\\Samples\\"
+
+
+def test_sync_new_evidence_parent(tmp_path, monkeypatch):
+    from e2e_live.harness import evidence
+
+    calls = []
+    monkeypatch.setattr(evidence, "sync_dir", calls.append)
+    path = tmp_path / "new" / "private" / "record"
+    evidence.replace_record(path, {"test": True})
+    assert calls == [path.parent.parent, tmp_path, path.parent]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL")
+def test_shared_acl_rejected(tmp_path):
+    from e2e_live.harness import evidence
+
+    root = tmp_path / "private"
+    evidence.private_dir(root)
+    path = root / "ledger"
+    evidence.append_record(path, {"test": 1})
+    for entry in (path, root):
+        subprocess.run(["icacls", str(entry), "/grant", "*S-1-1-0:R"], check=True, capture_output=True)
+        with pytest.raises(ValueError, match="Unsafe"):
+            evidence.append_record(path, {"test": 2})
+    assert len(path.read_text().splitlines()) == 1

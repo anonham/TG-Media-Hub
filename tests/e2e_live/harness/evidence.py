@@ -17,9 +17,20 @@ def sync_dir(path: Path):
 
 
 def private_dir(path: Path):
+    missing = []
+    for entry in (path, *path.parents):
+        if entry.exists():
+            break
+        missing.append(entry)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.resolve() != path.absolute() or (os.name != "nt" and path.stat().st_mode & 0o077):
         raise ValueError("Unsafe evidence directory")
+    if os.name == "nt":
+        from .windows_acl import check_acl
+
+        check_acl(path)
+    for entry in missing:
+        sync_dir(entry.parent)
 
 
 def evidence_dir(db: Path) -> Path:
@@ -33,6 +44,10 @@ def check_file(path: Path):
         return
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name != "nt" and info.st_mode & 0o077):
         raise ValueError("Unsafe evidence file")
+    if os.name == "nt":
+        from .windows_acl import check_acl
+
+        check_acl(path)
 
 
 def append_record(path: Path, record: dict):
@@ -55,6 +70,7 @@ def replace_record(path: Path, record: dict):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            check_file(Path(tmp))
             json.dump(record, stream)
             stream.flush()
             os.fsync(fd)

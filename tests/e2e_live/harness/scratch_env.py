@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from . import env_gate
 from .db_readonly import connect_ro
+from .evidence import check_file, private_dir
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -106,12 +107,15 @@ def managed_scratch(dest: Path, target: str):
 
 
 def _prepare(dest: Path, private: Path):
+    private_dir(dest)
     _initialize_database(dest)
     sender, reader = private / "sender.session", private / "reader.session"
     if _session_key(sender) == _session_key(reader):
         raise RuntimeError("Reader and sender must not share authorization")
-    shutil.copyfile(sender, dest / "userbot_session.session")
-    shutil.copyfile(reader, dest / "reader.session")
+    for source, target in ((sender, dest / "userbot_session.session"), (reader, dest / "reader.session")):
+        target.touch(mode=0o600, exist_ok=False)
+        check_file(target)
+        shutil.copyfile(source, target)
     check_empty(dest)
 
 

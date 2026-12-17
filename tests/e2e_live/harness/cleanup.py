@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .evidence import append_record, check_file, evidence_dir, private_dir, replace_record
+from .evidence import append_record, check_file, evidence_dir, private_dir, replace_record, sync_dir
 from .receipts import has_other_owner, inventory_for
 from .scratch_env import verified_account
 
@@ -89,7 +89,9 @@ class TaskDeletion:
         return messages
 
     def reject(self):
-        self.path.unlink(missing_ok=True)
+        if self.path.exists():
+            self.path.unlink()
+            sync_dir(self.path.parent)
 
 
 def save_pending(db: Path, messages: dict[str, list[int]]):

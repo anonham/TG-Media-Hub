@@ -448,3 +448,17 @@ def test_nested_caption_golden_values():
     msgs[0].message = texts[0].replace("01/01", "1/1")
     with pytest.raises(AssertionError):
         assert_delivery(msgs, Inventory(rows), "ours", TARGET, 72, "movie")
+
+
+async def test_already_archived_stage_requires_absence(tmp_path, settled):
+    stage(True, "archived")
+    ledger = RoundLedger(tmp_path / "proof", settled, SCOPE)
+    ledger.observe(STAGED)
+    ops = controller()
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        await ledger.recover({STAGED}, **ops)
+    ops["readback"].return_value = "absent"
+    await ledger.recover({STAGED}, **ops)
+    assert ledger.data["done"] == [f"{STAGE}/101"]
+    ops["retire_stage"].assert_not_awaited()
+    ops["delete"].assert_not_awaited()

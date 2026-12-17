@@ -10,7 +10,7 @@
 
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效。跳过根 .env，数据库、会话、锁和下载移入独立目录。该目录下的 .pikpak 与 upload_meta 覆盖容器及环境中的 PikPak 路径。拒绝仓库根目录、默认 data 或 downloads 及其子目录 |
+| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效。跳过根 .env，数据库、会话、锁和下载移入独立目录。该目录下的 .pikpak 与 upload_meta 覆盖容器及环境中的 PikPak 路径。拒绝仓库根目录、默认 data、downloads、static 及其子目录。启用时捕获目录固定在运行目录下，并检查已有的敏感路径别名 |
 | `TG_API_ID` | `int` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 编号（在 [my.telegram.org](https://my.telegram.org) 申请） |
 | `TG_API_HASH` | `str` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 密匙 |
 | `TG_BOT_TOKENS` | `str` | **是** | `""` | `app/core/client_manager.py` | 辅助 Bot 令牌列表，逗号分隔（推荐配置 4 个 Bot）。用于正式媒体发布轮换与小文件分流 |

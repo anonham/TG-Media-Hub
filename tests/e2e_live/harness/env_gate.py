@@ -165,7 +165,10 @@ def load_config(path: Path) -> dict[str, str]:
         value = value.strip()
         if value.startswith(("'", '"')):
             quote = value[0]
-            end = next((i for i in range(1, len(value)) if value[i] == quote and value[i - 1] != "\\"), None)
+            end = next(
+                (i for i in range(1, len(value)) if value[i] == quote and (quote == "'" or value[i - 1] != "\\")),
+                None,
+            )
             if end is None or value[end + 1 :].strip().split("#", 1)[0].strip():
                 raise ValueError(f"Invalid quoted setting: {key}")
             value = value[1:end]

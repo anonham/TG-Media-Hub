@@ -58,9 +58,12 @@ def history():
 
 
 @pytest.fixture
-def settled():
+def settled(monkeypatch):
+    monkeypatch.setenv("E2E_SENDER", "72")
     insert_task("ours", history())
     with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE tg_accounts SET user_id=72 WHERE is_default=1")
+        cur.execute("UPDATE task_queue SET account_id=1 WHERE id='ours'")
         cur.execute(
             "INSERT INTO publish_history(task_id,target_chat_id,tg_message_id,file_path,file_size,published_at) VALUES('ours',?,102,'x',1,0)",
             (TARGET,),
@@ -68,10 +71,16 @@ def settled():
     return Path(settings.DB_PATH)
 
 
-def stage(confirmed):
+def stage(confirmed, phase="held"):
     op = dict(sender=72, peer=int(STAGE), account=1, volume="1", media_id=501, target=int(TARGET))
     state = dict(
-        stage=op, mid=101, source=101, phase="held", seal=digest(op), deps=[dict(task="ours", confirmed=confirmed)]
+        stage=op,
+        mid=101,
+        source=101,
+        phase=phase,
+        problem="deleted" if phase == "gone" else "",
+        seal=digest(op),
+        deps=[dict(task="ours", confirmed=confirmed)],
     )
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -80,11 +89,17 @@ def stage(confirmed):
         )
 
 
+async def archive_stage(row, *, remote_absent):
+    assert row == STAGED
+    stage(True, "archived")
+    return True
+
+
 def controller():
     return dict(
         readback=AsyncMock(return_value="match"),
         delete=AsyncMock(return_value=True),
-        retire_stage=AsyncMock(return_value=True),
+        retire_stage=AsyncMock(side_effect=archive_stage),
         quiescent=True,
     )
 
@@ -118,7 +133,7 @@ async def test_two_volumes_and_shared_id_staging_restart_retry(tmp_path, settled
     await ledger.recover(approved, **ops)
     await ledger.recover(approved, **ops)
     ops["delete"].assert_not_awaited()
-    ops["retire_stage"].assert_awaited_once_with(STAGED)
+    ops["retire_stage"].assert_awaited_once_with(STAGED, remote_absent=False)
 
 
 async def test_conflicts_edits_and_missing_permission(tmp_path, settled):
@@ -313,3 +328,89 @@ def test_early_stop_retains_pending(tmp_path):
     assert not compare(CONFIG, root, "a" * 40, simulate=partial)
     assert json.loads((root / "baseline.json").read_text())["metrics"]["pending"] == 1
     assert not (root / "candidate.json").exists()
+
+
+@pytest.mark.parametrize("phase", ["held", "gone"])
+async def test_absent_stage_still_requires_dependency_retirement(tmp_path, settled, phase):
+    stage(True, phase)
+    ledger = RoundLedger(tmp_path / "evidence", settled, SCOPE)
+    ledger.observe(STAGED)
+    ops = controller()
+    ops["readback"].return_value = "absent"
+    ops["retire_stage"] = AsyncMock(return_value=True)
+    with pytest.raises(RuntimeError, match="still active"):
+        await ledger.recover({STAGED}, **ops)
+    assert not ledger.data["done"]
+    ops["retire_stage"] = AsyncMock(side_effect=archive_stage)
+    await ledger.recover({STAGED}, **ops)
+    ops["retire_stage"].assert_awaited_once_with(STAGED, remote_absent=True)
+    ops["delete"].assert_not_awaited()
+
+
+@pytest.mark.parametrize("removed", [True, False])
+async def test_crash_after_stage_commit_before_journal(tmp_path, settled, removed):
+    stage(True)
+    root = tmp_path / "proof"
+    ledger = RoundLedger(root, settled, SCOPE)
+    ledger.observe(STAGED)
+    ops = controller()
+
+    async def lost_ack(row, *, remote_absent):
+        if removed:
+            with db_cursor(commit=True) as cur:
+                cur.execute("DELETE FROM system_settings WHERE key=?", (intent_key(72, 1),))
+        else:
+            stage(True, "archived")
+        raise TimeoutError
+
+    ops["retire_stage"].side_effect = lost_ack
+    with pytest.raises(TimeoutError):
+        await ledger.recover({STAGED}, **ops)
+    resumed = RoundLedger(root, settled, SCOPE, resume=True)
+    ops["readback"].return_value = "absent"
+    if removed:
+        with pytest.raises(RuntimeError, match="proof"):
+            await resumed.recover({STAGED}, **ops)
+        ops["confirm_retired"] = AsyncMock(return_value=True)
+    await resumed.recover({STAGED}, **ops)
+    await resumed.recover({STAGED}, **ops)
+    assert resumed.data["done"] == [f"{STAGE}/101"]
+    ops["retire_stage"].assert_awaited_once()
+    ops["delete"].assert_not_awaited()
+
+
+async def test_stale_resume_reloads_and_excludes_parallel_writer(tmp_path, settled):
+    root = tmp_path / "proof"
+    ledger = RoundLedger(root, settled, SCOPE)
+    stale = RoundLedger(root, settled, SCOPE, resume=True)
+    ledger.observe(FIRST)
+    stale.observe(SECOND)
+    ops = controller()
+
+    async def concurrent(row):
+        with pytest.raises(RuntimeError):
+            stale.observe(FIRST)
+        return "match"
+
+    ops["readback"].side_effect = concurrent
+    await ledger.recover({FIRST, SECOND}, **ops)
+    await stale.recover({FIRST, SECOND}, **ops)
+    assert ops["delete"].await_count == 2
+
+
+def test_unreadable_spool_retains_evidence(settled):
+    spool = Path(str(settled) + ".receipts.sqlite3")
+    spool.write_bytes(b"invalid fixture")
+    assert "unreadable-spool" in inventory_for(settled, "ours").holds
+    assert spool.read_bytes() == b"invalid fixture"
+
+
+def test_legacy_sender_must_match(settled, monkeypatch):
+    monkeypatch.setenv("E2E_SENDER", "73")
+    with pytest.raises(RuntimeError, match="sender"):
+        published_message_ids(settled, "ours", TARGET, 100)
+    monkeypatch.setenv("E2E_SENDER", "72")
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE task_queue SET account_id=NULL WHERE id='ours'")
+    with pytest.raises(RuntimeError, match="sender"):
+        published_message_ids(settled, "ours", TARGET, 100)

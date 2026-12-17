@@ -15,8 +15,13 @@ def response(status):
     return httpx.Response(status, request=httpx.Request("DELETE", "http://test.invalid/task"))
 
 
-def seed_receipts():
+def seed_receipts(monkeypatch):
+    monkeypatch.setenv("E2E_SENDER", "72")
     with db_cursor(commit=True) as cursor:
+        cursor.execute("UPDATE tg_accounts SET user_id=72 WHERE is_default=1")
+        cursor.execute(
+            "INSERT INTO task_queue(id,status,account_id,task_type,created_at,updated_at) VALUES('ours','completed',1,'publish',0,0)"
+        )
         cursor.executemany(
             """INSERT INTO publish_history (task_id,target_chat_id,tg_message_id,file_path,file_size,published_at)
                VALUES (?,?,?, ?,1,0)""",
@@ -30,8 +35,8 @@ def seed_receipts():
         )
 
 
-async def test_only_confirmed_messages_deleted(tmp_path):
-    seed_receipts()
+async def test_only_confirmed_messages_deleted(tmp_path, monkeypatch):
+    seed_receipts(monkeypatch)
     ledger = CleanupLedger(db_path=Path(settings.DB_PATH))
     ledger.register_dir(tmp_path / "owned")
     (tmp_path / "owned").mkdir()
@@ -75,7 +80,7 @@ async def test_keep_messages_retires_tasks_and_retries_failed_delete(caplog, tmp
 async def test_ui_cleanup_uses_only_registered_task_receipts(monkeypatch):
     from e2e_ui import test_ui_tasks as ui
 
-    seed_receipts()
+    seed_receipts(monkeypatch)
     state = {"registry": ["ours"], "target_chat": "chat", "taskA": "ours", "taskB": "", "mark": 100, "owned_ids": set()}
     monkeypatch.setattr(ui, "_live_state", state)
     monkeypatch.setattr(ui, "_http_request_sync", lambda *args: (200, {"status": "completed"}))
@@ -84,10 +89,19 @@ async def test_ui_cleanup_uses_only_registered_task_receipts(monkeypatch):
     reader.delete_messages.side_effect = [RuntimeError("disconnected"), None]
     with pytest.raises(RuntimeError, match="disconnected"):
         await ui._cleanup_live_tasks(reader, "chat", Path(settings.DB_PATH))
+    from e2e_live.harness.evidence import evidence_dir
+
+    db = Path(settings.DB_PATH)
+    assert (db.parent / "retain").exists()
+    import json
+
+    pending = evidence_dir(db) / "pending.json"
+    assert json.loads(pending.read_text())["messages"] == {"chat": [101, 103]}
     assert not state["registry"] and state["owned_ids"] == {101, 103}
     await ui._cleanup_live_tasks(reader, "chat", Path(settings.DB_PATH))
     reader.delete_messages.assert_awaited_with("entity", [101, 103])
     assert not state["owned_ids"]
+    assert json.loads(pending.read_text())["messages"] == {}
 
 
 def test_telethon_session_is_confined(tmp_dir):

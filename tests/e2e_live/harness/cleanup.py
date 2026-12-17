@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .evidence import evidence_dir
+from .evidence import append_record, evidence_dir, replace_record
 from .receipts import has_other_owner, inventory_for
+from .scratch_env import verified_account
 
 if TYPE_CHECKING:
     from .api_client import LiveApiClient
@@ -26,11 +28,34 @@ def published_message_ids(db_path: Path, task_id: str, chat_ref: str, after: int
     report = inventory_for(db_path, task_id)
     if report.holds:
         raise RuntimeError("Unresolved delivery or dependency")
-    blocked = {(r.peer, r.mid) for r in report.rows if r.kind in ("edit", "stage", "retired-stage", "unknown")}
-    ids = {r.mid for r in report.rows if r.peer == chat_ref and r.mid > after and (r.peer, r.mid) not in blocked}
-    if any(has_other_owner(db_path, task_id, chat_ref, mid) for mid in ids):
-        raise RuntimeError("Conflicting owners")
-    return sorted(ids)
+    rows = [r for r in report.rows if r.peer == chat_ref and r.mid > max(0, after)]
+    if not rows:
+        return []
+    account = verified_account(db_path)
+    if (
+        report.status == "missing"
+        or report.account != account
+        or any(r.sender not in (0, int(os.environ["E2E_SENDER"])) or r.account not in (None, 0, account) for r in rows)
+    ):
+        raise RuntimeError("Conflicting sender or task")
+    ids = []
+    for mid in sorted({r.mid for r in rows}):
+        kinds = {r.kind for r in rows if r.mid == mid}
+        # Reused slots and edited directory cards never authorize deletion.
+        if kinds & {"edit", "card", "placeholder", "stage", "gone-stage", "retired-stage"}:
+            continue
+        if not kinds <= {"message", "history", "replacement"} or has_other_owner(db_path, task_id, chat_ref, mid):
+            raise RuntimeError("Conflicting owners")
+        ids.append(mid)
+    return ids
+
+
+def save_candidates(db: Path, task: str, messages: dict[str, list[int]]):
+    append_record(evidence_dir(db) / "candidates.jsonl", dict(task=task, messages=messages))
+
+
+def save_pending(db: Path, messages: dict[str, list[int]]):
+    replace_record(evidence_dir(db) / "pending.json", dict(messages=messages))
 
 
 class CleanupLedger:
@@ -64,18 +89,19 @@ class CleanupLedger:
         if cancelled.status_code not in (404, 409):
             cancelled.raise_for_status()
         for attempt in range(4):
+            candidates = {}
             if self._db_path is not None:
                 report = inventory_for(self._db_path, task_id)
                 report.save(evidence_dir(self._db_path) / "inventory.jsonl")
                 if "active" in report.holds and attempt < 3:
                     await asyncio.sleep(1)
                     continue
-                if report.holds or any(r.kind == "stage" for r in report.rows):
+                if report.holds or any(r.kind in ("stage", "gone-stage") for r in report.rows):
                     raise RuntimeError("Retain scratch for review")
             if self._db_path is not None and not self._keep_messages:
                 for chat_ref, mark in marks.items():
-                    for msg_id in published_message_ids(self._db_path, task_id, chat_ref, mark):
-                        self.register_message(chat_ref, msg_id)
+                    candidates[chat_ref] = published_message_ids(self._db_path, task_id, chat_ref, mark)
+                save_candidates(self._db_path, task_id, candidates)
             deleted = api.delete(f"/api/tasks/{task_id}")
             # A cancelled executor can briefly hold the task row while finishing.
             if deleted.status_code in (400, 409) and attempt < 3:
@@ -83,6 +109,9 @@ class CleanupLedger:
                 continue
             if deleted.status_code != 404:
                 deleted.raise_for_status()
+            for chat_ref, ids in candidates.items():
+                for mid in ids:
+                    self.register_message(chat_ref, mid)
             break
 
     async def flush_async(self, api: LiveApiClient | None = None, reader: TgReader | None = None) -> None:
@@ -100,6 +129,8 @@ class CleanupLedger:
                 except Exception as exc:
                     logger.warning("清理任务行失败 (task=%s): %s", task_id, exc)
 
+        if self._db_path is not None and not self._keep_messages:
+            save_pending(self._db_path, self._messages)
         if self._tasks:
             return
 
@@ -113,6 +144,8 @@ class CleanupLedger:
                     chat_entity = await reader.resolve_chat(chat_ref)
                     await reader.delete_messages(chat_entity, unique_ids)
                     del self._messages[chat_ref]
+                    if self._db_path is not None:
+                        save_pending(self._db_path, self._messages)
                 except Exception as exc:
                     logger.warning("清理频道消息失败 (chat=%s, ids=%s): %s", chat_ref, unique_ids, exc)
         elif self._messages and not self._keep_messages:

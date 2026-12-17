@@ -1,6 +1,7 @@
 """Private receipt inventory. Discovery never grants deletion authority."""
 
 import json
+import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -31,10 +32,13 @@ class Inventory:
     rows: list[Receipt] = field(default_factory=list)
     holds: set[str] = field(default_factory=set)
     status: str = "missing"
+    account: int = 0
     stage_targets: set[str] = field(default_factory=set)
 
     def save(self, path: Path):
-        record = dict(status=self.status, holds=sorted(self.holds), rows=[asdict(row) for row in self.rows])
+        record = dict(
+            status=self.status, account=self.account, holds=sorted(self.holds), rows=[asdict(row) for row in self.rows]
+        )
         append_record(path, record)
 
     def add_plan(self, task, plan, account):
@@ -95,11 +99,13 @@ class Inventory:
             self.holds.add("conflict")
         if not pending(state) or any(d["task"] != task for d in state["deps"]):
             self.holds.add("dependency")
-        if state["phase"] not in ("held", "archived", "gone") or state.get("problem") or state.get("copies"):
+        phase = state["phase"]
+        deleted = phase == "gone" and state.get("problem") == "deleted"
+        if phase not in ("held", "archived", "gone") or (state.get("problem") and not deleted) or state.get("copies"):
             self.holds.add("unknown")
-        if state["phase"] == "held" and (state["source"] <= 0 or set(state.get("observed", [])) - {state["source"]}):
+        if state["source"] <= 0 or set(state.get("observed", [])) - {state["source"]}:
             self.holds.add("conflict")
-        kind = "stage" if state["phase"] == "held" else "retired-stage"
+        kind = {"held": "stage", "gone": "gone-stage"}.get(phase, "retired-stage")
         for mid in {state["mid"], state["source"], *state.get("copies", []), *state.get("observed", [])} - {0}:
             self.rows.append(
                 Receipt(task, str(op["peer"]), mid, kind, sender, op["account"], op["volume"], op["media_id"])
@@ -111,6 +117,7 @@ def _read_task(db, task, inventory):
     if not row:
         return
     inventory.status, raw, account = row
+    inventory.account = account or 0
     params = json.loads(raw or "{}")
     if inventory.status not in ("completed", "failed", "cancelled", "canceled"):
         inventory.holds.add("active")
@@ -166,9 +173,13 @@ def inventory_for(path: Path, task: str) -> Inventory:
             result.add_index(task, json.loads(value), int(key.split(":")[1]))
     spool = Path(str(path) + ".receipts.sqlite3")
     if spool.exists():
-        with closing(connect_ro(spool)) as db:
-            if db.execute("SELECT 1 FROM receipts LIMIT 1").fetchone():
-                result.holds.add("late-update")
+        # A hot rollback journal needs its database owner to recover it. This reader never writes.
+        try:
+            with closing(connect_ro(spool)) as db:
+                if db.execute("SELECT 1 FROM receipts LIMIT 1").fetchone():
+                    result.holds.add("late-update")
+        except sqlite3.Error:
+            result.holds.add("unreadable-spool")
     return result
 
 

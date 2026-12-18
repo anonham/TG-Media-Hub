@@ -1,43 +1,62 @@
-# E2E live harness (`tests/e2e_live/`)
+# 分卷验收与旧版 E2E
 
-真账号 live-API E2E 层（设计文档：`docs/testing/E2E_GUIDE.md` §0~§3，）：
-真服务器进程 + scratch `DATA_DIR`（完整克隆）+ 断言三通道（REST / DB 只读直查 / Telethon 只读拉取）。
-**默认 skip，永不进 CI**；本目录所有环境变量只在包内经 `os.environ` 读取，不进 `app/config.py`。
+## #85 单场景离线演示
 
-## 手动触发流程
+#101 只提供离线工具。#102–#105 每轮另行提交方案并取得用户明确授权。普通 CI 运行下列回归和合成启动检查，不发起预检。
 
-1. **先停真实服务**（正在运行的 tg_service）——harness 与真实服务共用同一 Telegram
-   session，双进程并存会引发会话冲突（计划书 R-1）；默认端口仍被占用时 preflight 会自动
-   skip 并提示。
-2. 设置开关后执行（CMD）：
+```bash
+uv sync
+uv run pytest tests/core/test_production_boundary.py tests/core/test_acceptance_offline.py tests/core/test_cleanup_ledger.py
+uv run --no-dev python scripts/check_production.py
+```
 
-   ```bat
-   set E2E_LIVE=1
-   uv run pytest tests/e2e_live -q --tb=short
-   uv run pytest tests/e2e_live/test_00_preflight.py -q
-   ```
+从仓库根目录执行。按 [.env.example](.env.example) 在同目录新建 `.env.offline`，写入下列虚构参数即可。每次只选一个场景和一种观测方式，无需任何凭据。控制器不导入 pytest，不收集旧套件，不启动服务。
 
-3. 结束后默认自动清理：scratch 目录（`tests/.tmp/e2e_live_*`）、有本轮发送结果或任务回执的频道消息
-   （清理账本回收）、本次任务行（经 `DELETE /api/tasks/{task_id}`）。
-4. 重启真实服务。
+```dotenv
+E2E_SCENARIO=C
+E2E_SENDER=72
+E2E_LIVE_TARGET_CHAT=-1001234567890
+E2E_STAGE_CHANNEL=-1001234567891
+E2E_LIVE_PIKPAK_REMOTE_DIR=/synthetic
+E2E_MAX_BYTES=4096
+E2E_MAX_SECONDS=15
+E2E_MAX_MESSAGES=3
+E2E_INJECTION=none
+E2E_EVIDENCE_DIR=demo-c
+```
 
-## 环境变量（全部 harness 私有）
+```bash
+uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline --commit "$(git rev-parse HEAD)"
+```
 
-| 变量 | 语义 | 缺省 |
-|---|---|---|
-| `E2E_LIVE` | 总开关，未设置整包收集即 skip | 未设 |
-| `E2E_LIVE_BASE_URL` | 外部已起服务器地址（attach 模式会跳过依赖服务数据库的用例，包括重启和删除账号） | 未设 = harness 自起 |
-| `E2E_LIVE_DATA_DIR` | 本轮独占的新目录，路径须尚不存在且位于克隆源之外 | `tests/.tmp/e2e_live_<UUID>` |
-| `E2E_LIVE_SOURCE_DATA_DIR` | 克隆源 | 仓库 `data/` |
-| `E2E_LIVE_TARGET_CHAT` | 测试频道 | 回退 `.env` 的 `TEST_CHANNEL_LINK` |
-| `E2E_LIVE_FORWARD_TARGET` | E2E-LIVE-04 专用转发目标频道（禁止回退共享 `TRANSIT_CHAT_ID`） | 未设（缺省即 skip） |
-| `E2E_LIVE_SAMPLE_DIR` | 样本根目录 | 回退 `.env` 的 `TEST_SAMPLE_FOLDER` |
-| `E2E_LIVE_KEEP_SCRATCH` | 保留 scratch（改放项目持久缓存目录 `tests/tmp/e2e_live_*` 以幸存） | 未设 |
-| `E2E_LIVE_KEEP_MSGS` | 保留频道消息；本轮任务照常清理 | 未设 |
-| `E2E_LIVE_MAX_FILE_SIZE_MB` | 切片族低阈值注入·标准门限（§9.0 裁决） | 64 |
-| `E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB` | 切片族低阈值注入·Premium 门限（§9.0 裁决） | 128 |
-| `E2E_LIVE_PIKPAK_REMOTE_DIR` | PikPak 远端测试目录路径（切片族 E2E-LIVE-06~17 前置，未设逐项 skip） | 未设 |
-| `E2E_LIVE_CAPTURE` | 启动套件时向服务器注入 `E2E_CAPTURE_MODE=true`（E2E-LIVE-17 前置） | 未设 |
+- B 记录补块与组装，C 记录私有暂存，D 记录分卷与顺读，E 记录混合恢复。C、E 必须填写独立暂存频道。只接受明确的发送身份、数字频道 ID 和固定合成样本范围。修改 `E2E_INJECTION=mock_ack` 并选择新目录，即可演示隔离进程内临时包装模拟 RPC 的确认方法。示例只展示统计与控制接口，具体故障由后续各 PR 实现。
+- 在 `tests/tmp/demo-c/` 查看 `baseline.json` 和 `candidate.json`。每组独立限制源读、上传和验证下载之和、单调时钟耗时及消息数。目录不可复用。按 Ctrl+C 或在本轮目录创建 `STOP`，下一个计费点停止，退出码 2，保留未完成报告。重复发布、损坏、越权、误删或未决证据丢失时立即停止并隔离现场。
+- 报告始终标记 `offline=true`。两种模式分别演示未干预的正式产物报告和故障注入报告，指标来自假数据。示例命中、回退和 RSS 均无实测含义。链路字节未采集时填 null，应用请求净荷、确认净荷与验证下载单列。只发布白名单字段，不公开私有目录、账本、日志、账号、频道、地址、媒体及引用。
+- 正式产物验收要求固定未经干预的候选镜像摘要或纯生产依赖源码。故障注入使用同一业务提交，记录控制器干预点、命中、额外 RPC 与开销。两者分别记录版本、依赖、样本摘要、开关、基线和候选、观测来源及缺口。控制器不提供 HTTP 控制路由。已有离线单镜像 `docker save` 归档时，可给生产检查传 `--image-tar <归档路径>`，逐层核对应用文件、命令、用户及工具。常规 CI 检查构建输入和干净源码，实际构建另验。
+
+## 授权与清理边界
+
+真实预检、接入会话、停机或重启、样本、账号、独立私有频道、发帖、编辑、删除、暂存回收、归档及限额须逐项确认。确认发送和回读身份、频道权限、独占会话、空库、网络与停机窗口后才能实施。缺少权限或账本时拒绝操作。attach 无法证明服务历史、会话和数据库归属，当前拒绝接入。单场景入口没有真实执行模式。
+
+后续控制器为每轮每任务创建 `harness/round_cleanup.py` 的 RoundLedger，日志目录放在 scratch 外。提交时固定轮次、任务、账号、实际发送身份及目标，按 RPC 结果调用 observe 区分 new、edit、stage、unknown。取消后、任务或目录删除前调用 snapshot，等待写入与迟到回执完成。先核对任务状态、分卷计划、历史、目录、占位、暂存依赖与独立回执库。水位、同名或相同媒体不能授权删除。
+
+停止写入后仅给 recover 传本轮授权回执集合。readback 必须独立确认账号、频道、消息和媒体，返回 match、absent 或未决。暂存走业务回收回调，普通删除回调只在明确成功时返回 True。未结算、冲突、未知、依赖或清理失败均保留现场。用相同 scope、数据库和 `resume=True` 重开，复核已消失的消息，重试清理不再发布。旧 raw / VSSE 只持久化末条 ID，形态检查不授权回收其余消息。已结算的分卷映射未保存发送标记，需在结算前另存 token 才能独立核对其值。
+
+恢复时先停止写入者。账本加独占锁后重新加载最新记录，遇到回执库不可读或热日志时停止，由隔离数据库的所有者完成恢复后重试。暂存消息已消失仍须由依赖服务确认释放，`retire_stage(row, remote_absent=True)` 只处理业务依赖，不重复远端删除。服务已提交、账本尚未确认时，保留的归档行或 `confirm_retired(row)` 返回的独立持久化证明可确认完成。查不到暂存行本身不能证明清理成功。
+
+## 旧版 live 和 UI 套件
+
+仅供**另行授权的单项测试**。使用 `uv sync` 安装开发依赖。测试模板复制为 `tests/e2e_live/.env`，填写测试专用身份和目标，留空 E2E_SCENARIO。真实测试还要求进程开关 `E2E_LIVE=1` 或 `E2E_UI=1` 及 `pytest --e2e-config`，禁用 xdist 和 CI。用 pytest 的具体文件和函数节点选择用例。不得为 #85 运行整套旧测试。旧的自动恢复演练与空库要求冲突，已停用。仅 Mock UI 可用 `E2E_UI_MOCKED=1` 单独运行。
+
+自启只使用 `tests/e2e_live/private/` 中独立授权、已关闭且专供本套件的 sender.session 与 reader.session。严禁业务数据、同一授权的副本或其他进程并用。两者用 sessions.lock 独占，遗留锁需先人工排除冲突。每轮在 tests/.tmp 或 tests/tmp 新建目录和数据库，持久化关闭自动恢复，在启动前和子进程内复查。UI 还需独占本机 8500 和 5173 端口。不会自动停服或读取业务锁。
+
+专用目标使用 `-100` 加十位数字或 `https://t.me/c/<十位数字>/<消息号>`，发布、转发和暂存频道必须不同。启动就绪前核对默认账号与测试配置的 `E2E_SENDER`。不要使用用户名或公共链接。
+
+旧套件默认清理已登记任务及消息。`E2E_LIVE_KEEP_MSGS=true` 只保留消息，任务仍会清理。`E2E_LIVE_KEEP_SCRATCH=true` 保留工作目录，取证时应开启。清理冲突或异常会保留 scratch。同级私有目录 `<scratch>.evidence/` 内分别保存回执快照、删除任务前的候选清单与待清理消息。候选清单只供复核，不能直接用作删除授权。删除任务前还会写入与本轮数据库、任务、发送者和频道水位绑定的独立记录。响应丢失且任务已消失时，重试仅恢复匹配的记录并检查其他归属。任务仍在时重新发现，不沿用先前的删除范围。Live 收尾遇到删除超时、连接中断或服务端错误时会额外查询一次任务状态。只有 API 和隔离数据库均确认任务消失、删除记录匹配且归属无冲突时才继续。仍有任务未清理时，可以回收其他已退出任务的独立产物和无依赖的搭台消息。归属不明、存在引用或无法确认的消息留待复核。
+
+清理证据、离线报告和 scratch 会话副本使用私有目录和文件。POSIX 下新建目录和文件分别使用 0700 和 0600 权限。Windows 下检查所有者和访问控制列表，仅允许当前用户、已验证的所有者、系统和本地管理员访问。
+
+实网入口会在读取测试配置或打开专用 Session 前检查文件权限。权限过宽时停止，保留原文件和权限。请将配置、会话、样本和证据放在被忽略的私有位置。合成媒体样本不逐个检查访问控制列表，离线示例配置仅供虚构数据使用。
 
 新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块实验独立验证，默认关闭。
 
@@ -45,11 +64,11 @@
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，
 本地超限按 走 skip + 占位卡）。harness 以低阈值注入启动（§9.0 提速裁决，
-上传是 live 链路绝对瓶颈）：
+上传是 live 链路绝对瓶颈）。将下列值写入显式加载的测试配置文件。
 
-```bat
-set E2E_LIVE_MAX_FILE_SIZE_MB=8
-set E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=12
+```dotenv
+E2E_LIVE_MAX_FILE_SIZE_MB=8
+E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=12
 ```
 
 **约 12.5 MiB 的样本按 ~7.8 MiB（非 Premium）/ ~11.7 MiB（Premium）切分线稳定切 2 卷**
@@ -75,7 +94,7 @@ set E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=12
    用例以 `auto_cleanup_mode=none` 发布，网盘文件保持原状可反复执行。
    split/zero-disk 提交统一携带 `upload_concurrency=8 × upload_in_flight_per_connection=2`
    注入（默认 2×1 在低速网络下 ~0.2 MB/s 是 live 链路绝对瓶颈）。
-3. **E2E-LIVE-17（capture 取证联动）** 额外需要 `set E2E_LIVE_CAPTURE=1` 再启动套件：
+3. **E2E-LIVE-17（capture 取证联动）** 额外需要 `E2E_LIVE_CAPTURE=1` 再启动套件：
    服务器进程注入 `E2E_CAPTURE_MODE=true`，为发布 item 留存 E1 源快照 + E2 分卷产物 +
    E3 TG 镜像三份证据，**磁盘成本 ≈3× 源体积/item**（96 MiB 样本约 290 MiB），
    随 scratch 目录一并回收。
@@ -120,7 +139,5 @@ set E2E_LIVE_PREMIUM_MAX_FILE_SIZE_MB=12
 | 现象 | 处置 |
 |---|---|
 | 收集即 skip | `E2E_LIVE` 未设置（预期，CI 形态） |
-| preflight skip：默认端口有服务存活 | 先停真实服务（R-1 守卫按设计生效） |
-| 服务器未就绪超时 | 查 scratch 内 `server_stdout.log` 尾部（夹具异常信息已附带） |
-| scratch 目录在哪 | KEEP 开启时在 `tests/tmp/e2e_live_*`；否则 `tests/.tmp/`（下一个 pytest 会话 sessionstart 自动清仓兜底） |
-| scratch 克隆失败 | 确认 `data/` 存在且无进程占用库文件（真实服务已停） |
+| 服务器未就绪 | 检查独占目录下 server_stdout.log，确认测试账号和目标权限 |
+| 启动被拒 | 核对显式测试配置、会话独占、空库和自动恢复设置，不复用已有工作目录 |

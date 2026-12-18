@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from e2e_live.harness import api_client, db_readonly, pikpak_probe, samples
+from e2e_live.harness import api_client, db_readonly, env_gate, pikpak_probe, samples
 from e2e_live.harness import tg_reader as tg_reader_mod
 from e2e_live.harness.tg_reader import is_photo_message
 
@@ -36,7 +36,7 @@ def test_download_link_real_chain(channel_stage, live_api, live_db, live_cleanup
     resp = live_api.post("/api/download/link", json={"links": link, "threads": 4})
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, media_id)])
 
     final = live_api.wait_terminal(task_id, timeout=600)
     assert final["status"] == "completed", final.get("error_detail")
@@ -80,7 +80,7 @@ def test_download_range_skips_non_media(channel_stage, live_api, live_cleanup) -
     )
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, start_id), (chat_ref, end_id)])
 
     final = live_api.wait_terminal(task_id, timeout=600)
     assert final["status"] == "completed", final.get("error_detail")
@@ -109,6 +109,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
             "未配置专用转发目标 E2E_LIVE_FORWARD_TARGET (#58 同源转发防护要求源/目标为不同频道, "
             "且禁止对共享 TRANSIT_CHAT_ID 登记水位清理)"
         )
+    forward_target = env_gate.require_channel(forward_target)
     try:
         target_entity = await tg_reader.resolve_chat(forward_target)
     except tg_reader_mod.ChatUnresolvableError as exc:
@@ -137,7 +138,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
     )
     assert resp.status_code == 200, resp.text
     task_id = resp.json()["task_id"]
-    live_cleanup.register_task(task_id)
+    live_cleanup.register_task(task_id, sources=[(chat_ref, media_id)])
 
     final = live_api.wait_terminal(task_id, timeout=900)
     pikpak_probe.completed_or_env_skip(live_api, final)
@@ -150,7 +151,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
     owned = {int(row["target_msg_id"]) for row in history.json()["data"] if row["task_id"] == task_id}
     for msg_id in owned:
         if msg_id > target_mark:
-            live_cleanup.register_message(forward_target, msg_id)
+            live_cleanup.register_message(forward_target, msg_id, task_id=task_id)
 
     receipt = live_api.get(f"/api/forward/receipt/{task_id}")
     assert receipt.status_code == 200, receipt.text

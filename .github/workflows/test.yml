@@ -40,6 +40,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Verify production-only startup offline
+        run: uv run --frozen --no-dev python scripts/check_production.py
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/runtime-venv
+
       - name: ruff format check
         run: uv run ruff format --check .
 

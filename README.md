@@ -217,8 +217,8 @@ pnpm run build
 cd ..
 
 # 2. 后端（Python 3.12+，采用 uv 进行环境与依赖管理）
-uv sync
-uv run python run.py
+uv sync --no-dev
+uv run --no-dev python run.py
 ```
 
 - `run.py` 启动时自动顺延探测可用端口（最多 +20）并打印实际地址（支持 `--host`、`--port`、`-V/--version` CLI 参数，`run.py`）；默认监听 `127.0.0.1:8500`。
@@ -318,7 +318,7 @@ Swagger UI `http://localhost:8500/docs` 与 ReDoc `http://localhost:8500/redoc` 
 | `TRANSIT_CHAT_ID` | ❌ | 空 | 中转群组/频道 ID（如 `-100xxxxxxxxxx`）；留空则中转加速不生效 |
 | `TRANSIT_MIN_FILE_SIZE_MB` | ❌ | `20` | 触发中转加速的最小文件体积（MB） |
 
-> 另有仅用于 pytest 的 `TEST_CHANNEL_LINK` / `TEST_SAMPLE_FOLDER`（见 `.env.example`），运行时不参与业务逻辑。
+> 开发者使用 `uv sync` 和 `uv run pytest`。测试身份、样本与取证见 [独立测试模板](tests/e2e_live/.env.example)，请勿放入业务配置。
 
 ### ⚠️ 已知配置差异（如实说明）
 

@@ -5,10 +5,9 @@ scripts/e2e_tg_mirror.py — E2E 捕获证据 E3 回下载 CLI (计划 D4/E3/E9)
 从发布群组按 manifest 逐卷 msg_id 回下载到 tg_mirror/, 流式 sha256 回写 manifest。
 
 用法:
-    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json>
-    uv run python scripts/e2e_tg_mirror.py --task <task_id>          # 扫描全部 item
-    可选: --session <path> (默认 data/<USERBOT_SESSION_NAME>.session)
-          --api-id / --api-hash (默认取 .env 的 TG_API_ID/TG_API_HASH)
+    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json> --session tests/e2e_live/private/reader.session
+    uv run python scripts/e2e_tg_mirror.py --task <task_id> --session tests/e2e_live/private/reader.session  # 需设置 E2E_CAPTURE_DIR
+    --session 必须显式指定专用测试会话，凭据取 E2E_TG_API_ID / E2E_TG_API_HASH 或显式参数。
 
 语义:
 - 仅回下载 status=sent 的卷 (failed/discarded 无消息可回);
@@ -23,11 +22,8 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from app.config import settings
 
 _HASH_CHUNK = 1024 * 1024
 _ERROR_MAX_LEN = 500
@@ -187,10 +183,16 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
     return manifest
 
 
+def mirror_failed(manifest):
+    return any(
+        entry.get("status") == "failed" or "last_attempt_error" in entry for entry in manifest.get("tg_mirror", [])
+    )
+
+
 def _collect_manifest_paths(args) -> list:
     if args.manifest:
         return [args.manifest]
-    root = os.path.join(settings.E2E_CAPTURE_DIR, str(args.task))
+    root = os.path.join(os.environ["E2E_CAPTURE_DIR"], str(args.task))
     if not os.path.isdir(root):
         print(f"[e2e-mirror] 任务目录不存在: {root}")
         sys.exit(2)
@@ -205,20 +207,64 @@ def _collect_manifest_paths(args) -> list:
     return found
 
 
-async def _amain(args) -> int:
-    from telethon import TelegramClient
+@contextmanager
+def _snapshot_reader(path: Path):
+    expected = Path(__file__).resolve().parents[1] / "tests/e2e_live/private/reader.session"
+    if path.absolute() != expected or ".." in path.parts:
+        raise ValueError("Dedicated test reader required")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    try:
+        from e2e_live.harness.evidence import private_dir
+        from e2e_live.harness.scratch_env import snapshot_session
+    finally:
+        sys.path.pop(0)
+    if expected.parent.resolve() != expected.parent:
+        raise ValueError("Unsafe reader directory")
+    lock = expected.with_name("sessions.lock")
+    lock.touch(exist_ok=False)
+    try:
+        with tempfile.TemporaryDirectory(dir=expected.parent) as directory:
+            dest = Path(directory)
+            private_dir(dest)
+            snapshot = dest / "reader.session"
+            snapshot_session(expected, snapshot)
+            yield snapshot
+    finally:
+        lock.unlink()
 
-    api_id = args.api_id or settings.API_ID
-    api_hash = args.api_hash or settings.API_HASH
-    if not api_id or not api_hash:
-        print("[e2e-mirror] 缺少 TG_API_ID/TG_API_HASH (env 或 --api-id/--api-hash)")
+
+async def _amain(args) -> int:
+    import sqlite3
+
+    try:
+        api_id = args.api_id if args.api_id is not None else int(os.environ.get("E2E_TG_API_ID") or "0")
+    except ValueError:
+        print("[e2e-mirror] Invalid E2E_TG_API_ID")
         return 2
-    session = args.session or os.path.join(settings.DATA_DIR, settings.USERBOT_SESSION_NAME + ".session")
+    api_hash = args.api_hash or os.environ.get("E2E_TG_API_HASH")
+    if api_id <= 0 or not api_hash:
+        print("[e2e-mirror] 缺少 E2E_TG_API_ID/E2E_TG_API_HASH (env 或 --api-id/--api-hash)")
+        return 2
+    if not args.session or os.environ.get("CI"):
+        return 2
+    with ExitStack() as stack:
+        try:
+            snapshot = stack.enter_context(_snapshot_reader(Path(args.session)))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            print("[e2e-mirror] Missing or unsafe private test session")
+            return 2
+        return await _run_mirror(args, str(snapshot), api_id, api_hash)
+
+
+async def _run_mirror(args, session, api_id, api_hash):
+    from telethon import TelegramClient
 
     any_fail = False
     client = TelegramClient(session, api_id, api_hash)
-    await client.start()
     try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            return 2
         for manifest_path in _collect_manifest_paths(args):
             print(f"\n[e2e-mirror] 回下载: {manifest_path}")
             try:
@@ -227,10 +273,7 @@ async def _amain(args) -> int:
                 print(f"  ❌ manifest 读取/回下载异常 ({manifest_path}): {exc}")
                 any_fail = True
                 continue
-            any_fail = any_fail or any(
-                entry.get("status") == "failed" or "last_attempt_error" in entry
-                for entry in manifest.get("tg_mirror", [])
-            )
+            any_fail = any_fail or mirror_failed(manifest)
     finally:
         await client.disconnect()
     return 1 if any_fail else 0
@@ -243,10 +286,12 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--manifest", help="单 item manifest.json 路径")
     group.add_argument("--task", help="task_id (扫描 E2E_CAPTURE_DIR/<task_id>/*/manifest.json)")
-    parser.add_argument("--session", help="Telethon session 文件路径 (默认 data/ 下默认 userbot)")
-    parser.add_argument("--api-id", type=int, default=None)
-    parser.add_argument("--api-hash", default=None)
+    parser.add_argument("--session", required=True, help="独占测试 session 文件路径")
+    parser.add_argument("--api-id", type=int, default=None, help="专用测试 API ID (默认 E2E_TG_API_ID)")
+    parser.add_argument("--api-hash", default=None, help="专用测试 API Hash (默认 E2E_TG_API_HASH)")
     args = parser.parse_args()
+    if args.task and not os.environ.get("E2E_CAPTURE_DIR"):
+        parser.error("--task requires explicit E2E_CAPTURE_DIR")
     sys.exit(asyncio.run(_amain(args)))
 
 

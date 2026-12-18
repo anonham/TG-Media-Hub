@@ -2,6 +2,8 @@ import logging
 import mimetypes
 import os
 import re
+import stat
+from pathlib import Path
 from typing import ClassVar
 
 
@@ -49,7 +51,64 @@ def _load_dotenv(path: str) -> None:
                 os.environ[key] = value
 
 
-_load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+def _runtime_entry(path: Path) -> bool:
+    """Inspect one entry without following links. Return whether it is a directory."""
+    info = path.lstat()
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Unsafe runtime storage alias")
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Unsafe runtime storage alias")
+    return False
+
+
+def _check_runtime_tree(root: Path) -> None:
+    # Download trees can be large. Inspect their children only when accessing them.
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        pending.extend(entry for entry in directory.iterdir() if _runtime_entry(entry) and entry != root / "downloads")
+
+
+def check_download_entry(path: str | Path) -> None:
+    """Check each lexical component before resolving a path in isolated storage."""
+    if not settings.TG_RUNTIME_DIR:
+        return
+    base = Path(settings.DOWNLOAD_DIR).absolute()
+    target = Path(path).absolute()
+    if not target.is_relative_to(base) or ".." in target.parts:
+        raise ValueError("下载路径越界")
+    current = base
+    for part in ("", *target.relative_to(base).parts):
+        current /= part
+        try:
+            _runtime_entry(current)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+
+
+# Process-only override. Isolated instances must never inherit checkout credentials.
+_runtime_dir = os.getenv("TG_RUNTIME_DIR", "").strip()
+if _runtime_dir:
+    _root = Path(__file__).resolve().parents[1]
+    _runtime = Path(_runtime_dir).resolve()
+    if _root.is_relative_to(_runtime) or any(
+        _runtime.is_relative_to((_root / name).resolve()) for name in ("data", "downloads", "static")
+    ):
+        raise ValueError("TG_RUNTIME_DIR overlaps deployment storage")
+    _check_runtime_tree(_runtime)
+    _runtime_dir = str(_runtime)
+    # Override container defaults too. Never pass a shared provider directory to the CLI.
+    for _key, _name in (("PIKPAK_DIR", ".pikpak"), ("PIKPAK_META_DIR", "upload_meta")):
+        _provider = _runtime / _name
+        os.environ[_key] = str(_provider)
+else:
+    _load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 
 def _optional_str(name: str) -> str | None:
@@ -150,8 +209,15 @@ class Settings:
 
     # 路径与存储配置
     BASE_DIR: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    DOWNLOAD_DIR: str = os.path.join(BASE_DIR, "downloads")
-    DATA_DIR: str = os.path.join(BASE_DIR, "data")
+    TG_RUNTIME_DIR: str = _runtime_dir
+
+    @property
+    def session_dirs(self) -> tuple[str, ...]:
+        """Only ordinary deployments may adopt legacy checkout sessions."""
+        return (self.DATA_DIR,) if self.TG_RUNTIME_DIR else (self.DATA_DIR, self.BASE_DIR)
+
+    DATA_DIR: str = os.path.abspath(_runtime_dir) if _runtime_dir else os.path.join(BASE_DIR, "data")
+    DOWNLOAD_DIR: str = os.path.join(DATA_DIR if _runtime_dir else BASE_DIR, "downloads")
     DB_PATH: str = os.path.join(DATA_DIR, "tg_service.db")
     LOCK_PATH: str = os.path.join(DATA_DIR, "tg_service.lock")
     LOG_DIR: str = os.path.join(DATA_DIR, "logs")
@@ -290,7 +356,11 @@ class Settings:
     # 详见 docs/testing/E2E_GUIDE.md
     E2E_CAPTURE_MODE: bool = os.getenv("E2E_CAPTURE_MODE", "false").lower() in ("true", "1", "yes")
     # 捕获证据落盘根目录 (本地默认随 DATA_DIR 派生; 容器可经 env 覆盖), 惰性创建
-    E2E_CAPTURE_DIR: str = os.getenv("E2E_CAPTURE_DIR", os.path.join(DATA_DIR, "e2e_capture"))
+    E2E_CAPTURE_DIR: str = (
+        os.path.join(DATA_DIR, "e2e_capture")
+        if _runtime_dir
+        else os.getenv("E2E_CAPTURE_DIR", os.path.join(DATA_DIR, "e2e_capture"))
+    )
     # MPEG-TS (.ts/.m2ts/.mts) 发布前自动零落盘重封装为 MP4 (Telegram 服务端剥离 mpegts 视频属性)
     AUTO_REMUX_MPEGTS_TO_MP4: bool = os.getenv("AUTO_REMUX_MPEGTS_TO_MP4", "true").lower() in ("true", "1", "yes")
 

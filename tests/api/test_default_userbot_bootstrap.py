@@ -476,6 +476,7 @@ def test_lifespan_authorized_default_session_admits_all_surfaces_open_mode(boots
 def test_interrupted_handover_is_restored_before_missing_session_check(bootstrap_env, monkeypatch, tmp_path):
     _reset_accounts_and_bots(user_id=TEST_USER_ID)
     monkeypatch.setattr(settings, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "TG_RUNTIME_DIR", "")  # ordinary deployment with legacy root sessions
     official = str(tmp_path / "default_userbot.session")
     backup = _handover_path(official, ".backup")
     backup.parent.mkdir()

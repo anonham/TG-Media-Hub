@@ -199,3 +199,96 @@ async def test_mirror_disambiguates_paths_and_preserves_verified_evidence_on_fai
     assert replaced["status"] == "ok"
     assert "last_attempt_error" not in replaced
     assert (tmp_path / replaced["path"]).read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("api_id", ["invalid", "0", "-1"])
+async def test_invalid_api_id_returns_usage_error(api_id, monkeypatch):
+    monkeypatch.setenv("E2E_TG_API_ID", api_id)
+    args = types.SimpleNamespace(api_id=None, api_hash="dummy")
+    assert await _load_mirror_module()._amain(args) == 2
+
+
+@pytest.mark.parametrize("name", ["userbot_session.session", "reader.session"])
+async def test_mirror_denies_arbitrary_private_session(tmp_path, monkeypatch, name):
+    import telethon
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(telethon, "TelegramClient", lambda *args: pytest.fail("unexpected client"))
+    session = tmp_path / name
+    session.touch(mode=0o600)
+    args = types.SimpleNamespace(api_id=1, api_hash="dummy", session=str(session))
+    assert await _load_mirror_module()._amain(args) == 2
+
+
+@pytest.mark.parametrize("failure", ["none", "connect", "cancel"])
+async def test_mirror_uses_dedicated_snapshot(tmp_path, monkeypatch, failure):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    import telethon
+
+    mod = _load_mirror_module()
+    monkeypatch.setattr(mod, "__file__", str(tmp_path / "scripts/mirror.py"))
+    session = tmp_path / "tests/e2e_live/private/reader.session"
+    session.parent.mkdir(parents=True, mode=0o700)
+    session.touch(mode=0o600)
+    with closing(sqlite3.connect(session)) as db, db:
+        db.execute("CREATE TABLE sessions(auth_key BLOB)")
+        db.execute("INSERT INTO sessions VALUES(?)", (b"fixture",))
+    lock = session.with_name("sessions.lock")
+    events = []
+
+    class Client:
+        def __init__(self, path, *args):
+            self.copy = Path(path)
+            assert self.copy.read_bytes() == session.read_bytes() and not self.copy.samefile(session)
+
+        async def connect(self):
+            assert lock.exists()
+            with pytest.raises(FileExistsError), mod._snapshot_reader(session):
+                pytest.fail("lease acquired twice")
+            if failure == "connect":
+                raise ConnectionError("mock")
+            if failure == "cancel":
+                raise asyncio.CancelledError
+
+        async def is_user_authorized(self):
+            return True
+
+        async def disconnect(self):
+            assert lock.exists() and self.copy.exists()
+            events.append(self.copy)
+
+    monkeypatch.setattr(telethon, "TelegramClient", Client)
+    monkeypatch.delenv("CI", raising=False)
+    args = types.SimpleNamespace(
+        api_id=1,
+        api_hash="dummy",
+        session=str(session),
+        manifest=_write_manifest(str(tmp_path), dict(parts=[], target_chat_id=1)),
+    )
+    if failure == "none":
+        assert await mod._amain(args) == 0
+    else:
+        with pytest.raises(ConnectionError if failure == "connect" else asyncio.CancelledError):
+            await mod._amain(args)
+    assert len(events) == 1 and not events[0].exists() and not lock.exists()
+
+
+async def test_capture_reuses_leased_reader(tmp_path):
+    import asyncio
+
+    from e2e_live.harness.tg_reader import TgReader
+
+    reader = TgReader(tmp_path / "reader.session", 1, "dummy")
+    reader._client = _FakeClient({11: _FakeMessage(b"test", 4)})
+    manifest = Path(
+        _write_manifest(
+            str(tmp_path),
+            dict(target_chat_id=-1009000000010, parts=[dict(part_name="video.mp4", msg_id=11, status="sent")]),
+        )
+    )
+    await reader.mirror_capture(manifest)
+    entry = json.loads(await asyncio.to_thread(manifest.read_text, encoding="utf8"))["tg_mirror"][0]
+    assert await asyncio.to_thread((tmp_path / entry["path"]).read_bytes) == b"test"

@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shutil
 import time
 import urllib.error
 import urllib.request
@@ -23,10 +22,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from e2e_live.harness.cleanup import published_message_ids
+from e2e_live.harness import env_gate
+from e2e_live.harness.cleanup import MessageOwners, TaskDeletion, save_pending
+from e2e_live.harness.evidence import evidence_dir
+from e2e_live.harness.receipts import inventory_for
 from playwright.async_api import Page, expect
 
-from .conftest import _reader_creds, _userbot_session_candidates
+from .conftest import _reader_creds
 from .helpers import (
     BACKEND_BASE_URL,
     MOBILE_DOM_PROBE_JS,
@@ -113,7 +115,18 @@ async def _init_live_tasks(
         await asyncio.sleep(2.0)
 
 
-async def _cleanup_live_tasks(
+async def _cleanup_live_tasks(tg_reader, ui_target_chat, db_path):
+    try:
+        if _live_state["target_chat"] and _live_state["target_chat"] != ui_target_chat:
+            raise RuntimeError("Cleanup target changed")
+        await _retire_live_tasks(tg_reader, ui_target_chat, db_path)
+    except BaseException:
+        if db_path is not None:
+            (db_path.parent / "retain").touch()
+        raise
+
+
+async def _retire_live_tasks(
     tg_reader: Any,
     ui_target_chat: str,
     db_path: Path | None,
@@ -127,7 +140,7 @@ async def _cleanup_live_tasks(
     """
     task_ids = list(dict.fromkeys(_live_state["registry"]))
     mark = _live_state.get("mark")
-    if not task_ids and mark is None:
+    if not task_ids and mark is None and not _live_state["owned_ids"]:
         return
 
     cleanup_errors: list[str] = []
@@ -180,14 +193,15 @@ async def _cleanup_live_tasks(
 
     # 3. 任务行物理删除 (同步点: delete_task 守卫确保执行器已退出调度器运行集合;
     #    仅移除已成功删除的任务 ID，失败项保留在 registry)
+    owners = _live_state.setdefault("owners", MessageOwners())
     remaining_ids: list[str] = []
     for tid in task_ids:
         try:
-            if db_path is not None and mark is not None:
-                ids = published_message_ids(db_path, tid, ui_target_chat, mark)
-                _live_state["owned_ids"].update(ids)
-            ok, del_err = await _delete_task_row_async(tid)
+            ok, del_err, ids = await _delete_task_row_async(tid, db_path, ui_target_chat, mark)
             if ok:
+                for mid in ids:
+                    owners.record(ui_target_chat, mid, tid)
+                _live_state["owned_ids"].update(ids)
                 if _live_state.get("taskA") == tid:
                     _live_state["taskA"] = ""
                 if _live_state.get("taskB") == tid:
@@ -203,12 +217,18 @@ async def _cleanup_live_tasks(
 
     # 保留失败的 ID，供会话级清理重试。外部服务没有对应的 scratch 回执。
     owned = _live_state["owned_ids"]
-    if owned and tg_reader is not None:
+    if owned and db_path is not None:
+        save_pending(db_path, {ui_target_chat: sorted(owned)})
+    ready = owners.ready(ui_target_chat, owned, remaining_ids, db_path)
+    if ready and tg_reader is not None:
         chat_entity = await tg_reader.resolve_chat(ui_target_chat)
-        await tg_reader.delete_messages(chat_entity, sorted(owned))
-        owned.clear()
+        await tg_reader.delete_messages(chat_entity, ready)
+        owners.forget(ui_target_chat, ready)
+        owned.difference_update(ready)
+        if db_path is not None:
+            save_pending(db_path, {ui_target_chat: sorted(owned)} if owned else {})
     if owned:
-        cleanup_errors.append(f"缺少 reader，待清理的本轮消息: {sorted(owned)}")
+        cleanup_errors.append(f"归属、依赖或 reader 未确认，待清理的本轮消息: {sorted(owned)}")
     if not remaining_ids and not owned:
         _live_state["target_chat"] = ""
         _live_state["mark"] = None
@@ -230,17 +250,31 @@ def _http_request_sync(method: str, path: str, timeout: float = 10.0) -> tuple[i
         return int(err.code), {}
 
 
-async def _delete_task_row_async(tid: str) -> tuple[bool, str]:
+async def _delete_task_row_async(
+    tid: str, db_path: Path | None, ui_target_chat: str, mark: int | None
+) -> tuple[bool, str, list[int]]:
     """删除单个任务行 (含 400 短重试, 不阻塞事件循环): 任务终态后调度器运行集合可能仍短暂持有
     executor 引用 (收尾未 pop), 删除守卫此时返回 400 —— 秒级窗口, 短退避重试即可。"""
     code = 0
     for attempt in range(4):
+        ids = []
+        intent = None
+        if db_path is not None:
+            report = inventory_for(db_path, tid)
+            report.save(evidence_dir(db_path) / "inventory.jsonl")
+            if report.holds or any(r.kind in ("stage", "gone-stage") for r in report.rows):
+                raise RuntimeError("Retain unresolved task")
+            if mark is not None and not env_gate.keep_messages():
+                intent = TaskDeletion(db_path, tid, {ui_target_chat: mark})
+                ids = intent.prepare(report)[ui_target_chat]
         code, _ = await asyncio.to_thread(_http_request_sync, "DELETE", f"/api/tasks/{tid}")
         if code in (200, 204, 404):
-            return True, ""
+            return True, "", ids
+        if intent and code in (400, 409):
+            intent.reject()
         if attempt < 3:
             await asyncio.sleep(5.0)
-    return False, f"HTTP {code}"
+    return False, f"HTTP {code}", []
 
 
 async def _fallback_cleanup_async(ui_scratch_dir: Path, db_path: Path | None) -> None:
@@ -248,21 +282,17 @@ async def _fallback_cleanup_async(ui_scratch_dir: Path, db_path: Path | None) ->
 
     chat_ref = _live_state["target_chat"]
     reader = None
-    session_copy = ui_scratch_dir / "ui_fallback_cleanup.session"
     try:
         if db_path is not None:
-            candidates = _userbot_session_candidates(ui_scratch_dir)
             creds = _reader_creds()
-            if candidates and creds is not None:
-                shutil.copy2(candidates[0], session_copy)
-                reader = tg_reader_mod.TgReader(session_copy, *creds)
+            if creds:
+                reader = tg_reader_mod.TgReader(ui_scratch_dir / "reader.session", *creds)
     finally:
         try:
             await _cleanup_live_tasks(reader, chat_ref, db_path)
         finally:
             if reader is not None:
                 await reader.aclose()
-                session_copy.unlink(missing_ok=True)
 
 
 def _is_last_live_test(request: pytest.FixtureRequest) -> bool:

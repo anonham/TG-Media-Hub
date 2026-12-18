@@ -924,9 +924,10 @@ def test_live_server_uses_same_loopback_for_child_and_probe(tmp_path, monkeypatc
     from e2e_live.harness import scratch_env, server_proc
 
     monkeypatch.setenv("TG_API_KEY", "legacy_test_key_should_not_leak")
-    monkeypatch.setattr(server_proc, "_read_bytes_guarded", lambda _path: None)
     subprocess_start = MagicMock()
     monkeypatch.setattr(server_proc.subprocess, "Popen", subprocess_start)
+    tmp_path = tmp_path / "scratch"
+    scratch_env.new_database(tmp_path)
     server = server_proc.LiveServer(tmp_path, 8500, host)
     server.start()
 
@@ -2578,13 +2579,17 @@ def test_load_dotenv_quoted_values_and_inline_comments(tmp_path, monkeypatch):
     assert os.environ["TEST_DOTENV_ESCAPED"] == 'a\\"b#c'
 
 
-def test_pikpak_meta_dir_respects_env(monkeypatch):
+def test_pikpak_meta_dir_respects_env(monkeypatch, tmp_path):
     import runpy
 
+    # Exercise ordinary deployment defaults without letting config.py discover the checkout dotenv.
+    config = tmp_path / "app/config.py"
+    config.parent.mkdir()
+    config.write_bytes((pathlib.Path(__file__).resolve().parents[2] / "app/config.py").read_bytes())
+    monkeypatch.delenv("TG_RUNTIME_DIR", raising=False)
     custom_dir = "/custom/upload_meta_dir"
     monkeypatch.setenv("PIKPAK_META_DIR", custom_dir)
-    ns = runpy.run_path(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "app", "config.py"))
-    actual_dir = ns["settings"].PIKPAK_META_DIR
+    actual_dir = runpy.run_path(str(config))["settings"].PIKPAK_META_DIR
     assert actual_dir == custom_dir
 
 

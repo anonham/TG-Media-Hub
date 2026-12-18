@@ -1,6 +1,6 @@
 """E2E-LIVE-01 harness preflight 。
 
-验证: scratch 克隆可用 / 服务器在 scratch 上启动就绪 / 版本两腿一致 / 低阈值
+验证: 新建 scratch可用 / 服务器在 scratch 上启动就绪 / 版本两腿一致 / 低阈值
 注入契约 / 非法 SPLIT_STRATEGY 启动期 fail-fast (承 E2E-CFG-09)。
 preflight 不发送任何 Telegram 消息 (零真账号发送副作用)。
 """
@@ -17,13 +17,12 @@ from e2e_live.harness import env_gate, server_proc
 pytestmark = [pytest.mark.e2e_live]
 
 
-def test_scratch_clone_carries_baseline_db_and_session(scratch_data_dir: Path) -> None:
-    """§4.3 克隆语义: db 主文件与会话文件必须随克隆迁移, 大目录被排除。"""
-    assert (scratch_data_dir / "tg_service.db").is_file(), "scratch 缺少克隆库 tg_service.db"
-    sessions = list(scratch_data_dir.glob("*.session"))
-    assert sessions, f"scratch 未克隆到任何 session 文件: {scratch_data_dir}"
-    for excluded in ("downloads", "logs", "e2e_capture", "upload_meta"):
-        assert not (scratch_data_dir / excluded).exists(), f"排除目录 {excluded} 不应被克隆"
+def test_scratch_is_clean(scratch_data_dir: Path) -> None:
+    from e2e_live.harness.scratch_env import check_empty
+
+    check_empty(scratch_data_dir)
+    for name in ("userbot_session.session", "reader.session"):
+        assert (scratch_data_dir / name).is_file()
 
 
 def test_server_boots_on_scratch_and_settings_ready(live_api, live_server, scratch_data_dir: Path) -> None:
@@ -33,15 +32,8 @@ def test_server_boots_on_scratch_and_settings_ready(live_api, live_server, scrat
     assert isinstance(payload.get("app_version"), str) and payload["app_version"]
     if live_server.child_env_snapshot is None:
         pytest.skip("attach 模式无路径重定向可断言")
-    # 隔离双保险 (R-1): 服务器必须持有 scratch 锁; 真实 data/ 的锁文件在服务器运行
-    # 期间决不能被创建或改写 (快照前后对比, 与进程拓扑无关)
-    scratch_lock = scratch_data_dir / "tg_service.lock"
-    assert scratch_lock.is_file(), "服务器未持有 scratch 单实例锁——路径重定向未生效 (应经 server_bootstrap 启动)"
-    real_lock = env_gate.REPO_ROOT / "data" / "tg_service.lock"
-    after = real_lock.read_bytes() if real_lock.exists() else None
-    assert after == live_server.real_lock_before, (
-        f"真实 data/ 锁文件在服务器运行期间被创建/改写: {real_lock}——服务器泄漏到真实数据目录"
-    )
+    assert (scratch_data_dir / "tg_service.lock").is_file()
+    assert live_server.child_env_snapshot["DATA_DIR"] == str(scratch_data_dir)
 
 
 def test_app_version_consistent_with_backend_constant(live_api) -> None:
@@ -74,6 +66,10 @@ def test_invalid_split_strategy_fails_fast(tmp_path: Path) -> None:
     经 scratch 引导器启动 (与主服务器同机制, 零真实数据接触): 锁落在 tmp_path,
     validate_required 在锁之后执行并以非零码退出 (run.py __main__ 次序: 锁 → 校验)。
     """
+    from e2e_live.harness.scratch_env import new_database
+
+    tmp_path = tmp_path / "scratch"
+    new_database(tmp_path)
     host = "127.0.0.1"
     port = server_proc.find_free_port(host)
     log_path = tmp_path / "failfast_stdout.log"

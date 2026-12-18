@@ -52,7 +52,7 @@ class SuppressExpectedCloseFilter(logging.Filter):
 
 def _harden_session_permissions_sync() -> None:
     secure_file_permissions(settings.DB_PATH)
-    for target_dir in (settings.BASE_DIR, settings.DATA_DIR):
+    for target_dir in settings.session_dirs:
         if os.path.exists(target_dir):
             for item in os.listdir(target_dir):
                 if item.endswith(".session"):

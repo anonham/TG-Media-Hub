@@ -14,7 +14,9 @@ COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml 
 RUN pnpm install --frozen-lockfile
 
 # 拷贝前端源码并执行生产打包 (vite.config.js 产物输出至 ../static，即 /build/static)
-COPY frontend/ ./
+COPY frontend/index.html frontend/vite.config.js frontend/tsconfig.json ./
+COPY frontend/public/manifest.webmanifest ./public/
+COPY frontend/src/ ./src/
 RUN pnpm run build
 
 
@@ -158,7 +160,8 @@ RUN grep -E "pikpak_linux_amd64[[:space:]]*$" checksums.txt | sha256sum -c - \
 
 # 组装后端源码与预编译字节码（保持代码目录在最终阶段对 nonroot 只读），并准备可写持久化目录骨架
 WORKDIR /app
-COPY . /app
+COPY run.py LICENSE /app/
+COPY app/ /app/app/
 RUN python3 -m compileall -q /app/app /app/run.py \
     && mkdir -p /runtime-dirs/data/.pikpak /runtime-dirs/data/upload_meta /runtime-dirs/downloads
 

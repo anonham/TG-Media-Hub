@@ -11,13 +11,15 @@ import logging
 import mimetypes
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
 
-from app.config import settings
+from app.config import check_download_entry, settings
+from app.core import checkpoint_io
 from app.core.runtime import active_download_paths, active_task_controls, runtime_state_lock
 from app.db.account_repository import SystemSettingsRepository
 from app.db.download_repository import DownloadBreakpointRepository, DownloadHistoryRepository
@@ -118,6 +120,34 @@ def _reject_symlink_or_junction_components(base: Path, rel_parts: tuple[str, ...
             raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径")
 
 
+def _file_info(path: Path) -> os.stat_result:
+    if settings.TG_RUNTIME_DIR:
+        return checkpoint_io.inspect_file(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Not a regular download")
+    return info
+
+
+def _is_download_file(path: Path) -> bool:
+    try:
+        _file_info(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _has_sibling(path: Path) -> bool:
+    # An unsafe sibling must never authorize cleanup of the other half.
+    if not settings.TG_RUNTIME_DIR:
+        return path.exists()
+    try:
+        _file_info(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def validate_safe_path(raw_path: str) -> Path:
     """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越及 Windows 网络/设备路径前置访问"""
     from app.core.path_utils import reject_untrusted_network_or_device_path
@@ -132,6 +162,10 @@ def validate_safe_path(raw_path: str) -> Path:
     p = Path(raw_path)
     if (p.anchor and not p.is_absolute()) or ".." in p.parts:
         raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
+    try:
+        check_download_entry(Path(settings.DOWNLOAD_DIR) / p)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径") from exc
     download_root = Path(settings.DOWNLOAD_DIR).resolve()
     download_abs = Path(os.path.abspath(settings.DOWNLOAD_DIR))
 
@@ -180,7 +214,7 @@ class StorageService:
             dl_path = Path(settings.DOWNLOAD_DIR)
             if dl_path.exists():
                 try:
-                    if any(p.is_file() for p in dl_path.iterdir()):
+                    if any(_is_download_file(p) for p in dl_path.iterdir()):
                         cls.scan_and_register()
                 except OSError as os_err:
                     logger.debug("初次启动扫描下载目录文件失败 (非致命): %s", os_err)
@@ -213,25 +247,23 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not p.is_file():
-                        continue
+                    info = _file_info(p)
                     name = p.name
                     if name.endswith(".part"):
                         kind, base = "part", name[: -len(".part")]
-                        paired = "ok" if (download_dir / (base + ".meta")).exists() else "missing_meta"
+                        paired = "ok" if _has_sibling(download_dir / (base + ".meta")) else "missing_meta"
                     elif name.endswith(".meta"):
                         kind, base = "meta", name[: -len(".meta")]
-                        paired = "ok" if (download_dir / (base + ".part")).exists() else "missing_part"
+                        paired = "ok" if _has_sibling(download_dir / (base + ".part")) else "missing_part"
                     else:
                         kind, base, paired = "final", name, "na"
-                    stat = p.stat()
                     norm_key = _norm(str(p))
                     entries.append(
                         (
                             str(p),
                             kind,
-                            stat.st_size,
-                            stat.st_mtime,
+                            info.st_size,
+                            info.st_mtime,
                             paired,
                             history_by_path.get(norm_key) if kind == "final" else None,
                             task_by_path.get(norm_key),
@@ -239,7 +271,7 @@ class StorageService:
                             now,
                         )
                     )
-                except OSError:
+                except (OSError, ValueError):
                     continue  # 扫描期间被删除/占用跳过, 不中断整体登记
 
         diff = StorageRegistryRepository.apply_scan_diff(entries)
@@ -427,13 +459,12 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not p.is_file():
-                        continue
+                    info = _file_info(p)
                     name = p.name
                     if name.endswith(".part"):
                         base = name[: -len(".part")]
                         meta_p = download_dir / (base + ".meta")
-                        meta_exists = meta_p.exists()
+                        meta_exists = _has_sibling(meta_p)
                         paired_status = "ok" if meta_exists else "missing_meta"
                         if paired_status == "ok":
                             paired_count += 1
@@ -449,13 +480,13 @@ class StorageService:
                                 "task_id": bp_info["task_id"] if bp_info else None,
                                 "chat_id": bp_info["chat_id"] if bp_info else None,
                                 "msg_id": bp_info["msg_id"] if bp_info else None,
-                                "part_size_bytes": p.stat().st_size,
-                                "part_size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                "part_size_bytes": info.st_size,
+                                "part_size_mb": round(info.st_size / (1024 * 1024), 2),
                                 "paired_status": paired_status,
-                                "created_at": p.stat().st_mtime,
+                                "created_at": info.st_mtime,
                             }
                         )
-                    elif name.endswith(".meta") and not (download_dir / (name[: -len(".meta")] + ".part")).exists():
+                    elif name.endswith(".meta") and not _has_sibling(download_dir / (name[: -len(".meta")] + ".part")):
                         orphan_count += 1
                         base = name[: -len(".meta")]
                         part_p = download_dir / (base + ".part")
@@ -469,13 +500,13 @@ class StorageService:
                                 "task_id": bp_info["task_id"] if bp_info else None,
                                 "chat_id": bp_info["chat_id"] if bp_info else None,
                                 "msg_id": bp_info["msg_id"] if bp_info else None,
-                                "part_size_bytes": p.stat().st_size,
-                                "part_size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                "part_size_bytes": info.st_size,
+                                "part_size_mb": round(info.st_size / (1024 * 1024), 2),
                                 "paired_status": "missing_part",
-                                "created_at": p.stat().st_mtime,
+                                "created_at": info.st_mtime,
                             }
                         )
-                except OSError:
+                except (OSError, ValueError):
                     continue
 
         return {"total": len(items), "orphan_count": orphan_count, "paired_count": paired_count, "items": items}
@@ -574,10 +605,12 @@ class StorageService:
         targets = [resolved]
         if resolved.name.endswith(".part"):
             sibling = resolved.with_name(resolved.name[: -len(".part")] + ".meta")
+            check_download_entry(sibling)
             if sibling.exists():
                 targets.append(sibling)
         elif resolved.name.endswith(".meta"):
             sibling = resolved.with_name(resolved.name[: -len(".meta")] + ".part")
+            check_download_entry(sibling)
             if sibling.exists():
                 targets.append(sibling)
         return targets
@@ -626,17 +659,16 @@ class StorageService:
                     # 删除链接本身亦非本接口语义, 交由用户手工处置
                     skipped.append({"path": raw, "reason": "拒绝删除符号链接"})
                     continue
+                check_download_entry(raw_entry)
                 resolved = raw_entry.resolve()
-            except OSError:
+                # 守卫①: 路径边界 —— 只允许删除 downloads/ 目录内的文件
+                if not resolved.is_relative_to(download_root):
+                    skipped.append({"path": raw, "reason": "路径越界 (仅允许删除下载目录内文件)"})
+                    continue
+                targets = StorageService._pair_part_meta_targets(resolved)
+            except (OSError, ValueError):
                 skipped.append({"path": raw, "reason": "路径解析失败"})
                 continue
-
-            # 守卫①: 路径边界 —— 只允许删除 downloads/ 目录内的文件
-            if not resolved.is_relative_to(download_root):
-                skipped.append({"path": raw, "reason": "路径越界 (仅允许删除下载目录内文件)"})
-                continue
-
-            targets = StorageService._pair_part_meta_targets(resolved)
             target_keys = [_active_path_key(str(t)) for t in targets]
 
             # 守卫②: 内存登记的活跃占用

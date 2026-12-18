@@ -120,8 +120,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "  可选项: HOST (代码默认 127.0.0.1), PORT (代码默认 8500), API_KEY, SPLIT_STRATEGY\n"
             "\n"
             "示例:\n"
-            "  uv run python run.py\n"
-            "  uv run python run.py --host 0.0.0.0 --port 8500\n"
+            "  uv run --no-dev python run.py\n"
+            "  uv run --no-dev python run.py --host 0.0.0.0 --port 8500\n"
         ),
     )
     parser.add_argument(

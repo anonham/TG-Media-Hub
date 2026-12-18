@@ -1,9 +1,4 @@
-"""run.py 子进程生命周期 (/§4.2)。
-
-启动 → 就绪探测 (GET /api/settings 200) → 关停。子进程环境变量优先于 .env
-(app/config._load_dotenv 对已存在键不回填), 据此注入 DATA_DIR / PORT /
-切片族低阈值 (§9.0) / API_KEY 空值 (open-mode, 裁决)。
-"""
+"""Start only a fresh loopback instance with an explicit environment allowlist."""
 
 import os
 import socket
@@ -14,7 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import env_gate
+from . import env_gate, scratch_env
 
 _READY_ENDPOINT = "/api/settings"
 _STDOUT_CAPTURE = "server_stdout.log"
@@ -31,20 +26,23 @@ def find_free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def _read_bytes_guarded(path: Path) -> bytes | None:
-    """真实锁文件快照读取 (不存在/不可读返回 None); 供隔离断言做前后对比。"""
-    try:
-        return path.read_bytes()
-    except OSError:
-        return None
-
-
 def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
-    """服务器子进程环境: 注入项覆盖 .env 回退链 (进程环境优先)。"""
-    env = os.environ.copy()
+    """Only explicit test credentials and scratch-local paths reach the server."""
+    env = env_gate.isolated_env()
+    for key in ("TG_API_ID", "TG_API_HASH", "TG_BOT_TOKENS", "TG_DEFAULT_PHONE", "PIKPAK_TOKEN"):
+        env[key] = os.environ.get("E2E_" + key, "")
     env.update(
         {
             "DATA_DIR": str(data_dir),
+            "TG_RUNTIME_DIR": str(data_dir.resolve()),
+            "PIKPAK_DIR": str(data_dir.resolve() / ".pikpak"),
+            "AUTO_RESUME_TASKS_ON_STARTUP": "false",
+            "DEFAULT_TARGET_CHANNEL": env_gate.chat_ref_from_link(
+                os.environ.get("E2E_UI_TARGET_CHAT")
+                if env_gate.enabled("E2E_UI") and os.environ.get("E2E_UI_TARGET_CHAT")
+                else env_gate.target_chat() or ""
+            ),
+            "PYTHONUTF8": "1",
             "PORT": str(port),
             "MAX_FILE_SIZE_MB": str(env_gate.max_file_size_mb()),
             "PREMIUM_MAX_FILE_SIZE_MB": str(env_gate.premium_max_file_size_mb()),
@@ -87,14 +85,13 @@ class LiveServer:
         self.base_url = f"http://{url_host}:{port}"
         self.proc: subprocess.Popen[bytes] | None = None
         self.child_env_snapshot: dict[str, str] | None = None
-        self.real_lock_before: bytes | None = _read_bytes_guarded(env_gate.REPO_ROOT / "data" / "tg_service.lock")
         self.log_path = data_dir / _STDOUT_CAPTURE
 
     def start(self) -> None:
+        scratch_env.check_empty(self.data_dir)
         env = child_env(self.data_dir, self.port, self.host)
-        self.child_env_snapshot = dict(env)
-        log = open(self.log_path, "wb")
-        try:
+        self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}
+        with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(
                 [sys.executable, str(BOOTSTRAP_PATH), str(self.data_dir)],
                 cwd=str(env_gate.REPO_ROOT),
@@ -102,8 +99,6 @@ class LiveServer:
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
-        finally:
-            log.close()
 
     def wait_ready(self, timeout: float = 300.0) -> None:
         deadline = time.monotonic() + timeout
@@ -111,6 +106,7 @@ class LiveServer:
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"服务器进程提前退出 (code={self.proc.returncode})\n{self.log_tail()}")
             if _probe_ready(self.base_url):
+                scratch_env.verified_account(self.data_dir / "tg_service.db")
                 return
             time.sleep(1.0)
         raise RuntimeError(f"服务器 {timeout}s 内未就绪\n{self.log_tail()}")

@@ -1,19 +1,17 @@
-"""scratch DATA_DIR 构建与真实服务冲突守卫 。
+"""Fresh scratch only. Never discover a deployment, its lock, accounts or database."""
 
-策略: 完整克隆真实 data/ 到 scratch (排除 downloads/ logs/ e2e_capture/
-upload_meta 大目录与实例锁文件), 服务器以克隆库 + 克隆会话冷启动; 前置断言
-真实服务未运行 (默认端口无存活监听), 否则调用方 skip——避免双进程共用同一
-Telegram session (R-1)。
-"""
-
+import os
+import re
 import shutil
 import socket
+import sqlite3
+from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from . import env_gate
-
-_EXCLUDED_TOP_LEVEL = {"downloads", "logs", "e2e_capture", "upload_meta"}
-_LOCK_FILE = "tg_service.lock"
+from .db_readonly import connect_ro
+from .evidence import check_file, open_private_input, private_dir
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -23,48 +21,112 @@ def ensure_no_real_server(host: str, port: int) -> None:
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.settimeout(1.0)
         if sock.connect_ex((str(address), port)) == 0:
-            raise RuntimeError(
-                f"默认端口 {host}:{port} 已有服务存活——疑似真实 tg_service 未停。"
-                "live harness 与真实服务共用同一 Telegram session, 双进程并存会引发会话冲突"
-                " (计划书 R-1); 请先停真实服务再跑 live 套件。"
-            )
+            raise RuntimeError("Requested loopback port is occupied")
 
 
-def clone_source_data(dest: Path) -> Path:
-    """完整克隆真实 data/ → dest (排除大目录与锁文件); 返回 dest。
+def check_empty(dest: Path) -> None:
+    with closing(connect_ro(dest / "tg_service.db")) as db:
+        if db.execute("SELECT 1 FROM task_queue LIMIT 1").fetchone():
+            raise RuntimeError("Historical tasks in scratch")
+        row = db.execute("SELECT value FROM system_settings WHERE key='auto_resume_tasks_on_startup'").fetchone()
+        if row != ("false",):
+            raise RuntimeError("Persistent auto-resume not disabled")
 
-    db 主文件连同 -wal/-shm 一并复制 (源服务已停, 三件一致); 锁文件不复制,
-    由 run.py 在 scratch 内重建单实例锁。
-    """
-    src = env_gate.source_data_dir()
-    if not src.is_dir():
-        raise RuntimeError(f"克隆源不存在: {src} (E2E_LIVE_SOURCE_DATA_DIR 或仓库 data/)")
-    if dest.resolve().is_relative_to(src.resolve()):
-        raise ValueError("scratch 目录不能位于克隆源内")
-    dest.mkdir(parents=True, exist_ok=False)
+
+def new_database(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+    _initialize_database(dest)
+
+
+def _initialize_database(dest: Path) -> None:
+    from app.config import settings
+    from app.db.database import init_db
+
+    db_path = dest / "tg_service.db"
+    # Leave credential seeding to the isolated server.
+    with patch.multiple(settings, API_ID=None, API_HASH=None, BOT_TOKENS=[], DEFAULT_TARGET_CHANNEL=""):
+        init_db(str(db_path))
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT OR REPLACE INTO system_settings(key,value,updated_at) VALUES('auto_resume_tasks_on_startup','false',0)"
+        )
+    check_empty(dest)
+
+
+def snapshot_session(file: Path, target: Path):
+    if any(file.parent.glob(file.name + "-*")):
+        raise RuntimeError("Session must be dedicated and closed")
+    with (
+        open_private_input(file) as source,
+        os.fdopen(
+            os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb"
+        ) as output,
+    ):
+        check_file(target)
+        shutil.copyfileobj(source, output, length=256 * 1024)
+    with closing(connect_ro(target)) as db:
+        rows = db.execute("SELECT auth_key FROM sessions").fetchall()
+        if len(rows) != 1 or not rows[0][0]:
+            raise RuntimeError("Missing session identity")
+        return rows[0][0]
+
+
+@contextmanager
+def managed_scratch(dest: Path, target: str):
+    """Legacy tests require two independently authorized, offline test seeds under one lease."""
+    if not (env_gate.is_enabled() or env_gate.enabled("E2E_UI")):
+        raise RuntimeError("Explicit test target required")
+    target = env_gate.require_channel(target)
+    peers = {target}
+    for key in ("E2E_LIVE_FORWARD_TARGET", "E2E_STAGE_CHANNEL"):
+        if raw := os.environ.get(key):
+            peer = env_gate.require_channel(raw)
+            if peer in peers:
+                raise RuntimeError("Overlapping test channels")
+            peers.add(peer)
+    if any(os.environ.get(k) for k in ("E2E_LIVE_BASE_URL", "E2E_UI_BACKEND_URL", "E2E_UI_BASE_URL")):
+        raise RuntimeError("Attach cannot prove session and ledger isolation")
+    if not all(os.environ.get(k) for k in ("E2E_TG_API_ID", "E2E_TG_API_HASH", "E2E_TG_BOT_TOKENS", "E2E_SENDER")):
+        raise RuntimeError("Explicit test credentials required")
+    if not re.fullmatch("[1-9][0-9]{0,17}", os.environ["E2E_SENDER"]):
+        raise RuntimeError("Invalid sender identity")
+    tests = env_gate.REPO_ROOT / "tests"
+    private = tests / "e2e_live/private"
+    if (
+        dest.resolve() in {tests / "tmp", tests / ".tmp"}
+        or private.resolve() != private
+        or not any(dest.resolve().is_relative_to(tests / name) for name in ("tmp", ".tmp"))
+    ):
+        raise ValueError("Unsafe test directory")
+    lock = private / "sessions.lock"
+    lock.touch(exist_ok=False)
     try:
-        for item in src.iterdir():
-            if item.name in _EXCLUDED_TOP_LEVEL or item.name == _LOCK_FILE:
-                continue
-            target = dest / item.name
-            if item.is_dir():
-                shutil.copytree(item, target)
-            else:
-                shutil.copy2(item, target)
-    except BaseException:
-        shutil.rmtree(dest)
-        raise
-    return dest
+        dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+        try:
+            _prepare(dest, private)
+        except BaseException:
+            shutil.rmtree(dest)
+            raise
+        yield dest
+        if not env_gate.keep_scratch() and not (dest / "retain").exists():
+            shutil.rmtree(dest)
+    finally:
+        lock.unlink()
 
 
-def find_session_file(data_dir: Path) -> Path | None:
-    """定位克隆会话文件: 优先 USERBOT_SESSION_NAME 命名, 回退目录内首个 *.session。"""
-    from app.config import settings as app_settings
+def _prepare(dest: Path, private: Path):
+    private_dir(dest)
+    _initialize_database(dest)
+    sender, reader = private / "sender.session", private / "reader.session"
+    sender_key = snapshot_session(sender, dest / "userbot_session.session")
+    if sender_key == snapshot_session(reader, dest / "reader.session"):
+        raise RuntimeError("Reader and sender must not share authorization")
+    check_empty(dest)
 
-    preferred = data_dir / f"{app_settings.USERBOT_SESSION_NAME}.session"
-    if preferred.exists():
-        return preferred
-    for candidate in sorted(data_dir.glob("*.session")):
-        if candidate.is_file():
-            return candidate
-    return None
+
+def verified_account(db_path: Path) -> int:
+    with closing(connect_ro(db_path)) as db:
+        rows = db.execute("SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1").fetchall()
+    if len(rows) != 1 or str(rows[0][1]) != os.environ.get("E2E_SENDER") or not rows[0][1]:
+        raise RuntimeError("Unexpected test sender")
+    return rows[0][0]

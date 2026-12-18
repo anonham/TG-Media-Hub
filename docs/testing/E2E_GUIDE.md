@@ -72,25 +72,15 @@ graph TD
 
 ## 2. 自动化 E2E 套件运行指引 (Automated Suites)
 
-### 2.1 Playwright UI 自动化套件 (`tests/e2e_ui/`)
-基于 Python `playwright.async_api` 驱动，验证 Web 控制台 8 大页面交互与状态机。
-```bash
-# 全量执行 UI 自动化（默认 Headless）
-E2E_UI=1 uv run pytest tests/e2e_ui/ -v
+### 2.1 Playwright UI 自动化套件
 
-# 开启浏览器可视化窗口运行（便于调试观察）
-E2E_UI=1 E2E_UI_HEADLESS=0 uv run pytest tests/e2e_ui/ -v
+离线 UI 使用 `E2E_UI_MOCKED=1 uv run pytest tests/e2e_ui/test_ui_mocked.py`。真实 UI 单独授权，使用独立测试配置、专用会话、空库和本机独占端口。参见 [UI 指南](../../tests/e2e_ui/README.md)。
 
-# 运行单模块
-E2E_UI=1 uv run pytest tests/e2e_ui/test_ui_core.py -v
-```
+### 2.2 #85 分卷验收
 
-### 2.2 Live 真网络链路套件 (`tests/e2e_live/`)
-拉起真服务器进程 + scratch 隔离 `DATA_DIR` + 断言三通道（REST / DB / Telethon 客户端）。**默认 skip，绝不进 CI**。
-```bash
-# 执行前务必先停止本地正在运行的 tg_service，避免 session 锁冲突
-E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
-```
+按 [单场景示例与清理协议](../../tests/e2e_live/README.md) 填写 tests/e2e_live/.env.offline。选 B 补块、C 暂存、D 顺读或 E 混合恢复。运行 `uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline --commit "$(git rev-parse HEAD)"`。每轮固定样本、发送身份、目标、字节、消息、时长与新证据目录，C 和 E 要求两个不同频道。按 Ctrl+C 或在输出目录创建 STOP，保留部分结果。只用假数据演示正式产物与故障注入两类脱敏报告，分别记录干预、命中、回退、应用净荷、链路测量和验证读回。真实验收、播放与启用结论仍未验证。
+
+#102–#105 每轮先确认测试账号、专用会话、权限、样本范围、独立频道、预检、停机窗口、预算、干预及清理对象。旧测试默认跳过，必须显式指定进程开关、`--e2e-config` 和获授权的具体节点。自启新建 scratch、关闭库内自动恢复并拒绝旧任务，attach 无法证明隔离而拒绝接入。先持久化本轮回执再清除任务。未决、迟到或有依赖时保留现场，按账本独立重试清理。KEEP_MSGS 仍会清理旧套件任务行。不得顺带运行归档、删除账号或自动恢复用例。
 
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。
@@ -151,7 +141,7 @@ E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 | **`E2E-TASK-06`** | P1 | FloodWait 倒计时横幅响应式展示 | **待验证** | `tests/e2e_ui/test_ui_pikpak.py` (E2E-UI-04)，目前固定跳过 |
 | **`E2E-TASK-07`** | P2 | 任务日志终端关键词过滤与导出契约 | **A** | `tests/e2e_ui/test_ui_tasks.py` (E2E-UI-08) |
 | **`E2E-STRAT-01~05`** | P0 | 五类任务策略执行器冒烟 | **R** | `tests/services/test_task_strategies.py` + `tests/e2e_live/test_01_five_types.py` |
-| **`E2E-STRAT-06`** | P0 | 进程重启恢复与断点续跑 | **L** | `tests/e2e_live/test_05_resilience.py` |
+| **`E2E-STRAT-06`** | P0 | 进程重启恢复与断点续跑（旧自动恢复演练已停用） | **待验证** | `tests/e2e_live/test_05_resilience.py` |
 | **`E2E-SET-01`** | P0 | 设置中心六标签页独立提交与状态保持 | **A** | `tests/e2e_ui/test_ui_storage_settings.py` (E2E-UI-11) |
 | **`E2E-PUB-01`** | P1 | 发布失败自动原位发送 ⏳ 占位海报卡 | **L** | `tests/e2e_live/` (E2E-LIVE-14) |
 | **`E2E-PUB-02`** | P1 | 占位卡原地 Edit 编辑自愈（消息 ID 保持不变） | **L** | `tests/e2e_live/` (E2E-LIVE-14) |
@@ -193,19 +183,25 @@ E2E_LIVE=1 uv run pytest tests/e2e_live -q --tb=short
 ## 5. 高级取证与调试附录 (Forensics & Appendices)
 
 ### 5.1 E2E 捕获模式 (`E2E_CAPTURE_MODE`)
-在进行切片发布时，若需对切片产物进行逐字节比对取证，可在 `.env` 中开启捕获模式：
-```bash
+在进行切片发布时，若需对切片产物进行逐字节比对取证，经授权后可在 `tests/e2e_live/.env` 中开启捕获模式：
+```dotenv
 E2E_CAPTURE_MODE=true
-E2E_CAPTURE_DIR=data/e2e_capture
 ```
-开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并通过辅助脚本回拉 **Telegram 消息镜像 (E3)**：
-```bash
-# 1. 离线回拉已发布的 Telegram 镜像
-uv run python scripts/e2e_tg_mirror.py --task <TASK_ID>
 
-# 2. 执行五项断言离线对比 (A1 字节全等 / A2 区间完备 / A3 fMP4 时长 / A4 文件大小 / A5 属性标记)
-uv run python scripts/e2e_compare.py --task <TASK_ID>
+自启测试服务固定将捕获文件写到本轮 `<scratch>/e2e_capture/`。测试模板中的 `E2E_CAPTURE_DIR` 不会改变子进程路径。需要保留证据时在测试配置中设置 `E2E_LIVE_KEEP_SCRATCH=true`。仅未设置 `TG_RUNTIME_DIR` 时，应用允许通过 `E2E_CAPTURE_DIR` 覆盖默认的 `DATA_DIR/e2e_capture`。设置运行目录后，应用始终使用该目录下的 `e2e_capture`。
+
+开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并回拉 **Telegram 消息镜像 (E3)**。Live 验收在现有租约内复用已验证的 Reader。独立脚本仅接受下方指定的测试种子，持锁至断开连接并清理临时副本，请勿与 Live 套件同时运行。
+
+独立脚本不会继承 pytest 从 `tests/e2e_live/.env` 载入的凭据。获得授权后，请在启动脚本的进程环境中单独设置 `E2E_TG_API_ID` 和 `E2E_TG_API_HASH`。脚本也支持 `--api-id` 和 `--api-hash`，注意避免凭据进入命令历史或日志。
+
+```bash
+# E3 是真实下载，另需明确授权、独占测试会话及 E2E_TG_API_ID 和 E2E_TG_API_HASH
+uv run python scripts/e2e_tg_mirror.py --manifest <manifest> --session tests/e2e_live/private/reader.session
+# 仅本地比对
+uv run python scripts/e2e_compare.py --manifest <manifest>
 ```
+
+独立脚本使用 `--task` 时需将进程环境 `E2E_CAPTURE_DIR` 显式设为对应测试轮次的捕获目录。捕获续写另由 #74 跟踪。
 
 ### 5.2 核心日志关键词速查
 | 日志关键词 | 含义 |

@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from app.config import check_download_entry, settings
+from app.core import checkpoint_io
 from app.core.runtime import active_download_paths, active_task_controls, runtime_state_lock
 from app.db.account_repository import SystemSettingsRepository
 from app.db.download_repository import DownloadBreakpointRepository, DownloadHistoryRepository
@@ -118,12 +120,21 @@ def _reject_symlink_or_junction_components(base: Path, rel_parts: tuple[str, ...
             raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径")
 
 
+def _file_info(path: Path) -> os.stat_result:
+    if settings.TG_RUNTIME_DIR:
+        return checkpoint_io.inspect_file(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Not a regular download")
+    return info
+
+
 def _is_download_file(path: Path) -> bool:
     try:
-        check_download_entry(path)
-    except ValueError:
+        _file_info(path)
+    except (OSError, ValueError):
         return False
-    return path.is_file()
+    return True
 
 
 def _has_sibling(path: Path) -> bool:
@@ -131,10 +142,7 @@ def _has_sibling(path: Path) -> bool:
     if not settings.TG_RUNTIME_DIR:
         return path.exists()
     try:
-        check_download_entry(path)
-        if not path.is_file():
-            path.lstat()
-            raise ValueError("Invalid checkpoint sibling")
+        _file_info(path)
         return True
     except FileNotFoundError:
         return False
@@ -239,8 +247,7 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not _is_download_file(p):
-                        continue
+                    info = _file_info(p)
                     name = p.name
                     if name.endswith(".part"):
                         kind, base = "part", name[: -len(".part")]
@@ -250,14 +257,13 @@ class StorageService:
                         paired = "ok" if _has_sibling(download_dir / (base + ".part")) else "missing_part"
                     else:
                         kind, base, paired = "final", name, "na"
-                    stat = p.stat()
                     norm_key = _norm(str(p))
                     entries.append(
                         (
                             str(p),
                             kind,
-                            stat.st_size,
-                            stat.st_mtime,
+                            info.st_size,
+                            info.st_mtime,
                             paired,
                             history_by_path.get(norm_key) if kind == "final" else None,
                             task_by_path.get(norm_key),
@@ -453,8 +459,7 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not _is_download_file(p):
-                        continue
+                    info = _file_info(p)
                     name = p.name
                     if name.endswith(".part"):
                         base = name[: -len(".part")]
@@ -475,10 +480,10 @@ class StorageService:
                                 "task_id": bp_info["task_id"] if bp_info else None,
                                 "chat_id": bp_info["chat_id"] if bp_info else None,
                                 "msg_id": bp_info["msg_id"] if bp_info else None,
-                                "part_size_bytes": p.stat().st_size,
-                                "part_size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                "part_size_bytes": info.st_size,
+                                "part_size_mb": round(info.st_size / (1024 * 1024), 2),
                                 "paired_status": paired_status,
-                                "created_at": p.stat().st_mtime,
+                                "created_at": info.st_mtime,
                             }
                         )
                     elif name.endswith(".meta") and not _has_sibling(download_dir / (name[: -len(".meta")] + ".part")):
@@ -495,10 +500,10 @@ class StorageService:
                                 "task_id": bp_info["task_id"] if bp_info else None,
                                 "chat_id": bp_info["chat_id"] if bp_info else None,
                                 "msg_id": bp_info["msg_id"] if bp_info else None,
-                                "part_size_bytes": p.stat().st_size,
-                                "part_size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                "part_size_bytes": info.st_size,
+                                "part_size_mb": round(info.st_size / (1024 * 1024), 2),
                                 "paired_status": "missing_part",
-                                "created_at": p.stat().st_mtime,
+                                "created_at": info.st_mtime,
                             }
                         )
                 except (OSError, ValueError):

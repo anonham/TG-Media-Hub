@@ -16,6 +16,7 @@ from contextlib import suppress
 from typing import IO, Any
 
 from app.config import check_download_entry, settings
+from app.core import checkpoint_io
 from app.core.stream_chunk_provider import BaseChunkProvider
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,9 @@ def _write_meta_disk_sync(
     """
     tmp_path: str | None = None
     try:
+        if settings.TG_RUNTIME_DIR and trust_root == settings.DOWNLOAD_DIR:
+            checkpoint_io.save(pathlib.Path(target_path), meta_dict, sync)
+            return
         target = _validated_breakpoint(target_path, trust_root=trust_root)
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -151,6 +155,38 @@ def _verify_small_download_sync(res_path: str | None) -> int:
     return os.path.getsize(res_path)
 
 
+def _managed(path: str) -> bool:
+    return bool(settings.TG_RUNTIME_DIR) and pathlib.Path(path).absolute().is_relative_to(
+        pathlib.Path(settings.DOWNLOAD_DIR).absolute()
+    )
+
+
+def _checkpoint_size(path: str) -> int | None:
+    try:
+        if _managed(path):
+            return checkpoint_io.inspect_file(pathlib.Path(path)).st_size
+        return os.path.getsize(path)
+    except FileNotFoundError:
+        return None
+
+
+def _reset_checkpoint(part: str, meta: str | None, matches: bool, total: int) -> None:
+    if meta:
+        if settings.TG_RUNTIME_DIR:
+            checkpoint_io.unlink(pathlib.Path(meta))
+        else:
+            _validated_breakpoint(meta, trust_root=settings.DOWNLOAD_DIR)
+            pathlib.Path(meta).unlink(missing_ok=True)
+    if not matches:
+        if settings.TG_RUNTIME_DIR:
+            with checkpoint_io.open_part(pathlib.Path(part), create=True) as stream:
+                stream.truncate(0)
+                stream.truncate(total)
+        else:
+            with _validated_breakpoint(part, trust_root=settings.DOWNLOAD_DIR).open("wb") as f:
+                f.truncate(total)
+
+
 def _prepare_download_breakpoint_sync(
     part_file_path: str | None,
     meta_file_path: str | None,
@@ -162,10 +198,14 @@ def _prepare_download_breakpoint_sync(
     if not part_file_path:
         return set()
     effective_chunk_size = chunk_size or settings.CHUNK_SIZE
-    part_matches = os.path.exists(part_file_path) and os.path.getsize(part_file_path) == total_bytes
-    if part_matches and meta_file_path and os.path.exists(meta_file_path):
+    part_matches = _checkpoint_size(part_file_path) == total_bytes
+    if part_matches and meta_file_path and _checkpoint_size(meta_file_path) is not None:
         try:
-            with open(meta_file_path, encoding="utf-8") as f:
+            with (
+                checkpoint_io.open_part(pathlib.Path(meta_file_path), readonly=True)
+                if _managed(meta_file_path)
+                else open(meta_file_path, "rb")
+            ) as f:
                 meta_data = json.load(f)
                 if (
                     media_identity is not None
@@ -182,22 +222,24 @@ def _prepare_download_breakpoint_sync(
             logger.debug("下载断点元数据不可用 %s: %s", meta_file_path, exc)
 
     # 先删除旧偏移，再写入分块文件。中途退出时旧元数据不能被下次任务误用。
-    if meta_file_path:
-        _validated_breakpoint(meta_file_path, trust_root=settings.DOWNLOAD_DIR)
-        pathlib.Path(meta_file_path).unlink(missing_ok=True)
-    if not part_matches:
-        with _validated_breakpoint(part_file_path, trust_root=settings.DOWNLOAD_DIR).open("wb") as f:
-            f.truncate(total_bytes)
+    _reset_checkpoint(part_file_path, meta_file_path, part_matches, total_bytes)
     return set()
 
 
 def _finalize_download_files_sync(out_file_path: str, part_file_path: str, meta_file_path: str | None) -> None:
+    if _managed(part_file_path) or _managed(out_file_path):
+        checkpoint_io.publish(pathlib.Path(part_file_path), pathlib.Path(out_file_path))
+        if meta_file_path:
+            checkpoint_io.unlink(pathlib.Path(meta_file_path))
+        return
     os.replace(part_file_path, out_file_path)
     if meta_file_path and os.path.exists(meta_file_path):
         os.remove(meta_file_path)
 
 
 def _open_binary_file_sync(path: str, mode: str) -> IO[Any]:
+    if mode == "rb+" and _managed(path):
+        return checkpoint_io.open_part(pathlib.Path(path))
     return open(path, mode)
 
 

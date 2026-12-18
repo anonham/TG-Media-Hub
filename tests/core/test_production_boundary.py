@@ -526,3 +526,64 @@ def test_unsafe_sibling_never_authorizes_cleanup(tmp_path, monkeypatch, unsafe):
     assert not StorageService.get_breakpoints()["items"]
     StorageService.clean_orphans()
     assert len(list(root.iterdir())) == 2
+
+
+def test_checkpoint_parent_swap_during_save(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.core import checkpoint_io
+
+    directory = tmp_path / "downloads"
+    directory.mkdir()
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(directory))
+    external = tmp_path / "outside"
+    external.mkdir()
+    moved = tmp_path / "moved"
+    original = checkpoint_io.json.dump
+    calls = []
+
+    def swap(*args):
+        calls.append(True)
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                directory.rename(moved)
+        else:
+            directory.rename(moved)
+            directory.symlink_to(external, target_is_directory=True)
+        return original(*args)
+
+    monkeypatch.setattr(checkpoint_io.json, "dump", swap)
+    checkpoint_io.save(directory / "file.meta", {"ok": True}, True)
+    assert calls and not list(external.iterdir())
+    actual = directory if os.name == "nt" else moved
+    assert (actual / "file.meta").read_text() == '{"ok": true}'
+
+
+def test_checkpoint_failure_retains_previous_metadata(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.core import checkpoint_io
+
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    meta = tmp_path / "file.meta"
+    meta.write_bytes(b"previous")
+    with pytest.raises(TypeError):
+        checkpoint_io.save(meta, {"invalid": object()}, True)
+    assert list(tmp_path.iterdir()) == [meta]
+    assert meta.read_bytes() == b"previous"
+
+
+def test_scan_uses_nofollow_snapshot(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.services.storage_service import StorageService
+
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    part = tmp_path / "file.part"
+    part.write_bytes(b"part")
+    original = Path.stat
+
+    def guarded(path, *args, **kwargs):
+        if path == part and kwargs.get("follow_symlinks", True):
+            pytest.fail("scan followed the entry")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", guarded)
+    assert StorageService.get_breakpoints()["items"][0]["part_size_bytes"] == 4

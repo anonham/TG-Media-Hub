@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from . import env_gate
 from .db_readonly import connect_ro
-from .evidence import check_file, check_private_input, private_dir
+from .evidence import check_file, private_dir, read_private_input
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -53,11 +53,16 @@ def _initialize_database(dest: Path) -> None:
     check_empty(dest)
 
 
-def _session_key(file: Path):
-    check_private_input(file)
+def snapshot_session(file: Path, target: Path):
+    data = read_private_input(file)
     if any(file.parent.glob(file.name + "-*")):
         raise RuntimeError("Session must be dedicated and closed")
-    with closing(connect_ro(file)) as db:
+    with os.fdopen(
+        os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb"
+    ) as output:
+        check_file(target)
+        output.write(data)
+    with closing(connect_ro(target)) as db:
         rows = db.execute("SELECT auth_key FROM sessions").fetchall()
         if len(rows) != 1 or not rows[0][0]:
             raise RuntimeError("Missing session identity")
@@ -111,12 +116,9 @@ def _prepare(dest: Path, private: Path):
     private_dir(dest)
     _initialize_database(dest)
     sender, reader = private / "sender.session", private / "reader.session"
-    if _session_key(sender) == _session_key(reader):
+    sender_key = snapshot_session(sender, dest / "userbot_session.session")
+    if sender_key == snapshot_session(reader, dest / "reader.session"):
         raise RuntimeError("Reader and sender must not share authorization")
-    for source, target in ((sender, dest / "userbot_session.session"), (reader, dest / "reader.session")):
-        target.touch(mode=0o600, exist_ok=False)
-        check_file(target)
-        shutil.copyfile(source, target)
     check_empty(dest)
 
 

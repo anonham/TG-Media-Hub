@@ -206,3 +206,33 @@ async def test_invalid_api_id_returns_usage_error(api_id, monkeypatch):
     monkeypatch.setenv("E2E_TG_API_ID", api_id)
     args = types.SimpleNamespace(api_id=None, api_hash="dummy")
     assert await _load_mirror_module()._amain(args) == 2
+
+
+@pytest.mark.parametrize("name", ["userbot_session.session", "reader.session"])
+async def test_mirror_denies_arbitrary_private_session(tmp_path, monkeypatch, name):
+    import telethon
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(telethon, "TelegramClient", lambda *args: pytest.fail("unexpected client"))
+    session = tmp_path / name
+    session.touch(mode=0o600)
+    args = types.SimpleNamespace(api_id=1, api_hash="dummy", session=str(session))
+    assert await _load_mirror_module()._amain(args) == 2
+
+
+def test_mirror_uses_dedicated_snapshot(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    mod = _load_mirror_module()
+    monkeypatch.setattr(mod, "__file__", str(tmp_path / "scripts/mirror.py"))
+    session = tmp_path / "tests/e2e_live/private/reader.session"
+    session.parent.mkdir(parents=True, mode=0o700)
+    session.touch(mode=0o600)
+    with closing(sqlite3.connect(session)) as db, db:
+        db.execute("CREATE TABLE sessions(auth_key BLOB)")
+        db.execute("INSERT INTO sessions VALUES(?)", (b"fixture",))
+    dest = tmp_path / "scratch"
+    mod._snapshot_reader(session, dest)
+    copy = dest / "reader.session"
+    assert copy.read_bytes() == session.read_bytes() and not copy.samefile(session)

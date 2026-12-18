@@ -5,8 +5,8 @@ scripts/e2e_tg_mirror.py — E2E 捕获证据 E3 回下载 CLI (计划 D4/E3/E9)
 从发布群组按 manifest 逐卷 msg_id 回下载到 tg_mirror/, 流式 sha256 回写 manifest。
 
 用法:
-    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json> --session <reader.session>
-    uv run python scripts/e2e_tg_mirror.py --task <task_id> --session <reader.session>  # 需设置 E2E_CAPTURE_DIR
+    uv run python scripts/e2e_tg_mirror.py --manifest <manifest.json> --session tests/e2e_live/private/reader.session
+    uv run python scripts/e2e_tg_mirror.py --task <task_id> --session tests/e2e_live/private/reader.session  # 需设置 E2E_CAPTURE_DIR
     --session 必须显式指定专用测试会话，凭据取 E2E_TG_API_ID / E2E_TG_API_HASH 或显式参数。
 
 语义:
@@ -200,19 +200,29 @@ def _collect_manifest_paths(args) -> list:
     return found
 
 
-def _check_reader(path: Path):
+def _snapshot_reader(path: Path, dest: Path):
+    expected = Path(__file__).resolve().parents[1] / "tests/e2e_live/private/reader.session"
+    if path.absolute() != expected or ".." in path.parts:
+        raise ValueError("Dedicated test reader required")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
     try:
-        from e2e_live.harness.evidence import check_private_input
+        from e2e_live.harness.evidence import private_dir
+        from e2e_live.harness.scratch_env import snapshot_session
     finally:
         sys.path.pop(0)
-    if path.suffix != ".session":
-        raise ValueError("Explicit .session file required")
-    check_private_input(path)
+    private_dir(dest)
+    if expected.parent.resolve() != expected.parent:
+        raise ValueError("Unsafe reader directory")
+    lock = expected.with_name("sessions.lock")
+    lock.touch(exist_ok=False)
+    try:
+        snapshot_session(expected, dest / "reader.session")
+    finally:
+        lock.unlink()
 
 
 async def _amain(args) -> int:
-    from telethon import TelegramClient
+    import sqlite3
 
     try:
         api_id = args.api_id if args.api_id is not None else int(os.environ.get("E2E_TG_API_ID") or "0")
@@ -225,12 +235,18 @@ async def _amain(args) -> int:
         return 2
     if not args.session or os.environ.get("CI"):
         return 2
-    try:
-        await asyncio.to_thread(_check_reader, Path(args.session))
-    except (OSError, ValueError):
-        print("[e2e-mirror] Missing or unsafe private test session")
-        return 2
-    session = args.session
+    with tempfile.TemporaryDirectory() as directory:
+        dest = Path(directory)
+        try:
+            _snapshot_reader(Path(args.session), dest)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            print("[e2e-mirror] Missing or unsafe private test session")
+            return 2
+        return await _run_mirror(args, str(dest / "reader.session"), api_id, api_hash)
+
+
+async def _run_mirror(args, session, api_id, api_hash):
+    from telethon import TelegramClient
 
     any_fail = False
     client = TelegramClient(session, api_id, api_hash)

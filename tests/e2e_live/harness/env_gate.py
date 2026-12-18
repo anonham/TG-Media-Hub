@@ -152,9 +152,13 @@ def enabled(switch: str) -> bool:
 
 
 def load_config(path: Path) -> dict[str, str]:
+    return parse_config(path.read_text(encoding="utf-8"))
+
+
+def parse_config(text: str) -> dict[str, str]:
     values = {}
     seen = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, sep, value = line.partition("=")

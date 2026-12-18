@@ -159,14 +159,14 @@ def test_exclusive_test_seeds_and_no_attach(tmp_path, monkeypatch):
             pytest.fail("lease already in use")
     assert not dest.exists()
     assert not (private / "sessions.lock").exists()
-    original_copy = scratch_env.shutil.copyfile
+    original_copy = scratch_env.snapshot_session
 
     def fail_reader(source, output):
         if source.name == "reader.session":
             raise OSError("Reader copy failed")
         return original_copy(source, output)
 
-    monkeypatch.setattr(scratch_env.shutil, "copyfile", fail_reader)
+    monkeypatch.setattr(scratch_env, "snapshot_session", fail_reader)
     with pytest.raises(OSError, match="Reader copy"), scratch_env.managed_scratch(dest, target):
         pytest.fail("unexpected successful setup")
     assert not dest.exists() and not (private / "sessions.lock").exists()
@@ -467,15 +467,18 @@ def test_alias_rejected_before_download_and_storage_access(tmp_path, monkeypatch
 
 
 def test_private_inputs_unchanged_when_rejected(tmp_path):
-    from e2e_live.harness.evidence import check_private_input, private_dir
-    from e2e_live.harness.scratch_env import _session_key
+    from e2e_live.harness.evidence import private_dir, read_private_input
+    from e2e_live.harness.scratch_env import snapshot_session
 
     root = tmp_path / "inputs"
     private_dir(root)
-    for name, check in [(".env", check_private_input), ("sender.session", _session_key)]:
+    for name, check in [
+        (".env", read_private_input),
+        ("sender.session", lambda source: snapshot_session(source, root / "copy")),
+    ]:
         path = root / name
         path.touch(mode=0o600)
-        check_private_input(path)
+        read_private_input(path)
         if os.name == "nt":
             subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:R"], check=True, capture_output=True)
         else:
@@ -483,3 +486,43 @@ def test_private_inputs_unchanged_when_rejected(tmp_path):
         for _ in range(2):
             with pytest.raises(ValueError, match="Unsafe"):
                 check(path)
+
+
+def test_replaced_private_input_rejected(tmp_path, monkeypatch):
+    from e2e_live.harness import evidence
+
+    path = tmp_path / "config"
+    replacement = tmp_path / "other"
+    for p in (path, replacement):
+        p.touch(mode=0o600)
+    original = evidence.check_file
+
+    def swap(p):
+        original(p)
+        replacement.replace(p)
+
+    monkeypatch.setattr(evidence, "check_file", swap)
+    with pytest.raises(ValueError, match="replacement"):
+        evidence.read_private_input(path)
+
+
+@pytest.mark.parametrize("unsafe", ["part", "meta"])
+def test_unsafe_sibling_never_authorizes_cleanup(tmp_path, monkeypatch, unsafe):
+    from app.config import settings
+    from app.services.storage_service import StorageService
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(root))
+    external = tmp_path / "other"
+    external.write_bytes(b"keep")
+    for suffix in ("part", "meta"):
+        p = root / ("file." + suffix)
+        if suffix == unsafe:
+            os.link(external, p)
+        else:
+            p.write_bytes(b"keep")
+    StorageService.scan_and_register()
+    assert not StorageService.get_breakpoints()["items"]
+    StorageService.clean_orphans()
+    assert len(list(root.iterdir())) == 2

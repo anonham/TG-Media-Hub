@@ -50,13 +50,25 @@ def check_file(path: Path):
         check_acl(path)
 
 
-def check_private_input(path: Path):
-    """Check an existing input before reading it. Never repair user-owned permissions."""
+def read_private_input(path: Path) -> bytes:
+    """Read only from the checked file, even if its directory entry is replaced."""
     if path.parent.resolve() != path.parent.absolute():
         raise ValueError("Unsafe private input directory")
+    before = path.lstat()
     check_file(path)
-    if not path.is_file():
-        raise ValueError("Missing private test input")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or not os.path.samestat(before, opened)
+            or not os.path.samestat(opened, path.lstat())
+            or path.parent.resolve() != path.parent.absolute()
+        ):
+            raise ValueError("Unsafe private input replacement")
+        check_file(path)
+        return stream.read()
 
 
 def append_record(path: Path, record: dict):

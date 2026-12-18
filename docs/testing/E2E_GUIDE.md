@@ -193,7 +193,7 @@ E2E_CAPTURE_MODE=true
 开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并通过辅助脚本回拉 **Telegram 消息镜像 (E3)**：
 ```bash
 # E3 是真实下载，另需明确授权、独占测试会话及 E2E_TG_API_ID 和 E2E_TG_API_HASH
-uv run python scripts/e2e_tg_mirror.py --manifest <manifest> --session <reader.session>
+uv run python scripts/e2e_tg_mirror.py --manifest <manifest> --session tests/e2e_live/private/reader.session
 # 仅本地比对
 uv run python scripts/e2e_compare.py --manifest <manifest>
 ```

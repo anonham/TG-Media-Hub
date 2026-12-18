@@ -126,6 +126,20 @@ def _is_download_file(path: Path) -> bool:
     return path.is_file()
 
 
+def _has_sibling(path: Path) -> bool:
+    # An unsafe sibling must never authorize cleanup of the other half.
+    if not settings.TG_RUNTIME_DIR:
+        return path.exists()
+    try:
+        check_download_entry(path)
+        if not path.is_file():
+            path.lstat()
+            raise ValueError("Invalid checkpoint sibling")
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def validate_safe_path(raw_path: str) -> Path:
     """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越及 Windows 网络/设备路径前置访问"""
     from app.core.path_utils import reject_untrusted_network_or_device_path
@@ -230,10 +244,10 @@ class StorageService:
                     name = p.name
                     if name.endswith(".part"):
                         kind, base = "part", name[: -len(".part")]
-                        paired = "ok" if (download_dir / (base + ".meta")).exists() else "missing_meta"
+                        paired = "ok" if _has_sibling(download_dir / (base + ".meta")) else "missing_meta"
                     elif name.endswith(".meta"):
                         kind, base = "meta", name[: -len(".meta")]
-                        paired = "ok" if (download_dir / (base + ".part")).exists() else "missing_part"
+                        paired = "ok" if _has_sibling(download_dir / (base + ".part")) else "missing_part"
                     else:
                         kind, base, paired = "final", name, "na"
                     stat = p.stat()
@@ -251,7 +265,7 @@ class StorageService:
                             now,
                         )
                     )
-                except OSError:
+                except (OSError, ValueError):
                     continue  # 扫描期间被删除/占用跳过, 不中断整体登记
 
         diff = StorageRegistryRepository.apply_scan_diff(entries)
@@ -445,7 +459,7 @@ class StorageService:
                     if name.endswith(".part"):
                         base = name[: -len(".part")]
                         meta_p = download_dir / (base + ".meta")
-                        meta_exists = meta_p.exists()
+                        meta_exists = _has_sibling(meta_p)
                         paired_status = "ok" if meta_exists else "missing_meta"
                         if paired_status == "ok":
                             paired_count += 1
@@ -467,7 +481,7 @@ class StorageService:
                                 "created_at": p.stat().st_mtime,
                             }
                         )
-                    elif name.endswith(".meta") and not (download_dir / (name[: -len(".meta")] + ".part")).exists():
+                    elif name.endswith(".meta") and not _has_sibling(download_dir / (name[: -len(".meta")] + ".part")):
                         orphan_count += 1
                         base = name[: -len(".meta")]
                         part_p = download_dir / (base + ".part")
@@ -487,7 +501,7 @@ class StorageService:
                                 "created_at": p.stat().st_mtime,
                             }
                         )
-                except OSError:
+                except (OSError, ValueError):
                     continue
 
         return {"total": len(items), "orphan_count": orphan_count, "paired_count": paired_count, "items": items}

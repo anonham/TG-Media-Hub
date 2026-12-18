@@ -60,6 +60,15 @@ class TgReader:
             raise RuntimeError(f"session 未授权: {self._session_file} (测试会话状态异常)")
         self._client = client
 
+    async def mirror_capture(self, manifest: Path) -> None:
+        """Reuse the fixture's leased reader without transferring session paths."""
+        from scripts.e2e_tg_mirror import mirror_failed, mirror_manifest
+
+        await self.connect()
+        result = await asyncio.wait_for(mirror_manifest(str(manifest), self._client), timeout=1800)
+        if mirror_failed(result):
+            raise RuntimeError("Capture mirror failed")
+
     async def aclose(self) -> None:
         if self._client is not None:
             client, self._client = self._client, None

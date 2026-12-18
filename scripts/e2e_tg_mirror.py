@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 
 _HASH_CHUNK = 1024 * 1024
@@ -182,6 +183,12 @@ async def mirror_manifest(manifest_path: str, client, max_flood_retries: int = 3
     return manifest
 
 
+def mirror_failed(manifest):
+    return any(
+        entry.get("status") == "failed" or "last_attempt_error" in entry for entry in manifest.get("tg_mirror", [])
+    )
+
+
 def _collect_manifest_paths(args) -> list:
     if args.manifest:
         return [args.manifest]
@@ -200,7 +207,8 @@ def _collect_manifest_paths(args) -> list:
     return found
 
 
-def _snapshot_reader(path: Path, dest: Path):
+@contextmanager
+def _snapshot_reader(path: Path):
     expected = Path(__file__).resolve().parents[1] / "tests/e2e_live/private/reader.session"
     if path.absolute() != expected or ".." in path.parts:
         raise ValueError("Dedicated test reader required")
@@ -210,13 +218,17 @@ def _snapshot_reader(path: Path, dest: Path):
         from e2e_live.harness.scratch_env import snapshot_session
     finally:
         sys.path.pop(0)
-    private_dir(dest)
     if expected.parent.resolve() != expected.parent:
         raise ValueError("Unsafe reader directory")
     lock = expected.with_name("sessions.lock")
     lock.touch(exist_ok=False)
     try:
-        snapshot_session(expected, dest / "reader.session")
+        with tempfile.TemporaryDirectory(dir=expected.parent) as directory:
+            dest = Path(directory)
+            private_dir(dest)
+            snapshot = dest / "reader.session"
+            snapshot_session(expected, snapshot)
+            yield snapshot
     finally:
         lock.unlink()
 
@@ -235,14 +247,13 @@ async def _amain(args) -> int:
         return 2
     if not args.session or os.environ.get("CI"):
         return 2
-    with tempfile.TemporaryDirectory() as directory:
-        dest = Path(directory)
+    with ExitStack() as stack:
         try:
-            _snapshot_reader(Path(args.session), dest)
+            snapshot = stack.enter_context(_snapshot_reader(Path(args.session)))
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             print("[e2e-mirror] Missing or unsafe private test session")
             return 2
-        return await _run_mirror(args, str(dest / "reader.session"), api_id, api_hash)
+        return await _run_mirror(args, str(snapshot), api_id, api_hash)
 
 
 async def _run_mirror(args, session, api_id, api_hash):
@@ -250,8 +261,8 @@ async def _run_mirror(args, session, api_id, api_hash):
 
     any_fail = False
     client = TelegramClient(session, api_id, api_hash)
-    await client.connect()
     try:
+        await client.connect()
         if not await client.is_user_authorized():
             return 2
         for manifest_path in _collect_manifest_paths(args):
@@ -262,10 +273,7 @@ async def _run_mirror(args, session, api_id, api_hash):
                 print(f"  ❌ manifest 读取/回下载异常 ({manifest_path}): {exc}")
                 any_fail = True
                 continue
-            any_fail = any_fail or any(
-                entry.get("status") == "failed" or "last_attempt_error" in entry
-                for entry in manifest.get("tg_mirror", [])
-            )
+            any_fail = any_fail or mirror_failed(manifest)
     finally:
         await client.disconnect()
     return 1 if any_fail else 0

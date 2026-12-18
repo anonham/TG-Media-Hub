@@ -88,7 +88,7 @@ def check_download_entry(path: str | Path) -> None:
         current /= part
         try:
             _runtime_entry(current)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return
 
 

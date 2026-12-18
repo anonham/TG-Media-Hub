@@ -578,12 +578,42 @@ def test_scan_uses_nofollow_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
     part = tmp_path / "file.part"
     part.write_bytes(b"part")
-    original = Path.stat
+    from app.core import checkpoint_io
+
+    original = checkpoint_io.os.stat
+    calls = []
 
     def guarded(path, *args, **kwargs):
-        if path == part and kwargs.get("follow_symlinks", True):
-            pytest.fail("scan followed the entry")
+        if not isinstance(path, int) and Path(path).name == part.name:
+            calls.append(kwargs.get("follow_symlinks", True))
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", guarded)
+    monkeypatch.setattr(checkpoint_io.os, "stat", guarded)
     assert StorageService.get_breakpoints()["items"][0]["part_size_bytes"] == 4
+
+    assert calls == [False]
+
+
+def test_private_config_limits(tmp_path):
+    from e2e_live.harness.evidence import read_private_input
+
+    config = tmp_path / "config"
+    with pytest.raises(ValueError, match="Missing private test input"):
+        read_private_input(config)
+    config.touch(mode=0o600)
+    config.write_bytes(b"x" * (1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="too large"):
+        read_private_input(config)
+
+
+def test_relative_publish_and_non_directory(tmp_path, monkeypatch):
+    from app.config import check_download_entry, settings
+    from app.core.fast_telethon.breakpoints import _finalize_download_files_sync
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    part = tmp_path / "video.part"
+    part.write_bytes(b"video")
+    _finalize_download_files_sync("video", str(part), None)
+    assert (tmp_path / "video").read_bytes() == b"video"
+    check_download_entry(tmp_path / "video/child")

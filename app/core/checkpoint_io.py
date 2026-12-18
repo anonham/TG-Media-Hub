@@ -108,6 +108,7 @@ def unlink(path: Path) -> None:
 
 
 def publish(part: Path, target: Path) -> None:
+    part, target = part.absolute(), target.absolute()
     if part.parent != target.parent:
         raise ValueError("Checkpoint directory changed")
     with parent(target) as (fd, name):

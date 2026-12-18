@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from . import env_gate
 from .db_readonly import connect_ro
-from .evidence import check_file, private_dir, read_private_input
+from .evidence import check_file, open_private_input, private_dir
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -54,14 +54,16 @@ def _initialize_database(dest: Path) -> None:
 
 
 def snapshot_session(file: Path, target: Path):
-    data = read_private_input(file)
     if any(file.parent.glob(file.name + "-*")):
         raise RuntimeError("Session must be dedicated and closed")
-    with os.fdopen(
-        os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb"
-    ) as output:
+    with (
+        open_private_input(file) as source,
+        os.fdopen(
+            os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb"
+        ) as output,
+    ):
         check_file(target)
-        output.write(data)
+        shutil.copyfileobj(source, output, length=256 * 1024)
     with closing(connect_ro(target)) as db:
         rows = db.execute("SELECT auth_key FROM sessions").fetchall()
         if len(rows) != 1 or not rows[0][0]:

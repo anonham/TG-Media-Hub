@@ -584,7 +584,7 @@ async def test_capture_linkage_vsse_byte_fidelity(
 
     前置: E2E_LIVE_CAPTURE=1 启动套件 (服务器子进程注入 E2E_CAPTURE_MODE=true,
     磁盘成本 ≈3× 源体积)。断言: VSSE 发布完成 → E1 源快照/E2 分卷产物/E3 镜像
-    三份证据齐备 → mirror 回下载退出码 0 → compare 退出码 0 且 A1 字节全等 /
+    三份证据齐备 → mirror 回下载成功 → compare 退出码 0 且 A1 字节全等 /
     A2 区间完备性 / A4 尺寸双保险均有 PASS 且无 FAIL。
     """
     if not env_gate.capture_mode():
@@ -615,33 +615,7 @@ async def test_capture_linkage_vsse_byte_fidelity(
     assert len(manifests) == 1, f"单文件任务应恰 1 个 item manifest, 实得 {manifests} (root={capture_root})"
     manifest = manifests[0]
 
-    # Transfer the dedicated reader session only after disconnecting.
-    await tg_reader.aclose()
-    mirror_session = tg_reader.session_file
-
-    mirror = subprocess.run(
-        [
-            sys.executable,
-            str(env_gate.REPO_ROOT / "scripts" / "e2e_tg_mirror.py"),
-            "--manifest",
-            str(manifest),
-            "--session",
-            str(mirror_session),
-        ],
-        env={
-            **env_gate.isolated_env(),
-            "E2E_TG_API_ID": os.environ["E2E_TG_API_ID"],
-            "E2E_TG_API_HASH": os.environ["E2E_TG_API_HASH"],
-        },
-        cwd=str(env_gate.REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        check=False,
-    )
-    assert mirror.returncode == 0, (
-        f"mirror 回下载失败 (rc={mirror.returncode}):\n{mirror.stdout[-2000:]}\n{mirror.stderr[-2000:]}"
-    )
+    await tg_reader.mirror_capture(manifest)
 
     compare = subprocess.run(
         [sys.executable, str(env_gate.REPO_ROOT / "scripts" / "e2e_compare.py"), "--manifest", str(manifest)],

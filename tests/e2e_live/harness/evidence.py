@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -50,11 +51,15 @@ def check_file(path: Path):
         check_acl(path)
 
 
-def read_private_input(path: Path) -> bytes:
+@contextmanager
+def open_private_input(path: Path):
     """Read only from the checked file, even if its directory entry is replaced."""
     if path.parent.resolve() != path.parent.absolute():
         raise ValueError("Unsafe private input directory")
-    before = path.lstat()
+    try:
+        before = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError("Missing private test input") from exc
     check_file(path)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
@@ -68,7 +73,17 @@ def read_private_input(path: Path) -> bytes:
         ):
             raise ValueError("Unsafe private input replacement")
         check_file(path)
-        return stream.read()
+        yield stream
+
+
+def read_private_input(path: Path) -> bytes:
+    """Bound the legacy dotenv input to 1 MiB."""
+    limit = 1024 * 1024
+    with open_private_input(path) as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Private configuration too large")
+    return data
 
 
 def append_record(path: Path, record: dict):

@@ -134,6 +134,9 @@ def save(path: Path, data: dict[str, Any], sync: bool) -> None:
                 raise ValueError("Checkpoint changed")
             _check_existing(fd, name)
             os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            # POSIX rename durability requires syncing the pinned parent as well.
+            if sync and fd is not None:
+                os.fsync(fd)
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp, dir_fd=fd)

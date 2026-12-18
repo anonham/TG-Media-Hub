@@ -617,3 +617,30 @@ def test_relative_publish_and_non_directory(tmp_path, monkeypatch):
     _finalize_download_files_sync("video", str(part), None)
     assert (tmp_path / "video").read_bytes() == b"video"
     check_download_entry(tmp_path / "video/child")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_checkpoint_sync_order(tmp_path, monkeypatch, sync):
+    import stat
+
+    from app.config import settings
+    from app.core import checkpoint_io
+
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(tmp_path))
+    events = []
+    replace = os.replace
+
+    def publish(*args, **kwargs):
+        replace(*args, **kwargs)
+        events.append("rename")
+
+    def flush(fd):
+        events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+
+    monkeypatch.setattr(os, "replace", publish)
+    monkeypatch.setattr(os, "fsync", flush)
+    checkpoint_io.save(tmp_path / "a.meta", {}, sync)
+    expected = ["file", "rename"] if sync else ["rename"]
+    if sync and os.name != "nt":
+        expected.append("directory")
+    assert events == expected

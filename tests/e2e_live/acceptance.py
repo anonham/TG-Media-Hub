@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 if __package__:
     from .harness.env_gate import load_config
-    from .harness.evidence import private_dir, replace_record
+    from .harness.evidence import private_dir, replace_record, sync_dir
 else:
     from harness.env_gate import load_config
     from harness.evidence import private_dir, replace_record
@@ -137,12 +137,29 @@ def _validate(config):
     return scenario, budget
 
 
+def _persist_report(path: Path, report: dict) -> bool:
+    """A single retry protects the report if Ctrl+C interrupts the atomic write."""
+    try:
+        replace_record(path, report, indent=2)
+        return True
+    except KeyboardInterrupt:
+        try:
+            # Each arm has a fresh path. A completed rename already published a full report.
+            if path.exists():
+                sync_dir(path.parent)
+            else:
+                report["status"] = "stopped"
+                replace_record(path, report, indent=2)
+        except (KeyboardInterrupt, OSError, ValueError) as exc:
+            raise RuntimeError(f"Interrupted report persistence incomplete: {path.name}") from exc
+        return False
+
+
 def compare(config, root: Path, commit: str, *, simulate=_simulate):
     scenario, budget = _validate(config)
     if not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("Pin the business commit")
-    root.mkdir(parents=True, exist_ok=False, mode=0o700)
-    private_dir(root)
+    private_dir(root, exclusive=True)
     injected = config.get("E2E_INJECTION") == "mock_ack"
     for arm in ("baseline", "candidate"):
         meter = Meter(budget, root)
@@ -178,8 +195,8 @@ def compare(config, root: Path, commit: str, *, simulate=_simulate):
             report.update(
                 metrics=asdict(counts), triggered=injected and bool(counts.dropped_acks), extra_rpc=counts.retries
             )
-            replace_record(root / f"{arm}.json", report, indent=2)
-        if counts.pending:
+            persisted = _persist_report(root / f"{arm}.json", report)
+        if not persisted or counts.pending:
             return False
     return True
 

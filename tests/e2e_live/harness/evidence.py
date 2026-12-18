@@ -17,13 +17,13 @@ def sync_dir(path: Path):
             os.close(fd)
 
 
-def private_dir(path: Path):
+def private_dir(path: Path, *, exclusive: bool = False):
     missing = []
     for entry in (path, *path.parents):
         if entry.exists():
             break
         missing.append(entry)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=not exclusive)
     if path.resolve() != path.absolute() or (os.name != "nt" and path.stat().st_mode & 0o077):
         raise ValueError("Unsafe evidence directory")
     if os.name == "nt":

@@ -190,7 +190,10 @@ E2E_CAPTURE_MODE=true
 
 自启测试服务固定将捕获文件写到本轮 `<scratch>/e2e_capture/`。测试模板中的 `E2E_CAPTURE_DIR` 不会改变子进程路径。需要保留证据时在测试配置中设置 `E2E_LIVE_KEEP_SCRATCH=true`。仅未设置 `TG_RUNTIME_DIR` 时，应用允许通过 `E2E_CAPTURE_DIR` 覆盖默认的 `DATA_DIR/e2e_capture`。设置运行目录后，应用始终使用该目录下的 `e2e_capture`。
 
-开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并通过辅助脚本回拉 **Telegram 消息镜像 (E3)**：
+开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并回拉 **Telegram 消息镜像 (E3)**。Live 验收在现有租约内复用已验证的 Reader。独立脚本仅接受下方指定的测试种子，持锁至断开连接并清理临时副本，请勿与 Live 套件同时运行。
+
+独立脚本不会继承 pytest 从 `tests/e2e_live/.env` 载入的凭据。获得授权后，请在启动脚本的进程环境中单独设置 `E2E_TG_API_ID` 和 `E2E_TG_API_HASH`。脚本也支持 `--api-id` 和 `--api-hash`，注意避免凭据进入命令历史或日志。
+
 ```bash
 # E3 是真实下载，另需明确授权、独占测试会话及 E2E_TG_API_ID 和 E2E_TG_API_HASH
 uv run python scripts/e2e_tg_mirror.py --manifest <manifest> --session tests/e2e_live/private/reader.session

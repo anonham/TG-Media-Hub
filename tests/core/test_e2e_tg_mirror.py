@@ -277,6 +277,8 @@ async def test_mirror_uses_dedicated_snapshot(tmp_path, monkeypatch, failure):
 
 
 async def test_capture_reuses_leased_reader(tmp_path):
+    import asyncio
+
     from e2e_live.harness.tg_reader import TgReader
 
     reader = TgReader(tmp_path / "reader.session", 1, "dummy")
@@ -288,5 +290,5 @@ async def test_capture_reuses_leased_reader(tmp_path):
         )
     )
     await reader.mirror_capture(manifest)
-    entry = json.loads(manifest.read_text(encoding="utf8"))["tg_mirror"][0]
-    assert (tmp_path / entry["path"]).read_bytes() == b"test"
+    entry = json.loads(await asyncio.to_thread(manifest.read_text, encoding="utf8"))["tg_mirror"][0]
+    assert await asyncio.to_thread((tmp_path / entry["path"]).read_bytes) == b"test"

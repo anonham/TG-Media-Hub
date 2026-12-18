@@ -462,3 +462,43 @@ async def test_already_archived_stage_requires_absence(tmp_path, settled):
     assert ledger.data["done"] == [f"{STAGE}/101"]
     ops["retire_stage"].assert_not_awaited()
     ops["delete"].assert_not_awaited()
+
+
+def test_report_parent_sync_and_exclusive_creation(tmp_path, monkeypatch):
+    from e2e_live.harness import evidence
+
+    synced = []
+    monkeypatch.setattr(evidence, "sync_dir", synced.append)
+    root = tmp_path / "new" / "round"
+    assert compare(CONFIG, root, "a" * 40)
+    assert synced[:2] == [root.parent, tmp_path]
+    with pytest.raises(FileExistsError):
+        compare(CONFIG, root, "a" * 40)
+
+
+@pytest.mark.parametrize("phase", ["before", "after", "twice"])
+def test_report_write_interruption(tmp_path, monkeypatch, phase):
+    from e2e_live import acceptance
+
+    root = tmp_path / "run"
+    original = acceptance.replace_record
+    calls = []
+
+    def interrupted(path, report, **kwargs):
+        calls.append(path.name)
+        if phase == "twice" or (phase == "before" and len(calls) == 1):
+            raise KeyboardInterrupt
+        original(path, report, **kwargs)
+        if phase == "after":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(acceptance, "replace_record", interrupted)
+    if phase == "twice":
+        with pytest.raises(RuntimeError, match="incomplete"):
+            compare(CONFIG, root, "a" * 40)
+        assert len(calls) == 2
+    else:
+        assert not compare(CONFIG, root, "a" * 40)
+        result = json.loads((root / "baseline.json").read_text())
+        assert result["status"] == ("complete" if phase == "after" else "stopped")
+        assert not (root / "candidate.json").exists()

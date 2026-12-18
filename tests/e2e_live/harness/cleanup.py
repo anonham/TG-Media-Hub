@@ -14,6 +14,8 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import httpx
+
 from .evidence import append_record, check_file, evidence_dir, private_dir, replace_record, sync_dir
 from .receipts import has_other_owner, inventory_for
 from .scratch_env import verified_account
@@ -88,6 +90,18 @@ class TaskDeletion:
         save_candidates(self.db, self.task, messages)
         return messages
 
+    def reconcile(self, api: LiveApiClient, candidates):
+        """One read-only retry after transport failure. Never repeat an ambiguous DELETE."""
+        if api.get(f"/api/tasks/{self.task}", timeout=5).status_code != 404:
+            raise RuntimeError("Task retirement unconfirmed")
+        report = inventory_for(self.db, self.task)
+        if report.status != "missing" or not self.path.exists():
+            raise RuntimeError("Missing retirement evidence")
+        recovered = self.prepare(report)
+        if recovered != candidates:
+            raise RuntimeError("Cleanup intent changed")
+        return recovered
+
     def reject(self):
         if self.path.exists():
             self.path.unlink()
@@ -98,12 +112,44 @@ def save_pending(db: Path, messages: dict[str, list[int]]):
     replace_record(evidence_dir(db) / "pending.json", dict(messages=messages))
 
 
+class MessageOwners:
+    """Task outputs and explicit source dependencies, keyed by channel and message."""
+
+    def __init__(self):
+        self.outputs: dict[tuple[str, int], set[str]] = {}
+        self.sources: dict[tuple[str, int], set[str]] = {}
+
+    def record(self, peer, mid, task):
+        self.outputs.setdefault((peer, mid), set()).add(task)
+
+    def ready(self, peer, messages, remaining, db):
+        ready = []
+        for mid in sorted(set(messages)):
+            key = (peer, mid)
+            owners = self.outputs.get(key, set())
+            if len(owners) > 1 or owners.intersection(remaining):
+                continue
+            if self.sources.get(key, set()).intersection(remaining):
+                continue
+            if remaining and not owners and key not in self.sources:
+                continue
+            if db is not None and owners and has_other_owner(db, next(iter(owners)), peer, mid):
+                continue
+            ready.append(mid)
+        return ready
+
+    def forget(self, peer, messages):
+        for mid in messages:
+            self.outputs.pop((peer, mid), None)
+            self.sources.pop((peer, mid), None)
+
+
 class CleanupLedger:
     """发送/创建账本: register_* 登记 → flush_async / flush_sync 清理。"""
 
     def __init__(self, keep_messages: bool = False, keep_dirs: bool = False, db_path: Path | None = None) -> None:
         self._messages: dict[str, list[int]] = {}
-        self._setup: dict[tuple[str, int], set[str]] = {}
+        self._owners = MessageOwners()
         self._watermarks: dict[str, int] = {}
         self._db_path = db_path
         self._tasks: dict[str, dict[str, int]] = {}
@@ -111,12 +157,16 @@ class CleanupLedger:
         self._keep_messages = keep_messages
         self._keep_dirs = keep_dirs
 
-    def register_message(self, chat_ref: str, msg_id: int) -> None:
+    def register_message(self, chat_ref: str, msg_id: int, *, task_id: str | None = None) -> None:
+        if task_id is not None:
+            if task_id not in self._tasks:
+                raise ValueError("Unregistered message owner")
+            self._owners.record(chat_ref, msg_id, task_id)
         self._messages.setdefault(chat_ref, []).append(msg_id)
 
     def register_setup(self, chat_ref: str, msg_id: int):
         self.register_message(chat_ref, msg_id)
-        self._setup[(chat_ref, msg_id)] = set()
+        self._owners.sources.setdefault((chat_ref, msg_id), set())
 
     def register_watermark(self, chat_ref: str, max_id: int) -> None:
         """记录起始水位，防止清理复用的旧卡片。水位本身不能确认归属。"""
@@ -124,12 +174,30 @@ class CleanupLedger:
 
     def register_task(self, task_id: str, *, sources=()) -> None:
         for source in sources:
-            self._setup[source].add(task_id)
+            self._owners.sources.setdefault(source, set()).add(task_id)
         self._tasks.setdefault(task_id, self._watermarks.copy())
 
     def register_dir(self, path: Path) -> None:
         if path not in self._dirs:
             self._dirs.append(path)
+
+    @staticmethod
+    def _delete_task(api, task_id, intent, candidates):
+        try:
+            deleted = api.delete(f"/api/tasks/{task_id}")
+        except (httpx.TransportError, TimeoutError, ConnectionError):
+            if intent is None or not any(candidates.values()):
+                raise
+            return intent.reconcile(api, candidates)
+        if deleted.status_code in (400, 409):
+            if intent:
+                intent.reject()
+            return None
+        if deleted.status_code >= 500 and intent and any(candidates.values()):
+            return intent.reconcile(api, candidates)
+        if deleted.status_code != 404:
+            deleted.raise_for_status()
+        return candidates
 
     async def _retire_task(self, api: LiveApiClient, task_id: str, marks: dict[str, int]) -> None:
         cancelled = api.post(f"/api/tasks/{task_id}/cancel")
@@ -149,18 +217,15 @@ class CleanupLedger:
             if self._db_path is not None and not self._keep_messages:
                 intent = TaskDeletion(self._db_path, task_id, marks)
                 candidates = intent.prepare(report)
-            deleted = api.delete(f"/api/tasks/{task_id}")
-            # A cancelled executor can briefly hold the task row while finishing.
-            if intent and deleted.status_code in (400, 409):
-                intent.reject()
-            if deleted.status_code in (400, 409) and attempt < 3:
+            confirmed = self._delete_task(api, task_id, intent, candidates)
+            if confirmed is None:
+                if attempt == 3:
+                    raise RuntimeError("Task deletion rejected")
                 await asyncio.sleep(1)
                 continue
-            if deleted.status_code != 404:
-                deleted.raise_for_status()
-            for chat_ref, ids in candidates.items():
+            for chat_ref, ids in confirmed.items():
                 for mid in ids:
-                    self.register_message(chat_ref, mid)
+                    self.register_message(chat_ref, mid, task_id=task_id)
             break
 
     async def flush_async(self, api: LiveApiClient | None = None, reader: TgReader | None = None) -> None:
@@ -187,17 +252,13 @@ class CleanupLedger:
         # 3. 消息删除 (集合去重)
         if reader is not None and self._messages and not self._keep_messages:
             for chat_ref, msg_ids in list(self._messages.items()):
-                unique_ids = sorted(
-                    mid
-                    for mid in set(msg_ids)
-                    if not self._tasks
-                    or ((chat_ref, mid) in self._setup and not self._setup[(chat_ref, mid)].intersection(self._tasks))
-                )
+                unique_ids = self._owners.ready(chat_ref, msg_ids, self._tasks, self._db_path)
                 if not unique_ids:
                     continue
                 try:
                     chat_entity = await reader.resolve_chat(chat_ref)
                     await reader.delete_messages(chat_entity, unique_ids)
+                    self._owners.forget(chat_ref, unique_ids)
                     remaining = set(msg_ids) - set(unique_ids)
                     if remaining:
                         self._messages[chat_ref] = sorted(remaining)

@@ -401,7 +401,11 @@ def test_storage_listed_path_deletes_completed_file_and_records():
     assert DownloadHistoryRepository.get_recent() == []
 
 
-def test_storage_listed_symlink_retains_its_path():
+@pytest.mark.parametrize("isolated", [False, True])
+def test_storage_listed_symlink_retains_its_path(monkeypatch, isolated):
+    if not isolated:
+        # Only switch path policy. Data and downloads stay in the test fixture.
+        monkeypatch.setattr(settings, "TG_RUNTIME_DIR", "")
     directory = Path(settings.DOWNLOAD_DIR)
     target = directory / "movie.mp4"
     target.write_bytes(b"completed data")
@@ -414,6 +418,10 @@ def test_storage_listed_symlink_retains_its_path():
     headers = auth_headers()
     listed = client.get("/api/storage/files?page=1", headers=headers)
     assert listed.status_code == 200
+    if isolated:
+        assert all(file["file_name"] != link.name for file in listed.json()["files"])
+        assert link.is_symlink() and target.exists()
+        return
     path = next(file["path"] for file in listed.json()["files"] if file["file_name"] == link.name)
     assert path == link.name
     response = client.delete("/api/storage/files", params={"path": path}, headers=headers)
@@ -461,7 +469,8 @@ def test_storage_relative_paths_keep_active_breakpoints():
     assert part.exists() and meta.exists()
 
 
-def test_storage_keeps_active_final_file_under_symlink_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_storage_keeps_active_final_file_under_symlink_root(tmp_path, monkeypatch, isolated):
     from app.services.downloader_service import (
         _register_active_download_paths_sync,
         _unregister_active_download_paths_sync,
@@ -474,6 +483,8 @@ def test_storage_keeps_active_final_file_under_symlink_root(tmp_path, monkeypatc
         configured_root.symlink_to(real_root, target_is_directory=True)
     except OSError:
         pytest.skip("当前环境无法创建目录符号链接")
+    if not isolated:
+        monkeypatch.setattr(settings, "TG_RUNTIME_DIR", "")
     monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(configured_root))
     target = real_root / "active.mp4"
     target.write_bytes(b"current download")
@@ -484,13 +495,18 @@ def test_storage_keeps_active_final_file_under_symlink_root(tmp_path, monkeypatc
         )
         assert response.status_code == 200
         assert response.json()["deleted"] == []
-        assert [entry["reason"] for entry in response.json()["skipped"]] == ["活跃任务正在使用该文件"] * 2
+        reason = "路径解析失败" if isolated else "活跃任务正在使用该文件"
+        assert [entry["reason"] for entry in response.json()["skipped"]] == [reason] * 2
         assert target.read_bytes() == b"current download"
     finally:
         _unregister_active_download_paths_sync(keys)
 
     response = client.post("/api/storage/delete", json={"paths": [target.name]}, headers=auth_headers())
-    assert response.json()["deleted"] == [str(target.resolve())]
+    if isolated:
+        assert response.json()["deleted"] == []
+        assert target.read_bytes() == b"current download"
+    else:
+        assert response.json()["deleted"] == [str(target.resolve())]
 
 
 def test_storage_breakpoints_and_metrics(tmp_dir):

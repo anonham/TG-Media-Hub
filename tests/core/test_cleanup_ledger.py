@@ -217,3 +217,107 @@ async def test_unrelated_setup_cleanup():
     reader.delete_messages.assert_awaited_once_with("entity", [2])
     with pytest.raises(RuntimeError, match="active"):
         ledger.check_finished()
+
+
+def test_live_finalizer_reconciles_lost_ack_once(tmp_path, monkeypatch):
+    from e2e_live import conftest as live
+
+    from app.db.database import init_db
+
+    db = tmp_path / "tg_service.db"
+    monkeypatch.setattr(settings, "DB_PATH", str(db))
+    init_db()
+    seed_receipts(monkeypatch)
+    api = MagicMock()
+    api.post.return_value = response(409)
+    api.get.return_value = response(404)
+
+    def lose_reply(_):
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE publish_history SET task_id=NULL WHERE task_id='ours'")
+            cur.execute("DELETE FROM task_queue WHERE id='ours'")
+        raise httpx.ReadTimeout("lost reply")
+
+    api.delete.side_effect = lose_reply
+    reader = AsyncMock()
+    reader.resolve_chat.return_value = "entity"
+    monkeypatch.setattr(live, "_reader_creds", lambda: (1, "dummy"))
+    monkeypatch.setattr(live.tg_reader_mod, "TgReader", lambda *args: reader)
+    server = MagicMock(spec=live.server_proc.LiveServer)
+    server.data_dir = db.parent
+    # Use the actual teardown generator with synthetic dependencies and no server startup.
+    fixture = live.live_cleanup.__wrapped__(None, api, server, db.parent, "chat")
+    ledger = next(fixture)
+    ledger.register_watermark("chat", 100)
+    ledger.register_task("ours")
+    with pytest.raises(StopIteration):
+        next(fixture)
+    api.delete.assert_called_once()
+    api.get.assert_called_once_with("/api/tasks/ours", timeout=5)
+    reader.delete_messages.assert_awaited_once_with("entity", [101, 103])
+    reader.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [403, 503])
+async def test_uncertain_or_rejected_delete_keeps_live_task(monkeypatch, status):
+    seed_receipts(monkeypatch)
+    ledger = CleanupLedger(db_path=Path(settings.DB_PATH))
+    ledger.register_watermark("chat", 100)
+    ledger.register_task("ours")
+    api = MagicMock()
+    api.post.return_value = response(409)
+    api.get.return_value = response(404)
+    api.delete.return_value = response(status)
+    reader = AsyncMock()
+    await ledger.flush_async(api, reader)
+    reader.delete_messages.assert_not_awaited()
+    assert api.get.call_count == int(status == 503)
+    with pytest.raises(RuntimeError, match="ours"):
+        ledger.check_finished()
+
+
+@pytest.mark.parametrize("ui_mode", [True, False])
+async def test_retired_outputs_survive_unrelated_task_failure(monkeypatch, ui_mode):
+    from e2e_ui import test_ui_tasks as ui
+
+    seed_receipts(monkeypatch)
+    db = Path(settings.DB_PATH)
+    reader = AsyncMock()
+    reader.resolve_chat.return_value = "entity"
+    if ui_mode:
+        state = {"registry": ["ours", "blocked"], "target_chat": "chat", "mark": 100, "owned_ids": set()}
+        monkeypatch.setattr(ui, "_live_state", state)
+        monkeypatch.setattr(ui, "_http_request_sync", lambda *args: (200, {"status": "completed"}))
+
+        async def retire(tid, *args):
+            return (True, "", [101, 103]) if tid == "ours" else (False, "blocked", [])
+
+        monkeypatch.setattr(ui, "_delete_task_row_async", retire)
+        with pytest.raises(RuntimeError, match="blocked"):
+            await ui._cleanup_live_tasks(reader, "chat", db)
+        assert state["registry"] == ["blocked"]
+        assert not state["owned_ids"]
+    else:
+        ledger = CleanupLedger(db_path=db)
+        ledger.register_watermark("chat", 100)
+        ledger.register_task("ours")
+        ledger.register_task("blocked")
+        ledger.register_message("chat", 106, task_id="blocked")
+        api = MagicMock()
+        api.post.side_effect = [response(409), response(403)]
+        api.delete.return_value = response(200)
+        await ledger.flush_async(api, reader)
+        with pytest.raises(RuntimeError, match="blocked"):
+            ledger.check_finished()
+    reader.delete_messages.assert_awaited_once_with("entity", [101, 103])
+
+
+def test_source_dependency_and_ownership_conflict():
+    from e2e_live.harness.cleanup import MessageOwners
+
+    owners = MessageOwners()
+    for mid in (1, 2, 3):
+        owners.record("chat", mid, "done")
+    owners.sources[("chat", 1)] = {"active"}
+    owners.record("chat", 2, "another")
+    assert owners.ready("chat", [1, 2, 3, 4], {"active"}, None) == [3]

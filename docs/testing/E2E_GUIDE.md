@@ -188,7 +188,7 @@ graph TD
 E2E_CAPTURE_MODE=true
 ```
 
-自启测试服务固定将捕获文件写到本轮 `<scratch>/e2e_capture/`。测试模板中的 `E2E_CAPTURE_DIR` 不会改变子进程路径。需要保留证据时在测试配置中设置 `E2E_LIVE_KEEP_SCRATCH=true`。独立运行的应用由 `app/config.py` 读取捕获路径，默认使用 `DATA_DIR/e2e_capture`。
+自启测试服务固定将捕获文件写到本轮 `<scratch>/e2e_capture/`。测试模板中的 `E2E_CAPTURE_DIR` 不会改变子进程路径。需要保留证据时在测试配置中设置 `E2E_LIVE_KEEP_SCRATCH=true`。仅未设置 `TG_RUNTIME_DIR` 时，应用允许通过 `E2E_CAPTURE_DIR` 覆盖默认的 `DATA_DIR/e2e_capture`。设置运行目录后，应用始终使用该目录下的 `e2e_capture`。
 
 开启后，系统在发布超限视频时会为每个切卷留存 **源快照 (E1)**、**切分管道产物 (E2)**，并通过辅助脚本回拉 **Telegram 消息镜像 (E3)**：
 ```bash

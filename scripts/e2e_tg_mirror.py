@@ -200,6 +200,17 @@ def _collect_manifest_paths(args) -> list:
     return found
 
 
+def _check_reader(path: Path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    try:
+        from e2e_live.harness.evidence import check_private_input
+    finally:
+        sys.path.pop(0)
+    if path.suffix != ".session":
+        raise ValueError("Explicit .session file required")
+    check_private_input(path)
+
+
 async def _amain(args) -> int:
     from telethon import TelegramClient
 
@@ -212,7 +223,12 @@ async def _amain(args) -> int:
     if api_id <= 0 or not api_hash:
         print("[e2e-mirror] 缺少 E2E_TG_API_ID/E2E_TG_API_HASH (env 或 --api-id/--api-hash)")
         return 2
-    if not args.session or not await asyncio.to_thread(Path(args.session).is_file) or os.environ.get("CI"):
+    if not args.session or os.environ.get("CI"):
+        return 2
+    try:
+        await asyncio.to_thread(_check_reader, Path(args.session))
+    except (OSError, ValueError):
+        print("[e2e-mirror] Missing or unsafe private test session")
         return 2
     session = args.session
 

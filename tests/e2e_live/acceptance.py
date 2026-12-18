@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import json
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -12,8 +11,10 @@ from unittest.mock import patch
 
 if __package__:
     from .harness.env_gate import load_config
+    from .harness.evidence import private_dir, replace_record
 else:
     from harness.env_gate import load_config
+    from harness.evidence import private_dir, replace_record
 
 FEATURES = {"B": "prefix_repair", "C": "staging", "D": "continuous", "E": "reuse_input"}
 
@@ -141,6 +142,7 @@ def compare(config, root: Path, commit: str, *, simulate=_simulate):
     if not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("Pin the business commit")
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
+    private_dir(root)
     injected = config.get("E2E_INJECTION") == "mock_ack"
     for arm in ("baseline", "candidate"):
         meter = Meter(budget, root)
@@ -176,7 +178,7 @@ def compare(config, root: Path, commit: str, *, simulate=_simulate):
             report.update(
                 metrics=asdict(counts), triggered=injected and bool(counts.dropped_acks), extra_rpc=counts.retries
             )
-            (root / f"{arm}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            replace_record(root / f"{arm}.json", report, indent=2)
         if counts.pending:
             return False
     return True

@@ -2,6 +2,7 @@ import logging
 import mimetypes
 import os
 import re
+import stat
 from pathlib import Path
 from typing import ClassVar
 
@@ -50,6 +51,47 @@ def _load_dotenv(path: str) -> None:
                 os.environ[key] = value
 
 
+def _runtime_entry(path: Path) -> bool:
+    """Inspect one entry without following links. Return whether it is a directory."""
+    info = path.lstat()
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Unsafe runtime storage alias")
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Unsafe runtime storage alias")
+    return False
+
+
+def _check_runtime_tree(root: Path) -> None:
+    # Download trees can be large. Inspect their children only when accessing them.
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        pending.extend(entry for entry in directory.iterdir() if _runtime_entry(entry) and entry != root / "downloads")
+
+
+def check_download_entry(path: str | Path) -> None:
+    """Check each lexical component before resolving a path in isolated storage."""
+    if not settings.TG_RUNTIME_DIR:
+        return
+    base = Path(settings.DOWNLOAD_DIR).absolute()
+    target = Path(path).absolute()
+    if not target.is_relative_to(base) or ".." in target.parts:
+        raise ValueError("下载路径越界")
+    current = base
+    for part in ("", *target.relative_to(base).parts):
+        current /= part
+        try:
+            _runtime_entry(current)
+        except FileNotFoundError:
+            return
+
+
 # Process-only override. Isolated instances must never inherit checkout credentials.
 _runtime_dir = os.getenv("TG_RUNTIME_DIR", "").strip()
 if _runtime_dir:
@@ -59,20 +101,11 @@ if _runtime_dir:
         _runtime.is_relative_to((_root / name).resolve()) for name in ("data", "downloads", "static")
     ):
         raise ValueError("TG_RUNTIME_DIR overlaps deployment storage")
-    # Check existing child entries before mkdir, SQLite, logging or session discovery.
-    for _entry in (
-        *(_runtime / name for name in ("downloads", "logs", "e2e_capture", "tg_service.lock", ".web_2fa_secret")),
-        *_runtime.glob("tg_service.db*"),
-        *_runtime.glob("*.session*"),
-    ):
-        if _entry.resolve() != _entry or (_entry.is_file() and _entry.stat().st_nlink != 1):
-            raise ValueError("Unsafe runtime storage alias")
+    _check_runtime_tree(_runtime)
     _runtime_dir = str(_runtime)
     # Override container defaults too. Never pass a shared provider directory to the CLI.
     for _key, _name in (("PIKPAK_DIR", ".pikpak"), ("PIKPAK_META_DIR", "upload_meta")):
         _provider = _runtime / _name
-        if _provider.resolve() != _provider:
-            raise ValueError("Provider state escapes TG_RUNTIME_DIR")
         os.environ[_key] = str(_provider)
 else:
     _load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))

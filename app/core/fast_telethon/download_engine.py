@@ -14,12 +14,13 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from telethon import TelegramClient
 from telethon.tl.functions.upload import GetFileRequest
 
-from app.config import settings
+from app.config import check_download_entry, settings
 
 from . import breakpoints, primitives, sender_pool
 from .breakpoints import _DownloadMetaSaver
@@ -844,6 +845,17 @@ def _set_download_baseline(callback: Callable[[int], None] | None, resumed_bytes
             logger.debug("设置下载断点计量基线失败: %s", exc)
 
 
+def _prepare_download(out_file_path: str) -> None:
+    # Explicit benchmark destinations may be outside the managed download directory.
+    if settings.TG_RUNTIME_DIR and Path(out_file_path).absolute().is_relative_to(
+        Path(settings.DOWNLOAD_DIR).absolute()
+    ):
+        check_download_entry(out_file_path)
+        for suffix in (".part", ".meta"):
+            check_download_entry(out_file_path + suffix)
+    breakpoints._ensure_parent_dir_sync(out_file_path)
+
+
 async def download_file_parallel(
     client: TelegramClient | list[TelegramClient],
     location: Any,
@@ -866,7 +878,7 @@ async def download_file_parallel(
     支持传输过程中动态调整并发数 (实时扩缩通道，无需重启)，
     内置 FileReferenceExpiredError 自动感知与线程安全静默刷新机制。
     """
-    breakpoints._ensure_parent_dir_sync(out_file_path)
+    await asyncio.to_thread(_prepare_download, out_file_path)
 
     target_concurrency_resolver = _CachedTargetResolver(
         getter=get_concurrency,

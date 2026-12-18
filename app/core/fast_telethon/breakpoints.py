@@ -15,7 +15,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import IO, Any
 
-from app.config import settings
+from app.config import check_download_entry, settings
 from app.core.stream_chunk_provider import BaseChunkProvider
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,8 @@ def resolve_breakpoint_path(file_path: str, suffix: str, trust_root: str | None 
     提供 trust_root 时，解析后的路径必须仍位于该目录内。
     """
     raw = pathlib.Path(file_path)
+    if trust_root == settings.DOWNLOAD_DIR and suffix:
+        check_download_entry(file_path + suffix)
     # 下载收尾替换成品目录项，断点名称也以该目录项为准。
     target = raw.parent.resolve() / raw.name if suffix else raw.resolve()
     root = target.parent
@@ -83,6 +85,8 @@ def _validated_breakpoint(path_str: str, trust_root: str | None = None) -> pathl
 
     trust_root 提供时强校验 resolve 后路径 is_relative_to(trust_root); 未提供时不做目录边界约束。
     """
+    if trust_root == settings.DOWNLOAD_DIR:
+        check_download_entry(path_str)
     raw = pathlib.Path(path_str)
     root = raw.parent.resolve()
     target = raw.resolve()

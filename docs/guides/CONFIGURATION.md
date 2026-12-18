@@ -10,7 +10,7 @@
 
 | 环境变量名 | 类型 | 必填 | 默认值 | 作用位置 / 对应文件 | 说明 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效。跳过根 .env，数据库、会话、锁和下载移入独立目录。该目录下的 .pikpak 与 upload_meta 覆盖容器及环境中的 PikPak 路径。拒绝仓库根目录、默认 data、downloads、static 及其子目录。启用时捕获目录固定在运行目录下，并检查已有的敏感路径别名 |
+| `TG_RUNTIME_DIR` | `str` | 否 | `""` | `app/config.py` | 仅进程环境有效。跳过根 .env，数据库、会话、锁和下载移入独立目录。该目录下的 .pikpak 与 upload_meta 覆盖容器及环境中的 PikPak 路径。拒绝仓库根目录、默认 data、downloads、static 及其子目录。启用时捕获目录固定在运行目录下，启动时递归检查运行目录中的敏感文件，downloads 子目录的内容按访问路径检查 |
 | `TG_API_ID` | `int` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 编号（在 [my.telegram.org](https://my.telegram.org) 申请） |
 | `TG_API_HASH` | `str` | **是** | `None` | `app/core/client_manager.py` | Telegram 官方 API 密匙 |
 | `TG_BOT_TOKENS` | `str` | **是** | `""` | `app/core/client_manager.py` | 辅助 Bot 令牌列表，逗号分隔（推荐配置 4 个 Bot）。用于正式媒体发布轮换与小文件分流 |
@@ -132,7 +132,7 @@
 | `TEST_CHANNEL_LINK` | `str` | 否 | `""` | `tests/e2e_live/` | 专用频道的 -100 数字 ID 或私密频道链接 |
 | `TEST_SAMPLE_FOLDER` | `str` | 否 | `""` | `tests/e2e_live/` | 本地样本目录 |
 | `E2E_CAPTURE_MODE` | `bool` | 否 | `false` | `app/config.py` 与 `tests/e2e_live/` | 业务捕获默认关闭。测试启动器仅在显式启用时向子进程传入开关 |
-| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/config.py` 与 `app/core/e2e_capture.py` | 独立运行时可用进程环境覆盖，默认位于 DATA_DIR 下。测试启动器固定使用 scratch/e2e_capture，不转发路径覆盖 |
+| `E2E_CAPTURE_DIR` | `str` | 否 | `data/e2e_capture` | `app/config.py` 与 `app/core/e2e_capture.py` | 仅未设置 TG_RUNTIME_DIR 时可用进程环境覆盖，默认使用 DATA_DIR/e2e_capture。设置 TG_RUNTIME_DIR 后固定使用其 e2e_capture 子目录，忽略此覆盖值 |
 | `E2E_TG_API_ID` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API ID |
 | `E2E_TG_API_HASH` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 API Hash |
 | `E2E_TG_BOT_TOKENS` | `str` | 否 | `""` | `tests/e2e_live/` | 专用 Bot 池 |

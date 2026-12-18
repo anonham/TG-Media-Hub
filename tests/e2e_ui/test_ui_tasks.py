@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 from e2e_live.harness import env_gate
-from e2e_live.harness.cleanup import TaskDeletion, save_pending
+from e2e_live.harness.cleanup import MessageOwners, TaskDeletion, save_pending
 from e2e_live.harness.evidence import evidence_dir
 from e2e_live.harness.receipts import inventory_for
 from playwright.async_api import Page, expect
@@ -193,11 +193,14 @@ async def _retire_live_tasks(
 
     # 3. 任务行物理删除 (同步点: delete_task 守卫确保执行器已退出调度器运行集合;
     #    仅移除已成功删除的任务 ID，失败项保留在 registry)
+    owners = _live_state.setdefault("owners", MessageOwners())
     remaining_ids: list[str] = []
     for tid in task_ids:
         try:
             ok, del_err, ids = await _delete_task_row_async(tid, db_path, ui_target_chat, mark)
             if ok:
+                for mid in ids:
+                    owners.record(ui_target_chat, mid, tid)
                 _live_state["owned_ids"].update(ids)
                 if _live_state.get("taskA") == tid:
                     _live_state["taskA"] = ""
@@ -216,14 +219,16 @@ async def _retire_live_tasks(
     owned = _live_state["owned_ids"]
     if owned and db_path is not None:
         save_pending(db_path, {ui_target_chat: sorted(owned)})
-    if owned and tg_reader is not None and not remaining_ids:
+    ready = owners.ready(ui_target_chat, owned, remaining_ids, db_path)
+    if ready and tg_reader is not None:
         chat_entity = await tg_reader.resolve_chat(ui_target_chat)
-        await tg_reader.delete_messages(chat_entity, sorted(owned))
-        owned.clear()
+        await tg_reader.delete_messages(chat_entity, ready)
+        owners.forget(ui_target_chat, ready)
+        owned.difference_update(ready)
         if db_path is not None:
-            save_pending(db_path, {})
+            save_pending(db_path, {ui_target_chat: sorted(owned)} if owned else {})
     if owned:
-        cleanup_errors.append(f"缺少 reader，待清理的本轮消息: {sorted(owned)}")
+        cleanup_errors.append(f"归属、依赖或 reader 未确认，待清理的本轮消息: {sorted(owned)}")
     if not remaining_ids and not owned:
         _live_state["target_chat"] = ""
         _live_state["mark"] = None

@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from app.config import settings
+from app.config import check_download_entry, settings
 from app.core.runtime import active_download_paths, active_task_controls, runtime_state_lock
 from app.db.account_repository import SystemSettingsRepository
 from app.db.download_repository import DownloadBreakpointRepository, DownloadHistoryRepository
@@ -118,6 +118,14 @@ def _reject_symlink_or_junction_components(base: Path, rel_parts: tuple[str, ...
             raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径")
 
 
+def _is_download_file(path: Path) -> bool:
+    try:
+        check_download_entry(path)
+    except ValueError:
+        return False
+    return path.is_file()
+
+
 def validate_safe_path(raw_path: str) -> Path:
     """严格沙箱校验：必须且仅能访问 DOWNLOAD_DIR 内部的文件，严禁 .. 目录穿越及 Windows 网络/设备路径前置访问"""
     from app.core.path_utils import reject_untrusted_network_or_device_path
@@ -132,6 +140,10 @@ def validate_safe_path(raw_path: str) -> Path:
     p = Path(raw_path)
     if (p.anchor and not p.is_absolute()) or ".." in p.parts:
         raise HTTPException(status_code=403, detail="路径越界 (严禁访问下载目录之外的任何路径)")
+    try:
+        check_download_entry(Path(settings.DOWNLOAD_DIR) / p)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="禁止通过符号链接或目录联接访问下载目录中的路径") from exc
     download_root = Path(settings.DOWNLOAD_DIR).resolve()
     download_abs = Path(os.path.abspath(settings.DOWNLOAD_DIR))
 
@@ -180,7 +192,7 @@ class StorageService:
             dl_path = Path(settings.DOWNLOAD_DIR)
             if dl_path.exists():
                 try:
-                    if any(p.is_file() for p in dl_path.iterdir()):
+                    if any(_is_download_file(p) for p in dl_path.iterdir()):
                         cls.scan_and_register()
                 except OSError as os_err:
                     logger.debug("初次启动扫描下载目录文件失败 (非致命): %s", os_err)
@@ -213,7 +225,7 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not p.is_file():
+                    if not _is_download_file(p):
                         continue
                     name = p.name
                     if name.endswith(".part"):
@@ -427,7 +439,7 @@ class StorageService:
         if download_dir.exists():
             for p in download_dir.iterdir():
                 try:
-                    if not p.is_file():
+                    if not _is_download_file(p):
                         continue
                     name = p.name
                     if name.endswith(".part"):
@@ -574,10 +586,12 @@ class StorageService:
         targets = [resolved]
         if resolved.name.endswith(".part"):
             sibling = resolved.with_name(resolved.name[: -len(".part")] + ".meta")
+            check_download_entry(sibling)
             if sibling.exists():
                 targets.append(sibling)
         elif resolved.name.endswith(".meta"):
             sibling = resolved.with_name(resolved.name[: -len(".meta")] + ".part")
+            check_download_entry(sibling)
             if sibling.exists():
                 targets.append(sibling)
         return targets
@@ -626,17 +640,16 @@ class StorageService:
                     # 删除链接本身亦非本接口语义, 交由用户手工处置
                     skipped.append({"path": raw, "reason": "拒绝删除符号链接"})
                     continue
+                check_download_entry(raw_entry)
                 resolved = raw_entry.resolve()
-            except OSError:
+                # 守卫①: 路径边界 —— 只允许删除 downloads/ 目录内的文件
+                if not resolved.is_relative_to(download_root):
+                    skipped.append({"path": raw, "reason": "路径越界 (仅允许删除下载目录内文件)"})
+                    continue
+                targets = StorageService._pair_part_meta_targets(resolved)
+            except (OSError, ValueError):
                 skipped.append({"path": raw, "reason": "路径解析失败"})
                 continue
-
-            # 守卫①: 路径边界 —— 只允许删除 downloads/ 目录内的文件
-            if not resolved.is_relative_to(download_root):
-                skipped.append({"path": raw, "reason": "路径越界 (仅允许删除下载目录内文件)"})
-                continue
-
-            targets = StorageService._pair_part_meta_targets(resolved)
             target_keys = [_active_path_key(str(t)) for t in targets]
 
             # 守卫②: 内存登记的活跃占用

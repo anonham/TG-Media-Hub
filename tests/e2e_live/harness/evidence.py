@@ -50,6 +50,15 @@ def check_file(path: Path):
         check_acl(path)
 
 
+def check_private_input(path: Path):
+    """Check an existing input before reading it. Never repair user-owned permissions."""
+    if path.parent.resolve() != path.parent.absolute():
+        raise ValueError("Unsafe private input directory")
+    check_file(path)
+    if not path.is_file():
+        raise ValueError("Missing private test input")
+
+
 def append_record(path: Path, record: dict):
     private_dir(path.parent)
     check_file(path)
@@ -64,14 +73,15 @@ def append_record(path: Path, record: dict):
     sync_dir(path.parent)
 
 
-def replace_record(path: Path, record: dict):
+def replace_record(path: Path, record: dict, *, indent: int | None = None):
     private_dir(path.parent)
     check_file(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             check_file(Path(tmp))
-            json.dump(record, stream)
+            json.dump(record, stream, indent=indent)
+            stream.write("\n")
             stream.flush()
             os.fsync(fd)
         os.replace(tmp, path)

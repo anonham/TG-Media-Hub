@@ -151,7 +151,7 @@ async def test_forward_channel_real_chain(channel_stage, live_api, tg_reader, li
     owned = {int(row["target_msg_id"]) for row in history.json()["data"] if row["task_id"] == task_id}
     for msg_id in owned:
         if msg_id > target_mark:
-            live_cleanup.register_message(forward_target, msg_id)
+            live_cleanup.register_message(forward_target, msg_id, task_id=task_id)
 
     receipt = live_api.get(f"/api/forward/receipt/{task_id}")
     assert receipt.status_code == 200, receipt.text

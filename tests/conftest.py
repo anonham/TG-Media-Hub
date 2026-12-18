@@ -103,7 +103,14 @@ def pytest_configure(config: pytest.Config) -> None:
             or not any(os.environ.get(k) == "1" for k in ("E2E_LIVE", "E2E_UI"))
         ):
             raise pytest.UsageError("Explicit E2E switch required outside CI and xdist")
-        values = env_gate.load_config(Path(_TESTS_DIR) / "e2e_live/.env")
+        from e2e_live.harness.evidence import check_private_input
+
+        template = Path(_TESTS_DIR) / "e2e_live/.env"
+        try:
+            check_private_input(template)
+        except (OSError, ValueError) as exc:
+            raise pytest.UsageError("Missing or unsafe test configuration permissions") from exc
+        values = env_gate.load_config(template)
         if values.get("E2E_SCENARIO"):
             raise pytest.UsageError("Use the dedicated scenario runner, never the legacy pytest suite")
         os.environ.update(values, E2E_CONFIG_LOADED="1")

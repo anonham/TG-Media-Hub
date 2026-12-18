@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from . import env_gate
 from .db_readonly import connect_ro
-from .evidence import check_file, private_dir
+from .evidence import check_file, check_private_input, private_dir
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -54,7 +54,8 @@ def _initialize_database(dest: Path) -> None:
 
 
 def _session_key(file: Path):
-    if not file.is_file() or file.is_symlink() or file.stat().st_nlink != 1 or any(file.parent.glob(file.name + "-*")):
+    check_private_input(file)
+    if any(file.parent.glob(file.name + "-*")):
         raise RuntimeError("Session must be dedicated and closed")
     with closing(connect_ro(file)) as db:
         rows = db.execute("SELECT auth_key FROM sessions").fetchall()

@@ -147,8 +147,9 @@ def test_exclusive_test_seeds_and_no_attach(tmp_path, monkeypatch):
     for key in ("E2E_TG_API_ID", "E2E_TG_API_HASH", "E2E_TG_BOT_TOKENS", "E2E_SENDER"):
         monkeypatch.setenv(key, "1")
     private = tmp_path / "tests/e2e_live/private"
-    private.mkdir(parents=True)
+    private.mkdir(parents=True, mode=0o700)
     for name in ("sender", "reader"):
+        (private / f"{name}.session").touch(mode=0o600)
         with closing(sqlite3.connect(private / f"{name}.session")) as db, db:
             db.execute("CREATE TABLE sessions(auth_key BLOB)")
             db.execute("INSERT INTO sessions VALUES(?)", (name.encode(),))
@@ -320,7 +321,20 @@ def test_layer_rejects_links_even_after_valid_file(tmp_path, link):
 
 
 @pytest.mark.parametrize(
-    "name", ["downloads", "logs", "e2e_capture", "tg_service.db", "userbot_session.session", "tg_service.lock"]
+    "name",
+    [
+        "downloads",
+        "logs",
+        "e2e_capture",
+        "tg_service.db",
+        "userbot_session.session",
+        "tg_service.lock",
+        "logs/app.log",
+        ".pikpak/sub/token.bin",
+        "upload_meta/task.meta",
+        "e2e_capture/task/manifest.json",
+        "logs/nested",
+    ],
 )
 def test_runtime_child_alias(tmp_path, name):
     app = tmp_path / "app"
@@ -330,7 +344,8 @@ def test_runtime_child_alias(tmp_path, name):
     scratch.mkdir()
     target = tmp_path / "decoy"
     link = scratch / name
-    if "." in name:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if "." in link.name:
         target.write_bytes(b"fixture")
         os.link(target, link)
     else:
@@ -388,3 +403,83 @@ def test_shared_acl_rejected(tmp_path):
         with pytest.raises(ValueError, match="Unsafe"):
             evidence.append_record(path, {"test": 2})
     assert len(path.read_text().splitlines()) == 1
+
+
+def test_runtime_restart_capture_override_and_lazy_download_checks(tmp_path):
+    import runpy
+
+    config = tmp_path / "app/config.py"
+    config.parent.mkdir()
+    config.write_bytes((ROOT / "app/config.py").read_bytes())
+    from unittest.mock import patch
+
+    override = tmp_path / "override"
+    runtime = tmp_path / "runtime"
+    with patch.dict(os.environ, env_gate.isolated_env() | {"E2E_CAPTURE_DIR": str(override)}, clear=True):
+        normal = runpy.run_path(str(config))["settings"]
+        assert str(override) == normal.E2E_CAPTURE_DIR
+        os.environ["TG_RUNTIME_DIR"] = str(runtime)
+        runpy.run_path(str(config))
+        (runtime / "logs/app.log").write_text("fixture", encoding="utf8")
+        target = runtime / "downloads/alias"
+        decoy = tmp_path / "decoy"
+        decoy.write_bytes(b"fixture")
+        os.link(decoy, target)
+        namespace = runpy.run_path(str(config))
+        isolated = namespace["settings"]
+        assert str(runtime / "e2e_capture") == isolated.E2E_CAPTURE_DIR
+        with pytest.raises(ValueError, match="Unsafe runtime"):
+            namespace["check_download_entry"](target)
+        assert (runtime / "logs/app.log").read_text(encoding="utf8") == "fixture"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX FIFO")
+def test_runtime_rejects_special_file(tmp_path):
+    from app.config import _check_runtime_tree
+
+    os.mkfifo(tmp_path / "pipe")
+    with pytest.raises(ValueError, match="Unsafe runtime"):
+        _check_runtime_tree(tmp_path)
+
+
+def test_alias_rejected_before_download_and_storage_access(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.config import settings
+    from app.core.fast_telethon.download_engine import _prepare_download
+    from app.services.storage_service import StorageService, validate_safe_path
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    monkeypatch.setattr(settings, "DOWNLOAD_DIR", str(root))
+    output = root / "file"
+    external = tmp_path / "outside"
+    external.write_bytes(b"untouched")
+    os.link(external, root / "file.part")
+    with pytest.raises(ValueError, match="Unsafe runtime"):
+        _prepare_download(str(output))
+    with pytest.raises(HTTPException) as exc:
+        validate_safe_path("file.part")
+    assert exc.value.status_code == 403
+    (root / "file.meta").write_bytes(b"meta")
+    assert StorageService.delete_files(["file.meta"])["skipped"]
+    assert (root / "file.meta").exists() and external.read_bytes() == b"untouched"
+
+
+def test_private_inputs_unchanged_when_rejected(tmp_path):
+    from e2e_live.harness.evidence import check_private_input, private_dir
+    from e2e_live.harness.scratch_env import _session_key
+
+    root = tmp_path / "inputs"
+    private_dir(root)
+    for name, check in [(".env", check_private_input), ("sender.session", _session_key)]:
+        path = root / name
+        path.touch(mode=0o600)
+        check_private_input(path)
+        if os.name == "nt":
+            subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:R"], check=True, capture_output=True)
+        else:
+            path.chmod(0o644)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="Unsafe"):
+                check(path)

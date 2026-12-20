@@ -782,7 +782,7 @@ def _authorized_sample(api, remote_dir):
 async def _run_production_arm(
     cfg: Any, host: str, arm_name: str, flags: dict[str, str], evidence: Path, scratch_root: Path
 ) -> dict[str, Any]:
-    with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
+    with scratch_env.managed_scratch(scratch_root, cfg["target"], seed_pikpak=True) as scratch:
         reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
         server = server_proc.LiveServer(scratch, server_proc.find_free_port(host), host, feature_flags=flags)
         async with AsyncExitStack() as stack:
@@ -793,14 +793,21 @@ async def _run_production_arm(
             watermark = await reader.max_message_id(target_entity)
             server.start()
             server.wait_ready(timeout=min(300.0, cfg.budget.remaining()))
-            api = LiveApiClient(server.base_url)
+            api = LiveApiClient(server.base_url, headers=server.headers)
             stack.callback(api.close)
 
             cfg.budget.reserve()
             db = scratch / "tg_service.db"
             account = scratch_env.verified_account(db)
             chosen = _authorized_sample(api, cfg["pikpak_dir"])
-            cfg.budget.reserve_arm(chosen)
+            from contextlib import closing
+
+            from e2e_live.harness.db_readonly import connect_ro
+
+            with closing(connect_ro(db)) as conn:
+                (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
+            tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
+            cfg.budget.reserve_arm(chosen, limit_mib=int(server.child_env_snapshot[tier]))
 
             t0 = time.monotonic()
             submit = api.post(

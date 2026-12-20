@@ -72,7 +72,7 @@ def snapshot_session(file: Path, target: Path):
 
 
 @contextmanager
-def managed_scratch(dest: Path, target: str):
+def managed_scratch(dest: Path, target: str, *, seed_pikpak=False):
     """Legacy tests require two independently authorized, offline test seeds under one lease."""
     if not (env_gate.is_enabled() or env_gate.enabled("E2E_UI")):
         raise RuntimeError("Explicit test target required")
@@ -104,6 +104,8 @@ def managed_scratch(dest: Path, target: str):
         dest.mkdir(parents=True, exist_ok=False, mode=0o700)
         try:
             _prepare(dest, private)
+            if seed_pikpak:
+                _snapshot_private_pikpak(private, dest)
         except BaseException:
             shutil.rmtree(dest)
             raise
@@ -147,7 +149,6 @@ def _prepare(dest: Path, private: Path):
     sender_key = snapshot_session(sender, dest / "userbot_session.session")
     if sender_key == snapshot_session(reader, dest / "reader.session"):
         raise RuntimeError("Reader and sender must not share authorization")
-    _snapshot_private_pikpak(private, dest)
     check_empty(dest)
 
 

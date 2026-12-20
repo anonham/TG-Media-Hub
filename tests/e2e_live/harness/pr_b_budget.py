@@ -39,16 +39,22 @@ class RoundBudget:
             self.stopped = True
             raise
 
-    def reserve_arm(self, sample):
+    def reserve_arm(self, sample, *, limit_mib):
         # The uninstrumented child cannot pre-charge individual RPCs. Reserve its
         # entire approved allowance before submission and check its transfer logs.
         size = int(sample.get("size_bytes") or 0)
         key = (sample["file_id"], sample["name"], size)
+        # Plain MP4 only. Match the account threshold and the planner's VBR margin.
+        threshold = limit_mib * 1024**2 * 975 // 1000
+        if not sample["name"].lower().endswith(".mp4") or not threshold < size <= 2 * int(threshold * 0.90):
+            self.stopped = True
+            raise Stop("Sample outside two-volume planning range")
         if size <= 0 or self.arm_bytes < 2 * size or (self.sample is not None and self.sample != key):
             self.stopped = True
             raise Stop("Invalid or changed sample, or insufficient per-arm reservation")
         self.sample = key
-        self.reserve(read=size, upload=self.arm_bytes - size, messages=2)
+        # Default fanout disabled: each root can split once, plus one directory card.
+        self.reserve(read=size, upload=self.arm_bytes - size, messages=6)
 
     def check_arm(self, logs):
         self.reserve()

@@ -17,10 +17,10 @@ TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
 
 class LiveApiClient:
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 30.0, *, headers=None) -> None:
         self.base_url = base_url.rstrip("/")
         # trust_env=False: harness 打的是本机 loopback, 不吃环境代理 (对齐仓库传输规约)
-        self._client = httpx.Client(base_url=self.base_url, timeout=timeout, trust_env=False)
+        self._client = httpx.Client(base_url=self.base_url, timeout=timeout, trust_env=False, headers=headers)
 
     def request(self, method: str, path: str, **kwargs: object) -> httpx.Response:
         return self._client.request(method, path, **kwargs)

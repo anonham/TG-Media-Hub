@@ -1165,10 +1165,15 @@ def test_round_budget_enforces_all_limits(round_budget, kind):
     from e2e_live.acceptance import Stop
     from e2e_live.harness.pr_b_budget import reserve_wire
 
-    sample = dict(size_bytes=25, file_id="fixture", name="synthetic.mp4")
+    unit = 1024**2
+    sample = dict(size_bytes=25 * unit, file_id="fixture", name="synthetic.mp4")
+    from e2e_live.acceptance import Budget
+
+    round_budget.meter.budget = Budget(100 * unit, 60, 7 if kind == "message" else 15)
+    round_budget.arm_bytes = 60 * unit
 
     def exhaust():
-        round_budget.reserve_arm(sample)
+        round_budget.reserve_arm(sample, limit_mib=16)
         if kind == "STOP":
             (round_budget.meter.root / "STOP").touch()
         elif kind == "elapsed":
@@ -1180,11 +1185,11 @@ def test_round_budget_enforces_all_limits(round_budget, kind):
             reserve_wire("send")
             reserve_wire("send")
         elif kind == "service":
-            round_budget.check_arm([dict(source_B=25, sent_B=35, thumb_B=1)])
+            round_budget.check_arm([dict(source_B=25 * unit, sent_B=35 * unit, thumb_B=1)])
         elif kind == "sample":
-            round_budget.reserve_arm(dict(sample, file_id="different"))
+            round_budget.reserve_arm(dict(sample, file_id="different"), limit_mib=16)
         elif kind == "bytes":
-            round_budget.reserve_arm(sample)
+            round_budget.reserve_arm(sample, limit_mib=16)
         round_budget.reserve()
 
     with round_budget, pytest.raises(Stop):
@@ -1294,3 +1299,14 @@ def test_service_arm_rejects_invalid_accounting(round_budget, row):
     with pytest.raises(Stop):
         round_budget.check_arm([row])
     assert round_budget.stopped
+
+
+def test_arm_isolated_headers_and_volume_limit(round_budget):
+    from e2e_live.acceptance import Stop
+
+    env = {}
+    headers = server_proc._secure_arm(env)
+    assert headers["X-API-Key"] == env["API_KEY"] and headers["X-2FA-Token"]
+    assert headers != server_proc._secure_arm({})
+    with pytest.raises(Stop, match="planning"):
+        round_budget.reserve_arm(dict(file_id="a", name="a.mp4", size_bytes=26 * 1024**2), limit_mib=14)

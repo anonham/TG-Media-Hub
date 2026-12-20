@@ -1,6 +1,7 @@
 """Start only a fresh loopback instance with an explicit environment allowlist."""
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -86,11 +87,13 @@ def child_env(
     return env
 
 
-def _probe_ready(base_url: str, timeout: float = 5.0) -> bool:
+def _probe_ready(base_url: str, timeout: float = 5.0, *, headers=None) -> bool:
     """就绪探测: 空代理 handler 显式绕过环境代理 (对齐仓库 trust_env=False 传输规约)。"""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"{base_url}{_READY_ENDPOINT}", timeout=timeout) as resp:
+        with opener.open(
+            urllib.request.Request(f"{base_url}{_READY_ENDPOINT}", headers=headers or {}), timeout=timeout
+        ) as resp:
             return resp.status == 200
     except (urllib.error.URLError, ConnectionError, OSError):
         return False
@@ -111,6 +114,7 @@ class LiveServer:
         self.data_dir = data_dir
         self.port = port
         self.host = str(address)
+        self.headers: dict[str, str] = {}
         self.feature_flags = dict(feature_flags) if feature_flags else None
         url_host = f"[{self.host}]" if address.version == 6 else self.host
         self.base_url = f"http://{url_host}:{port}"
@@ -121,6 +125,8 @@ class LiveServer:
     def start(self) -> None:
         scratch_env.check_empty(self.data_dir)
         env = child_env(self.data_dir, self.port, self.host, feature_flags=self.feature_flags)
+        if self.feature_flags:
+            self.headers = _secure_arm(env)
         self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}
         with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(
@@ -136,7 +142,9 @@ class LiveServer:
         while time.monotonic() < deadline:
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"服务器进程提前退出 (code={self.proc.returncode})\n{self.log_tail()}")
-            if _probe_ready(self.base_url):
+            if _probe_ready(
+                self.base_url, headers=self.headers, timeout=min(5, max(0.001, deadline - time.monotonic()))
+            ):
                 scratch_env.verified_account(self.data_dir / "tg_service.db")
                 return
             time.sleep(1.0)
@@ -189,3 +197,18 @@ class ExternalServer:
 
     def stop(self) -> None:
         return
+
+
+def _secure_arm(env):
+    from unittest.mock import patch
+
+    from app.api.auth import issue_2fa_token
+    from app.config import settings
+
+    key, secret = secrets.token_urlsafe(48), secrets.token_urlsafe(48)
+    with patch.multiple(settings, API_KEY=key, SECRET_KEY=secret):
+        token = issue_2fa_token()
+    if not token:
+        raise RuntimeError("Missing private arm authentication")
+    env.update(API_KEY=key, SECRET_KEY=secret, CONSOLE_REQUIRE_API_KEY="true")
+    return {"X-API-Key": key, "X-2FA-Token": token}

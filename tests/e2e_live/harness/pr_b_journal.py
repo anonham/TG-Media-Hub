@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .evidence import append_record, private_dir, read_private_input, replace_record
+from .pr_b_budget import reserve_wire
 from .receipts import Receipt, has_other_owner, inventory_for
 from .round_cleanup import RoundLedger, Scope
 
@@ -137,6 +138,7 @@ class Trial:
             return "match"
 
         async def delete(row):
+            reserve_wire("checkpoint")
             append_record(self.root / "cleanup.jsonl", {"deleting": row.mid})
             try:
                 await reader.delete_messages(entity, [row.mid])

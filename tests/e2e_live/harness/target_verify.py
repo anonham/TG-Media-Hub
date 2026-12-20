@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .pr_b_budget import reserve_download
 from .receipts import Inventory, Receipt
 from .tg_reader import is_photo_message, is_video_message
 from .volume_assertions import assert_delivery
@@ -255,8 +256,8 @@ def verify_target_messages(
             errors.append("full audit has unresolved operations")
         if expected_keys is not None and set(delivered_vols) != expected_keys:
             errors.append("delivered volumes do not match the expected plan")
-        if len(delivered_vols) == 1 and expected_keys is None and expected_volumes is None:
-            errors.append("single-volume delivery requires independent expectations")
+        if expected_keys is None and expected_volumes is None:
+            errors.append("full delivery requires independent expectations")
     if expected_volumes is not None and len(delivered_vols) != expected_volumes and not allow_partial:
         errors.append(f"expected {expected_volumes} delivered volumes, observed {len(delivered_vols)}")
 
@@ -418,6 +419,7 @@ async def download_original_document(client: Any, message: Any) -> bytes:
         raise ValueError("Target message does not contain a Document")
 
     for attempt in range(_FLOODWAIT_RETRIES + 1):
+        reserve_download(message.document)
         buf = io.BytesIO()
         try:
             await client.download_media(message, file=buf, thumb=None)

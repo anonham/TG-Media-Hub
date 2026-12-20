@@ -72,6 +72,7 @@ def check_service_arm(result: dict[str, Any]) -> None:
         or not audit["ok"]
         or audit["duplicate_count"]
         or audit["untracked_count"]
+        or audit["pending_volumes"]
         or audit["delivered_volumes"] != ["1", "2"]
         or [log["part"] for log in result["transfer_logs"] if log["result"] == "ok"] != [1, 2]
     ):

@@ -95,6 +95,7 @@ class ScenarioRecord:
     server_input_reusable: bool | None = None
     estimated_avoided_upload_bytes: int = 0
     document_reuse_verified: bool | None = None
+    assembly_start_ages_s: list[float] = field(default_factory=list)
     assembly_result_ages_s: list[float] = field(default_factory=list)
     repair_start_age_s: float | None = None
     missing_indices: list[int] = field(default_factory=list)
@@ -332,6 +333,15 @@ def _interceptor_kwargs(
     return kw
 
 
+async def _send_known_parts(client: Any, file_id: int, parts: list[bytes]) -> None:
+    for idx, chunk in enumerate(parts):
+        req = functions.upload.SaveBigFilePartRequest(
+            file_id=file_id, file_part=idx, file_total_parts=len(parts), bytes=chunk
+        )
+        if await client(req) is False:
+            raise RuntimeError(f"Unexpected False on part {idx}")
+
+
 async def run_known_total_active_drop(
     client: Any,
     peer: Any,
@@ -384,13 +394,7 @@ async def run_known_total_active_drop(
         on_send=trial.received if trial else None,
         **_interceptor_kwargs(sender_cls, client_cls, hook_client_call),
     ) as interceptor:
-        for idx, chunk in enumerate(parts):
-            req = functions.upload.SaveBigFilePartRequest(
-                file_id=file_id, file_part=idx, file_total_parts=total_parts, bytes=chunk
-            )
-            if await client(req) is False:
-                raise RuntimeError(f"Unexpected False on part {idx}")
-
+        await _send_known_parts(client, file_id, parts)
         input_file = types.InputFileBig(id=file_id, parts=total_parts, name=sample_path.name)
         attrs = [
             types.DocumentAttributeVideo(duration=16, w=1280, h=720, supports_streaming=True),
@@ -398,20 +402,26 @@ async def run_known_total_active_drop(
         ]
         uploaded = types.InputMediaUploadedDocument(input_file, "video/mp4", attrs)
 
+        first_part = interceptor.first_raw_part_mono
+        if first_part is None:
+            raise RuntimeError("No initial part timestamp")
+        starts = [round(time.monotonic() - first_part, 3)]
         try:
             await client(functions.messages.UploadMediaRequest(peer, uploaded))
+            ages.append(round(time.monotonic() - first_part, 3))
             notes.append("server unexpectedly assembled without missing-part error")
         except (errors.FilePartMissingError, errors.FilePart0MissingError) as exc:
             missing_idx = exc.which if isinstance(exc, errors.FilePartMissingError) else 0
-            ages.append(round(time.monotonic() - t0, 3))
+            ages.append(round(time.monotonic() - first_part, 3))
             uploader = pipe_mod.ZeroDiskFmp4StreamUploader(client=client)
             uploader.file_id = file_id
             uploader.prefix_cache = {drop_part: parts[drop_part]}
-            repair_start = round(time.monotonic() - t0, 3)
+            repair_start = round(time.monotonic() - first_part, 3)
             if not await uploader.repair_prefix_part(missing_idx, total_parts):
                 raise RuntimeError("repair_prefix_part refused cached part") from exc
+            starts.append(round(time.monotonic() - first_part, 3))
             assembled = await client(functions.messages.UploadMediaRequest(peer, uploaded))
-            ages.append(round(time.monotonic() - t0, 3))
+            ages.append(round(time.monotonic() - first_part, 3))
             integrity, reused_ok, verification_bytes, audit = await _deliver_and_verify_doc(
                 client,
                 peer,
@@ -456,6 +466,7 @@ async def run_known_total_active_drop(
         media_integrity=[m.to_public_dict() for m in media_checks],
         document_reuse_verified=reused_ok,
         first_part_age_s=ages[0] if ages else None,
+        assembly_start_ages_s=starts,
         assembly_result_ages_s=ages,
         repair_start_age_s=repair_start,
         missing_indices=[missing_idx] if missing_idx is not None else [],
@@ -525,6 +536,7 @@ class _StreamRunState:
     captured_inputs: dict[int, str] = field(default_factory=dict)
     outputs: dict[tuple[str, int, int], str] = field(default_factory=dict)
     part_starts: dict[int, float] = field(default_factory=dict)
+    start_ages: list[float] = field(default_factory=list)
     result_ages: list[float] = field(default_factory=list)
     repair_age: float | None = None
     reuse_attempted: bool = False
@@ -675,6 +687,8 @@ def _assembly_observer(state: _StreamRunState, orig_upload):
             and volume["assembly"]["parts"] == file_obj.parts
         )
         state.reuse_attempted |= recovered
+        if file_obj.id in state.part_starts:
+            state.start_ages.append(round(time.monotonic() - state.part_starts[file_obj.id], 3))
         try:
             media = await orig_upload(self_deliv, file_obj, kwargs_rec, name, transfer)
         except (errors.FilePartMissingError, errors.FilePart0MissingError) as exc:
@@ -871,31 +885,31 @@ async def run_streaming_fmp4_scenario(
 ) -> tuple[ScenarioRecord, str]:
     """Run real VolumePublisher + ZeroDiskFmp4StreamUploader against loopback synthetic media."""
     orig_flags = (settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING)
-    settings.PIKPAK_FMP4_PREFIX_REPAIR = prefix_repair
-    settings.PIKPAK_FMP4_REUSE_INPUT = reuse_input
-    settings.PIKPAK_FMP4_STAGING = False
-
-    sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
-    sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
-    task_id, file_id = (
-        trial.scope.task if trial else f"prb_{scenario_id}_{secrets.token_hex(4)}",
-        f"fid_{secrets.token_hex(4)}",
-    )
-    TaskQueueRepository.create(
-        task_id,
-        "pikpak_publish",
-        {
-            "remote_files": [{"file_id": file_id, "name": sample_path.name, "size_bytes": sample_size}],
-            "target_channel": str(peer_id),
-        },
-        status="running",
-        account_id=account_id,
-    )
-
     state = _StreamRunState()
     t0 = time.monotonic()
     orig_plan_volumes = fmp4_mod.Fmp4SplitChannel.plan_volumes
     try:
+        settings.PIKPAK_FMP4_PREFIX_REPAIR = prefix_repair
+        settings.PIKPAK_FMP4_REUSE_INPUT = reuse_input
+        settings.PIKPAK_FMP4_STAGING = False
+
+        sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
+        sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
+        task_id, file_id = (
+            trial.scope.task if trial else f"prb_{scenario_id}_{secrets.token_hex(4)}",
+            f"fid_{secrets.token_hex(4)}",
+        )
+        TaskQueueRepository.create(
+            task_id,
+            "pikpak_publish",
+            {
+                "remote_files": [{"file_id": file_id, "name": sample_path.name, "size_bytes": sample_size}],
+                "target_channel": str(peer_id),
+            },
+            status="running",
+            account_id=account_id,
+        )
+
         async with (
             _instrumented_uploader_hooks(
                 state, pause_after_repair=pause_after_repair, cancel_after_repair=cancel_after_repair
@@ -942,7 +956,6 @@ async def run_streaming_fmp4_scenario(
                     cancel_before_resume=cancel_before_resume,
                     thumbnail_data=thumbnail_data,
                 )
-                rpc_summary = ic.summary()
                 state.crash_triggered = crash_store.triggered
                 state.single_send_id = len(ic.send_ids) == 1
     finally:
@@ -950,22 +963,26 @@ async def run_streaming_fmp4_scenario(
         settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING = orig_flags
 
     elapsed = time.monotonic() - t0
-    audit, media_checks, verification_bytes, doc_reuse_ok = await _audit_and_verify_stream_output(
-        task_id=task_id,
-        file_id=file_id,
-        sample_name=sample_path.name,
-        peer_id=peer_id,
-        account_id=account_id,
-        active_client=active_client,
-        reader_client=reader_client,
-        watermark=watermark,
-        outputs=state.outputs,
-        verify_download=verify_download,
-        verify_doc_reuse=verify_doc_reuse,
-        check_ffmpeg=check_ffmpeg,
-        complete=state.complete,
-        trial=trial,
-    )
+    # Count verification edits and retries against the same budget, with no injected faults.
+    ic.rules.clear()
+    with ic:
+        audit, media_checks, verification_bytes, doc_reuse_ok = await _audit_and_verify_stream_output(
+            task_id=task_id,
+            file_id=file_id,
+            sample_name=sample_path.name,
+            peer_id=peer_id,
+            account_id=account_id,
+            active_client=active_client,
+            reader_client=reader_client,
+            watermark=watermark,
+            outputs=state.outputs,
+            verify_download=verify_download,
+            verify_doc_reuse=verify_doc_reuse,
+            check_ffmpeg=check_ffmpeg,
+            complete=state.complete,
+            trial=trial,
+        )
+        rpc_summary = ic.summary()
     notes.append(f"loopback_http_requests={http_stats['requests']},bytes={http_stats['bytes_served']}")
     if state.caught_control:
         notes.append(f"control_signal={state.caught_control}")
@@ -1114,6 +1131,7 @@ def _build_stream_record(
         estimated_avoided_upload_bytes=avoided,
         document_reuse_verified=doc_reuse_ok,
         first_part_age_s=state.result_ages[0] if state.result_ages else None,
+        assembly_start_ages_s=state.start_ages,
         assembly_result_ages_s=state.result_ages,
         repair_start_age_s=state.repair_age,
         missing_indices=state.missing_indices,

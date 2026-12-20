@@ -21,6 +21,8 @@ from telethon.tl import functions, types
 
 from app.core.fmp4_pipe_uploader import ZeroDiskFmp4StreamUploader
 
+from .pr_b_budget import reserve_wire
+
 _IN_REPAIR: contextvars.ContextVar[bool] = contextvars.ContextVar("pr_b_in_repair", default=False)
 _LOGICAL_OP: contextvars.ContextVar[int] = contextvars.ContextVar("pr_b_logical_op", default=0)
 _READBACK_TYPES = (
@@ -418,7 +420,13 @@ class RpcInterceptor:
     ) -> None:
         try:
             if not drop and rule.delay_s > 0:
-                await asyncio.sleep(rule.delay_s)
+                # The event loop can wake a timer up to one clock tick early.
+                deadline = time.monotonic() + rule.delay_s
+                remaining = rule.delay_s
+                while remaining > 0:
+                    await asyncio.sleep(remaining)
+                    remaining = deadline - time.monotonic()
+            reserve_wire(event.category, event.payload_bytes)
             res = await orig_send(sender, request, ordered=ordered)
         except asyncio.CancelledError:
             event.local_outcome = "error:CancelledError"
@@ -474,6 +482,7 @@ class RpcInterceptor:
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)
         if matched is not None:
             return self._apply_fault(matched, event, sender, orig_send, request, inner, ordered)
+        reserve_wire(event.category, event.payload_bytes)
         fut = orig_send(sender, request, ordered=ordered)
         self._attach_observer(fut, event)
         return fut

@@ -9,6 +9,8 @@ STRICTLY GATED:
 
 from __future__ import annotations
 
+import asyncio
+import math
 import os
 import re
 import secrets
@@ -28,6 +30,7 @@ from e2e_live.harness import env_gate, pikpak_probe, scratch_env, server_proc
 from e2e_live.harness import tg_reader as tg_reader_mod
 from e2e_live.harness.api_client import LiveApiClient
 from e2e_live.harness.evidence import private_dir
+from e2e_live.harness.pr_b_budget import RoundBudget, reserve_wire
 from e2e_live.harness.pr_b_expectations import check_scenario, check_service_arm
 from e2e_live.harness.pr_b_journal import Trials
 from e2e_live.harness.pr_b_runner import (
@@ -55,6 +58,7 @@ class _PrBConfig:
         self._data = data
         self.stopped = False
         self.root = _evidence_root()
+        self.budget = RoundBudget(self.root)
 
     def __getitem__(self, key: str) -> Any:
         return self._data[key]
@@ -117,7 +121,10 @@ def _guard(cfg):
     if cfg.stopped:
         pytest.skip("PR B stopped after a failed scenario")
     try:
-        yield
+        with cfg.budget:
+            cfg.budget.reserve()
+            yield
+            cfg.budget.reserve()
     except BaseException:
         cfg.stopped = True
         raise
@@ -153,14 +160,15 @@ async def _open_sender(scratch_dir: Path, cfg: Any, *, model: str = "tg-hub-pr-b
         cfg["api_hash"],
         device_model=model,
     )
-    await sender_client.connect()
-    if not await sender_client.is_user_authorized():
-        await sender_client.disconnect()
-        raise RuntimeError("Dedicated sender session is not authorized")
-    me = await sender_client.get_me()
-    if int(me.id) != cfg["sender"]:
-        await sender_client.disconnect()
-        raise RuntimeError("Dedicated sender session identity does not match E2E_SENDER")
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(sender_client.disconnect)
+        await sender_client.connect()
+        if not await sender_client.is_user_authorized():
+            raise RuntimeError("Dedicated sender session is not authorized")
+        me = await sender_client.get_me()
+        if int(me.id) != cfg["sender"]:
+            raise RuntimeError("Dedicated sender session identity does not match E2E_SENDER")
+        stack.pop_all()
     return sender_client
 
 
@@ -168,12 +176,16 @@ async def _open_isolated_clients(
     scratch_dir: Path, cfg: Any
 ) -> tuple[TelegramClient, tg_reader_mod.TgReader, Any, int]:
     """Open dedicated sender and reader clients from the leased scratch directory."""
-    sender_client = await _open_sender(scratch_dir, cfg)
-    reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
-    await reader.connect()
-    await reader.resolve_chat(cfg["target"])
-    peer = await sender_client.get_input_entity(cfg["peer_id"])
-    watermark = await reader.max_message_id(cfg["peer_id"])
+    async with AsyncExitStack() as stack:
+        sender_client = await _open_sender(scratch_dir, cfg)
+        stack.push_async_callback(sender_client.disconnect)
+        reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
+        stack.push_async_callback(reader.aclose)
+        await reader.connect()
+        await reader.resolve_chat(cfg["target"])
+        peer = await sender_client.get_input_entity(cfg["peer_id"])
+        watermark = await reader.max_message_id(cfg["peer_id"])
+        stack.pop_all()
     return sender_client, reader, peer, watermark
 
 
@@ -195,10 +207,11 @@ async def _fault_group(cfg, monkeypatch, label, group):
             stack.callback(close_all_thread_connections)
             sender, reader, peer, _ = await _open_isolated_clients(scratch, cfg)
             stack.push_async_callback(reader.aclose)
-            async with AsyncExitStack() as senders:
+            async with asyncio.timeout(cfg.budget.remaining()), AsyncExitStack() as senders:
                 senders.push_async_callback(sender.disconnect)
                 yield scratch, sender, reader, peer, trials, records, senders
             close_all_thread_connections()
+            cfg.budget.reserve()
             await trials.cleanup(reader, keep=env_gate.keep_messages())
 
 
@@ -220,6 +233,7 @@ async def _run_case(
     records: list[dict[str, Any]],
     **kwargs: Any,
 ) -> dict[str, Any]:
+    reserve_wire("checkpoint")
     wm = await reader.max_message_id(cfg["peer_id"])
     rec, _ = await run_streaming_fmp4_scenario(
         client=sender,
@@ -233,6 +247,7 @@ async def _run_case(
     )
     pub = rec.to_public_dict()
     records.append(pub)
+    reserve_wire("checkpoint")
     check_scenario(pub, kwargs)
     return pub
 
@@ -261,6 +276,7 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             reader_client=reader._client,
         )
         records.append(rec_known.to_public_dict())
+        reserve_wire("checkpoint")
         check_scenario(records[-1], {})
 
         drop_p1 = FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="drop_p1")
@@ -324,6 +340,8 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
     cfg = pr_b_config
     delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
 
+    if not delay_tiers or any(not math.isfinite(sec) or sec < 0 for sec in delay_tiers):
+        raise ValueError("Invalid assembly delays")
     edge_specs: list[dict[str, Any]] = [
         {
             "scenario_id": "B3_stream_drop_uncached_p8",
@@ -725,6 +743,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             trial=trials.begin(wm_edit),
         )
         records.append(rec_edit.to_public_dict())
+        reserve_wire("checkpoint")
         check_scenario(records[-1], {})
 
         # 4. Cancelled reviewed pending operation initiates zero new sends.
@@ -748,6 +767,18 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
         )
 
 
+def _authorized_sample(api, remote_dir):
+    if pikpak_probe.auth_state(api) != "logged_in":
+        pytest.skip("Isolated PikPak authentication unavailable")
+    folder = pikpak_probe.resolve_remote_folder(api, remote_dir)
+    if not folder:
+        raise RuntimeError("Expected a dedicated non-root sample folder")
+    items = pikpak_probe.list_remote_page(api, folder)
+    if len(items) != 1 or items[0].get("is_dir"):
+        raise RuntimeError("Expected one authorized sample")
+    return {**items[0], "parent_id": folder}
+
+
 async def _run_production_arm(
     cfg: Any, host: str, arm_name: str, flags: dict[str, str], evidence: Path, scratch_root: Path
 ) -> dict[str, Any]:
@@ -761,34 +792,28 @@ async def _run_production_arm(
             target_entity = await reader.resolve_chat(cfg["target"])
             watermark = await reader.max_message_id(target_entity)
             server.start()
-            server.wait_ready()
+            server.wait_ready(timeout=min(300.0, cfg.budget.remaining()))
             api = LiveApiClient(server.base_url)
             stack.callback(api.close)
 
-            state = pikpak_probe.auth_state(api)
-            if state != "logged_in":
-                pytest.skip(f"PikPak CLI not logged in inside isolated scratch (state={state})")
-            folder_id = pikpak_probe.resolve_remote_folder(api, cfg["pikpak_dir"])
-            if folder_id is None:
-                pytest.skip("Authorized PikPak sample folder not found")
-            items = [f for f in pikpak_probe.list_remote_page(api, folder_id) if not f.get("is_dir")]
-            if not items:
-                pytest.skip("Authorized PikPak sample folder contains no files")
-            if len(items) != 1:
-                raise RuntimeError("Expected one authorized sample")
-            chosen = items[0]
+            cfg.budget.reserve()
+            db = scratch / "tg_service.db"
+            account = scratch_env.verified_account(db)
+            chosen = _authorized_sample(api, cfg["pikpak_dir"])
+            cfg.budget.reserve_arm(chosen)
 
             t0 = time.monotonic()
             submit = api.post(
                 "/api/pikpak/publish",
                 json={
+                    "account_id": account,
                     "remote_files": [
                         {
                             "file_id": chosen["file_id"],
                             "name": chosen["name"],
                             "is_dir": False,
                             "size_bytes": chosen.get("size_bytes") or 0,
-                            "parent_id": chosen.get("parent_id") or folder_id,
+                            "parent_id": chosen["parent_id"],
                         }
                     ],
                     "target_channel": cfg["target"],
@@ -801,14 +826,18 @@ async def _run_production_arm(
                     "send_delay_seconds": 0.5,
                     "send_placeholder_card": False,
                 },
-                timeout=60.0,
+                timeout=min(60.0, cfg.budget.remaining()),
             )
             submit.raise_for_status()
             task_id = str(submit.json()["task_id"])
-            db = scratch / "tg_service.db"
             trials = Trials(evidence, db, cfg["target"], cfg["sender"])
-            trial = trials.begin(watermark, task_id, scratch_env.verified_account(db))
-            final = api.wait_terminal(task_id, timeout=1800.0)
+            trial = trials.begin(watermark, task_id, account)
+
+            def check_usage():
+                logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
+                cfg.budget.check_arm(logs)
+
+            final = api.wait_terminal(task_id, timeout=min(1800.0, cfg.budget.remaining()), checkpoint=check_usage)
             elapsed = time.monotonic() - t0
 
             server.stop()
@@ -843,8 +872,10 @@ async def _run_production_arm(
                 "target_audit": audit.to_public_dict(),
             }
             write_sanitized_report(evidence / f"pr_b_{arm_name}.json", result, _forbidden_secrets(cfg))
+            cfg.budget.check_arm(parsed_logs)
             check_service_arm(result)
             trial.confirm([r for r in inv.rows if r.kind == "message"], msgs, service=True)
+            cfg.budget.reserve()
             await trials.cleanup(reader, keep=env_gate.keep_messages())
             return result
 
@@ -852,6 +883,8 @@ async def _run_production_arm(
 async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
     """Uninstrumented source comparison. The pytest interpreter cannot attest to production-only dependencies."""
     cfg = pr_b_config
+    if cfg.budget.arm_bytes <= 0 or env_gate.capture_mode():
+        raise ValueError("Explicit service arm allowance and disabled capture required")
     if not cfg["pikpak_dir"]:
         pytest.skip("E2E_LIVE_PIKPAK_REMOTE_DIR required for source PikPak comparison")
     evidence = cfg.root
@@ -877,12 +910,13 @@ async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
     arm_reports = []
     with _guard(cfg):
         for name, flags in arms:
+            cfg.budget.reserve()
             arm_reports.append(
                 await _run_production_arm(cfg, host, name, flags, evidence, evidence / f"scratch_prod_{name}")
             )
     write_sanitized_report(
-        evidence / "pr_b_production_artifact.json",
-        {"group": "production_artifact", "arms": arm_reports},
+        evidence / "pr_b_source_comparison.json",
+        {"group": "uninstrumented_source", "arms": arm_reports},
         _forbidden_secrets(cfg),
     )
     assert all(a["task_status"] == "completed" and a["target_audit"]["ok"] for a in arm_reports)

@@ -372,15 +372,34 @@ async def test_target_verify_detects_duplicates_untracked_and_media_integrity(sy
 
     m1 = mk_msg(r1, f"[01/02] clip.mp4\n#{TOKEN}_1")
     m2 = mk_msg(r2, f"[02/02] clip.mp4\n#{TOKEN}_2")
+    assert not verify_target_messages(
+        [m1, m2], inv, task="t1", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4", token=TOKEN
+    ).ok
     ok_audit = verify_target_messages(
-        [m1, m2], inv, task="t1", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4", token=TOKEN, watermark=100
+        [m1, m2],
+        inv,
+        task="t1",
+        peer=PEER_ID,
+        sender=SENDER_ID,
+        name="clip.mp4",
+        token=TOKEN,
+        watermark=100,
+        expected_keys={"1", "2"},
     )
     assert ok_audit.ok and ok_audit.visible_messages == 2 and ok_audit.duplicate_count == 0
 
     # Untracked duplicate message after watermark must fail loudly.
     dup = mk_msg(replace(r1, mid=103), f"[01/02] clip.mp4\n#{TOKEN}_1")
     bad_audit = verify_target_messages(
-        [m1, m2, dup], inv, task="t1", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4", token=TOKEN, watermark=100
+        [m1, m2, dup],
+        inv,
+        task="t1",
+        peer=PEER_ID,
+        sender=SENDER_ID,
+        name="clip.mp4",
+        token=TOKEN,
+        watermark=100,
+        expected_keys={"1", "2"},
     )
     assert not bad_audit.ok and bad_audit.duplicate_count == 1 and bad_audit.untracked_ids == [103]
 
@@ -424,6 +443,7 @@ async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_o
             FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="artificial_drop_p1")
         ],
         fault_kind="artificial_drop_part_1",
+        verify_doc_reuse=True,
         sender_cls=FakeMtprotoSender,
         client_cls=FakeTelethonClient,
     )
@@ -432,6 +452,7 @@ async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_o
     assert rec_p1.missing_part_index == 1
     assert rec_p1.rpc["repair_part_rpcs"] == 1
     assert rec_p1.rpc["assembly_rpcs"] == 2
+    assert rec_p1.rpc["edit_rpcs"] == 1
     assert rec_p1.visible_messages == 1 and rec_p1.duplicate_count == 0
     assert 0 < rec_p1.peak_prefix_cache_bytes <= 8 * pipe_mod.PART_SIZE
     assert rec_p1.media_integrity[0]["sha256_match"] is True
@@ -612,6 +633,7 @@ async def test_offline_prefix_edges_and_natural_delay(synth_big_mp4):
     assert rec_delay.natural_missing_observed is False
     assert rec_delay.rpc["artificial_delay_s"] >= 0.05
     assert rec_delay.first_part_age_s >= 0.05
+    assert round(rec_delay.assembly_result_ages_s[0] - rec_delay.assembly_start_ages_s[0], 3) >= 0.05
 
     # Natural 0s observation (fault_kind='none', 0 drops) also marks sample_insufficient=True.
     s6 = FakeMtprotoServer()
@@ -1042,7 +1064,22 @@ async def test_simulated_acceptance_groups(group, monkeypatch, tmp_path, synth_b
     async def fake_group(*args):
         async with AsyncExitStack() as stack:
             yield tmp_path, sender, reader, await sender.get_input_entity(PEER_ID), trials, records, stack
+        # A failed delete with the post still present must remain recoverable.
+        reader.delete_messages = AsyncMock(side_effect=TimeoutError("still present"))
+        for i, trial in enumerate(trials.items):
+            if not trial.approved:
+                continue
+            with pytest.raises(TimeoutError, match="still present"):
+                await trial.recover(reader)
+            with pytest.raises(ValueError, match="approval"):
+                trial.resume(trial.root, trial.db, trial.scope, set())
+            trials.items[i] = trial.resume(trial.root, trial.db, trial.scope, set(trial.approved))
+        reader.delete_messages = delete
         await trials.cleanup(reader, keep=False)
+        for trial in trials.items:
+            if trial.approved:
+                reopened = trial.resume(trial.root, trial.db, trial.scope, set(trial.approved))
+                await reopened.recover(reader)
 
     monkeypatch.setattr(suite, "_fault_group", fake_group)
     monkeypatch.setattr(suite, "_open_sender", AsyncMock(return_value=sender))
@@ -1087,3 +1124,173 @@ async def test_reuse_enabled_without_recovery_saves_nothing(synth_big_mp4):
     )
     assert rec.outcome == "pass" and rec.stream_runs == 1
     assert rec.server_input_reusable is None and rec.estimated_avoided_upload_bytes == 0
+
+
+@pytest.fixture
+def round_budget(tmp_path, monkeypatch):
+    from e2e_live.harness.pr_b_budget import RoundBudget
+
+    for key, value in {
+        "MAX_BYTES": 100,
+        "MAX_SECONDS": 60,
+        "MAX_MESSAGES": 3,
+        "MAX_EDITS": 1,
+        "PR_B_ARM_BYTES": 60,
+    }.items():
+        monkeypatch.setenv("E2E_" + key, str(value))
+    root = tmp_path / "round"
+    root.mkdir(mode=0o700)
+    return RoundBudget(root)
+
+
+async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget):
+    from e2e_live.acceptance import Stop
+    from e2e_live.harness.pr_b_budget import reserve_download
+
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server)
+    with round_budget, RpcInterceptor(sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient):
+        reserve_download(NS(size=97))
+        await client(functions.upload.SaveBigFilePartRequest(7, 0, 1, b"123"))
+        with pytest.raises(Stop):
+            await client(functions.upload.SaveBigFilePartRequest(8, 0, 1, b"4"))
+        with pytest.raises(Stop):
+            round_budget.reserve()
+    assert 8 not in server.parts
+    assert (round_budget.meter.root / "reservations.json").is_file()
+
+
+@pytest.mark.parametrize("kind", ["STOP", "elapsed", "edit", "message", "sample", "service", "bytes"])
+def test_round_budget_enforces_all_limits(round_budget, kind):
+    from e2e_live.acceptance import Stop
+    from e2e_live.harness.pr_b_budget import reserve_wire
+
+    sample = dict(size_bytes=25, file_id="fixture", name="synthetic.mp4")
+
+    def exhaust():
+        round_budget.reserve_arm(sample)
+        if kind == "STOP":
+            (round_budget.meter.root / "STOP").touch()
+        elif kind == "elapsed":
+            round_budget.meter.start -= 61
+        elif kind == "edit":
+            reserve_wire("edit")
+            reserve_wire("edit")
+        elif kind == "message":
+            reserve_wire("send")
+            reserve_wire("send")
+        elif kind == "service":
+            round_budget.check_arm([dict(source_B=25, sent_B=35, thumb_B=1)])
+        elif kind == "sample":
+            round_budget.reserve_arm(dict(sample, file_id="different"))
+        elif kind == "bytes":
+            round_budget.reserve_arm(sample)
+        round_budget.reserve()
+
+    with round_budget, pytest.raises(Stop):
+        exhaust()
+    assert round_budget.stopped
+
+
+async def test_pr_b_restores_flags_on_setup_error(tmp_path, monkeypatch):
+    from app.config import settings
+
+    flags = {"PIKPAK_FMP4_STAGING": True, "PIKPAK_FMP4_PREFIX_REPAIR": False, "PIKPAK_FMP4_REUSE_INPUT": False}
+    for key, value in flags.items():
+        monkeypatch.setattr(settings, key, value)
+    with pytest.raises(FileNotFoundError):
+        await run_streaming_fmp4_scenario(
+            scenario_id="missing",
+            group="input_reuse",
+            client=None,
+            peer_id=PEER_ID,
+            sample_path=tmp_path / "missing.mp4",
+            prefix_repair=True,
+            reuse_input=True,
+            rules=[],
+        )
+    assert all(getattr(settings, k) == v for k, v in flags.items())
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [{"PIKPAK_FMP4_STAGING": "true"}, {"PIKPAK_FMP4_STAGE_CHANNEL": str(PEER_ID)}, {"PIKPAK_FMP4_STAGE_SENDER": "42"}],
+)
+def test_pr_b_rejects_staging_overrides(tmp_path, flags):
+    with pytest.raises(ValueError, match="Disallowed"):
+        server_proc.child_env(tmp_path, 8500, "127.0.0.1", feature_flags=flags)
+
+
+@pytest.mark.parametrize("step", ["get_me", "reader", "lookup"])
+async def test_pr_b_initialization_cleanup(tmp_path, monkeypatch, step):
+    from unittest.mock import AsyncMock
+
+    from e2e_live import test_pr_b_recovery as suite
+
+    sender, reader = AsyncMock(), AsyncMock()
+    cfg = {"api_id": 1, "api_hash": "test", "sender": SENDER_ID, "target": str(PEER_ID), "peer_id": PEER_ID}
+    monkeypatch.setattr(suite, "TelegramClient", lambda *a, **kw: sender)
+    monkeypatch.setattr(suite.tg_reader_mod, "TgReader", lambda *a, **kw: reader)
+    sender.get_me.return_value = NS(id=SENDER_ID)
+    {"get_me": sender.get_me, "reader": reader.connect, "lookup": reader.resolve_chat}[step].side_effect = RuntimeError(
+        "setup"
+    )
+    with pytest.raises(RuntimeError, match="setup"):
+        await suite._open_isolated_clients(tmp_path, cfg)
+    sender.disconnect.assert_awaited_once()
+    if step != "get_me":
+        reader.aclose.assert_awaited_once()
+
+
+async def test_cleanup_failure_always_closes_clients_stops_group_and_writes_report(monkeypatch, tmp_path, round_budget):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from e2e_live import test_pr_b_recovery as suite
+
+    sender, reader = AsyncMock(), AsyncMock()
+    cfg = suite._PrBConfig.__new__(suite._PrBConfig)
+    cfg.root, cfg.budget, cfg.stopped = round_budget.meter.root, round_budget, False
+    cfg._data = {"sender": SENDER_ID, "target": str(PEER_ID), "api_hash": "test"}
+    monkeypatch.setattr(suite.scratch_env, "managed_scratch", lambda *a: nullcontext(tmp_path))
+    monkeypatch.setattr(suite, "_bind_isolated_db", lambda *a: tmp_path / "synthetic.db")
+    monkeypatch.setattr(suite, "_open_isolated_clients", AsyncMock(return_value=(sender, reader, None, 0)))
+    monkeypatch.setattr(suite.Trials, "cleanup", AsyncMock(side_effect=RuntimeError("cleanup")))
+    with pytest.raises(RuntimeError, match="cleanup"):
+        async with suite._fault_group(cfg, monkeypatch, "demo", "demo"):
+            pass
+    sender.disconnect.assert_awaited_once()
+    reader.aclose.assert_awaited_once()
+    assert cfg.stopped and (cfg.root / "pr_b_demo.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"ok": False},
+        {"untracked_count": 1},
+        {"pending_volumes": ["2"]},
+        {"delivered_volumes": ["1"]},
+        {"duplicate_count": 1},
+    ],
+)
+def test_service_arm_blocks_cleanup_on_inconclusive_delivery(invalid):
+    from e2e_live.harness.pr_b_expectations import check_service_arm
+
+    audit = dict(ok=True, untracked_count=0, duplicate_count=0, delivered_volumes=["1", "2"], pending_volumes=[])
+    result = dict(
+        task_status="completed", target_audit=audit, transfer_logs=[dict(part=n, result="ok") for n in (1, 2)]
+    )
+    check_service_arm(result)
+    audit.update(invalid)
+    with pytest.raises(AssertionError, match="two-volume"):
+        check_service_arm(result)
+
+
+@pytest.mark.parametrize("row", [{}, dict(source_B=0, sent_B=-1, thumb_B=0), dict(source_B=None, sent_B=20, thumb_B=0)])
+def test_service_arm_rejects_invalid_accounting(round_budget, row):
+    from e2e_live.acceptance import Stop
+
+    with pytest.raises(Stop):
+        round_budget.check_arm([row])
+    assert round_budget.stopped

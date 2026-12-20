@@ -17,13 +17,6 @@ _PRODUCTION_FEATURE_FLAGS = frozenset(
         "PIKPAK_FMP4_PREFIX_REPAIR",
         "PIKPAK_FMP4_REUSE_INPUT",
         "PIKPAK_FMP4_STAGING",
-        "PIKPAK_FMP4_STAGE_SENDER",
-        "PIKPAK_FMP4_STAGE_CHANNEL",
-        "PIKPAK_FMP4_SPLIT_FANOUT",
-        "PIKPAK_FMP4_SIZING",
-        "PIKPAK_FMP4_EARLY_CLOSE",
-        "PIKPAK_FMP4_CONTINUOUS",
-        "SPLIT_STRATEGY",
     }
 )
 
@@ -84,7 +77,9 @@ def child_env(
         if unknown:
             raise ValueError(f"Disallowed server feature flags: {unknown}")
         for key, value in feature_flags.items():
-            env[key] = str(value)
+            if value not in ("true", "false") or (key == "PIKPAK_FMP4_STAGING" and value != "false"):
+                raise ValueError("Disallowed PR B switch value")
+            env[key] = value
     if env_gate.capture_mode():
         # E2E-LIVE-17 前置: capture 取证三件套的服务器侧开关 (getenv 类配置, env 注入有效)
         env["E2E_CAPTURE_MODE"] = "true"

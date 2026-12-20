@@ -144,6 +144,8 @@
 | `E2E_MAX_BYTES` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮字节预算 |
 | `E2E_MAX_SECONDS` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮时间预算 |
 | `E2E_MAX_MESSAGES` | `int` | 否 | `0` | `tests/e2e_live/` | 单轮消息预算 |
+| `E2E_MAX_EDITS` | `int` | 否 | `0` | `tests/e2e_live/` | PR B 单轮编辑请求上限 |
+| `E2E_PR_B_ARM_BYTES` | `int` | 否 | `0` | `tests/e2e_live/` | PR B 每组未注入源码服务预留字节数，0 禁止提交 |
 | `E2E_EVIDENCE_DIR` | `str` | 否 | `""` | `tests/e2e_live/` | 私有证据目录 |
 | `E2E_INJECTION` | `str` | 否 | `none` | `tests/e2e_live/` | 模拟注入点 |
 | `E2E_LIVE_TARGET_CHAT` | `str` | 否 | `""` | `tests/e2e_live/` | 发布目标 |

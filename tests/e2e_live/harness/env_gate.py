@@ -120,6 +120,8 @@ DEFAULTS = {
     "E2E_MAX_BYTES": 0,
     "E2E_MAX_SECONDS": 0,
     "E2E_MAX_MESSAGES": 0,
+    "E2E_MAX_EDITS": 0,
+    "E2E_PR_B_ARM_BYTES": 0,
     "E2E_EVIDENCE_DIR": "",
     "E2E_INJECTION": "none",
     "E2E_LIVE_TARGET_CHAT": "",

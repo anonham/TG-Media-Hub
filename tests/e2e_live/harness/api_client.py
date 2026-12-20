@@ -7,6 +7,7 @@ queued / running / paused 为非终态, completed / failed / cancelled 为终态
 
 import logging
 import time
+from collections.abc import Callable
 
 import httpx
 
@@ -39,7 +40,14 @@ class LiveApiClient:
     def delete(self, path: str, **kwargs: object) -> httpx.Response:
         return self.request("DELETE", path, **kwargs)
 
-    def wait_terminal(self, task_id: str, timeout: float = 900.0, poll_interval: float = 2.0) -> dict:
+    def wait_terminal(
+        self,
+        task_id: str,
+        timeout: float = 900.0,
+        poll_interval: float = 2.0,
+        *,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> dict:
         """轮询任务至终态; paused 视为停滞提前返回 (由用例自行处置)。
 
         429 (attach 形态下外部服务器限流不可控) 按退避容忍继续轮询; 其余 HTTP
@@ -51,6 +59,8 @@ class LiveApiClient:
         deadline = time.monotonic() + timeout
         last: dict = {}
         while time.monotonic() < deadline:
+            if checkpoint:
+                checkpoint()
             try:
                 resp = self.get(f"/api/tasks/{task_id}")
                 resp.raise_for_status()

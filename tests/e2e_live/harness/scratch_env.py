@@ -114,6 +114,32 @@ def managed_scratch(dest: Path, target: str):
         lock.unlink()
 
 
+def _snapshot_private_pikpak(private: Path, dest: Path) -> None:
+    """Optionally copy dedicated test PikPak CLI credentials from private/pikpak (never ~/.pikpak)."""
+    if os.environ.get("E2E_PIKPAK_TOKEN"):
+        return
+    pikpak_src = private / "pikpak"
+    if not pikpak_src.is_dir():
+        return
+    private_dir(pikpak_src)
+    pikpak_dst = dest / ".pikpak"
+    pikpak_dst.mkdir(mode=0o700, parents=True, exist_ok=False)
+    private_dir(pikpak_dst)
+    for name in (".credentials.json", ".pat.json", ".device.json"):
+        src_file = pikpak_src / name
+        if not src_file.exists():
+            continue
+        dst_file = pikpak_dst / name
+        with (
+            open_private_input(src_file) as source,
+            os.fdopen(
+                os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb"
+            ) as output,
+        ):
+            check_file(dst_file)
+            shutil.copyfileobj(source, output, length=64 * 1024)
+
+
 def _prepare(dest: Path, private: Path):
     private_dir(dest)
     _initialize_database(dest)
@@ -121,6 +147,7 @@ def _prepare(dest: Path, private: Path):
     sender_key = snapshot_session(sender, dest / "userbot_session.session")
     if sender_key == snapshot_session(reader, dest / "reader.session"):
         raise RuntimeError("Reader and sender must not share authorization")
+    _snapshot_private_pikpak(private, dest)
     check_empty(dest)
 
 

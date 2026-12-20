@@ -1,0 +1,832 @@
+"""Offline full-stack validation of PR B (#102) tooling, wire telemetry, and recovery paths.
+
+Uses a faithful in-process fake MTProto storage/delivery server with real Telethon
+request types, real SQLite scratch DB, real ZeroDiskFmp4StreamUploader, real
+VolumePublisher / VolumeDelivery, real target_verify, and zero network access.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import shutil
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace as NS
+from typing import Any
+
+import pytest
+from e2e_live.harness import scratch_env, server_proc
+from e2e_live.harness.pr_b_runner import (
+    assert_report_sanitized,
+    generate_synthetic_mp4,
+    mark_manual_review_missing,
+    parse_fmp4_transfer_logs,
+    reset_pending_receipt_mapping,
+    run_edit_unknown_delivery_scenario,
+    run_known_total_active_drop,
+    run_streaming_fmp4_scenario,
+    write_sanitized_report,
+)
+from e2e_live.harness.receipts import Inventory, Receipt
+from e2e_live.harness.rpc_faults import FaultRule, RpcInterceptor
+from e2e_live.harness.target_verify import (
+    verify_original_document_bytes,
+    verify_target_messages,
+)
+from telethon import errors
+from telethon.tl import functions, types
+
+from app.core import fmp4_pipe_uploader as pipe_mod
+from app.core.pipeline.engines.pikpak import fmp4 as fmp4_mod
+from app.core.pipeline.placeholder import load_static_poster
+from app.db.task_repository import TaskQueueRepository
+
+PEER_ID = -1001234567890
+CHANNEL_RAW_ID = 1234567890
+SENDER_ID = 72
+TOKEN = "0123456789ab"
+
+
+class FakeMtprotoServer:
+    """In-memory Telegram storage & channel simulator honoring MTProto upload/send/edit rules."""
+
+    def __init__(self, *, consume_parts_on_assemble: bool = False) -> None:
+        self.parts: dict[int, dict[int, tuple[int, bytes]]] = {}
+        self.documents: dict[int, bytes] = {}
+        self.photos: dict[int, bytes] = {}
+        self.messages: dict[int, Any] = {}
+        self.random_id_map: dict[int, int] = {}
+        self.consume_parts_on_assemble = consume_parts_on_assemble
+        self.hidden_history = False
+        self._next_doc = 500
+        self._next_msg = 100
+        self.update_handlers: list[Any] = []
+
+    def _handle_upload_media(self, req: Any) -> Any:
+        media = req.media
+        if isinstance(media, types.InputMediaUploadedPhoto):
+            self._next_doc += 1
+            pid = self._next_doc
+            self.photos[pid] = b"poster"
+            return NS(photo=NS(id=pid, access_hash=11, file_reference=b"photo-ref"), document=None)
+        if not isinstance(media, types.InputMediaUploadedDocument):
+            raise ValueError(f"Unsupported UploadMediaRequest media: {type(media)}")
+        fid, total = int(media.file.id), int(media.file.parts)
+        stored = self.parts.get(fid, {})
+        for idx in range(total):
+            if idx not in stored:
+                raise errors.FilePart0MissingError(req) if idx == 0 else errors.FilePartMissingError(req, capture=idx)
+        blob = b"".join(stored[i][1] for i in range(total))
+        if self.consume_parts_on_assemble:
+            self.parts.pop(fid, None)
+        self._next_doc += 1
+        did = self._next_doc
+        self.documents[did] = blob
+        return NS(document=NS(id=did, access_hash=22, file_reference=b"doc-ref"), photo=None)
+
+    def _handle_send_media(self, req: Any) -> Any:
+        rid = getattr(req, "random_id", None)
+        if rid and rid in self.random_id_map:
+            raise errors.RandomIdDuplicateError(req)
+        self._next_msg += 1
+        mid = self._next_msg
+        if rid:
+            self.random_id_map[rid] = mid
+        is_photo = isinstance(req.media, types.InputMediaPhoto)
+        media_obj = NS(id=req.media.id.id, access_hash=22, file_reference=b"live-ref")
+        msg = NS(
+            id=mid,
+            chat_id=PEER_ID,
+            peer_id=types.PeerChannel(CHANNEL_RAW_ID),
+            message=req.message,
+            photo=media_obj if is_photo else None,
+            document=None if is_photo else media_obj,
+            video=None if is_photo else media_obj,
+            date=NS(timestamp=lambda: 1_700_000_000.0),
+        )
+        self.messages[mid] = msg
+        updates = [NS(message=msg)]
+        if rid:
+            updates.insert(0, types.UpdateMessageID(id=mid, random_id=rid))
+        return NS(updates=updates)
+
+    def _handle_edit_media(self, req: Any) -> Any:
+        mid = int(req.id)
+        cur = self.messages.get(mid)
+        if cur is None:
+            raise errors.MessageIdInvalidError(req)
+        is_photo = isinstance(req.media, types.InputMediaPhoto)
+        new_media_id = req.media.id.id if req.media else None
+        cur_media_id = getattr(cur.photo if is_photo else cur.document, "id", None)
+        if cur.message == req.message and cur_media_id == new_media_id:
+            raise errors.MessageNotModifiedError(req)
+        media_obj = NS(id=new_media_id, access_hash=22, file_reference=b"live-ref")
+        updated = NS(
+            id=mid,
+            chat_id=PEER_ID,
+            peer_id=types.PeerChannel(CHANNEL_RAW_ID),
+            message=req.message,
+            photo=media_obj if is_photo else None,
+            document=None if is_photo else media_obj,
+            video=None if is_photo else media_obj,
+            date=cur.date,
+        )
+        self.messages[mid] = updated
+        return NS(updates=[NS(message=updated)])
+
+    def _handle_readback(self, req: Any) -> Any:
+        if isinstance(req, functions.messages.GetHistoryRequest):
+            if self.hidden_history:
+                return NS(messages=[])
+            ordered = [self.messages[k] for k in sorted(self.messages, reverse=True)]
+            if req.offset_id:
+                ordered = [m for m in ordered if m.id < req.offset_id]
+            return NS(messages=ordered[: req.limit])
+        out = []
+        for item in req.id:
+            mid = int(item.id if hasattr(item, "id") else item)
+            msg = self.messages.get(mid)
+            out.append(types.MessageEmpty(id=mid, peer_id=types.PeerChannel(CHANNEL_RAW_ID)) if msg is None else msg)
+        return NS(messages=out)
+
+    def handle(self, req: Any) -> Any:
+        if isinstance(req, (functions.upload.SaveBigFilePartRequest, functions.upload.SaveFilePartRequest)):
+            total = int(getattr(req, "file_total_parts", -1))
+            self.parts.setdefault(int(req.file_id), {})[int(req.file_part)] = (total, bytes(req.bytes))
+            return True
+        if isinstance(req, functions.messages.UploadMediaRequest):
+            return self._handle_upload_media(req)
+        if isinstance(req, functions.messages.SendMediaRequest):
+            return self._handle_send_media(req)
+        if isinstance(req, functions.messages.EditMessageRequest):
+            return self._handle_edit_media(req)
+        if isinstance(
+            req,
+            (
+                functions.channels.GetMessagesRequest,
+                functions.messages.GetMessagesRequest,
+                functions.messages.GetHistoryRequest,
+            ),
+        ):
+            return self._handle_readback(req)
+        raise NotImplementedError(f"Unhandled fake MTProto request: {type(req)}")
+
+
+class FakeMtprotoSender:
+    """Minimal MTProtoSender stand-in compatible with RpcInterceptor."""
+
+    def __init__(self, server: FakeMtprotoServer) -> None:
+        self._server = server
+
+    def send(self, request: Any, ordered: bool = False) -> asyncio.Future[Any]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        try:
+            res = self._server.handle(request)
+        except BaseException as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(res)
+        return fut
+
+
+class FakeTelethonClient:
+    """Minimal Telethon-like client implementing real _call retry semantics over FakeMtprotoSender."""
+
+    def __init__(self, server: FakeMtprotoServer, *, sender_id: int = SENDER_ID, request_retries: int = 5) -> None:
+        self._server = server
+        self._sender = FakeMtprotoSender(server)
+        self._sender_id = sender_id
+        self._request_retries = request_retries
+        self._handlers: list[Any] = []
+
+    def add_event_handler(self, callback: Any, event: Any) -> None:
+        self._handlers.append((callback, event))
+        self._server.update_handlers.append(callback)
+
+    async def push_update(self, update: Any) -> None:
+        for cb, _ev in list(self._handlers):
+            await cb(update)
+
+    async def get_me(self) -> Any:
+        return NS(id=self._sender_id)
+
+    async def get_input_entity(self, target: Any) -> Any:
+        return types.InputPeerChannel(CHANNEL_RAW_ID, 0)
+
+    async def get_entity(self, target: Any) -> Any:
+        return types.Channel(
+            id=CHANNEL_RAW_ID,
+            title="Synthetic",
+            photo=types.ChatPhotoEmpty(),
+            date=None,
+            access_hash=0,
+        )
+
+    async def upload_file(self, data: Any, file_name: str = "file.bin") -> Any:
+        raw = data.read() if hasattr(data, "read") else bytes(data)
+        fid = 9_999_001
+        await self(functions.upload.SaveFilePartRequest(file_id=fid, file_part=0, bytes=raw))
+        return types.InputFile(id=fid, parts=1, name=file_name, md5_checksum="")
+
+    async def get_messages(self, peer: Any, ids: Any = None, limit: int | None = None, offset_id: int = 0) -> Any:
+        if ids is not None:
+            single = isinstance(ids, int)
+            id_list = [types.InputMessageID(ids)] if single else [types.InputMessageID(i) for i in ids]
+            res = await self(functions.channels.GetMessagesRequest(peer, id_list))
+            msgs = [None if isinstance(m, types.MessageEmpty) else m for m in res.messages]
+            return msgs[0] if single else msgs
+        res = await self(
+            functions.messages.GetHistoryRequest(
+                peer=peer,
+                offset_id=offset_id,
+                offset_date=None,
+                add_offset=0,
+                limit=limit or 100,
+                max_id=0,
+                min_id=0,
+                hash=0,
+            )
+        )
+        return list(res.messages)
+
+    async def download_media(self, message: Any, file: Any = None, thumb: Any = None) -> bytes:
+        assert thumb is None, "Original Document verification must not download preview thumbnails"
+        blob = self._server.documents[int(message.document.id)]
+        if file is not None:
+            file.write(blob)
+            return blob
+        return blob
+
+    async def _call(self, sender: Any, request: Any, ordered: bool = False, flood_sleep_threshold: Any = None) -> Any:
+        last_error: BaseException | None = None
+        attempts = 0
+        for _ in range(self._request_retries + 1):
+            attempts += 1
+            try:
+                return await sender.send(request, ordered=ordered)
+            except (errors.ServerError, errors.TimedOutError) as exc:
+                last_error = exc
+                await asyncio.sleep(0)
+        raise ValueError(f"Request was unsuccessful {attempts} time(s)") from last_error
+
+    async def __call__(self, request: Any, ordered: bool = False) -> Any:
+        return await self._call(self._sender, request, ordered=ordered)
+
+
+@pytest.fixture(scope="module")
+def synth_big_mp4(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("requires ffmpeg/ffprobe")
+    dest = tmp_path_factory.mktemp("pr_b_offline_big") / "synth_big.mp4"
+    # Produce a >10 MiB (>21 x 512 KiB) synthetic MP4 quickly (480x270 + noise hits exact CBR fast).
+    path, size, _ = generate_synthetic_mp4(
+        dest, duration_s=12, video_bitrate="8200k", width=480, height=270, fps=20, include_audio=True
+    )
+    assert size > 10 * 1024 * 1024, f"Expected >10 MiB synthetic sample, got {size}"
+    return path
+
+
+async def test_wire_telemetry_counts_telethon_internal_retries_and_restores():
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server, request_retries=2)
+    orig_send = FakeMtprotoSender.send
+    orig_call = FakeTelethonClient._call
+    orig_repair = pipe_mod.ZeroDiskFmp4StreamUploader.repair_prefix_part
+
+    # Trigger 2 TimedOutErrors on assembly so Telethon _call retries internally (3 wire attempts total).
+    rules = [
+        FaultRule(
+            category="assembly",
+            action="fail_before_send",
+            match_calls=(1, 2),
+            error_factory=lambda req: errors.TimedOutError(req, "TIMEOUT"),
+            label="telethon_internal_retry_probe",
+        )
+    ]
+    fid = 424242
+    server.parts[fid] = {0: (1, b"x" * 1024)}
+    uploaded = types.InputMediaUploadedDocument(types.InputFileBig(fid, 1, "a.mp4"), "video/mp4", [])
+
+    with RpcInterceptor(rules, sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient) as ic:
+        res = await client(functions.messages.UploadMediaRequest(types.InputPeerChannel(CHANNEL_RAW_ID, 0), uploaded))
+        assert res.document.id > 0
+        summary = ic.summary()
+
+    # Exact restoration check (zero residual monkeypatch).
+    assert FakeMtprotoSender.send is orig_send
+    assert FakeTelethonClient._call is orig_call
+    assert pipe_mod.ZeroDiskFmp4StreamUploader.repair_prefix_part is orig_repair
+
+    # 2 failed before send (not counted in sent_to_server) + 1 succeeded on attempt #3 -> 1 wire retry counted!
+    assert len([e for e in ic.events if e.category == "assembly"]) == 3
+    assert [e.wire_attempt for e in ic.events if e.category == "assembly"] == [1, 2, 3]
+    assert summary.assembly_rpcs == 1
+    assert summary.assembly_wire_retries == 1
+
+    # Now test drop_response_after_server where attempt 1 & 2 actually reach server -> both counted as outbound RPCs!
+    rules_after = [
+        FaultRule(
+            category="assembly",
+            action="drop_response_after_server",
+            match_calls=(1, 2),
+            error_factory=lambda req: errors.TimedOutError(req, "TIMEOUT"),
+            label="drop_after_server_retry_probe",
+        )
+    ]
+    with RpcInterceptor(rules_after, sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient) as ic2:
+        await client(functions.messages.UploadMediaRequest(types.InputPeerChannel(CHANNEL_RAW_ID, 0), uploaded))
+        s2 = ic2.summary()
+    assert s2.assembly_rpcs == 3
+    assert s2.assembly_wire_retries == 2
+    assert s2.dropped_responses == 2
+
+
+async def test_target_verify_detects_duplicates_untracked_and_media_integrity(synth_big_mp4):
+    raw = synth_big_mp4.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    good = verify_original_document_bytes(raw, volume="1", expected_sha256=sha, check_ffmpeg=True)
+    assert good.ok and good.sha256_match is True and good.decodable and good.seekable
+    assert good.video_codec == "h264" and good.audio_codec == "aac"
+    assert good.verification_download_bytes == len(raw)
+
+    bad_sha = verify_original_document_bytes(raw, volume="1", expected_sha256="0" * 64, check_ffmpeg=False)
+    assert not bad_sha.ok and bad_sha.sha256_match is False
+
+    corrupt = verify_original_document_bytes(b"not-an-mp4", volume="1", check_ffmpeg=True)
+    assert not corrupt.ok and not corrupt.decodable
+
+    # Multi-volume target verification + negative duplicate / untracked detection.
+    r1 = Receipt("t1", str(PEER_ID), 101, "message", SENDER_ID, 1, "1", 501)
+    r2 = Receipt("t1", str(PEER_ID), 102, "message", SENDER_ID, 1, "2", 502)
+    inv = Inventory(rows=[r1, r2], task="t1", status="completed", account=1)
+
+    def mk_msg(row: Receipt, text: str) -> Any:
+        doc = NS(id=row.media)
+        return NS(id=row.mid, chat_id=PEER_ID, message=text, video=doc, document=doc, photo=None)
+
+    m1 = mk_msg(r1, f"[01/02] clip.mp4\n#{TOKEN}_1")
+    m2 = mk_msg(r2, f"[02/02] clip.mp4\n#{TOKEN}_2")
+    ok_audit = verify_target_messages(
+        [m1, m2], inv, task="t1", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4", token=TOKEN, watermark=100
+    )
+    assert ok_audit.ok and ok_audit.visible_messages == 2 and ok_audit.duplicate_count == 0
+
+    # Untracked duplicate message after watermark must fail loudly.
+    dup = mk_msg(replace(r1, mid=103), f"[01/02] clip.mp4\n#{TOKEN}_1")
+    bad_audit = verify_target_messages(
+        [m1, m2, dup], inv, task="t1", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4", token=TOKEN, watermark=100
+    )
+    assert not bad_audit.ok and bad_audit.duplicate_count == 1 and bad_audit.untracked_ids == [103]
+
+
+async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_off(synth_big_mp4):
+    # 1. Known total_parts active drop control.
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server)
+    peer = await client.get_input_entity(PEER_ID)
+    rec_known = await run_known_total_active_drop(
+        client,
+        peer,
+        PEER_ID,
+        synth_big_mp4,
+        drop_part=1,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+    )
+    assert rec_known.outcome == "pass"
+    assert rec_known.missing_part_index == 1
+    assert rec_known.rpc["repair_part_rpcs"] == 1
+    assert rec_known.rpc["assembly_rpcs"] == 2
+    assert rec_known.rpc["artificial_dropped_parts"] == [1]
+    assert rec_known.server_input_reusable is True
+    assert rec_known.media_integrity[0]["sha256_match"] is True
+    assert rec_known.media_integrity[0]["decodable"] is True
+    assert rec_known.media_integrity[0]["seekable"] is True
+
+    # 2. Streaming (-1 -> N) drop part 1 with PREFIX_REPAIR=True.
+    s2 = FakeMtprotoServer()
+    c2 = FakeTelethonClient(s2)
+    rec_p1, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B2_stream_drop_p1_on",
+        group="prefix_repair",
+        client=c2,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="artificial_drop_p1")
+        ],
+        fault_kind="artificial_drop_part_1",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+    )
+    assert rec_p1.outcome == "pass"
+    assert rec_p1.stream_runs == 1 and rec_p1.source_rereads == 0
+    assert rec_p1.missing_part_index == 1
+    assert rec_p1.rpc["repair_part_rpcs"] == 1
+    assert rec_p1.rpc["assembly_rpcs"] == 2
+    assert rec_p1.visible_messages == 1 and rec_p1.duplicate_count == 0
+    assert 0 < rec_p1.peak_prefix_cache_bytes <= 8 * pipe_mod.PART_SIZE
+    assert rec_p1.media_integrity[0]["sha256_match"] is True
+    assert rec_p1.media_integrity[0]["decodable"] is True
+    assert rec_p1.media_integrity[0]["seekable"] is True
+
+    # 3. Streaming (-1 -> N) drop part 0 (delayed patched header / FilePart0MissingError) with PREFIX_REPAIR=True.
+    s3 = FakeMtprotoServer()
+    c3 = FakeTelethonClient(s3)
+    rec_p0, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B2_stream_drop_p0_on",
+        group="prefix_repair",
+        client=c3,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(0,), match_calls=(1,), label="artificial_drop_p0")
+        ],
+        fault_kind="artificial_drop_part_0",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+    )
+    assert rec_p0.outcome == "pass"
+    assert rec_p0.stream_runs == 1
+    assert rec_p0.missing_part_index == 0
+    assert rec_p0.rpc["repair_part_rpcs"] == 1
+    assert rec_p0.media_integrity[0]["sha256_match"] is True
+    assert rec_p0.media_integrity[0]["decodable"] is True
+    assert rec_p0.media_integrity[0]["seekable"] is True
+
+    # 4. Control arm: same drop part 1 with PREFIX_REPAIR=False -> 0 cache, 0 repair RPC, falls back to split!
+    s4 = FakeMtprotoServer()
+    c4 = FakeTelethonClient(s4)
+    rec_off, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B2_stream_drop_p1_off",
+        group="prefix_repair",
+        client=c4,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="artificial_drop_p1")
+        ],
+        fault_kind="artificial_drop_part_1",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_off.peak_prefix_cache_bytes == 0
+    assert rec_off.rpc["repair_part_rpcs"] == 0
+    assert rec_off.stream_runs >= 2  # Fell back to volume-level split recovery!
+    assert rec_off.duplicate_count == 0
+
+
+async def test_offline_prefix_edges_and_natural_delay(synth_big_mp4):
+    # Out-of-cache part 8 -> uncached_part -> falls back without repair RPC.
+    s1 = FakeMtprotoServer()
+    c1 = FakeTelethonClient(s1)
+    rec_p8, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B3_uncached_p8",
+        group="prefix_repair",
+        client=c1,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(8,), match_calls=(1,), label="artificial_drop_p8")
+        ],
+        fault_kind="artificial_drop_part_8",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_p8.missing_part_index == 8
+    assert rec_p8.rpc["repair_part_rpcs"] == 0
+    assert rec_p8.stream_runs >= 2
+
+    # Double missing (parts 1 & 2) -> 1 repair RPC -> repeated_missing -> falls back.
+    s2 = FakeMtprotoServer()
+    c2 = FakeTelethonClient(s2)
+    rec_dbl, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B4_double_missing",
+        group="prefix_repair",
+        client=c2,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule(
+                "raw_part", "drop_part_fake_ok", part_indices=(1, 2), match_calls=(1, 2), label="artificial_drop_1_2"
+            )
+        ],
+        fault_kind="artificial_drop_parts_1_2",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_dbl.rpc["repair_part_rpcs"] == 1
+    assert rec_dbl.stream_runs >= 2
+
+    # Repair timeout received vs unreceived.
+    s3 = FakeMtprotoServer()
+    c3 = FakeTelethonClient(s3)
+    rec_rx, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B5_repair_timeout_received",
+        group="prefix_repair",
+        client=c3,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="artificial_drop_p1"),
+            FaultRule(
+                "repair_part",
+                "drop_response_after_server",
+                part_indices=(1,),
+                match_calls=(1,),
+                label="drop_repair_resp",
+            ),
+        ],
+        fault_kind="repair_timeout_received",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+    )
+    assert rec_rx.outcome == "pass" and rec_rx.stream_runs == 1 and rec_rx.rpc["repair_part_rpcs"] == 1
+    assert rec_rx.media_integrity[0]["sha256_match"] is True
+
+    s4 = FakeMtprotoServer()
+    c4 = FakeTelethonClient(s4)
+    rec_norx, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B6_repair_timeout_unreceived",
+        group="prefix_repair",
+        client=c4,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[
+            FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="artificial_drop_p1"),
+            FaultRule(
+                "repair_part", "fail_before_send", part_indices=(1,), match_calls=(1,), label="fail_repair_before"
+            ),
+        ],
+        fault_kind="repair_timeout_unreceived",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_norx.stream_runs >= 2 and rec_norx.duplicate_count == 0
+
+    # Natural-delay tier (0.05s artificial delay, 0 drops) -> marks artificial_delay & sample_insufficient.
+    s5 = FakeMtprotoServer()
+    c5 = FakeTelethonClient(s5)
+    rec_delay, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B7_natural_delay",
+        group="prefix_repair",
+        client=c5,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[FaultRule("assembly", "delay", match_calls=(1,), delay_s=0.05, label="artificial_delay:0.05s")],
+        fault_kind="artificial_delay:0.05s",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_delay.outcome == "pass"
+    assert rec_delay.sample_insufficient is True
+    assert rec_delay.natural_missing_observed is False
+    assert rec_delay.rpc["artificial_delay_s"] >= 0.05
+
+
+@pytest.mark.parametrize("consume_parts", [False, True])
+async def test_offline_assembly_reuse_reconnect_and_receipt_recovery(synth_big_mp4, consume_parts):
+    # Assembly response lost AFTER server assembled: compare reusable vs consumed server storage.
+    s1 = FakeMtprotoServer(consume_parts_on_assemble=consume_parts)
+    c1 = FakeTelethonClient(s1)
+
+    async def reconnect() -> FakeTelethonClient:
+        return FakeTelethonClient(s1)
+
+    rec_asm, tid = await run_streaming_fmp4_scenario(
+        scenario_id=f"B11_asm_lost_consume_{int(consume_parts)}",
+        group="input_reuse",
+        client=c1,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=True,
+        rules=[FaultRule("assembly", "drop_response_after_server", match_calls=(1,), label="drop_asm_resp")],
+        fault_kind="drop_assembly_response_after_server",
+        reconnect_client_fn=reconnect,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=not consume_parts,
+    )
+    assert rec_asm.stream_runs == 1 and rec_asm.source_rereads == 0
+    assert rec_asm.rpc["assembly_rpcs"] == 2
+    if consume_parts:
+        # Telegram rejected reused InputFileBig -> converted to gap + placeholder card, never auto-restreamed!
+        row = TaskQueueRepository.get_by_id(tid)
+        assert row is not None
+        plan = next(iter(row["params"]["volume_plans"].values()))
+        assert "gap" in plan["volumes"][0]
+        assert rec_asm.duplicate_count == 0
+        assert rec_asm.server_input_reusable is False
+    else:
+        assert rec_asm.outcome == "pass" and rec_asm.visible_messages == 1
+        assert rec_asm.media_integrity[0]["sha256_match"] is True
+        assert rec_asm.server_input_reusable is True
+        assert rec_asm.saved_reupload_bytes > 0
+
+
+async def test_offline_thumb_transient_doc_reuse_edit_and_cancel(synth_big_mp4):
+    # 1. Thumbnail transient failure never reruns the main video stream.
+    s_thumb = FakeMtprotoServer()
+    c_thumb = FakeTelethonClient(s_thumb)
+    rec_thumb, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B9a_thumb_transient",
+        group="input_reuse",
+        client=c_thumb,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[FaultRule("thumb_part", "fail_before_send", match_calls=(1, 2), label="thumb_transient")],
+        fault_kind="thumb_transient_failure",
+        thumbnail_data=load_static_poster(),
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+        verify_doc_reuse=True,
+    )
+    assert rec_thumb.outcome == "pass" and rec_thumb.stream_runs == 1 and rec_thumb.source_rereads == 0
+    assert "doc_reuse_ok=True" in rec_thumb.notes
+
+    # 2. Assembled Document reuse (media committed before crash -> 0 new uploads, 0 new assemblies).
+    s_doc = FakeMtprotoServer()
+    c_doc = FakeTelethonClient(s_doc)
+    rec_doc, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B9b_assembled_doc_reuse",
+        group="input_reuse",
+        client=c_doc,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[],
+        fault_kind="crash_after_media_commit",
+        crash_point="media",
+        crash_committed=True,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_doc.outcome == "pass" and rec_doc.stream_runs == 1
+    assert rec_doc.rpc["assembly_rpcs"] == 1 and rec_doc.rpc["send_rpcs"] == 1
+
+    # 3. Real VolumeDelivery edit response lost + MessageNotModifiedError reconciliation.
+    s_edit = FakeMtprotoServer()
+    c_edit = FakeTelethonClient(s_edit)
+    rec_edit = await run_edit_unknown_delivery_scenario(
+        c_edit,
+        PEER_ID,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+    )
+    assert rec_edit.outcome == "pass" and rec_edit.visible_messages == 1 and rec_edit.duplicate_count == 0
+    assert rec_edit.rpc["edit_rpcs"] == 2
+    assert "MessageNotModifiedError" in rec_edit.rpc["server_errors"]
+
+    # 4. Cancelled reviewed pending operation initiates zero new sends on resume.
+    s_cancel = FakeMtprotoServer()
+    c_cancel = FakeTelethonClient(s_cancel)
+
+    async def review_missing(tid: str, _c: Any) -> str:
+        row = TaskQueueRepository.get_by_id(tid)
+        assert row is not None
+        fid = next(iter(row["params"]["volume_plans"]))
+        return await mark_manual_review_missing(tid, fid, "1", part_index=1)
+
+    rec_cancel, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B17_cancelled_reviewed",
+        group="unknown_receipt",
+        client=c_cancel,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[FaultRule("send", "fail_before_send", match_calls=(1,), label="fail_send_before_cancel")],
+        fault_kind="cancelled_after_manual_review",
+        after_first_run_hook=review_missing,
+        cancel_before_resume=True,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_cancel.rpc["send_rpcs"] == 0 and rec_cancel.visible_messages == 0
+    assert any("UploadCancelledError" in n for n in rec_cancel.notes)
+
+
+async def test_offline_send_lost_same_random_id_and_duplicate(synth_big_mp4):
+    # Case A: Exact live-harness B15 flow using return_empty_history + reset_pending_receipt_mapping!
+    s = FakeMtprotoServer()
+    c = FakeTelethonClient(s)
+
+    async def reset_and_review(tid: str, _client: Any) -> str:
+        reset_pending_receipt_mapping(tid)
+        row = TaskQueueRepository.get_by_id(tid)
+        assert row is not None
+        fid = next(iter(row["params"]["volume_plans"]))
+        return await mark_manual_review_missing(tid, fid, "1", part_index=1)
+
+    rec, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B15_send_random_id_duplicate",
+        group="unknown_receipt",
+        client=c,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[
+            FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
+            FaultRule("readback", "return_empty_history", match_calls=(1, 2), label="hide_readback_until_replay"),
+        ],
+        fault_kind="drop_send_and_replay_same_random_id",
+        after_first_run_hook=reset_and_review,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert "RandomIdDuplicateError" in rec.rpc["server_errors"]
+    assert rec.outcome == "pass"
+    assert rec.visible_messages == 1 and rec.duplicate_count == 0
+    # RandomIdDuplicateError inherits from ServerError (500), so Telethon _call internally
+    # retries 5 times on replay: 1 initial + 1 replay + 5 Telethon internal wire retries = 7!
+    assert rec.rpc["send_rpcs"] == 7
+    assert rec.rpc["send_wire_retries"] == 5
+    assert rec.manual_review_result == "reviewed_missing_replay_same_id"
+    assert len(s.messages) == 1
+
+
+def test_server_feature_flags_allowlist_and_private_pikpak_snapshot(tmp_path, monkeypatch):
+    # Allowed production flags pass cleanly; unknown/fault flags fail closed.
+    env = server_proc.child_env(
+        tmp_path / "scratch",
+        8501,
+        "127.0.0.1",
+        feature_flags={"PIKPAK_FMP4_PREFIX_REPAIR": "true", "PIKPAK_FMP4_STAGING": "false"},
+    )
+    assert env["PIKPAK_FMP4_PREFIX_REPAIR"] == "true"
+    assert env["PIKPAK_FMP4_STAGING"] == "false"
+
+    with pytest.raises(ValueError, match="Disallowed"):
+        server_proc.child_env(tmp_path / "scratch", 8501, "127.0.0.1", feature_flags={"E2E_INJECTION": "drop"})
+
+    # Optional private/pikpak snapshot copies only allowlisted credential files when E2E_PIKPAK_TOKEN is absent.
+    private = tmp_path / "private"
+    pikpak_src = private / "pikpak"
+    pikpak_src.mkdir(parents=True, mode=0o700)
+    (pikpak_src / ".credentials.json").write_text('{"synthetic":true}', encoding="utf-8")
+    (pikpak_src / "ignored.txt").write_text("skip", encoding="utf-8")
+    dest = tmp_path / "dest"
+    dest.mkdir(mode=0o700)
+    monkeypatch.delenv("E2E_PIKPAK_TOKEN", raising=False)
+    scratch_env._snapshot_private_pikpak(private, dest)
+    assert (dest / ".pikpak" / ".credentials.json").read_text(encoding="utf-8") == '{"synthetic":true}'
+    assert not (dest / ".pikpak" / "ignored.txt").exists()
+
+    # Log parser & sanitization gate.
+    sample_log = (
+        "2026-12-20 INFO fMP4 part=1 result=ok elapsed_s=12.50 temp_s=12.10 risk_margin_s=2387.9 eta_s=None "
+        "assembly_s=1.25 source_B=13000000 ranges=8 l0=1 l1=2 evicted_unused_B=0 prefetched_pending_B=0 "
+        "source_wait_ms=10 source_Bps=1040000 sent_B=13107200 ack_B=13107200 ack_Bps=1048576 rpc_worker_s=10.00 "
+        "stream_attempt=1 thumb_attempts=1 thumb_B=4096 repair_attempts=0 repair_B=0 repair_ack_B=0 assembly_attempts=1"
+    )
+    parsed = parse_fmp4_transfer_logs(sample_log)
+    assert (
+        len(parsed) == 1 and parsed[0]["part"] == 1 and parsed[0]["repair_attempts"] == 0 and parsed[0]["eta_s"] is None
+    )
+
+    with pytest.raises(ValueError, match="Sanitization"):
+        assert_report_sanitized({"note": f"leaked {PEER_ID}"}, [])
+    with pytest.raises(ValueError, match="Sanitization"):
+        assert_report_sanitized({"note": "leaked secret_tok"}, ["secret_tok"])
+
+    report_path = tmp_path / "out" / "report.json"
+    write_sanitized_report(report_path, {"ok": True, "mode": "offline"}, ["secret_tok"])
+    assert report_path.is_file()
+
+
+def test_is_file_part_missing_error_recognizes_part0_by_type():
+    assert fmp4_mod.is_file_part_missing_error(errors.FilePart0MissingError(None))
+    assert fmp4_mod.is_file_part_missing_error(errors.FilePartMissingError(None, capture=1))
+    assert not fmp4_mod.is_file_part_missing_error(ValueError("unrelated"))

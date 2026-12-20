@@ -7,9 +7,25 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import env_gate, scratch_env
+
+_PRODUCTION_FEATURE_FLAGS = frozenset(
+    {
+        "PIKPAK_FMP4_PREFIX_REPAIR",
+        "PIKPAK_FMP4_REUSE_INPUT",
+        "PIKPAK_FMP4_STAGING",
+        "PIKPAK_FMP4_STAGE_SENDER",
+        "PIKPAK_FMP4_STAGE_CHANNEL",
+        "PIKPAK_FMP4_SPLIT_FANOUT",
+        "PIKPAK_FMP4_SIZING",
+        "PIKPAK_FMP4_EARLY_CLOSE",
+        "PIKPAK_FMP4_CONTINUOUS",
+        "SPLIT_STRATEGY",
+    }
+)
 
 _READY_ENDPOINT = "/api/settings"
 _STDOUT_CAPTURE = "server_stdout.log"
@@ -26,7 +42,13 @@ def find_free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
+def child_env(
+    data_dir: Path,
+    port: int,
+    host: str,
+    *,
+    feature_flags: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Only explicit test credentials and scratch-local paths reach the server."""
     env = env_gate.isolated_env()
     for key in ("TG_API_ID", "TG_API_HASH", "TG_BOT_TOKENS", "TG_DEFAULT_PHONE", "PIKPAK_TOKEN"):
@@ -57,6 +79,12 @@ def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
             "RATE_LIMIT_PER_MINUTE": "0",
         }
     )
+    if feature_flags:
+        unknown = sorted(set(feature_flags) - _PRODUCTION_FEATURE_FLAGS)
+        if unknown:
+            raise ValueError(f"Disallowed server feature flags: {unknown}")
+        for key, value in feature_flags.items():
+            env[key] = str(value)
     if env_gate.capture_mode():
         # E2E-LIVE-17 前置: capture 取证三件套的服务器侧开关 (getenv 类配置, env 注入有效)
         env["E2E_CAPTURE_MODE"] = "true"
@@ -76,11 +104,19 @@ def _probe_ready(base_url: str, timeout: float = 5.0) -> bool:
 class LiveServer:
     """live harness 自起的真实服务器进程。"""
 
-    def __init__(self, data_dir: Path, port: int, host: str) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        port: int,
+        host: str,
+        *,
+        feature_flags: Mapping[str, str] | None = None,
+    ) -> None:
         address = env_gate.loopback_address(host)
         self.data_dir = data_dir
         self.port = port
         self.host = str(address)
+        self.feature_flags = dict(feature_flags) if feature_flags else None
         url_host = f"[{self.host}]" if address.version == 6 else self.host
         self.base_url = f"http://{url_host}:{port}"
         self.proc: subprocess.Popen[bytes] | None = None
@@ -89,7 +125,7 @@ class LiveServer:
 
     def start(self) -> None:
         scratch_env.check_empty(self.data_dir)
-        env = child_env(self.data_dir, self.port, self.host)
+        env = child_env(self.data_dir, self.port, self.host, feature_flags=self.feature_flags)
         self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}
         with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(

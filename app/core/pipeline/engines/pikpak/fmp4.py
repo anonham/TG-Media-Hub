@@ -75,8 +75,8 @@ _FILE_PART_MISSING_RE = re.compile(r"\bfile_part_\d+_missing\b", re.IGNORECASE)
 
 
 def is_file_part_missing_error(err: BaseException) -> bool:
-    """判定是否为 Telegram SendMediaRequest 阶段的分块缺失/TTL 过期异常 (如 FILE_PART_1_MISSING)。"""
-    if isinstance(err, FilePartMissingError):
+    """判定是否为 Telegram SendMediaRequest 阶段的分块缺失/TTL 过期异常 (如 FILE_PART_0/1_MISSING)。"""
+    if isinstance(err, (FilePartMissingError, errors.FilePart0MissingError)):
         return True
     err_str = str(err).lower()
     return bool(

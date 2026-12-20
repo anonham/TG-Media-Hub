@@ -1,0 +1,1148 @@
+"""PR B (#102) isolated experiment runner for prefix repair, input reuse, and unknown receipts.
+
+Runs identical verification logic in two strictly separated modes:
+- offline (against an in-process fake MTProto server in unit tests), and
+- authorized live runs (against dedicated test sessions, isolated scratch DB,
+  and explicit RoundLedger tracking).
+
+Never modifies production routes, never registers fault switches in ``app/``,
+and never leaks credentials, tokens, hashes, file_references, or channel IDs
+into public reports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import secrets
+import subprocess
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from telethon import errors
+from telethon.tl import functions, types
+
+from app.config import settings
+from app.core import fmp4_pipe_uploader as pipe_mod
+from app.core.iso_bmff.fragmented import Fmp4PartPlan
+from app.core.pipeline.engines.pikpak import engine as pikpak_engine_mod
+from app.core.pipeline.engines.pikpak import fmp4 as fmp4_mod
+from app.core.pipeline.engines.pikpak import volume_delivery as delivery_mod
+from app.core.pipeline.interfaces import DEFAULT_TASK_STORE
+from app.core.pipeline.models import BreathingPolicy, PublishContext, PublishItem
+from app.core.scheduler import UploadCancelledError, UploadPausedError
+from app.db.database import db_immediate_tx
+from app.db.task_repository import TaskQueueRepository
+from app.db.volume_receipts import intent_key
+from app.models.task import ReconcilePartRequest, ReleaseAssemblyRequest
+from app.services.task_lifecycle_service import TaskLifecycleService
+from app.volume_plan import Record, signature
+
+from .evidence import private_dir, replace_record
+from .receipts import Receipt, inventory_for
+from .round_cleanup import RoundLedger
+from .rpc_faults import FaultRule, RpcInterceptor
+from .target_verify import (
+    MediaIntegrity,
+    TargetMessageAudit,
+    download_original_document,
+    verify_original_document_bytes,
+    verify_target_messages,
+)
+
+logger = logging.getLogger(__name__)
+
+_FAST_BREATHING = BreathingPolicy(
+    min_floor_s=0.0,
+    jitter_s=0.0,
+    poll_s=0.05,
+    enabled=False,
+    retry_backoff_s=(0.05, 0.1),
+)
+
+
+@dataclass
+class ScenarioRecord:
+    """Desensitized single-scenario report matching #85 and #102 deliverables."""
+
+    scenario_id: str
+    group: str
+    mode: str
+    evidence_tier: str
+    switches: dict[str, Any]
+    artificial_fault: bool
+    fault_kind: str
+    sample_sha256: str
+    sample_size_bytes: int
+    stream_runs: int
+    source_rereads: int
+    rpc: dict[str, Any]
+    visible_messages: int
+    duplicate_count: int
+    recovery_seconds: float
+    manual_review_result: str
+    verification_download_bytes: int
+    media_integrity: list[dict[str, Any]] = field(default_factory=list)
+    target_audit: dict[str, Any] = field(default_factory=dict)
+    server_input_reusable: bool | None = None
+    saved_reupload_bytes: int = 0
+    first_part_age_s: float | None = None
+    missing_part_index: int | None = None
+    natural_missing_observed: bool | None = None
+    sample_insufficient: bool = False
+    peak_prefix_cache_bytes: int = 0
+    outcome: str = "pass"
+    notes: list[str] = field(default_factory=list)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def generate_synthetic_mp4(
+    dest: Path,
+    *,
+    duration_s: int = 16,
+    video_bitrate: str = "6500k",
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 30,
+    include_audio: bool = True,
+) -> tuple[Path, int, str]:
+    """Generate a deterministic synthetic H.264 (+ optional AAC) MP4 using FFmpeg."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size={width}x{height}:rate={fps}:duration={duration_s}",
+    ]
+    if include_audio:
+        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={duration_s}"])
+    cmd.extend(
+        [
+            "-vf",
+            "noise=alls=35:allf=t",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            str(fps),
+            "-sc_threshold",
+            "0",
+            "-b:v",
+            video_bitrate,
+            "-minrate",
+            video_bitrate,
+            "-maxrate",
+            video_bitrate,
+            "-bufsize",
+            video_bitrate,
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    )
+    if include_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k", "-shortest"])
+    cmd.extend(["-movflags", "+faststart", str(dest)])
+    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
+    data = dest.read_bytes()
+    return dest, len(data), hashlib.sha256(data).hexdigest()
+
+
+@asynccontextmanager
+async def loopback_range_server(file_path: Path):
+    """Serve a local synthetic file over loopback HTTP with Range support and byte counters."""
+    data = await asyncio.to_thread(file_path.read_bytes)
+    total = len(data)
+    stats = {"requests": 0, "bytes_served": 0}
+
+    async def handle(request: web.Request) -> web.StreamResponse:
+        stats["requests"] += 1
+        if request.method == "HEAD":
+            return web.Response(
+                status=200,
+                headers={"Content-Length": str(total), "Accept-Ranges": "bytes", "Content-Type": "video/mp4"},
+            )
+        range_hdr = request.headers.get("Range")
+        if range_hdr and range_hdr.startswith("bytes="):
+            start_s, _, end_s = range_hdr[6:].split(",", 1)[0].strip().partition("-")
+            start = int(start_s) if start_s else 0
+            end = min(int(end_s) if end_s else total - 1, total - 1)
+            if start < 0 or start > end or start >= total:
+                return web.Response(status=416, headers={"Content-Range": f"bytes */{total}"})
+            chunk = data[start : end + 1]
+            stats["bytes_served"] += len(chunk)
+            return web.Response(
+                status=206,
+                body=chunk,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Content-Length": str(len(chunk)),
+                    "Accept-Ranges": "bytes",
+                    "Content-Type": "video/mp4",
+                },
+            )
+        stats["bytes_served"] += total
+        return web.Response(
+            status=200,
+            body=data,
+            headers={"Content-Length": str(total), "Accept-Ranges": "bytes", "Content-Type": "video/mp4"},
+        )
+
+    app = web.Application()
+    app.router.add_route("GET", "/media.mp4", handle)
+    app.router.add_route("HEAD", "/media.mp4", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = (site._server.sockets if site._server else [])[0].getsockname()[1]
+    try:
+        yield f"http://127.0.0.1:{port}/media.mp4", stats
+    finally:
+        await runner.cleanup()
+
+
+def assert_report_sanitized(payload: dict[str, Any], forbidden_tokens: list[str]) -> None:
+    """Fail closed if any real secret, channel ID, phone, or reference leaks into report JSON."""
+    raw = json.dumps(payload, ensure_ascii=False)
+    for token in forbidden_tokens:
+        if token and len(token) >= 4 and token in raw:
+            raise ValueError("Sanitization check failed: forbidden value appeared in public report")
+    if re.search(r"-100\d{10}", raw):
+        raise ValueError("Sanitization check failed: raw channel ID appeared in public report")
+
+
+def write_sanitized_report(dest: Path, report: dict[str, Any], forbidden_tokens: list[str]) -> None:
+    """Validate report sanitization and persist atomically inside a private directory."""
+    assert_report_sanitized(report, forbidden_tokens)
+    private_dir(dest.parent)
+    replace_record(dest, report, indent=2)
+
+
+class _PartCaptureBuffer:
+    """In-memory assembly of exact emitted fMP4 bytes for SHA-256 verification."""
+
+    def __init__(self) -> None:
+        self.parts: dict[int, bytes] = {}
+
+    def sink(self, idx: int, _total_flag: int, data: bytes) -> None:
+        self.parts[int(idx)] = bytes(data)
+
+    def sha256(self) -> str:
+        return hashlib.sha256(b"".join(self.parts[i] for i in sorted(self.parts))).hexdigest()
+
+
+def _extract_sent_msg_id(sent: Any) -> int:
+    updates = getattr(sent, "updates", []) or []
+    for upd in updates:
+        msg = getattr(upd, "message", None)
+        if msg is not None and getattr(msg, "id", 0):
+            return int(msg.id)
+    for upd in updates:
+        if isinstance(upd, types.UpdateMessageID) and getattr(upd, "id", 0):
+            return int(upd.id)
+    raise RuntimeError("SendMediaRequest returned no message ID")
+
+
+async def _deliver_and_verify_doc(
+    client: Any,
+    peer: Any,
+    doc: Any,
+    sample_name: str,
+    sample_sha: str,
+    *,
+    check_ffmpeg: bool,
+    on_created_msg: Callable[[int], None] | None,
+) -> tuple[MediaIntegrity, bool, int]:
+    token = secrets.token_hex(6)
+    caption = f"[01/01] {sample_name}\n#{token}_1"
+    rid = secrets.randbits(63) or 1
+    media_ref = types.InputMediaDocument(types.InputDocument(doc.id, doc.access_hash, doc.file_reference))
+    sent = await client(functions.messages.SendMediaRequest(peer, media_ref, caption, random_id=rid))
+    mid = _extract_sent_msg_id(sent)
+    if on_created_msg:
+        on_created_msg(mid)
+    msg = await client.get_messages(peer, ids=mid)
+    if msg is None or getattr(getattr(msg, "document", None), "id", None) != doc.id:
+        raise RuntimeError("Readback did not match assembled document")
+    raw_doc = await download_original_document(client, msg)
+    integrity = verify_original_document_bytes(
+        raw_doc, volume="1", expected_sha256=sample_sha, check_ffmpeg=check_ffmpeg
+    )
+    edit_caption = f"[01/01] {sample_name} (reused)\n#{token}_1"
+    await client(functions.messages.EditMessageRequest(peer, mid, message=edit_caption, media=media_ref))
+    edited = await client.get_messages(peer, ids=mid)
+    reused_ok = bool(
+        edited and edited.message == edit_caption and getattr(getattr(edited, "document", None), "id", None) == doc.id
+    )
+    return integrity, reused_ok, len(raw_doc)
+
+
+def _interceptor_kwargs(
+    sender_cls: type[Any] | None, client_cls: type[Any] | None, hook_client_call: bool
+) -> dict[str, Any]:
+    kw: dict[str, Any] = {"hook_client_call": hook_client_call}
+    if sender_cls is not None:
+        kw["sender_cls"] = sender_cls
+    if client_cls is not None:
+        kw["client_cls"] = client_cls
+    return kw
+
+
+async def run_known_total_active_drop(
+    client: Any,
+    peer: Any,
+    peer_id: int,
+    sample_path: Path,
+    *,
+    drop_part: int = 1,
+    evidence_tier: str = "simulated",
+    sender_cls: type[Any] | None = None,
+    client_cls: type[Any] | None = None,
+    hook_client_call: bool = True,
+    check_ffmpeg: bool = True,
+    on_created_msg: Callable[[int], None] | None = None,
+) -> ScenarioRecord:
+    """Control experiment: upload >10 MiB file with known total_parts, actively drop one part."""
+    del peer_id
+    data = await asyncio.to_thread(sample_path.read_bytes)
+    part_size = pipe_mod.PART_SIZE
+    total_parts = (len(data) + part_size - 1) // part_size
+    if len(data) <= 10 * 1024 * 1024 or total_parts < 21:
+        raise ValueError("Known-total active drop requires a synthetic file > 10 MiB")
+    sample_sha = hashlib.sha256(data).hexdigest()
+    file_id = secrets.randbits(63) or 1
+    parts = [data[i * part_size : (i + 1) * part_size] for i in range(total_parts)]
+    rules = [
+        FaultRule(
+            category="raw_part",
+            action="drop_part_fake_ok",
+            part_indices=(drop_part,),
+            match_calls=(1,),
+            only_file_id=file_id,
+            label=f"artificial_drop_part_{drop_part}",
+        )
+    ]
+
+    t0 = time.monotonic()
+    missing_idx: int | None = None
+    reused_ok = False
+    media_checks: list[MediaIntegrity] = []
+    verification_bytes = 0
+    visible_messages = 0
+    notes: list[str] = []
+    outcome = "fail"
+
+    with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as interceptor:
+        for idx, chunk in enumerate(parts):
+            req = functions.upload.SaveBigFilePartRequest(
+                file_id=file_id, file_part=idx, file_total_parts=total_parts, bytes=chunk
+            )
+            if await client(req) is False:
+                raise RuntimeError(f"Unexpected False on part {idx}")
+
+        input_file = types.InputFileBig(id=file_id, parts=total_parts, name=sample_path.name)
+        attrs = [
+            types.DocumentAttributeVideo(duration=16, w=1280, h=720, supports_streaming=True),
+            types.DocumentAttributeFilename(sample_path.name),
+        ]
+        uploaded = types.InputMediaUploadedDocument(input_file, "video/mp4", attrs)
+
+        try:
+            await client(functions.messages.UploadMediaRequest(peer, uploaded))
+            notes.append("server unexpectedly assembled without missing-part error")
+        except (errors.FilePartMissingError, errors.FilePart0MissingError) as exc:
+            missing_idx = exc.which if isinstance(exc, errors.FilePartMissingError) else 0
+            uploader = pipe_mod.ZeroDiskFmp4StreamUploader(client=client)
+            uploader.file_id = file_id
+            uploader.prefix_cache = {drop_part: parts[drop_part]}
+            if not await uploader.repair_prefix_part(missing_idx, total_parts):
+                raise RuntimeError("repair_prefix_part refused cached part") from exc
+            assembled = await client(functions.messages.UploadMediaRequest(peer, uploaded))
+            integrity, reused_ok, verification_bytes = await _deliver_and_verify_doc(
+                client,
+                peer,
+                assembled.document,
+                sample_path.name,
+                sample_sha,
+                check_ffmpeg=check_ffmpeg,
+                on_created_msg=on_created_msg,
+            )
+            media_checks.append(integrity)
+            visible_messages = 1
+            outcome = "pass" if (integrity.ok and reused_ok and missing_idx == drop_part) else "fail"
+        rpc_summary = interceptor.summary()
+
+    elapsed = time.monotonic() - t0
+    return ScenarioRecord(
+        scenario_id=f"B1_active_drop_known_total_p{drop_part}",
+        group="prefix_repair",
+        mode="fault-injection",
+        evidence_tier=evidence_tier,
+        switches={
+            "PIKPAK_FMP4_PREFIX_REPAIR": True,
+            "PIKPAK_FMP4_REUSE_INPUT": False,
+            "PIKPAK_FMP4_STAGING": False,
+            "known_total_parts": True,
+        },
+        artificial_fault=True,
+        fault_kind=f"artificial_drop_part_{drop_part}",
+        sample_sha256=sample_sha,
+        sample_size_bytes=len(data),
+        stream_runs=1,
+        source_rereads=0,
+        rpc=rpc_summary.to_public_dict(),
+        visible_messages=visible_messages,
+        duplicate_count=0,
+        recovery_seconds=round(elapsed, 3),
+        manual_review_result="not_needed",
+        verification_download_bytes=verification_bytes,
+        media_integrity=[m.to_public_dict() for m in media_checks],
+        server_input_reusable=reused_ok,
+        saved_reupload_bytes=max(0, len(data) - part_size) if outcome == "pass" else 0,
+        first_part_age_s=round(elapsed, 3),
+        missing_part_index=missing_idx,
+        natural_missing_observed=False,
+        sample_insufficient=False,
+        peak_prefix_cache_bytes=len(parts[drop_part]),
+        outcome=outcome,
+        notes=notes,
+    )
+
+
+class _CrashInjectingTaskStore:
+    """Thin TaskStorePort wrapper for test-side pre/post-commit crash simulation."""
+
+    def __init__(self, inner: Any, *, task_id: str, crash_point: str | None, crash_committed: bool) -> None:
+        self._inner = inner
+        self._task_id = task_id
+        self._crash_point = crash_point
+        self._crash_committed = crash_committed
+        self.triggered = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def save_volume_plan(self, task_id: str, file_id: str, plan: dict[str, Any], revision: int) -> None:
+        if self._crash_point and not self.triggered and task_id == self._task_id:
+            v0 = plan["volumes"][0]
+            phase = v0.get("assembly", {}).get("phase") or next(
+                (k for k in ("message", "pending", "media") if k in v0), None
+            )
+            if phase == self._crash_point:
+                self.triggered = True
+                if self._crash_committed:
+                    await self._inner.save_volume_plan(task_id, file_id, plan, revision)
+                raise asyncio.CancelledError(f"injected_crash_at_{self._crash_point}")
+        await self._inner.save_volume_plan(task_id, file_id, plan, revision)
+
+
+def parse_fmp4_transfer_logs(log_text: str) -> list[dict[str, Any]]:
+    """Parse sanitized fMP4 TransferBudget lines emitted by unmodified production server logs."""
+    records: list[dict[str, Any]] = []
+    for line in log_text.splitlines():
+        if "fMP4 part=" not in line or " result=" not in line:
+            continue
+        parsed: dict[str, Any] = {}
+        for match in re.finditer(r"\b([a-zA-Z0-9_]+)=([^\s]+)", line):
+            key, val = match.group(1), match.group(2)
+            if val == "None":
+                parsed[key] = None
+            elif re.fullmatch(r"-?\d+", val):
+                parsed[key] = int(val)
+            elif re.fullmatch(r"-?\d+\.\d+", val):
+                parsed[key] = float(val)
+            else:
+                parsed[key] = val
+        if "part" in parsed and "result" in parsed:
+            records.append(parsed)
+    return records
+
+
+@dataclass
+class _StreamRunState:
+    stream_runs: int = 0
+    peak_cache_bytes: int = 0
+    captures: list[_PartCaptureBuffer] = field(default_factory=list)
+    missing_indices: list[int] = field(default_factory=list)
+    first_part_age: float | None = None
+    paused: bool = False
+    cancelled: bool = False
+    caught_control: str | None = None
+
+
+async def _verify_delivered_doc_reuse(client: Any, peer_id: int, msg: Any) -> bool:
+    """Confirm an already-delivered Document can be directly reused in an edit without re-uploading."""
+    doc = getattr(msg, "document", None)
+    if doc is None or not getattr(msg, "id", 0):
+        return False
+    peer = await client.get_input_entity(peer_id)
+    media_ref = types.InputMediaDocument(types.InputDocument(doc.id, doc.access_hash, doc.file_reference))
+    edited_caption = f"{msg.message or ''}\n[reuse-ok]"
+    await client(functions.messages.EditMessageRequest(peer, int(msg.id), message=edited_caption, media=media_ref))
+    refreshed = await client.get_messages(peer, ids=int(msg.id))
+    return bool(
+        refreshed
+        and refreshed.message == edited_caption
+        and getattr(getattr(refreshed, "document", None), "id", None) == doc.id
+    )
+
+
+async def _audit_and_verify_stream_output(
+    *,
+    task_id: str,
+    file_id: str,
+    sample_name: str,
+    peer_id: int,
+    account_id: int,
+    active_client: Any,
+    reader_client: Any,
+    watermark: int,
+    captures: list[_PartCaptureBuffer],
+    verify_download: bool,
+    verify_doc_reuse: bool,
+    check_ffmpeg: bool,
+    ledger: RoundLedger | None,
+) -> tuple[TargetMessageAudit, list[MediaIntegrity], int, bool | None]:
+    sender_id = (await active_client.get_me()).id
+    inv = inventory_for(Path(settings.DB_PATH), task_id)
+    read_client = reader_client or active_client
+    all_recent = await read_client.get_messages(peer_id, limit=50)
+    visible_after = [m for m in (all_recent or []) if getattr(m, "id", 0) > watermark]
+
+    if ledger is not None:
+        for row in inv.rows:
+            if row.mid > 0 and row.peer == str(peer_id):
+                ledger.observe(
+                    Receipt(
+                        task=task_id,
+                        peer=str(peer_id),
+                        mid=row.mid,
+                        kind="edit" if row.kind == "edit" else "new",
+                        sender=sender_id,
+                        account=account_id,
+                        volume=row.volume,
+                        media=row.media,
+                        run=ledger.scope.run,
+                    )
+                )
+
+    plan_after = (TaskQueueRepository.get_by_id(task_id) or {}).get("params", {}).get("volume_plans", {}).get(file_id)
+    audit = verify_target_messages(
+        visible_after,
+        inv,
+        task=task_id,
+        peer=peer_id,
+        sender=sender_id,
+        name=sample_name,
+        token=plan_after["token"] if plan_after else None,
+        watermark=watermark,
+        allow_partial=bool(inv.holds),
+    )
+    media_checks: list[MediaIntegrity] = []
+    verification_bytes = 0
+    doc_reuse_ok: bool | None = None
+    delivered_rows = [r for r in inv.rows if r.kind == "message" and r.peer == str(peer_id)]
+    by_id = {int(m.id): m for m in visible_after}
+    if verify_download and captures and audit.delivered_volumes:
+        for idx, row in enumerate(delivered_rows):
+            msg = by_id.get(row.mid)
+            if msg is None or getattr(msg, "document", None) is None:
+                continue
+            raw_doc = await download_original_document(read_client, msg)
+            verification_bytes += len(raw_doc)
+            expected_sha = (
+                captures[-1].sha256()
+                if len(delivered_rows) == 1
+                else (captures[idx].sha256() if idx < len(captures) else None)
+            )
+            media_checks.append(
+                verify_original_document_bytes(
+                    raw_doc, volume=row.volume, expected_sha256=expected_sha, check_ffmpeg=check_ffmpeg
+                )
+            )
+    if verify_doc_reuse and len(delivered_rows) == 1 and delivered_rows[0].mid in by_id:
+        doc_reuse_ok = await _verify_delivered_doc_reuse(active_client, peer_id, by_id[delivered_rows[0].mid])
+    return audit, media_checks, verification_bytes, doc_reuse_ok
+
+
+@asynccontextmanager
+async def _instrumented_uploader_hooks(state: _StreamRunState, *, pause_after_repair: bool, cancel_after_repair: bool):
+    orig_stream = pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram
+    orig_repair = pipe_mod.ZeroDiskFmp4StreamUploader.repair_prefix_part
+    orig_upload = delivery_mod.VolumeDelivery.upload
+
+    async def tracked_stream(self_up: Any, *args: Any, **kwargs: Any) -> Any:
+        state.stream_runs += 1
+        buf = _PartCaptureBuffer()
+        state.captures.append(buf)
+        orig_sink = self_up._capture_sink
+
+        def dual_sink(idx: int, total_flag: int, chunk: bytes) -> None:
+            buf.sink(idx, total_flag, chunk)
+            if orig_sink is not None:
+                orig_sink(idx, total_flag, chunk)
+
+        self_up._capture_sink = dual_sink
+        res = await orig_stream(self_up, *args, **kwargs)
+        if self_up.prefix_cache is not None:
+            state.peak_cache_bytes = max(state.peak_cache_bytes, sum(len(v) for v in self_up.prefix_cache.values()))
+        return res
+
+    async def tracked_repair(self_up: Any, index: int, parts: int) -> bool:
+        try:
+            return await orig_repair(self_up, index, parts)
+        finally:
+            if pause_after_repair:
+                state.paused = True
+            if cancel_after_repair:
+                state.cancelled = True
+
+    async def tracked_upload(
+        self_deliv: Any, file_obj: Any, kwargs_rec: Record, name: str, transfer: Any = None
+    ) -> Any:
+        if transfer is not None and transfer.first_part is not None and state.first_part_age is None:
+            state.first_part_age = time.monotonic() - transfer.first_part
+        try:
+            return await orig_upload(self_deliv, file_obj, kwargs_rec, name, transfer)
+        except (errors.FilePartMissingError, errors.FilePart0MissingError) as exc:
+            state.missing_indices.append(int(exc.which if isinstance(exc, errors.FilePartMissingError) else 0))
+            raise
+
+    pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram = tracked_stream  # type: ignore[method-assign]
+    pipe_mod.ZeroDiskFmp4StreamUploader.repair_prefix_part = tracked_repair  # type: ignore[method-assign]
+    delivery_mod.VolumeDelivery.upload = tracked_upload  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram = orig_stream  # type: ignore[method-assign]
+        pipe_mod.ZeroDiskFmp4StreamUploader.repair_prefix_part = orig_repair  # type: ignore[method-assign]
+        delivery_mod.VolumeDelivery.upload = orig_upload  # type: ignore[method-assign]
+
+
+async def _drive_streaming_attempts(
+    engine: Any,
+    *,
+    task_id: str,
+    file_id: str,
+    sample_name: str,
+    sample_size: int,
+    peer_id: int,
+    account_id: int,
+    part_limit: int,
+    client: Any,
+    state: _StreamRunState,
+    after_first_run_hook: Callable[[str, Any], Awaitable[str]] | None,
+    reconnect_client_fn: Callable[[], Awaitable[Any]] | None,
+    max_resume_runs: int,
+    stop_on_control: bool,
+    cancel_before_resume: bool = False,
+    thumbnail_data: bytes | None = None,
+) -> tuple[Any, str, list[str]]:
+    notes: list[str] = []
+    manual_review_result = "not_needed"
+    active_client = client
+    last_outcome: Any = None
+
+    async def run_once(cur_client: Any) -> Any:
+        row = TaskQueueRepository.get_by_id(task_id)
+        assert row is not None
+        p = row["params"]
+        ctx = PublishContext(
+            task_id=task_id,
+            target_chat_id=peer_id,
+            source_type="pikpak",
+            account_id=account_id,
+            breathing=_FAST_BREATHING,
+            userbot_client=cur_client,
+            video_split_threshold_bytes=part_limit,
+            split_strategy="fmp4_universal",
+            upload_concurrency=2,
+            upload_in_flight_per_connection=1,
+            volume_plans=p.get("volume_plans", {}),
+            volume_repair=p.get("volume_repair", {}),
+            repair_id=p.get("volume_repair_id", ""),
+            is_paused=lambda: state.paused,
+            is_cancelled=lambda: state.cancelled,
+        )
+        item = PublishItem(
+            item_id=file_id,
+            name=sample_name,
+            size_bytes=sample_size,
+            source_type="pikpak",
+            thumbnail_data=thumbnail_data,
+        )
+        return await engine._publish_fmp4_split_item(cur_client, item, part_limit, ctx)
+
+    try:
+        last_outcome = await run_once(active_client)
+    except (UploadPausedError, UploadCancelledError, asyncio.CancelledError) as ctrl:
+        state.caught_control = type(ctrl).__name__
+        notes.append(f"stopped cleanly with {state.caught_control}")
+
+    if after_first_run_hook is not None:
+        manual_review_result = await after_first_run_hook(task_id, active_client)
+    if cancel_before_resume:
+        state.cancelled = True
+
+    for _ in range(max_resume_runs):
+        if reconnect_client_fn is not None:
+            active_client = await reconnect_client_fn()
+        still_open = last_outcome is None or bool(
+            last_outcome.assembly_volumes
+            or last_outcome.pending_volumes
+            or last_outcome.missing_volumes
+            or last_outcome.unfinished_volumes
+        )
+        if not still_open or stop_on_control:
+            break
+        try:
+            last_outcome = await run_once(active_client)
+        except (UploadPausedError, UploadCancelledError, asyncio.CancelledError) as ctrl:
+            state.caught_control = type(ctrl).__name__
+            notes.append(f"resume stopped with {state.caught_control}")
+            break
+    return active_client, manual_review_result, notes
+
+
+async def run_streaming_fmp4_scenario(
+    *,
+    scenario_id: str,
+    group: str,
+    client: Any,
+    peer_id: int,
+    sample_path: Path,
+    prefix_repair: bool,
+    reuse_input: bool,
+    rules: list[FaultRule],
+    evidence_tier: str = "simulated",
+    fault_kind: str = "none",
+    sender_cls: type[Any] | None = None,
+    client_cls: type[Any] | None = None,
+    hook_client_call: bool = True,
+    check_ffmpeg: bool = True,
+    verify_download: bool = True,
+    verify_doc_reuse: bool = False,
+    thumbnail_data: bytes | None = None,
+    threshold_bytes: int | None = None,
+    forced_parts: int = 1,
+    crash_point: str | None = None,
+    crash_committed: bool = False,
+    pause_after_repair: bool = False,
+    cancel_after_repair: bool = False,
+    cancel_before_resume: bool = False,
+    reconnect_client_fn: Callable[[], Awaitable[Any]] | None = None,
+    after_first_run_hook: Callable[[str, Any], Awaitable[str]] | None = None,
+    max_resume_runs: int = 1,
+    ledger: RoundLedger | None = None,
+    account_id: int = 1,
+    reader_client: Any = None,
+    watermark: int = 0,
+    on_created_msg: Callable[[int], None] | None = None,
+) -> tuple[ScenarioRecord, str]:
+    """Run real VolumePublisher + ZeroDiskFmp4StreamUploader against loopback synthetic media."""
+    orig_flags = (settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING)
+    settings.PIKPAK_FMP4_PREFIX_REPAIR = prefix_repair
+    settings.PIKPAK_FMP4_REUSE_INPUT = reuse_input
+    settings.PIKPAK_FMP4_STAGING = False
+
+    sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
+    sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
+    task_id, file_id = f"prb_{scenario_id}_{secrets.token_hex(4)}", f"fid_{secrets.token_hex(4)}"
+    TaskQueueRepository.create(
+        task_id,
+        "pikpak_publish",
+        {
+            "remote_files": [{"file_id": file_id, "name": sample_path.name, "size_bytes": sample_size}],
+            "target_channel": str(peer_id),
+        },
+        status="running",
+        account_id=account_id,
+    )
+
+    state = _StreamRunState()
+    t0 = time.monotonic()
+    orig_plan_volumes = fmp4_mod.Fmp4SplitChannel.plan_volumes
+    try:
+        async with (
+            _instrumented_uploader_hooks(
+                state, pause_after_repair=pause_after_repair, cancel_after_repair=cancel_after_repair
+            ),
+            loopback_range_server(sample_path) as (media_url, http_stats),
+        ):
+
+            async def link_provider(_ids: list[str]) -> list[str]:
+                return [media_url]
+
+            crash_store = _CrashInjectingTaskStore(
+                DEFAULT_TASK_STORE, task_id=task_id, crash_point=crash_point, crash_committed=crash_committed
+            )
+            engine = pikpak_engine_mod.PikPakStreamTransportEngine(link_provider=link_provider, store=crash_store)
+            if forced_parts == 1:
+
+                def single_plan(self_ch: Any, force_parts: int | None = None) -> list[Fmp4PartPlan]:
+                    del force_parts
+                    dur = self_ch.total_duration
+                    return [Fmp4PartPlan(1, 1, 0.0, dur, dur, f"{Path(sample_path.name).stem}.part001.mp4")]
+
+                fmp4_mod.Fmp4SplitChannel.plan_volumes = single_plan  # type: ignore[method-assign]
+
+            with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as ic:
+                active_client, manual_review_result, notes = await _drive_streaming_attempts(
+                    engine,
+                    task_id=task_id,
+                    file_id=file_id,
+                    sample_name=sample_path.name,
+                    sample_size=sample_size,
+                    peer_id=peer_id,
+                    account_id=account_id,
+                    part_limit=threshold_bytes or max(sample_size * 2, 32 * 1024 * 1024),
+                    client=client,
+                    state=state,
+                    after_first_run_hook=after_first_run_hook,
+                    reconnect_client_fn=reconnect_client_fn,
+                    max_resume_runs=max_resume_runs,
+                    stop_on_control=pause_after_repair or cancel_after_repair,
+                    cancel_before_resume=cancel_before_resume,
+                    thumbnail_data=thumbnail_data,
+                )
+                rpc_summary = ic.summary()
+                for mid in ic.server_msg_ids:
+                    if on_created_msg:
+                        on_created_msg(mid)
+    finally:
+        fmp4_mod.Fmp4SplitChannel.plan_volumes = orig_plan_volumes  # type: ignore[method-assign]
+        settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING = orig_flags
+
+    elapsed = time.monotonic() - t0
+    audit, media_checks, verification_bytes, doc_reuse_ok = await _audit_and_verify_stream_output(
+        task_id=task_id,
+        file_id=file_id,
+        sample_name=sample_path.name,
+        peer_id=peer_id,
+        account_id=account_id,
+        active_client=active_client,
+        reader_client=reader_client,
+        watermark=watermark,
+        captures=state.captures,
+        verify_download=verify_download,
+        verify_doc_reuse=verify_doc_reuse,
+        check_ffmpeg=check_ffmpeg,
+        ledger=ledger,
+    )
+    notes.append(f"loopback_http_requests={http_stats['requests']},bytes={http_stats['bytes_served']}")
+    if state.caught_control:
+        notes.append(f"control_signal={state.caught_control}")
+    if doc_reuse_ok is not None:
+        notes.append(f"doc_reuse_ok={doc_reuse_ok}")
+    record = _build_stream_record(
+        scenario_id=scenario_id,
+        group=group,
+        evidence_tier=evidence_tier,
+        prefix_repair=prefix_repair,
+        reuse_input=reuse_input,
+        fault_kind=fault_kind,
+        sample_sha=sample_sha,
+        sample_size=sample_size,
+        state=state,
+        rpc_summary=rpc_summary,
+        audit=audit,
+        media_checks=media_checks,
+        verification_bytes=verification_bytes,
+        doc_reuse_ok=doc_reuse_ok,
+        elapsed=elapsed,
+        manual_review_result=manual_review_result,
+        notes=notes,
+    )
+    return record, task_id
+
+
+def _compute_reuse_metrics(
+    *,
+    group: str,
+    prefix_repair: bool,
+    reuse_input: bool,
+    stream_runs: int,
+    sample_size: int,
+    rpc_summary: Any,
+    delivered: bool,
+    doc_reuse_ok: bool | None,
+) -> tuple[bool | None, int]:
+    server_input_reusable: bool | None = None
+    saved_reupload_bytes = 0
+    reject_errors = ("FilePartsInvalidError", "FilePartMissingError", "FilePart0MissingError", "MediaInvalidError")
+    if group == "input_reuse" and reuse_input:
+        if delivered and stream_runs == 1:
+            server_input_reusable = True
+            saved_reupload_bytes = rpc_summary.raw_part_confirmed_bytes or sample_size
+        elif any(err in rpc_summary.server_errors for err in reject_errors):
+            server_input_reusable = False
+    elif (
+        group == "prefix_repair"
+        and prefix_repair
+        and rpc_summary.repair_part_rpcs > 0
+        and stream_runs == 1
+        and delivered
+    ):
+        saved_reupload_bytes = max(0, rpc_summary.raw_part_confirmed_bytes - rpc_summary.repair_part_sent_bytes)
+    if doc_reuse_ok is not None and server_input_reusable is None:
+        server_input_reusable = doc_reuse_ok
+    return server_input_reusable, saved_reupload_bytes
+
+
+def _build_stream_record(
+    *,
+    scenario_id: str,
+    group: str,
+    evidence_tier: str,
+    prefix_repair: bool,
+    reuse_input: bool,
+    fault_kind: str,
+    sample_sha: str,
+    sample_size: int,
+    state: _StreamRunState,
+    rpc_summary: Any,
+    audit: TargetMessageAudit,
+    media_checks: list[MediaIntegrity],
+    verification_bytes: int,
+    doc_reuse_ok: bool | None,
+    elapsed: float,
+    manual_review_result: str,
+    notes: list[str],
+) -> ScenarioRecord:
+    server_input_reusable, saved_reupload_bytes = _compute_reuse_metrics(
+        group=group,
+        prefix_repair=prefix_repair,
+        reuse_input=reuse_input,
+        stream_runs=state.stream_runs,
+        sample_size=sample_size,
+        rpc_summary=rpc_summary,
+        delivered=bool(audit.delivered_volumes),
+        doc_reuse_ok=doc_reuse_ok,
+    )
+    passed = audit.ok and all(m.ok for m in media_checks) and (doc_reuse_ok is not False)
+    return ScenarioRecord(
+        scenario_id=scenario_id,
+        group=group,
+        mode="fault-injection" if fault_kind != "none" else "production-artifact",
+        evidence_tier=evidence_tier,
+        switches={
+            "PIKPAK_FMP4_PREFIX_REPAIR": prefix_repair,
+            "PIKPAK_FMP4_REUSE_INPUT": reuse_input,
+            "PIKPAK_FMP4_STAGING": False,
+        },
+        artificial_fault=fault_kind != "none",
+        fault_kind=fault_kind,
+        sample_sha256=sample_sha,
+        sample_size_bytes=sample_size,
+        stream_runs=state.stream_runs,
+        source_rereads=max(0, state.stream_runs - 1),
+        rpc=rpc_summary.to_public_dict(),
+        visible_messages=audit.visible_messages,
+        duplicate_count=audit.duplicate_count,
+        recovery_seconds=round(elapsed, 3),
+        manual_review_result=manual_review_result,
+        verification_download_bytes=verification_bytes,
+        media_integrity=[m.to_public_dict() for m in media_checks],
+        target_audit=audit.to_public_dict(),
+        server_input_reusable=server_input_reusable,
+        saved_reupload_bytes=saved_reupload_bytes,
+        first_part_age_s=round(state.first_part_age, 3) if state.first_part_age is not None else None,
+        missing_part_index=state.missing_indices[0] if state.missing_indices else None,
+        natural_missing_observed=(
+            bool(state.missing_indices) if fault_kind.startswith("artificial_delay") or fault_kind == "none" else False
+        ),
+        sample_insufficient=(not state.missing_indices and fault_kind.startswith("artificial_delay")),
+        peak_prefix_cache_bytes=state.peak_cache_bytes,
+        outcome="pass" if passed else "fail",
+        notes=notes,
+    )
+
+
+def reset_pending_receipt_mapping(task_id: str) -> None:
+    """Clear any recorded UpdateMessageID mapping on a pending volume to model pre-update disconnect."""
+    row = TaskQueueRepository.get_by_id(task_id)
+    if not row:
+        return
+    plans = row.get("params", {}).get("volume_plans", {})
+    with db_immediate_tx() as cursor:
+        for plan in plans.values():
+            for vol in plan.get("volumes", []):
+                op = vol.get("pending")
+                if not op or not op.get("random_id"):
+                    continue
+                key = intent_key(int(op["sender"]), int(op["random_id"]))
+                saved_row = cursor.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+                if not saved_row:
+                    continue
+                payload = json.loads(saved_row[0])
+                payload["mid"] = 0
+                cursor.execute("UPDATE system_settings SET value=? WHERE key=?", (json.dumps(payload), key))
+
+
+async def run_edit_unknown_delivery_scenario(
+    client: Any,
+    peer_id: int,
+    *,
+    evidence_tier: str = "simulated",
+    sender_cls: type[Any] | None = None,
+    client_cls: type[Any] | None = None,
+    hook_client_call: bool = True,
+    reader_client: Any = None,
+    watermark: int = 0,
+    on_created_msg: Callable[[int], None] | None = None,
+) -> ScenarioRecord:
+    """Exercise real VolumeDelivery on placeholder-card edit with dropped response and MessageNotModifiedError."""
+    peer = await client.get_input_entity(peer_id)
+    sender_id = int((await client.get_me()).id)
+    task_id, file_id = f"prb_B16_edit_{secrets.token_hex(4)}", f"fid_{secrets.token_hex(4)}"
+    token = secrets.token_hex(6)
+    v: Record = {
+        "key": "1",
+        "parent": "",
+        "spec": {
+            "part_index": 1,
+            "total_parts": 1,
+            "start_sec": 0.0,
+            "end_sec": 10.0,
+            "duration_sec": 10.0,
+            "part_name": "edit_probe.part001.mp4",
+            "is_blind": False,
+        },
+        "gap": "edit_probe",
+    }
+    plan: Record = {
+        "journal_version": 2,
+        "identity": {
+            "version": 1,
+            "file": file_id,
+            "name": "edit_probe.mp4",
+            "size": 1024,
+            "source": {},
+            "sender": sender_id,
+            "peer": peer_id,
+            "account": 1,
+            "ext": ".mp4",
+            "copy_audio": True,
+            "duration": 10.0,
+            "metadata": {},
+            "paged": False,
+        },
+        "token": token,
+        "volumes": [v],
+        "revision": 0,
+    }
+    plan["signature"] = signature(plan)
+    TaskQueueRepository.create(task_id, "pikpak_publish", {"target_channel": str(peer_id)}, status="running")
+
+    async def save_plan() -> None:
+        rev = int(plan["revision"])
+        await DEFAULT_TASK_STORE.save_volume_plan(task_id, file_id, plan, rev)
+        plan["revision"] = rev + 1
+
+    await save_plan()
+
+    ctx = PublishContext(
+        task_id=task_id,
+        target_chat_id=peer_id,
+        source_type="pikpak",
+        account_id=1,
+        breathing=_FAST_BREATHING,
+        userbot_client=client,
+    )
+    delivery = delivery_mod.VolumeDelivery(client, peer, ctx, plan, save_plan)
+    t0 = time.monotonic()
+    rules = [
+        FaultRule(
+            category="edit",
+            action="drop_response_after_server",
+            match_calls=(1,),
+            label="drop_edit_response_after_server",
+        )
+    ]
+    with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as ic:
+        await delivery.card(v, [])
+        card_mid = int(v["card"]["id"])
+        if on_created_msg:
+            on_created_msg(card_mid)
+        edit_caption = f"⏳ 已更新占位卡\n#{token}_1"
+        await delivery.deliver(v, edit_caption, card=True)
+        # Re-run identical edit through VolumeDelivery to trigger real MessageNotModifiedError reconciliation.
+        await delivery.deliver(v, edit_caption, card=True)
+        rpc_summary = ic.summary()
+
+    read_client = reader_client or client
+    all_recent = await read_client.get_messages(peer_id, limit=50)
+    visible_after = [m for m in (all_recent or []) if getattr(m, "id", 0) > watermark]
+    in_place_ok = (
+        len(visible_after) == 1
+        and int(visible_after[0].id) == card_mid
+        and getattr(visible_after[0], "message", "") == edit_caption
+        and not v.get("pending")
+    )
+    return ScenarioRecord(
+        scenario_id="B16_edit_unknown_and_not_modified",
+        group="unknown_receipt",
+        mode="fault-injection",
+        evidence_tier=evidence_tier,
+        switches={"PIKPAK_FMP4_PREFIX_REPAIR": False, "PIKPAK_FMP4_REUSE_INPUT": False, "PIKPAK_FMP4_STAGING": False},
+        artificial_fault=True,
+        fault_kind="drop_edit_response_and_not_modified",
+        sample_sha256="placeholder_poster",
+        sample_size_bytes=0,
+        stream_runs=0,
+        source_rereads=0,
+        rpc=rpc_summary.to_public_dict(),
+        visible_messages=len(visible_after),
+        duplicate_count=max(0, len(visible_after) - 1),
+        recovery_seconds=round(time.monotonic() - t0, 3),
+        manual_review_result="not_needed",
+        verification_download_bytes=0,
+        outcome="pass" if in_place_ok else "fail",
+        notes=[f"card_in_place={in_place_ok}", f"server_errors={rpc_summary.server_errors}"],
+    )
+
+
+async def mark_manual_review_missing(task_id: str, file_id: str, volume_key: str, part_index: int = 1) -> str:
+    """Invoke the real TaskLifecycleService manual review endpoint with msg_id=None."""
+    TaskQueueRepository.update_status(task_id, "failed")
+    preview = await TaskLifecycleService.get_unconfirmed_parts(task_id)
+    await TaskLifecycleService.reconcile_part(
+        task_id,
+        ReconcilePartRequest(
+            file_id=file_id,
+            part_index=part_index,
+            volume_key=volume_key,
+            msg_id=None,
+            expected_updated_at=preview.updated_at,
+        ),
+    )
+    TaskQueueRepository.update_status(task_id, "running")
+    return "reviewed_missing_replay_same_id"
+
+
+async def release_pending_assembly(task_id: str, file_id: str, volume_key: str) -> str:
+    """Invoke the real TaskLifecycleService release_assembly endpoint."""
+    TaskQueueRepository.update_status(task_id, "failed")
+    row = TaskQueueRepository.get_by_id(task_id)
+    assert row is not None
+    await TaskLifecycleService.release_assembly(
+        task_id,
+        ReleaseAssemblyRequest(file_id=file_id, volume_key=volume_key, expected_updated_at=row["updated_at"]),
+    )
+    TaskQueueRepository.update_status(task_id, "running")
+    return "released_assembly_to_gap"

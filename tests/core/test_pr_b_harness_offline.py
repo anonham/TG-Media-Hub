@@ -913,6 +913,7 @@ def test_server_feature_flags_allowlist_and_private_pikpak_snapshot(tmp_path, mo
     private = tmp_path / "private"
     pikpak_src = private / "pikpak"
     pikpak_src.mkdir(parents=True, mode=0o700)
+    (pikpak_src / ".credentials.json").touch(mode=0o600, exist_ok=False)
     (pikpak_src / ".credentials.json").write_text('{"synthetic":true}', encoding="utf-8")
     (pikpak_src / "ignored.txt").write_text("skip", encoding="utf-8")
     dest = tmp_path / "dest"
@@ -948,3 +949,109 @@ def test_is_file_part_missing_error_recognizes_part0_by_type():
     assert fmp4_mod.is_file_part_missing_error(errors.FilePart0MissingError(None))
     assert fmp4_mod.is_file_part_missing_error(errors.FilePartMissingError(None, capture=1))
     assert not fmp4_mod.is_file_part_missing_error(ValueError("unrelated"))
+
+
+def test_full_delivery_requires_independent_expected_coverage():
+    row = Receipt("task", str(PEER_ID), 101, "message", SENDER_ID, 1, "1", 501)
+    msg = NS(id=101, chat_id=PEER_ID, message=f"[01/02] clip.mp4\n#{TOKEN}_1", video=True, document=NS(id=501))
+    args = dict(task="task", peer=PEER_ID, sender=SENDER_ID, name="clip.mp4")
+    assert not verify_target_messages([], Inventory(), **args).ok
+    assert verify_target_messages([], Inventory(), allow_partial=True, **args).ok
+    assert not verify_target_messages([msg], Inventory(rows=[row]), **args).ok
+    assert not verify_target_messages([msg], Inventory(rows=[row]), expected_keys={"1", "2"}, **args).ok
+
+
+async def test_offline_trial_rejects_foreign_and_preserves_dropped_response(tmp_path):
+    from e2e_live.harness.pr_b_journal import Trials
+
+    from app.config import settings
+
+    trials = Trials(tmp_path, Path(settings.DB_PATH), str(PEER_ID), SENDER_ID)
+    trial = trials.begin(100)
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server)
+    peer = await client.get_input_entity(PEER_ID)
+    req = functions.messages.SendMediaRequest(
+        peer, types.InputMediaDocument(types.InputDocument(501, 1, b"fake")), "sample", random_id=42
+    )
+    with (
+        RpcInterceptor(
+            [FaultRule("send", "drop_response_after_server")],
+            sender_cls=FakeMtprotoSender,
+            client_cls=FakeTelethonClient,
+            on_send=trial.received,
+        ),
+        pytest.raises(TimeoutError),
+    ):
+        await client(req)
+    assert '"mid": 101' in (trial.root / "sends.jsonl").read_text()
+    row = Receipt(trial.scope.task, str(PEER_ID), 101, "message", SENDER_ID, 1, "1", 501)
+    with pytest.raises(RuntimeError, match="differ"):
+        trial.confirm([row], [server.messages[101], NS(id=102)], setup=True)
+    assert not trial.approved
+    with pytest.raises(RuntimeError, match="Unverified"):
+        await trials.cleanup(None, keep=False)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        "prefix_repair_active_drop",
+        "prefix_edges_and_natural_delay",
+        "assembly_reuse_and_unknown_receipts",
+        "send_duplicate_edit_and_cancel",
+    ],
+)
+async def test_simulated_acceptance_groups(group, monkeypatch, tmp_path, synth_big_mp4):
+    """Exercise the acceptance predicates and cleanup with no credentials or external clients."""
+    from contextlib import AsyncExitStack, asynccontextmanager
+    from functools import partial
+    from unittest.mock import AsyncMock
+
+    from e2e_live import test_pr_b_recovery as suite
+    from e2e_live.harness.pr_b_journal import Trials
+
+    from app.config import settings
+
+    server = FakeMtprotoServer(idempotent_random_id=True)
+    sender = FakeTelethonClient(server)
+    sender.disconnect = AsyncMock()
+    reader = FakeTelethonClient(server)
+    reader._client = reader
+    reader.resolve_chat = AsyncMock(return_value=PEER_ID)
+
+    async def mark(_peer):
+        return max(server.messages, default=0)
+
+    reader.max_message_id = mark
+
+    async def delete(peer, ids):
+        for mid in ids:
+            server.messages.pop(mid)
+        raise TimeoutError("lost deletion response")
+
+    reader.delete_messages = delete
+    trials = Trials(tmp_path, Path(settings.DB_PATH), str(PEER_ID), SENDER_ID)
+    records = []
+
+    @asynccontextmanager
+    async def fake_group(*args):
+        async with AsyncExitStack() as stack:
+            yield tmp_path, sender, reader, await sender.get_input_entity(PEER_ID), trials, records, stack
+        await trials.cleanup(reader, keep=False)
+
+    monkeypatch.setattr(suite, "_fault_group", fake_group)
+    monkeypatch.setattr(suite, "_open_sender", AsyncMock(return_value=sender))
+    monkeypatch.setenv("E2E_PR_B_DELAY_TIERS_S", "0")
+    for name in ("run_streaming_fmp4_scenario", "run_known_total_active_drop", "run_edit_unknown_delivery_scenario"):
+        monkeypatch.setattr(
+            suite, name, partial(getattr(suite, name), sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient)
+        )
+    kwargs = dict(pr_b_config={"peer_id": PEER_ID}, pr_b_big_sample=synth_big_mp4, monkeypatch=monkeypatch)
+    if group == "assembly_reuse_and_unknown_receipts":
+        small = tmp_path / "small.mp4"
+        generate_synthetic_mp4(small, duration_s=4, video_bitrate="2500k", width=480, height=270)
+        kwargs.update(pr_b_small_sample=small)
+    await getattr(suite, "test_pr_b_fault_" + group)(**kwargs)
+    assert records and all(rec["outcome"] == "pass" for rec in records)
+    assert not server.messages

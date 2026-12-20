@@ -47,8 +47,8 @@ from app.services.task_lifecycle_service import TaskLifecycleService
 from app.volume_plan import Record, signature
 
 from .evidence import private_dir, replace_record
-from .receipts import Receipt, inventory_for
-from .round_cleanup import RoundLedger
+from .pr_b_journal import Trial
+from .receipts import Inventory, Receipt, inventory_for
 from .rpc_faults import FaultRule, RpcInterceptor
 from .target_verify import (
     MediaIntegrity,
@@ -266,7 +266,8 @@ async def _deliver_and_verify_doc(
     sample_sha: str,
     *,
     check_ffmpeg: bool,
-    on_created_msg: Callable[[int], None] | None,
+    reader: Any,
+    trial: Trial | None,
 ) -> tuple[MediaIntegrity, bool, int]:
     token = secrets.token_hex(6)
     caption = f"[01/01] {sample_name}\n#{token}_1"
@@ -274,21 +275,42 @@ async def _deliver_and_verify_doc(
     media_ref = types.InputMediaDocument(types.InputDocument(doc.id, doc.access_hash, doc.file_reference))
     sent = await client(functions.messages.SendMediaRequest(peer, media_ref, caption, random_id=rid))
     mid = _extract_sent_msg_id(sent)
-    if on_created_msg:
-        on_created_msg(mid)
-    msg = await client.get_messages(peer, ids=mid)
-    if msg is None or getattr(getattr(msg, "document", None), "id", None) != doc.id:
+    if trial and (mid <= trial.watermark or trial.observed != {mid}):
+        raise RuntimeError("No matching new send receipt")
+    msg = await reader.get_messages(peer if trial is None else int(trial.scope.target), ids=mid)
+    if msg is None or msg.message != caption or getattr(getattr(msg, "document", None), "id", None) != doc.id:
         raise RuntimeError("Readback did not match assembled document")
     raw_doc = await download_original_document(client, msg)
     integrity = verify_original_document_bytes(
         raw_doc, volume="1", expected_sha256=sample_sha, check_ffmpeg=check_ffmpeg
     )
+    if not integrity.ok:
+        return integrity, False, len(raw_doc)
     edit_caption = f"[01/01] {sample_name} (reused)\n#{token}_1"
     await client(functions.messages.EditMessageRequest(peer, mid, message=edit_caption, media=media_ref))
     edited = await client.get_messages(peer, ids=mid)
     reused_ok = bool(
         edited and edited.message == edit_caption and getattr(getattr(edited, "document", None), "id", None) == doc.id
     )
+    if trial is not None and integrity.ok and reused_ok:
+        scope = trial.scope
+        row = Receipt(scope.task, scope.target, mid, "message", scope.sender, scope.account, "1", doc.id)
+        recent = await reader.get_messages(int(scope.target), limit=50)
+        msgs = [m for m in recent if m.id > trial.watermark]
+        audit = verify_target_messages(
+            msgs,
+            Inventory(rows=[row]),
+            task=scope.task,
+            peer=scope.target,
+            sender=scope.sender,
+            name=sample_name,
+            token=token,
+            expected_keys={"1"},
+            watermark=trial.watermark,
+        )
+        if not audit.ok or not msgs or msgs[0].message != edit_caption:
+            raise RuntimeError("Known-total control readback failed")
+        trial.confirm([row], msgs, setup=True)
     return integrity, reused_ok, len(raw_doc)
 
 
@@ -310,15 +332,16 @@ async def run_known_total_active_drop(
     sample_path: Path,
     *,
     drop_part: int = 1,
+    reader_client: Any = None,
     evidence_tier: str = "simulated",
     sender_cls: type[Any] | None = None,
     client_cls: type[Any] | None = None,
     hook_client_call: bool = True,
     check_ffmpeg: bool = True,
-    on_created_msg: Callable[[int], None] | None = None,
+    trial: Trial | None = None,
 ) -> ScenarioRecord:
     """Control experiment: upload >10 MiB file with known total_parts, actively drop one part."""
-    del peer_id
+
     data = await asyncio.to_thread(sample_path.read_bytes)
     part_size = pipe_mod.PART_SIZE
     total_parts = (len(data) + part_size - 1) // part_size
@@ -347,7 +370,11 @@ async def run_known_total_active_drop(
     notes: list[str] = []
     outcome = "fail"
 
-    with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as interceptor:
+    with RpcInterceptor(
+        rules,
+        on_send=trial.received if trial else None,
+        **_interceptor_kwargs(sender_cls, client_cls, hook_client_call),
+    ) as interceptor:
         for idx, chunk in enumerate(parts):
             req = functions.upload.SaveBigFilePartRequest(
                 file_id=file_id, file_part=idx, file_total_parts=total_parts, bytes=chunk
@@ -380,7 +407,8 @@ async def run_known_total_active_drop(
                 sample_path.name,
                 sample_sha,
                 check_ffmpeg=check_ffmpeg,
-                on_created_msg=on_created_msg,
+                reader=reader_client or client,
+                trial=trial,
             )
             media_checks.append(integrity)
             visible_messages = 1
@@ -483,6 +511,11 @@ class _StreamRunState:
     paused: bool = False
     cancelled: bool = False
     caught_control: str | None = None
+    complete: bool = False
+    resumed: bool = False
+    reconnected: bool = False
+    crash_triggered: bool = False
+    single_send_id: bool = False
 
 
 async def _verify_delivered_doc_reuse(client: Any, peer_id: int, msg_id: int) -> bool:
@@ -519,7 +552,8 @@ async def _audit_and_verify_stream_output(
     verify_download: bool,
     verify_doc_reuse: bool,
     check_ffmpeg: bool,
-    ledger: RoundLedger | None,
+    complete: bool,
+    trial: Trial | None,
 ) -> tuple[TargetMessageAudit, list[MediaIntegrity], int, bool | None]:
     sender_id = (await active_client.get_me()).id
     inv = inventory_for(Path(settings.DB_PATH), task_id)
@@ -527,24 +561,13 @@ async def _audit_and_verify_stream_output(
     all_recent = await read_client.get_messages(peer_id, limit=50)
     visible_after = [m for m in (all_recent or []) if getattr(m, "id", 0) > watermark]
 
-    if ledger is not None:
-        for row in inv.rows:
-            if row.mid > 0 and row.peer == str(peer_id):
-                ledger.observe(
-                    Receipt(
-                        task=task_id,
-                        peer=str(peer_id),
-                        mid=row.mid,
-                        kind="edit" if row.kind == "edit" else "new",
-                        sender=sender_id,
-                        account=account_id,
-                        volume=row.volume,
-                        media=row.media,
-                        run=ledger.scope.run,
-                    )
-                )
-
     plan_after = (TaskQueueRepository.get_by_id(task_id) or {}).get("params", {}).get("volume_plans", {}).get(file_id)
+    parents = {v["parent"] for v in plan_after["volumes"]} if plan_after else set()
+    expected = {v["key"] for v in plan_after["volumes"] if v["key"] not in parents} if plan_after else set()
+    # These direct engine tests leave a running task and an uncommitted plan.
+    # Only a completed transport can proceed to full verification and settlement.
+    if complete:
+        inv.holds.difference_update({"active", "unsettled"})
     audit = verify_target_messages(
         visible_after,
         inv,
@@ -554,14 +577,18 @@ async def _audit_and_verify_stream_output(
         name=sample_name,
         token=plan_after["token"] if plan_after else None,
         watermark=watermark,
-        allow_partial=bool(inv.holds),
+        allow_partial=not complete,
+        expected_keys=expected,
     )
     media_checks: list[MediaIntegrity] = []
     verification_bytes = 0
     doc_reuse_ok: bool | None = None
     delivered_rows = [r for r in inv.rows if r.kind == "message" and r.peer == str(peer_id)]
     by_id = {int(m.id): m for m in visible_after}
-    if verify_download and captures and audit.delivered_volumes:
+    if inv.holds - {"active", "unsettled", "unknown"}:
+        audit.ok = False
+        audit.errors.append("Conflicting or unresolved inventory")
+    if verify_download and audit.ok and captures and audit.delivered_volumes:
         for idx, row in enumerate(delivered_rows):
             msg = by_id.get(row.mid)
             if msg is None or getattr(msg, "document", None) is None:
@@ -578,8 +605,33 @@ async def _audit_and_verify_stream_output(
                     raw_doc, volume=row.volume, expected_sha256=expected_sha, check_ffmpeg=check_ffmpeg
                 )
             )
-    if verify_doc_reuse and len(delivered_rows) == 1 and delivered_rows[0].mid in by_id:
+    if (
+        verify_doc_reuse
+        and complete
+        and audit.ok
+        and all(m.ok for m in media_checks)
+        and len(delivered_rows) == 1
+        and delivered_rows[0].mid in by_id
+    ):
+        if trial and trial.observed != {delivered_rows[0].mid}:
+            raise RuntimeError("Cannot edit without a matching send receipt")
         doc_reuse_ok = await _verify_delivered_doc_reuse(active_client, peer_id, delivered_rows[0].mid)
+    if (
+        trial
+        and complete
+        and audit.ok
+        and (not verify_doc_reuse or doc_reuse_ok is True)
+        and (
+            not verify_download
+            or (len(media_checks) == len(expected) and all(m.ok and m.sha256_match for m in media_checks))
+        )
+    ):
+        if not TaskQueueRepository.commit_pikpak_item_published(task_id, clear_checkpoint_fid=file_id):
+            raise RuntimeError("Missing task during settlement")
+        TaskQueueRepository.update_status(task_id, "completed")
+        if verify_doc_reuse:
+            visible_after = [m for m in await read_client.get_messages(peer_id, limit=50) if m.id > watermark]
+        trial.confirm([r for r in inv.rows if r.kind in ("message", "card")], visible_after)
     return audit, media_checks, verification_bytes, doc_reuse_ok
 
 
@@ -702,23 +754,30 @@ async def _drive_streaming_attempts(
     if cancel_before_resume:
         state.cancelled = True
 
-    for _ in range(max_resume_runs):
-        if reconnect_client_fn is not None:
-            active_client = await reconnect_client_fn()
-        still_open = last_outcome is None or bool(
-            last_outcome.assembly_volumes
+    def unfinished() -> bool:
+        return last_outcome is None or bool(
+            last_outcome.waiting_volumes
+            or last_outcome.unfinished_directories
+            or last_outcome.assembly_volumes
             or last_outcome.pending_volumes
             or last_outcome.missing_volumes
             or last_outcome.unfinished_volumes
         )
-        if not still_open or stop_on_control:
+
+    for _ in range(max_resume_runs):
+        if not unfinished() or stop_on_control:
             break
+        if reconnect_client_fn is not None:
+            active_client = await reconnect_client_fn()
+            state.reconnected = True
+        state.resumed = True
         try:
             last_outcome = await run_once(active_client)
         except (UploadPausedError, UploadCancelledError, asyncio.CancelledError) as ctrl:
             state.caught_control = type(ctrl).__name__
             notes.append(f"resume stopped with {state.caught_control}")
             break
+    state.complete = not unfinished()
     return active_client, manual_review_result, notes
 
 
@@ -751,11 +810,10 @@ async def run_streaming_fmp4_scenario(
     reconnect_client_fn: Callable[[], Awaitable[Any]] | None = None,
     after_first_run_hook: Callable[[str, Any], Awaitable[str]] | None = None,
     max_resume_runs: int = 1,
-    ledger: RoundLedger | None = None,
     account_id: int = 1,
     reader_client: Any = None,
     watermark: int = 0,
-    on_created_msg: Callable[[int], None] | None = None,
+    trial: Trial | None = None,
 ) -> tuple[ScenarioRecord, str]:
     """Run real VolumePublisher + ZeroDiskFmp4StreamUploader against loopback synthetic media."""
     orig_flags = (settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING)
@@ -765,7 +823,10 @@ async def run_streaming_fmp4_scenario(
 
     sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
     sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
-    task_id, file_id = f"prb_{scenario_id}_{secrets.token_hex(4)}", f"fid_{secrets.token_hex(4)}"
+    task_id, file_id = (
+        trial.scope.task if trial else f"prb_{scenario_id}_{secrets.token_hex(4)}",
+        f"fid_{secrets.token_hex(4)}",
+    )
     TaskQueueRepository.create(
         task_id,
         "pikpak_publish",
@@ -804,7 +865,11 @@ async def run_streaming_fmp4_scenario(
 
                 fmp4_mod.Fmp4SplitChannel.plan_volumes = single_plan  # type: ignore[method-assign]
 
-            with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as ic:
+            with RpcInterceptor(
+                rules,
+                on_send=trial.received if trial else None,
+                **_interceptor_kwargs(sender_cls, client_cls, hook_client_call),
+            ) as ic:
                 active_client, manual_review_result, notes = await _drive_streaming_attempts(
                     engine,
                     task_id=task_id,
@@ -824,9 +889,8 @@ async def run_streaming_fmp4_scenario(
                     thumbnail_data=thumbnail_data,
                 )
                 rpc_summary = ic.summary()
-                for mid in ic.server_msg_ids:
-                    if on_created_msg:
-                        on_created_msg(mid)
+                state.crash_triggered = crash_store.triggered
+                state.single_send_id = len(ic.send_ids) == 1
     finally:
         fmp4_mod.Fmp4SplitChannel.plan_volumes = orig_plan_volumes  # type: ignore[method-assign]
         settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING = orig_flags
@@ -845,7 +909,8 @@ async def run_streaming_fmp4_scenario(
         verify_download=verify_download,
         verify_doc_reuse=verify_doc_reuse,
         check_ffmpeg=check_ffmpeg,
-        ledger=ledger,
+        complete=state.complete,
+        trial=trial,
     )
     notes.append(f"loopback_http_requests={http_stats['requests']},bytes={http_stats['bytes_served']}")
     if state.caught_control:
@@ -864,6 +929,8 @@ async def run_streaming_fmp4_scenario(
         state=state,
         rpc_summary=rpc_summary,
         audit=audit,
+        verify_download=verify_download,
+        verify_doc_reuse=verify_doc_reuse,
         media_checks=media_checks,
         verification_bytes=verification_bytes,
         doc_reuse_ok=doc_reuse_ok,
@@ -920,6 +987,8 @@ def _build_stream_record(
     state: _StreamRunState,
     rpc_summary: Any,
     audit: TargetMessageAudit,
+    verify_download: bool,
+    verify_doc_reuse: bool,
     media_checks: list[MediaIntegrity],
     verification_bytes: int,
     doc_reuse_ok: bool | None,
@@ -937,7 +1006,62 @@ def _build_stream_record(
         delivered=bool(audit.delivered_volumes),
         doc_reuse_ok=doc_reuse_ok,
     )
-    passed = audit.ok and all(m.ok for m in media_checks) and (doc_reuse_ok is not False)
+    passed = (
+        state.complete
+        and audit.ok
+        and bool(audit.delivered_volumes)
+        and (
+            not verify_download
+            or (
+                len(media_checks) == len(audit.delivered_volumes)
+                and all(m.ok and m.sha256_match is True for m in media_checks)
+            )
+        )
+        and (not verify_doc_reuse or doc_reuse_ok is True)
+    )
+    if fault_kind in {
+        "pause_after_repair",
+        "cancel_after_repair",
+        "cancelled_after_manual_review",
+        "crash_after_uploaded_reuse_off",
+    }:
+        passed = (
+            audit.ok
+            and not audit.visible_messages
+            and rpc_summary.send_rpcs == 0
+            and (
+                (
+                    fault_kind == "pause_after_repair"
+                    and state.caught_control == "UploadPausedError"
+                    and rpc_summary.repair_part_rpcs == 1
+                )
+                or (
+                    fault_kind == "cancel_after_repair"
+                    and state.caught_control == "UploadCancelledError"
+                    and rpc_summary.repair_part_rpcs == 1
+                )
+                or (
+                    fault_kind == "cancelled_after_manual_review"
+                    and state.caught_control == "UploadCancelledError"
+                    and state.resumed
+                    and audit.pending_volumes == ["1"]
+                )
+                or (
+                    fault_kind == "crash_after_uploaded_reuse_off"
+                    and state.crash_triggered
+                    and manual_review_result == "released_assembly_to_gap"
+                    and rpc_summary.assembly_rpcs == 0
+                )
+            )
+        )
+    if state.resumed:
+        notes.append("resumed")
+    if state.reconnected:
+        notes.append("reconnected")
+    if state.crash_triggered:
+        notes.append("crash_triggered")
+    if state.single_send_id:
+        notes.append("single_send_id")
     return ScenarioRecord(
         scenario_id=scenario_id,
         group=group,
@@ -1011,12 +1135,15 @@ async def run_edit_unknown_delivery_scenario(
     hook_client_call: bool = True,
     reader_client: Any = None,
     watermark: int = 0,
-    on_created_msg: Callable[[int], None] | None = None,
+    trial: Trial | None = None,
 ) -> ScenarioRecord:
     """Exercise real VolumeDelivery on placeholder-card edit with dropped response and MessageNotModifiedError."""
     peer = await client.get_input_entity(peer_id)
     sender_id = int((await client.get_me()).id)
-    task_id, file_id = f"prb_B16_edit_{secrets.token_hex(4)}", f"fid_{secrets.token_hex(4)}"
+    task_id, file_id = (
+        trial.scope.task if trial else f"prb_B16_edit_{secrets.token_hex(4)}",
+        f"fid_{secrets.token_hex(4)}",
+    )
     token = secrets.token_hex(6)
     v: Record = {
         "key": "1",
@@ -1081,11 +1208,15 @@ async def run_edit_unknown_delivery_scenario(
             label="drop_edit_response_after_server",
         )
     ]
-    with RpcInterceptor(rules, **_interceptor_kwargs(sender_cls, client_cls, hook_client_call)) as ic:
+    with RpcInterceptor(
+        rules,
+        on_send=trial.received if trial else None,
+        **_interceptor_kwargs(sender_cls, client_cls, hook_client_call),
+    ) as ic:
         await delivery.card(v, [])
         card_mid = int(v["card"]["id"])
-        if on_created_msg:
-            on_created_msg(card_mid)
+        if trial and trial.observed != {card_mid}:
+            raise RuntimeError("Cannot edit unverified card")
         edit_caption = f"⏳ 已更新占位卡\n#{token}_1"
         await delivery.deliver(v, edit_caption, card=True)
         # Re-run identical edit through VolumeDelivery to trigger real MessageNotModifiedError reconciliation.
@@ -1101,6 +1232,10 @@ async def run_edit_unknown_delivery_scenario(
         and getattr(visible_after[0], "message", "") == edit_caption
         and not v.get("pending")
     )
+    if trial and in_place_ok:
+        scope = trial.scope
+        row = Receipt(task_id, scope.target, card_mid, "card", sender_id, scope.account, "1", v["card"]["media_id"])
+        trial.confirm([row], visible_after, setup=True)
     return ScenarioRecord(
         scenario_id="B16_edit_unknown_and_not_modified",
         group="unknown_receipt",

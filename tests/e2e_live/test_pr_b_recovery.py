@@ -10,8 +10,10 @@ STRICTLY GATED:
 from __future__ import annotations
 
 import os
-import shutil
+import re
+import secrets
 import time
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,8 @@ from e2e_live.harness import env_gate, pikpak_probe, scratch_env, server_proc
 from e2e_live.harness import tg_reader as tg_reader_mod
 from e2e_live.harness.api_client import LiveApiClient
 from e2e_live.harness.evidence import private_dir
+from e2e_live.harness.pr_b_expectations import check_scenario, check_service_arm
+from e2e_live.harness.pr_b_journal import Trials
 from e2e_live.harness.pr_b_runner import (
     generate_synthetic_mp4,
     mark_manual_review_missing,
@@ -49,6 +53,8 @@ class _PrBConfig:
 
     def __init__(self, data: dict[str, Any]) -> None:
         self._data = data
+        self.stopped = False
+        self.root = _evidence_root()
 
     def __getitem__(self, key: str) -> Any:
         return self._data[key]
@@ -84,8 +90,12 @@ def _require_pr_b_approval() -> _PrBConfig:
 
 def _evidence_root() -> Path:
     label = os.environ.get("E2E_EVIDENCE_DIR", "").strip() or f"pr_b_{int(time.time())}"
-    root = env_gate.REPO_ROOT / "tests" / "tmp" / label
-    private_dir(root)
+    if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", label):
+        raise ValueError("Invalid evidence label")
+    parent = env_gate.REPO_ROOT / "tests" / "tmp" / label
+    private_dir(parent)
+    root = parent / secrets.token_hex(12)
+    private_dir(root, exclusive=True)
     return root
 
 
@@ -102,27 +112,15 @@ def _forbidden_secrets(cfg: Any) -> list[str]:
     return [v for v in vals if v]
 
 
-def _has_red_line_anomaly(records: list[dict[str, Any]]) -> bool:
-    for rec in records:
-        if int(rec.get("duplicate_count") or 0) > 0:
-            return True
-        audit = rec.get("target_audit") or {}
-        if int(audit.get("untracked_messages") or 0) > 0:
-            return True
-        for media in rec.get("media_integrity") or []:
-            if not media.get("ok"):
-                return True
-    return False
-
-
-def _preserve_anomaly_evidence(scratch: Path, evidence: Path, label: str) -> None:
-    """Copy non-secret DB/log files before scratch cleanup when an anomaly occurs."""
-    dest = evidence / f"anomaly_{label}_{int(time.time())}"
-    private_dir(dest)
-    for fname in ("tg_service.db", "tg_service.db-wal", "tg_service.db-shm", "server.log", "server_stdout.log"):
-        src = scratch / fname
-        if src.is_file():
-            shutil.copy2(src, dest / fname)
+@contextmanager
+def _guard(cfg):
+    if cfg.stopped:
+        pytest.skip("PR B stopped after a failed scenario")
+    try:
+        yield
+    except BaseException:
+        cfg.stopped = True
+        raise
 
 
 @pytest.fixture(scope="module")
@@ -179,28 +177,29 @@ async def _open_isolated_clients(
     return sender_client, reader, peer, watermark
 
 
-async def _cleanup_or_preserve(
-    reader: tg_reader_mod.TgReader,
-    scratch: Path,
-    evidence: Path,
-    target: str,
-    created_ids: list[int],
-    records: list[dict[str, Any]],
-    *,
-    label: str,
-    crashed: bool,
-) -> None:
-    close_all_thread_connections()
-    if crashed or _has_red_line_anomaly(records):
-        _preserve_anomaly_evidence(scratch, evidence, label)
-        return
-    if not created_ids or env_gate.keep_messages():
-        return
-    unique = sorted({mid for mid in created_ids if mid > 0})
-    if not unique:
-        return
-    entity = await reader.resolve_chat(target)
-    await reader.delete_messages(entity, unique)
+@asynccontextmanager
+async def _fault_group(cfg, monkeypatch, label, group):
+    # This private database must survive tmp_dir/session teardown after a crash.
+    root = cfg.root
+    records = []
+    with _guard(cfg), scratch_env.managed_scratch(root / f"scratch_{label}", cfg["target"]) as scratch:
+        db = _bind_isolated_db(scratch, monkeypatch)
+        trials = Trials(root, db, cfg["target"], cfg["sender"])
+        async with AsyncExitStack() as stack:
+            stack.callback(
+                write_sanitized_report,
+                root / f"pr_b_{label}.json",
+                {"group": group, "records": records},
+                _forbidden_secrets(cfg),
+            )
+            stack.callback(close_all_thread_connections)
+            sender, reader, peer, _ = await _open_isolated_clients(scratch, cfg)
+            stack.push_async_callback(reader.aclose)
+            async with AsyncExitStack() as senders:
+                senders.push_async_callback(sender.disconnect)
+                yield scratch, sender, reader, peer, trials, records, senders
+            close_all_thread_connections()
+            await trials.cleanup(reader, keep=env_gate.keep_messages())
 
 
 def _bind_isolated_db(scratch_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -217,7 +216,7 @@ async def _run_case(
     reader: tg_reader_mod.TgReader,
     cfg: Any,
     sample: Path,
-    created_ids: list[int],
+    trials: Trials,
     records: list[dict[str, Any]],
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -229,122 +228,101 @@ async def _run_case(
         evidence_tier="real_observed",
         reader_client=reader._client,
         watermark=wm,
-        on_created_msg=created_ids.append,
+        trial=trials.begin(wm),
         **kwargs,
     )
     pub = rec.to_public_dict()
     records.append(pub)
+    check_scenario(pub, kwargs)
     return pub
 
 
-async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
+async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
     """Active drop group (#102): known total_parts control + streaming -1 part 1 & part 0 + control off."""
     cfg = pr_b_config
-    scratch_root, evidence = Path(tmp_dir) / "scratch_active_drop", _evidence_root()
-    created_ids: list[int] = []
-    records: list[dict[str, Any]] = []
-    crashed = False
 
-    with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
-        _bind_isolated_db(scratch, monkeypatch)
-        sender, reader, peer, _wm = await _open_isolated_clients(scratch, cfg)
-        try:
-            rec_known = await run_known_total_active_drop(
-                sender,
-                peer,
-                cfg["peer_id"],
-                pr_b_big_sample,
-                drop_part=1,
-                evidence_tier="real_observed",
-                on_created_msg=created_ids.append,
-            )
-            records.append(rec_known.to_public_dict())
+    async with _fault_group(cfg, monkeypatch, "active_drop", "prefix_repair_active_drop") as (
+        _scratch,
+        sender,
+        reader,
+        peer,
+        trials,
+        records,
+        _senders,
+    ):
+        rec_known = await run_known_total_active_drop(
+            sender,
+            peer,
+            cfg["peer_id"],
+            pr_b_big_sample,
+            drop_part=1,
+            evidence_tier="real_observed",
+            trial=trials.begin(await reader.max_message_id(cfg["peer_id"])),
+            reader_client=reader._client,
+        )
+        records.append(rec_known.to_public_dict())
+        check_scenario(records[-1], {})
 
-            drop_p1 = FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="drop_p1")
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B2_stream_drop_p1_repair_on",
-                group="prefix_repair",
-                prefix_repair=True,
-                reuse_input=False,
-                rules=[drop_p1],
-                fault_kind="artificial_drop_part_1",
-                verify_doc_reuse=True,
-            )
+        drop_p1 = FaultRule("raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="drop_p1")
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B2_stream_drop_p1_repair_on",
+            group="prefix_repair",
+            prefix_repair=True,
+            reuse_input=False,
+            rules=[drop_p1],
+            fault_kind="artificial_drop_part_1",
+            verify_doc_reuse=True,
+        )
 
-            drop_p0 = FaultRule("raw_part", "drop_part_fake_ok", part_indices=(0,), match_calls=(1,), label="drop_p0")
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B2_stream_drop_p0_repair_on",
-                group="prefix_repair",
-                prefix_repair=True,
-                reuse_input=False,
-                rules=[drop_p0],
-                fault_kind="artificial_drop_part_0",
-                verify_doc_reuse=True,
-            )
+        drop_p0 = FaultRule("raw_part", "drop_part_fake_ok", part_indices=(0,), match_calls=(1,), label="drop_p0")
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B2_stream_drop_p0_repair_on",
+            group="prefix_repair",
+            prefix_repair=True,
+            reuse_input=False,
+            rules=[drop_p0],
+            fault_kind="artificial_drop_part_0",
+            verify_doc_reuse=True,
+        )
 
-            drop_p1_ctrl = FaultRule(
-                "raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="drop_p1_ctrl"
-            )
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B2_stream_drop_p1_repair_off",
-                group="prefix_repair",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[drop_p1_ctrl],
-                fault_kind="artificial_drop_part_1",
-                verify_download=False,
-            )
-        except BaseException:
-            crashed = True
-            raise
-        finally:
-            await _cleanup_or_preserve(
-                reader, scratch, evidence, cfg["target"], created_ids, records, label="active_drop", crashed=crashed
-            )
-            await sender.disconnect()
-            await reader.aclose()
-            close_all_thread_connections()
-            if records:
-                write_sanitized_report(
-                    evidence / "pr_b_active_drop.json",
-                    {"group": "prefix_repair_active_drop", "records": records},
-                    _forbidden_secrets(cfg),
-                )
-
-    assert all(r["duplicate_count"] == 0 for r in records)
-    assert records[0]["outcome"] == "pass"
-    assert records[1]["outcome"] == "pass"
-    assert records[2]["outcome"] == "pass"
+        drop_p1_ctrl = FaultRule(
+            "raw_part", "drop_part_fake_ok", part_indices=(1,), match_calls=(1,), label="drop_p1_ctrl"
+        )
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B2_stream_drop_p1_repair_off",
+            group="prefix_repair",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[drop_p1_ctrl],
+            fault_kind="artificial_drop_part_1",
+            verify_download=False,
+        )
 
 
-async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
+async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
     """Prefix edge cases (uncached part 8, double missing, repair timeout received/unreceived, pause/cancel)
     plus configurable natural-delay observation tiers (`E2E_PR_B_DELAY_TIERS_S`, default `0`).
     """
     cfg = pr_b_config
-    scratch_root, evidence = Path(tmp_dir) / "scratch_prefix_edges", _evidence_root()
-    created_ids: list[int] = []
-    records: list[dict[str, Any]] = []
     delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
-    crashed = False
 
     edge_specs: list[dict[str, Any]] = [
         {
@@ -401,85 +379,75 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
         },
     ]
 
-    with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
-        _bind_isolated_db(scratch, monkeypatch)
-        sender, reader, _peer, _wm = await _open_isolated_clients(scratch, cfg)
-        try:
-            for spec in edge_specs:
-                await _run_case(
-                    sender,
-                    reader,
-                    cfg,
-                    pr_b_big_sample,
-                    created_ids,
-                    records,
-                    group="prefix_repair",
-                    prefix_repair=True,
-                    reuse_input=False,
-                    **spec,
-                )
-            for delay_s in delay_tiers:
-                delay_rules = (
-                    [FaultRule("assembly", "delay", match_calls=(1,), delay_s=delay_s, label=f"delay:{delay_s:.1f}s")]
-                    if delay_s > 0
-                    else []
-                )
-                await _run_case(
-                    sender,
-                    reader,
-                    cfg,
-                    pr_b_big_sample,
-                    created_ids,
-                    records,
-                    scenario_id=f"B7_natural_delay_{int(delay_s)}s",
-                    group="prefix_repair",
-                    prefix_repair=True,
-                    reuse_input=False,
-                    rules=delay_rules,
-                    fault_kind=f"artificial_delay:{delay_s:.1f}s" if delay_s > 0 else "none",
-                    verify_download=False,
-                )
-        except BaseException:
-            crashed = True
-            raise
-        finally:
-            await _cleanup_or_preserve(
-                reader, scratch, evidence, cfg["target"], created_ids, records, label="prefix_edges", crashed=crashed
+    async with _fault_group(cfg, monkeypatch, "prefix_edges_and_delay", "prefix_edges_and_natural_delay") as (
+        _scratch,
+        sender,
+        reader,
+        _peer,
+        trials,
+        records,
+        _senders,
+    ):
+        for spec in edge_specs:
+            await _run_case(
+                sender,
+                reader,
+                cfg,
+                pr_b_big_sample,
+                trials,
+                records,
+                group="prefix_repair",
+                prefix_repair=True,
+                reuse_input=False,
+                **spec,
             )
-            await sender.disconnect()
-            await reader.aclose()
-            close_all_thread_connections()
-            if records:
-                write_sanitized_report(
-                    evidence / "pr_b_prefix_edges_and_delay.json",
-                    {"group": "prefix_edges_and_natural_delay", "records": records},
-                    _forbidden_secrets(cfg),
-                )
-
-    assert all(r["duplicate_count"] == 0 for r in records)
+        for delay_s in delay_tiers:
+            delay_rules = (
+                [FaultRule("assembly", "delay", match_calls=(1,), delay_s=delay_s, label=f"delay:{delay_s:.1f}s")]
+                if delay_s > 0
+                else []
+            )
+            await _run_case(
+                sender,
+                reader,
+                cfg,
+                pr_b_big_sample,
+                trials,
+                records,
+                scenario_id=f"B7_natural_delay_{int(delay_s)}s",
+                group="prefix_repair",
+                prefix_repair=True,
+                reuse_input=False,
+                rules=delay_rules,
+                fault_kind=f"artificial_delay:{delay_s:.1f}s" if delay_s > 0 else "none",
+                verify_download=False,
+            )
 
 
 async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
-    pr_b_config, pr_b_big_sample, pr_b_small_sample, tmp_dir, monkeypatch
+    pr_b_config, pr_b_big_sample, pr_b_small_sample, monkeypatch
 ) -> None:
     """Thumb transient, assembled Document reuse, raw InputFileBig reuse (same-proc & reconnect),
     assembly response lost, uncommitted media crash, small-file guard, and send-lost reconcile.
     """
     cfg = pr_b_config
-    scratch_root, evidence = Path(tmp_dir) / "scratch_reuse_receipts", _evidence_root()
-    created_ids: list[int] = []
-    records: list[dict[str, Any]] = []
-    crashed = False
     poster_bytes = load_static_poster()
 
-    with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
-        _bind_isolated_db(scratch, monkeypatch)
-        sender, reader, _peer, _wm = await _open_isolated_clients(scratch, cfg)
+    async with _fault_group(cfg, monkeypatch, "reuse_and_receipts", "input_reuse_and_unknown_receipts") as (
+        scratch,
+        sender,
+        reader,
+        _peer,
+        trials,
+        records,
+        senders,
+    ):
 
         async def reconnect_sender() -> TelegramClient:
             nonlocal sender
             await sender.disconnect()
             sender = await _open_sender(scratch, cfg, model="tg-hub-pr-b-sender-restarted")
+            senders.push_async_callback(sender.disconnect)
             return sender
 
         async def release_first_assembly(tid: str, _c: Any) -> str:
@@ -488,216 +456,197 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             fid = next(iter(row["params"]["volume_plans"]))
             return await release_pending_assembly(tid, fid, "1")
 
-        try:
-            # 1. Thumbnail transient failure never reruns main video stream.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B9a_thumb_transient_no_main_rerun",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[FaultRule("thumb_part", "fail_before_send", match_calls=(1, 2), label="thumb_transient")],
-                fault_kind="thumb_transient_failure",
-                thumbnail_data=poster_bytes,
-                verify_download=False,
-            )
+        # 1. Thumbnail transient failure never reruns main video stream.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B9a_thumb_transient_no_main_rerun",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[FaultRule("thumb_part", "fail_before_send", match_calls=(1, 2), label="thumb_transient")],
+            fault_kind="thumb_transient_failure",
+            thumbnail_data=poster_bytes,
+            verify_download=False,
+        )
 
-            # 2. Assembled Document reuse (media committed before crash -> 0 part upload, 0 assembly on resume).
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B9b_assembled_document_reuse",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[],
-                fault_kind="crash_after_media_commit",
-                crash_point="media",
-                crash_committed=True,
-                verify_download=False,
-            )
+        # 2. Assembled Document reuse (media committed before crash -> 0 part upload, 0 assembly on resume).
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B9b_assembled_document_reuse",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[],
+            fault_kind="crash_after_media_commit",
+            crash_point="media",
+            crash_committed=True,
+            verify_download=False,
+        )
 
-            # 3. Raw InputFileBig same-process reuse with REUSE_INPUT=true.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B9c_uploaded_same_proc_reuse_on",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=True,
-                rules=[],
-                fault_kind="crash_after_uploaded_same_proc",
-                crash_point="uploaded",
-                crash_committed=True,
-                verify_download=False,
-            )
+        # 3. Raw InputFileBig same-process reuse with REUSE_INPUT=true.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B9c_uploaded_same_proc_reuse_on",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=True,
+            rules=[],
+            fault_kind="crash_after_uploaded_same_proc",
+            crash_point="uploaded",
+            crash_committed=True,
+            verify_download=False,
+        )
 
-            # 4. Control: REUSE_INPUT=false keeps assembly hold, release_assembly clears to gap.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B9d_uploaded_reuse_off_control",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[],
-                fault_kind="crash_after_uploaded_reuse_off",
-                crash_point="uploaded",
-                crash_committed=True,
-                after_first_run_hook=release_first_assembly,
-                verify_download=False,
-            )
+        # 4. Control: REUSE_INPUT=false keeps assembly hold, release_assembly clears to gap.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B9d_uploaded_reuse_off_control",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[],
+            fault_kind="crash_after_uploaded_reuse_off",
+            crash_point="uploaded",
+            crash_committed=True,
+            after_first_run_hook=release_first_assembly,
+            verify_download=False,
+        )
 
-            # 5. Raw InputFileBig reconnect/restart reuse with REUSE_INPUT=true.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B10_uploaded_crash_reconnect_reuse_on",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=True,
-                rules=[],
-                fault_kind="crash_after_uploaded_reconnect",
-                crash_point="uploaded",
-                crash_committed=True,
-                reconnect_client_fn=reconnect_sender,
-                verify_download=True,
-            )
+        # 5. Raw InputFileBig reconnect/restart reuse with REUSE_INPUT=true.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B10_uploaded_crash_reconnect_reuse_on",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=True,
+            rules=[],
+            fault_kind="crash_after_uploaded_reconnect",
+            crash_point="uploaded",
+            crash_committed=True,
+            reconnect_client_fn=reconnect_sender,
+            verify_download=True,
+        )
 
-            # 6. Assembly response lost AFTER server assembled Document, test REUSE_INPUT=true.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B11_assembly_response_lost_after_server",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=True,
-                rules=[FaultRule("assembly", "drop_response_after_server", match_calls=(1,), label="drop_asm_resp")],
-                fault_kind="drop_assembly_response_after_server",
-                verify_download=False,
-            )
+        # 6. Assembly response lost AFTER server assembled Document, test REUSE_INPUT=true.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B11_assembly_response_lost_after_server",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=True,
+            rules=[FaultRule("assembly", "drop_response_after_server", match_calls=(1,), label="drop_asm_resp")],
+            fault_kind="drop_assembly_response_after_server",
+            verify_download=False,
+        )
 
-            # 7. Assembly succeeded on server, crash BEFORE media committed to DB ("组装成功引用未入账").
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B11b_assembly_media_uncommitted_crash",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=True,
-                rules=[],
-                fault_kind="crash_before_media_commit",
-                crash_point="media",
-                crash_committed=False,
-                verify_download=False,
-            )
+        # 7. Assembly succeeded on server, crash BEFORE media committed to DB ("组装成功引用未入账").
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B11b_assembly_media_uncommitted_crash",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=True,
+            rules=[],
+            fault_kind="crash_before_media_commit",
+            crash_point="media",
+            crash_committed=False,
+            verify_download=False,
+        )
 
-            # 8. Small file (<10 MiB InputFile, big=False) never triggers big-file reuse.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_small_sample,
-                created_ids,
-                records,
-                scenario_id="B12_small_file_non_reuse_guard",
-                group="input_reuse",
-                prefix_repair=False,
-                reuse_input=True,
-                rules=[],
-                fault_kind="small_file_crash_after_uploaded",
-                crash_point="uploaded",
-                crash_committed=True,
-                verify_download=False,
-            )
+        # 8. Small file (<10 MiB InputFile, big=False) never triggers big-file reuse.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_small_sample,
+            trials,
+            records,
+            scenario_id="B12_small_file_non_reuse_guard",
+            group="input_reuse",
+            prefix_repair=False,
+            reuse_input=True,
+            rules=[],
+            fault_kind="small_file_crash_after_uploaded",
+            crash_point="uploaded",
+            crash_committed=True,
+            verify_download=False,
+        )
 
-            # 9. Send response lost AFTER server posted -> same-session reconcile, 0 duplicates.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B13_send_response_lost_reconcile",
-                group="unknown_receipt",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp")],
-                fault_kind="drop_send_response_after_server",
-                verify_download=False,
-            )
+        # 9. Send response lost AFTER server posted -> same-session reconcile, 0 duplicates.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B13_send_response_lost_reconcile",
+            group="unknown_receipt",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp")],
+            fault_kind="drop_send_response_after_server",
+            verify_download=False,
+        )
 
-            # 10. Send response lost + reconnect reconcile (UpdateMessageID / readback), 0 duplicates.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B13b_send_lost_reconnect_reconcile",
-                group="unknown_receipt",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[
-                    FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
-                    FaultRule("readback", "fail_before_send", match_calls=(1,), label="defer_readback_to_reconnect"),
-                ],
-                fault_kind="drop_send_then_reconnect",
-                reconnect_client_fn=reconnect_sender,
-                verify_download=False,
-            )
-        except BaseException:
-            crashed = True
-            raise
-        finally:
-            await _cleanup_or_preserve(
-                reader, scratch, evidence, cfg["target"], created_ids, records, label="reuse_receipts", crashed=crashed
-            )
-            await sender.disconnect()
-            await reader.aclose()
-            close_all_thread_connections()
-            if records:
-                write_sanitized_report(
-                    evidence / "pr_b_reuse_and_receipts.json",
-                    {"group": "input_reuse_and_unknown_receipts", "records": records},
-                    _forbidden_secrets(cfg),
-                )
-
-    assert all(r["duplicate_count"] == 0 for r in records)
+        # 10. Send response lost + reconnect reconcile (UpdateMessageID / readback), 0 duplicates.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B13b_send_lost_reconnect_reconcile",
+            group="unknown_receipt",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[
+                FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
+                FaultRule("readback", "fail_before_send", match_calls=(1,), label="defer_readback_to_reconnect"),
+            ],
+            fault_kind="drop_send_then_reconnect",
+            reconnect_client_fn=reconnect_sender,
+            verify_download=False,
+        )
 
 
-async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
+async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
     """Unknown receipt edge cases on real Telegram:
     - Send blocked before server -> manual review None -> same random_id replay (1 visible message),
     - Send succeeded + hidden readback + cleared mapping -> manual review None -> same random_id replay (RANDOM_ID_DUPLICATE / 0 dup),
@@ -705,10 +654,6 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
     - Cancelled reviewed pending operation initiates zero new sends.
     """
     cfg = pr_b_config
-    scratch_root, evidence = Path(tmp_dir) / "scratch_receipt_edges", _evidence_root()
-    created_ids: list[int] = []
-    records: list[dict[str, Any]] = []
-    crashed = False
 
     async def review_first(tid: str, _c: Any) -> str:
         row = TaskQueueRepository.get_by_id(tid)
@@ -720,120 +665,105 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
         reset_pending_receipt_mapping(tid)
         return await review_first(tid, _c)
 
-    with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
-        _bind_isolated_db(scratch, monkeypatch)
-        sender, reader, _peer, _wm = await _open_isolated_clients(scratch, cfg)
-        try:
-            # 1. Send fails BEFORE reaching Telegram -> manual review None -> replay identical random_id.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B14_send_blocked_same_random_id_replay",
-                group="unknown_receipt",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[FaultRule("send", "fail_before_send", match_calls=(1,), label="fail_send_before_server")],
-                fault_kind="fail_send_before_server",
-                verify_download=False,
-                after_first_run_hook=review_first,
-            )
+    async with _fault_group(cfg, monkeypatch, "receipt_edges", "unknown_receipt_edges") as (
+        _scratch,
+        sender,
+        reader,
+        _peer,
+        trials,
+        records,
+        _senders,
+    ):
+        # 1. Send fails BEFORE reaching Telegram -> manual review None -> replay identical random_id.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B14_send_blocked_same_random_id_replay",
+            group="unknown_receipt",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[FaultRule("send", "fail_before_send", match_calls=(1,), label="fail_send_before_server")],
+            fault_kind="fail_send_before_server",
+            verify_download=False,
+            after_first_run_hook=review_first,
+        )
 
-            # 2. Send succeeds on server + response dropped + readback returns empty on calls 1&2 + mapping cleared ->
-            # manual review None -> replays identical random_id to real Telegram -> unblocked call 3 confirms 1 msg.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B15_send_lost_replay_random_id_duplicate",
-                group="unknown_receipt",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[
-                    FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
-                    FaultRule(
-                        "readback", "return_empty_history", match_calls=(1, 2), label="hide_readback_until_replay"
-                    ),
-                ],
-                fault_kind="drop_send_and_replay_same_random_id",
-                verify_download=False,
-                after_first_run_hook=reset_and_review,
-            )
+        # 2. Send succeeds on server + response dropped + readback returns empty on calls 1&2 + mapping cleared ->
+        # manual review None -> replays identical random_id to real Telegram -> unblocked call 3 confirms 1 msg.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B15_send_lost_replay_random_id_duplicate",
+            group="unknown_receipt",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[
+                FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
+                FaultRule("readback", "return_empty_history", match_calls=(1, 2), label="hide_readback_until_replay"),
+            ],
+            fault_kind="drop_send_and_replay_same_random_id",
+            verify_download=False,
+            after_first_run_hook=reset_and_review,
+        )
 
-            # 3. Real VolumeDelivery edit unknown response + MessageNotModifiedError reconciliation.
-            wm_edit = await reader.max_message_id(cfg["peer_id"])
-            rec_edit = await run_edit_unknown_delivery_scenario(
-                sender,
-                cfg["peer_id"],
-                evidence_tier="real_observed",
-                reader_client=reader._client,
-                watermark=wm_edit,
-                on_created_msg=created_ids.append,
-            )
-            records.append(rec_edit.to_public_dict())
+        # 3. Real VolumeDelivery edit unknown response + MessageNotModifiedError reconciliation.
+        wm_edit = await reader.max_message_id(cfg["peer_id"])
+        rec_edit = await run_edit_unknown_delivery_scenario(
+            sender,
+            cfg["peer_id"],
+            evidence_tier="real_observed",
+            reader_client=reader._client,
+            watermark=wm_edit,
+            trial=trials.begin(wm_edit),
+        )
+        records.append(rec_edit.to_public_dict())
+        check_scenario(records[-1], {})
 
-            # 4. Cancelled reviewed pending operation initiates zero new sends.
-            await _run_case(
-                sender,
-                reader,
-                cfg,
-                pr_b_big_sample,
-                created_ids,
-                records,
-                scenario_id="B17_cancelled_reviewed_no_new_send",
-                group="unknown_receipt",
-                prefix_repair=False,
-                reuse_input=False,
-                rules=[FaultRule("send", "fail_before_send", match_calls=(1,), label="fail_send_before_cancel")],
-                fault_kind="cancelled_after_manual_review",
-                verify_download=False,
-                after_first_run_hook=review_first,
-                cancel_before_resume=True,
-                max_resume_runs=1,
-            )
-        except BaseException:
-            crashed = True
-            raise
-        finally:
-            await _cleanup_or_preserve(
-                reader, scratch, evidence, cfg["target"], created_ids, records, label="receipt_edges", crashed=crashed
-            )
-            await sender.disconnect()
-            await reader.aclose()
-            close_all_thread_connections()
-            if records:
-                write_sanitized_report(
-                    evidence / "pr_b_receipt_edges.json",
-                    {"group": "unknown_receipt_edges", "records": records},
-                    _forbidden_secrets(cfg),
-                )
-
-    assert all(r["duplicate_count"] == 0 for r in records)
+        # 4. Cancelled reviewed pending operation initiates zero new sends.
+        await _run_case(
+            sender,
+            reader,
+            cfg,
+            pr_b_big_sample,
+            trials,
+            records,
+            scenario_id="B17_cancelled_reviewed_no_new_send",
+            group="unknown_receipt",
+            prefix_repair=False,
+            reuse_input=False,
+            rules=[FaultRule("send", "fail_before_send", match_calls=(1,), label="fail_send_before_cancel")],
+            fault_kind="cancelled_after_manual_review",
+            verify_download=False,
+            after_first_run_hook=review_first,
+            cancel_before_resume=True,
+            max_resume_runs=1,
+        )
 
 
 async def _run_production_arm(
     cfg: Any, host: str, arm_name: str, flags: dict[str, str], evidence: Path, scratch_root: Path
 ) -> dict[str, Any]:
-    created_ids: list[int] = []
-    arm_records: list[dict[str, Any]] = []
-    crashed = False
     with scratch_env.managed_scratch(scratch_root, cfg["target"]) as scratch:
         reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
         server = server_proc.LiveServer(scratch, server_proc.find_free_port(host), host, feature_flags=flags)
-        api: LiveApiClient | None = None
-        try:
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(reader.aclose)
+            stack.callback(server.stop)
             await reader.connect()
             target_entity = await reader.resolve_chat(cfg["target"])
             watermark = await reader.max_message_id(target_entity)
             server.start()
             server.wait_ready()
             api = LiveApiClient(server.base_url)
+            stack.callback(api.close)
 
             state = pikpak_probe.auth_state(api)
             if state != "logged_in":
@@ -844,6 +774,8 @@ async def _run_production_arm(
             items = [f for f in pikpak_probe.list_remote_page(api, folder_id) if not f.get("is_dir")]
             if not items:
                 pytest.skip("Authorized PikPak sample folder contains no files")
+            if len(items) != 1:
+                raise RuntimeError("Expected one authorized sample")
             chosen = items[0]
 
             t0 = time.monotonic()
@@ -873,12 +805,15 @@ async def _run_production_arm(
             )
             submit.raise_for_status()
             task_id = str(submit.json()["task_id"])
+            db = scratch / "tg_service.db"
+            trials = Trials(evidence, db, cfg["target"], cfg["sender"])
+            trial = trials.begin(watermark, task_id, scratch_env.verified_account(db))
             final = api.wait_terminal(task_id, timeout=1800.0)
             elapsed = time.monotonic() - t0
 
-            inv = inventory_for(scratch / "tg_service.db", task_id)
+            server.stop()
+            inv = inventory_for(db, task_id)
             msgs = await reader.collect_messages_after(target_entity, watermark)
-            created_ids.extend(int(m.id) for m in msgs)
             audit = verify_target_messages(
                 msgs,
                 inv,
@@ -887,7 +822,7 @@ async def _run_production_arm(
                 sender=cfg["sender"],
                 name=str(chosen.get("name") or ""),
                 watermark=watermark,
-                allow_partial=final.get("status") != "completed",
+                expected_keys={"1", "2"},
             )
             parsed_logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
             natural_missing = any(
@@ -906,35 +841,19 @@ async def _run_production_arm(
                 "duplicate_count": audit.duplicate_count,
                 "target_audit": audit.to_public_dict(),
             }
-            arm_records.append(result)
+            write_sanitized_report(evidence / f"pr_b_{arm_name}.json", result, _forbidden_secrets(cfg))
+            check_service_arm(result)
+            trial.confirm([r for r in inv.rows if r.kind == "message"], msgs, service=True)
+            await trials.cleanup(reader, keep=env_gate.keep_messages())
             return result
-        except BaseException:
-            crashed = True
-            raise
-        finally:
-            if api is not None:
-                api.close()
-            server.stop()
-            await _cleanup_or_preserve(
-                reader,
-                scratch,
-                evidence,
-                cfg["target"],
-                created_ids,
-                arm_records,
-                label=f"prod_{arm_name}",
-                crashed=crashed,
-            )
-            await reader.aclose()
-            close_all_thread_connections()
 
 
-async def test_pr_b_production_artifact_compare(pr_b_config, tmp_dir) -> None:
+async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
     """Production-artifact acceptance (#102): unmodified LiveServer, zero fault injection."""
     cfg = pr_b_config
     if not cfg["pikpak_dir"]:
         pytest.skip("E2E_LIVE_PIKPAK_REMOTE_DIR required for production-artifact PikPak comparison")
-    evidence = _evidence_root()
+    evidence = cfg.root
     host = env_gate.server_host()
     arms = (
         (
@@ -954,10 +873,12 @@ async def test_pr_b_production_artifact_compare(pr_b_config, tmp_dir) -> None:
             },
         ),
     )
-    arm_reports = [
-        await _run_production_arm(cfg, host, name, flags, evidence, Path(tmp_dir) / f"scratch_prod_{name}")
-        for name, flags in arms
-    ]
+    arm_reports = []
+    with _guard(cfg):
+        for name, flags in arms:
+            arm_reports.append(
+                await _run_production_arm(cfg, host, name, flags, evidence, evidence / f"scratch_prod_{name}")
+            )
     write_sanitized_report(
         evidence / "pr_b_production_artifact.json",
         {"group": "production_artifact", "arms": arm_reports},

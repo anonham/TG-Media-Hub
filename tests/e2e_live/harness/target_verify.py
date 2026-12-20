@@ -220,6 +220,7 @@ def verify_target_messages(
     watermark: int = 0,
     allow_partial: bool = False,
     expected_volumes: int | None = None,
+    expected_keys: set[str] | None = None,
     allowed_extra_ids: set[int] | tuple[int, ...] = (),
 ) -> TargetMessageAudit:
     """Verify actual target-channel messages against read-only task inventory."""
@@ -247,6 +248,15 @@ def verify_target_messages(
         if row.mid not in by_id:
             errors.append(f"volume {row.volume}: expected message missing from channel readback")
 
+    if not allow_partial:
+        if not delivered_vols:
+            errors.append("full audit requires a delivered volume")
+        if pending_vols:
+            errors.append("full audit has unresolved operations")
+        if expected_keys is not None and set(delivered_vols) != expected_keys:
+            errors.append("delivered volumes do not match the expected plan")
+        if len(delivered_vols) == 1 and expected_keys is None and expected_volumes is None:
+            errors.append("single-volume delivery requires independent expectations")
     if expected_volumes is not None and len(delivered_vols) != expected_volumes and not allow_partial:
         errors.append(f"expected {expected_volumes} delivered volumes, observed {len(delivered_vols)}")
 

@@ -8,6 +8,13 @@ useDefault = true
 [[rules]]
 id = "generic-api-key"
 [[rules.allowlists]]
+description = "Synthetic PR B volume marker"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_pr_b_harness_offline\.py$''']
+regexes = ['^0123456789ab$']
+
+[[rules.allowlists]]
 description = "Synthetic fMP4 marker and negative control"
 condition = "AND"
 regexTarget = "secret"

@@ -235,7 +235,11 @@ class RpcInterceptor:
         sender_cls: type[Any] = MTProtoSender,
         client_cls: type[Any] = TelegramClient,
         hook_client_call: bool = True,
+        on_send: Callable[[int], None] | None = None,
     ) -> None:
+        self.on_send = on_send
+        self.receipt_error: Exception | None = None
+        self.send_ids: set[int] = set()
         self.rules: list[FaultRule] = list(rules or [])
         self._sender_cls = sender_cls
         self._client_cls = client_cls
@@ -324,9 +328,14 @@ class RpcInterceptor:
             return op_id, attempt
         return op_id, 1
 
-    def _record_result_ids(self, result: Any) -> None:
+    def _record_result_ids(self, result: Any, event: RpcEvent) -> None:
         mids, dids = _extract_server_ids(result)
         for mid in mids:
+            if self.on_send and event.category == "send":
+                try:
+                    self.on_send(mid)
+                except Exception as exc:
+                    self.receipt_error = exc
             if mid not in self.server_msg_ids:
                 self.server_msg_ids.append(mid)
         for did in dids:
@@ -422,7 +431,7 @@ class RpcInterceptor:
             if not outer.done():
                 outer.set_exception(exc)
             return
-        self._record_result_ids(res)
+        self._record_result_ids(res, event)
         event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
         if drop:
             err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
@@ -457,6 +466,10 @@ class RpcInterceptor:
             total_parts=total_parts,
             payload_bytes=payload_bytes,
         )
+        if self.receipt_error:
+            raise RuntimeError("Unable to persist send evidence") from self.receipt_error
+        if category == "send":
+            self.send_ids.add(inner.random_id)
         self.events.append(event)
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)
         if matched is not None:
@@ -482,13 +495,18 @@ class RpcInterceptor:
                 event.local_outcome = f"error:{type(exc).__name__}"
                 return
             res = done_fut.result()
-            self._record_result_ids(res)
+            self._record_result_ids(res, event)
             event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
             event.local_outcome = "ok"
 
-        fut.add_done_callback(_done)
+        if fut.done():
+            _done(fut)
+        else:
+            fut.add_done_callback(_done)
 
     def summary(self) -> RpcSummary:
+        if self.receipt_error:
+            raise RuntimeError("Unable to persist send evidence") from self.receipt_error
         out = RpcSummary()
         interceptions: set[str] = set()
         server_errors: list[str] = []

@@ -404,7 +404,7 @@ async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_o
     assert rec_known.rpc["repair_part_rpcs"] == 1
     assert rec_known.rpc["assembly_rpcs"] == 2
     assert rec_known.rpc["artificial_dropped_parts"] == [1]
-    assert rec_known.server_input_reusable is True
+    assert rec_known.document_reuse_verified is True and rec_known.server_input_reusable is None
     assert rec_known.media_integrity[0]["sha256_match"] is True
     assert rec_known.media_integrity[0]["decodable"] is True
     assert rec_known.media_integrity[0]["seekable"] is True
@@ -428,7 +428,7 @@ async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_o
         client_cls=FakeTelethonClient,
     )
     assert rec_p1.outcome == "pass"
-    assert rec_p1.stream_runs == 1 and rec_p1.source_rereads == 0
+    assert rec_p1.stream_runs == 1 and rec_p1.additional_stream_runs == 0
     assert rec_p1.missing_part_index == 1
     assert rec_p1.rpc["repair_part_rpcs"] == 1
     assert rec_p1.rpc["assembly_rpcs"] == 2
@@ -481,8 +481,10 @@ async def test_offline_known_total_and_streaming_active_drop_p1_p0_and_control_o
         fault_kind="artificial_drop_part_1",
         sender_cls=FakeMtprotoSender,
         client_cls=FakeTelethonClient,
-        verify_download=False,
+        verify_download=True,
     )
+    assert rec_off.outcome == "pass"
+    assert {m["volume"] for m in rec_off.media_integrity if m["sha256_match"]} == {"1.1", "1.2"}
     assert rec_off.peak_prefix_cache_bytes == 0
     assert rec_off.rpc["repair_part_rpcs"] == 0
     assert rec_off.stream_runs >= 2  # Fell back to volume-level split recovery!
@@ -609,6 +611,7 @@ async def test_offline_prefix_edges_and_natural_delay(synth_big_mp4):
     assert rec_delay.sample_insufficient is True
     assert rec_delay.natural_missing_observed is False
     assert rec_delay.rpc["artificial_delay_s"] >= 0.05
+    assert rec_delay.first_part_age_s >= 0.05
 
     # Natural 0s observation (fault_kind='none', 0 drops) also marks sample_insufficient=True.
     s6 = FakeMtprotoServer()
@@ -627,6 +630,7 @@ async def test_offline_prefix_edges_and_natural_delay(synth_big_mp4):
         client_cls=FakeTelethonClient,
         verify_download=False,
     )
+    assert rec_zero.mode == "instrumented-control"
     assert rec_zero.outcome == "pass"
     assert rec_zero.sample_insufficient is True
     assert rec_zero.natural_missing_observed is False
@@ -656,7 +660,7 @@ async def test_offline_assembly_reuse_reconnect_and_receipt_recovery(synth_big_m
         client_cls=FakeTelethonClient,
         verify_download=not consume_parts,
     )
-    assert rec_asm.stream_runs == 1 and rec_asm.source_rereads == 0
+    assert rec_asm.stream_runs == 1 and rec_asm.additional_stream_runs == 0
     assert rec_asm.rpc["assembly_rpcs"] == 2
     if consume_parts:
         # Telegram rejected reused InputFileBig -> converted to gap + placeholder card, never auto-restreamed!
@@ -670,7 +674,7 @@ async def test_offline_assembly_reuse_reconnect_and_receipt_recovery(synth_big_m
         assert rec_asm.outcome == "pass" and rec_asm.visible_messages == 1
         assert rec_asm.media_integrity[0]["sha256_match"] is True
         assert rec_asm.server_input_reusable is True
-        assert rec_asm.saved_reupload_bytes > 0
+        assert rec_asm.estimated_avoided_upload_bytes > 0
 
 
 async def test_offline_thumb_transient_doc_reuse_edit_and_cancel(synth_big_mp4):
@@ -693,7 +697,7 @@ async def test_offline_thumb_transient_doc_reuse_edit_and_cancel(synth_big_mp4):
         verify_download=False,
         verify_doc_reuse=True,
     )
-    assert rec_thumb.outcome == "pass" and rec_thumb.stream_runs == 1 and rec_thumb.source_rereads == 0
+    assert rec_thumb.outcome == "pass" and rec_thumb.stream_runs == 1 and rec_thumb.additional_stream_runs == 0
     assert "doc_reuse_ok=True" in rec_thumb.notes
 
     # 2. Assembled Document reuse (media committed before crash -> 0 new uploads, 0 new assemblies).
@@ -1055,3 +1059,31 @@ async def test_simulated_acceptance_groups(group, monkeypatch, tmp_path, synth_b
     await getattr(suite, "test_pr_b_fault_" + group)(**kwargs)
     assert records and all(rec["outcome"] == "pass" for rec in records)
     assert not server.messages
+
+
+async def test_completed_future_counted_once_before_next_tick():
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server)
+    with RpcInterceptor(sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient) as ic:
+        await client(functions.upload.SaveBigFilePartRequest(7, 0, 1, b"chunk"))
+        assert ic.summary().raw_part_confirmed_bytes == 5
+        await asyncio.sleep(0)
+        assert ic.summary().raw_part_confirmed_bytes == 5
+
+
+async def test_reuse_enabled_without_recovery_saves_nothing(synth_big_mp4):
+    rec, _ = await run_streaming_fmp4_scenario(
+        scenario_id="ordinary",
+        group="input_reuse",
+        client=FakeTelethonClient(FakeMtprotoServer()),
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=True,
+        rules=[],
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec.outcome == "pass" and rec.stream_runs == 1
+    assert rec.server_input_reusable is None and rec.estimated_avoided_upload_bytes == 0

@@ -830,7 +830,8 @@ async def _run_production_arm(
             )
             result = {
                 "arm": arm_name,
-                "mode": "production-artifact",
+                "mode": "uninstrumented-source",
+                "production_dependencies_verified": False,
                 "evidence_tier": "real_observed",
                 "switches": flags,
                 "task_status": final.get("status"),
@@ -849,10 +850,10 @@ async def _run_production_arm(
 
 
 async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
-    """Production-artifact acceptance (#102): unmodified LiveServer, zero fault injection."""
+    """Uninstrumented source comparison. The pytest interpreter cannot attest to production-only dependencies."""
     cfg = pr_b_config
     if not cfg["pikpak_dir"]:
-        pytest.skip("E2E_LIVE_PIKPAK_REMOTE_DIR required for production-artifact PikPak comparison")
+        pytest.skip("E2E_LIVE_PIKPAK_REMOTE_DIR required for source PikPak comparison")
     evidence = cfg.root
     host = env_gate.server_host()
     arms = (

@@ -14,7 +14,7 @@ def check_scenario(rec: dict[str, Any], spec: dict[str, Any]) -> None:
             raise AssertionError(f"{name}: {message}")
 
     require(rec["outcome"] == "pass" and rec["duplicate_count"] == 0, "unsuccessful scenario")
-    if name not in {"B1", "B16"}:
+    if name != "B16":
         require(audit["ok"] and not audit["untracked_count"] and not audit["duplicate_count"], "invalid audit")
     for rule in spec.get("rules", []):
         require(rule.label in rpc["interception_points"], "fault did not trigger")

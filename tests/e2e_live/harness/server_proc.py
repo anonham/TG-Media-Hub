@@ -147,7 +147,7 @@ class LiveServer:
             ):
                 scratch_env.verified_account(self.data_dir / "tg_service.db")
                 return
-            time.sleep(1.0)
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
         raise RuntimeError(f"服务器 {timeout}s 内未就绪\n{self.log_tail()}")
 
     def log_tail(self, limit: int = 4000) -> str:

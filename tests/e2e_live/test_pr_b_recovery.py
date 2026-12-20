@@ -80,9 +80,14 @@ def _require_pr_b_approval() -> _PrBConfig:
     api_hash = os.environ.get("E2E_TG_API_HASH", "").strip()
     if not (sender_raw.isdecimal() and api_id.isdecimal() and api_hash):
         pytest.skip("Explicit E2E_SENDER, E2E_TG_API_ID, and E2E_TG_API_HASH required")
+    delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
+
+    if not delay_tiers or any(not math.isfinite(sec) or sec < 0 for sec in delay_tiers):
+        raise ValueError("Invalid assembly delays")
     return _PrBConfig(
         {
             "target": target,
+            "delay_tiers": delay_tiers,
             "peer_id": int(target),
             "sender": int(sender_raw),
             "api_id": int(api_id),
@@ -198,6 +203,7 @@ async def _fault_group(cfg, monkeypatch, label, group):
         db = _bind_isolated_db(scratch, monkeypatch)
         trials = Trials(root, db, cfg["target"], cfg["sender"])
         async with AsyncExitStack() as stack:
+            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
             stack.callback(
                 write_sanitized_report,
                 root / f"pr_b_{label}.json",
@@ -207,8 +213,9 @@ async def _fault_group(cfg, monkeypatch, label, group):
             stack.callback(close_all_thread_connections)
             sender, reader, peer, _ = await _open_isolated_clients(scratch, cfg)
             stack.push_async_callback(reader.aclose)
-            async with asyncio.timeout(cfg.budget.remaining()), AsyncExitStack() as senders:
+            async with AsyncExitStack() as senders:
                 senders.push_async_callback(sender.disconnect)
+                cfg.budget.reserve()
                 yield scratch, sender, reader, peer, trials, records, senders
             close_all_thread_connections()
             cfg.budget.reserve()
@@ -338,10 +345,7 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
     plus configurable natural-delay observation tiers (`E2E_PR_B_DELAY_TIERS_S`, default `0`).
     """
     cfg = pr_b_config
-    delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
-
-    if not delay_tiers or any(not math.isfinite(sec) or sec < 0 for sec in delay_tiers):
-        raise ValueError("Invalid assembly delays")
+    delay_tiers = cfg["delay_tiers"]
     edge_specs: list[dict[str, Any]] = [
         {
             "scenario_id": "B3_stream_drop_uncached_p8",
@@ -786,14 +790,16 @@ async def _run_production_arm(
         reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
         server = server_proc.LiveServer(scratch, server_proc.find_free_port(host), host, feature_flags=flags)
         async with AsyncExitStack() as stack:
+            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
             stack.push_async_callback(reader.aclose)
             stack.callback(server.stop)
             await reader.connect()
             target_entity = await reader.resolve_chat(cfg["target"])
             watermark = await reader.max_message_id(target_entity)
+            cfg.budget.reserve()
             server.start()
             server.wait_ready(timeout=min(300.0, cfg.budget.remaining()))
-            api = LiveApiClient(server.base_url, headers=server.headers)
+            api = LiveApiClient(server.base_url, headers=server.headers, remaining=cfg.budget.remaining)
             stack.callback(api.close)
 
             cfg.budget.reserve()

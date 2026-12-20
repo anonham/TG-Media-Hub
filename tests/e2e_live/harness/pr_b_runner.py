@@ -479,6 +479,10 @@ async def run_known_total_active_drop(
     )
 
 
+class _InjectedCrash(BaseException):
+    """Only this synthetic cancellation may initiate recovery."""
+
+
 class _CrashInjectingTaskStore:
     """Thin TaskStorePort wrapper for test-side pre/post-commit crash simulation."""
 
@@ -502,7 +506,7 @@ class _CrashInjectingTaskStore:
                 self.triggered = True
                 if self._crash_committed:
                     await self._inner.save_volume_plan(task_id, file_id, plan, revision)
-                raise asyncio.CancelledError(f"injected_crash_at_{self._crash_point}")
+                raise _InjectedCrash(f"injected_crash_at_{self._crash_point}")
         await self._inner.save_volume_plan(task_id, file_id, plan, revision)
 
 
@@ -813,7 +817,7 @@ async def _drive_streaming_attempts(
 
     try:
         last_outcome = await run_once(active_client)
-    except (UploadPausedError, UploadCancelledError, asyncio.CancelledError) as ctrl:
+    except (UploadPausedError, UploadCancelledError, _InjectedCrash) as ctrl:
         state.caught_control = type(ctrl).__name__
         notes.append(f"stopped cleanly with {state.caught_control}")
 
@@ -841,7 +845,7 @@ async def _drive_streaming_attempts(
         state.resumed = True
         try:
             last_outcome = await run_once(active_client)
-        except (UploadPausedError, UploadCancelledError, asyncio.CancelledError) as ctrl:
+        except (UploadPausedError, UploadCancelledError, _InjectedCrash) as ctrl:
             state.caught_control = type(ctrl).__name__
             notes.append(f"resume stopped with {state.caught_control}")
             break

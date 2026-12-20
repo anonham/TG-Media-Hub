@@ -17,12 +17,15 @@ TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
 
 class LiveApiClient:
-    def __init__(self, base_url: str, timeout: float = 30.0, *, headers=None) -> None:
+    def __init__(self, base_url: str, timeout: float = 30.0, *, headers=None, remaining=None) -> None:
+        self.remaining = remaining
         self.base_url = base_url.rstrip("/")
         # trust_env=False: harness 打的是本机 loopback, 不吃环境代理 (对齐仓库传输规约)
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, trust_env=False, headers=headers)
 
     def request(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+        if self.remaining:
+            kwargs["timeout"] = min(self.remaining(), float(kwargs.get("timeout", 30)))
         return self._client.request(method, path, **kwargs)
 
     def get(self, path: str, **kwargs: object) -> httpx.Response:
@@ -66,14 +69,16 @@ class LiveApiClient:
                 resp.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 429:
-                    time.sleep(max(poll_interval, 2.0))
+                    time.sleep(min(max(poll_interval, 2.0), max(0, deadline - time.monotonic())))
                     continue
                 raise
             last = resp.json()
             status = str(last.get("status", ""))
             if status in TERMINAL_STATUSES or status == "paused":
                 return last
-            time.sleep(poll_interval)
+            time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
+        if checkpoint:
+            checkpoint()
         try:
             cancel_resp = self.post(f"/api/tasks/{task_id}/cancel")
             cancel_resp.raise_for_status()

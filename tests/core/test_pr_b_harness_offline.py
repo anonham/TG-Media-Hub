@@ -1088,7 +1088,9 @@ async def test_simulated_acceptance_groups(group, monkeypatch, tmp_path, synth_b
         monkeypatch.setattr(
             suite, name, partial(getattr(suite, name), sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient)
         )
-    kwargs = dict(pr_b_config={"peer_id": PEER_ID}, pr_b_big_sample=synth_big_mp4, monkeypatch=monkeypatch)
+    kwargs = dict(
+        pr_b_config={"peer_id": PEER_ID, "delay_tiers": [0.0]}, pr_b_big_sample=synth_big_mp4, monkeypatch=monkeypatch
+    )
     if group == "assembly_reuse_and_unknown_receipts":
         small = tmp_path / "small.mp4"
         generate_synthetic_mp4(small, duration_s=4, video_bitrate="2500k", width=480, height=270)
@@ -1310,3 +1312,71 @@ def test_arm_isolated_headers_and_volume_limit(round_budget):
     assert headers != server_proc._secure_arm({})
     with pytest.raises(Stop, match="planning"):
         round_budget.reserve_arm(dict(file_id="a", name="a.mp4", size_bytes=26 * 1024**2), limit_mib=14)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_external_cancellation_propagates(monkeypatch, resume):
+    from unittest.mock import AsyncMock
+
+    from e2e_live.harness import pr_b_runner as r
+
+    monkeypatch.setattr(r.TaskQueueRepository, "get_by_id", lambda *_: {"params": {}})
+    actions = [NS(waiting_volumes=["1"])] if resume else []
+    actions.append(asyncio.CancelledError())
+    engine = NS(_publish_fmp4_split_item=AsyncMock(side_effect=actions))
+    reconnect = AsyncMock()
+    with pytest.raises(asyncio.CancelledError):
+        await r._drive_streaming_attempts(
+            engine,
+            task_id="task",
+            file_id="f",
+            sample_name="a.mp4",
+            sample_size=10,
+            peer_id=PEER_ID,
+            account_id=1,
+            part_limit=10,
+            client=None,
+            state=r._StreamRunState(),
+            after_first_run_hook=None,
+            reconnect_client_fn=reconnect,
+            max_resume_runs=2,
+            stop_on_control=False,
+        )
+    assert reconnect.await_count == int(resume)
+
+
+@pytest.mark.parametrize("phase", ["setup", "cleanup", "stop"])
+async def test_round_bounds_network_phases(monkeypatch, tmp_path, round_budget, phase):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from e2e_live import test_pr_b_recovery as suite
+    from e2e_live.acceptance import Stop
+
+    cfg = suite._PrBConfig.__new__(suite._PrBConfig)
+    cfg.root, cfg.budget, cfg.stopped = round_budget.meter.root, round_budget, False
+    cfg._data = {"sender": SENDER_ID, "target": str(PEER_ID), "api_hash": "test"}
+    sender, reader = AsyncMock(), AsyncMock()
+
+    async def setup(*args):
+        if phase == "setup":
+            await asyncio.sleep(5)
+        if phase == "stop":
+            (cfg.root / "STOP").touch()
+        return sender, reader, None, 0
+
+    async def cleanup(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(suite.scratch_env, "managed_scratch", lambda *a: nullcontext(tmp_path))
+    monkeypatch.setattr(suite, "_bind_isolated_db", lambda *a: tmp_path / "synthetic.db")
+    monkeypatch.setattr(suite, "_open_isolated_clients", setup)
+    monkeypatch.setattr(suite.Trials, "cleanup", cleanup)
+    monkeypatch.setattr(round_budget, "remaining", lambda: 0.15)
+    with pytest.raises(Stop if phase == "stop" else TimeoutError):
+        async with suite._fault_group(cfg, monkeypatch, "demo", "demo"):
+            pass
+    assert cfg.stopped
+    if phase != "setup":
+        sender.disconnect.assert_awaited_once()
+        reader.aclose.assert_awaited_once()

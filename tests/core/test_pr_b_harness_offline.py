@@ -51,13 +51,14 @@ TOKEN = "0123456789ab"
 class FakeMtprotoServer:
     """In-memory Telegram storage & channel simulator honoring MTProto upload/send/edit rules."""
 
-    def __init__(self, *, consume_parts_on_assemble: bool = False) -> None:
+    def __init__(self, *, consume_parts_on_assemble: bool = False, idempotent_random_id: bool = False) -> None:
         self.parts: dict[int, dict[int, tuple[int, bytes]]] = {}
         self.documents: dict[int, bytes] = {}
         self.photos: dict[int, bytes] = {}
         self.messages: dict[int, Any] = {}
         self.random_id_map: dict[int, int] = {}
         self.consume_parts_on_assemble = consume_parts_on_assemble
+        self.idempotent_random_id = idempotent_random_id
         self.hidden_history = False
         self._next_doc = 500
         self._next_msg = 100
@@ -88,6 +89,9 @@ class FakeMtprotoServer:
     def _handle_send_media(self, req: Any) -> Any:
         rid = getattr(req, "random_id", None)
         if rid and rid in self.random_id_map:
+            if self.idempotent_random_id:
+                existing = self.messages[self.random_id_map[rid]]
+                return NS(updates=[types.UpdateMessageID(id=existing.id, random_id=rid), NS(message=existing)])
             raise errors.RandomIdDuplicateError(req)
         self._next_msg += 1
         mid = self._next_msg
@@ -606,6 +610,27 @@ async def test_offline_prefix_edges_and_natural_delay(synth_big_mp4):
     assert rec_delay.natural_missing_observed is False
     assert rec_delay.rpc["artificial_delay_s"] >= 0.05
 
+    # Natural 0s observation (fault_kind='none', 0 drops) also marks sample_insufficient=True.
+    s6 = FakeMtprotoServer()
+    c6 = FakeTelethonClient(s6)
+    rec_zero, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B7_natural_delay_0s",
+        group="prefix_repair",
+        client=c6,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=True,
+        reuse_input=False,
+        rules=[],
+        fault_kind="none",
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_zero.outcome == "pass"
+    assert rec_zero.sample_insufficient is True
+    assert rec_zero.natural_missing_observed is False
+
 
 @pytest.mark.parametrize("consume_parts", [False, True])
 async def test_offline_assembly_reuse_reconnect_and_receipt_recovery(synth_big_mp4, consume_parts):
@@ -775,6 +800,99 @@ async def test_offline_send_lost_same_random_id_and_duplicate(synth_big_mp4):
     assert rec.rpc["send_wire_retries"] == 5
     assert rec.manual_review_result == "reviewed_missing_replay_same_id"
     assert len(s.messages) == 1
+
+    # Case B: Real-Telegram-observed idempotent Updates return on identical random_id replay (B15 live finding).
+    s_idem = FakeMtprotoServer(idempotent_random_id=True)
+    c_idem = FakeTelethonClient(s_idem)
+    rec_idem, _ = await run_streaming_fmp4_scenario(
+        scenario_id="B15_send_random_id_idempotent_updates",
+        group="unknown_receipt",
+        client=c_idem,
+        peer_id=PEER_ID,
+        sample_path=synth_big_mp4,
+        prefix_repair=False,
+        reuse_input=False,
+        rules=[
+            FaultRule("send", "drop_response_after_server", match_calls=(1,), label="drop_send_resp"),
+            FaultRule("readback", "return_empty_history", match_calls=(1, 2), label="hide_readback_until_replay"),
+        ],
+        fault_kind="drop_send_and_replay_same_random_id",
+        after_first_run_hook=reset_and_review,
+        sender_cls=FakeMtprotoSender,
+        client_cls=FakeTelethonClient,
+        verify_download=False,
+    )
+    assert rec_idem.outcome == "pass"
+    assert rec_idem.visible_messages == 1 and rec_idem.duplicate_count == 0
+    assert rec_idem.rpc["send_rpcs"] == 2 and rec_idem.rpc["send_wire_retries"] == 0
+    assert len(s_idem.messages) == 1
+
+
+def test_volume_input_negative_bounds(monkeypatch):
+    """Verify InputFile (big=False), clock rollback, budget exhaustion, switch off, and repeated restart guards."""
+    import time
+
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import volume_input
+
+    def _make_plan_and_vol() -> tuple[dict[str, Any], dict[str, Any]]:
+        v: dict[str, Any] = {
+            "key": "1",
+            "parent": "",
+            "spec": {
+                "part_index": 1,
+                "total_parts": 1,
+                "start_sec": 0.0,
+                "end_sec": 10.0,
+                "duration_sec": 10.0,
+                "part_name": "sample.part001.mp4",
+            },
+        }
+        plan: dict[str, Any] = {
+            "journal_version": 2,
+            "token": TOKEN,
+            "identity": {"file": "fid", "sender": SENDER_ID, "peer": PEER_ID},
+            "volumes": [v],
+        }
+        return plan, v
+
+    fake_up = NS(file_id=777, total_emitted_bytes=2 * 512 * 1024, output_ranges={})
+    attrs = [types.DocumentAttributeVideo(duration=10, w=640, h=360, supports_streaming=True)]
+    now_mono = time.monotonic()
+
+    # 1. Small file InputFile (big=False) -> recover_input refuses reuse.
+    plan, v = _make_plan_and_vol()
+    small_file = types.InputFile(id=777, parts=2, name="sample.part001.mp4", md5_checksum="")
+    volume_input.checkpoint_input(plan, v, small_file, {"attributes": attrs}, fake_up, now_mono, 10.0)
+    assert v["assembly"]["big"] is False
+    assert volume_input.recover_input(v) is None
+
+    # 2. Switch disabled -> recovery reserve refuses reuse.
+    plan, v = _make_plan_and_vol()
+    big_file = types.InputFileBig(id=777, parts=2, name="sample.part001.mp4")
+    volume_input.checkpoint_input(plan, v, big_file, {"attributes": attrs}, fake_up, now_mono, 10.0)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", False)
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is False
+
+    # 3. Repeated restart (recovered=True) and budget exhaustion (attempts >= 2 / cost > 12).
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", True)
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is True
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is False
+    assert volume_input.reserve(plan, v, NS(_request_retries=7), recovery=False) is False
+
+    # 4. Expired reuse window (age_s >= RISK_S - RESERVE_S = 2310s) refuses recovery.
+    plan, v = _make_plan_and_vol()
+    volume_input.checkpoint_input(plan, v, big_file, {"attributes": attrs}, fake_up, now_mono - 2315.0, 10.0)
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is False
+
+    # 5. Clock rollback latches clock_rollback=True and blocks future reservations permanently.
+    plan, v = _make_plan_and_vol()
+    volume_input.checkpoint_input(plan, v, big_file, {"attributes": attrs}, fake_up, now_mono, 10.0)
+    v["assembly"]["updated_at"] = v["assembly"]["confirmed_at"] + 3600.0
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is False
+    assert v["assembly"].get("clock_rollback") is True
+    v["assembly"]["updated_at"] = v["assembly"]["confirmed_at"]
+    assert volume_input.reserve(plan, v, NS(_request_retries=5), recovery=True) is False
 
 
 def test_server_feature_flags_allowlist_and_private_pikpak_snapshot(tmp_path, monkeypatch):

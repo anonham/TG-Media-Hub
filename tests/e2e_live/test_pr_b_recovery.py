@@ -20,7 +20,7 @@ from telethon import TelegramClient
 
 from app.config import settings
 from app.core.pipeline.placeholder import load_static_poster
-from app.db.database import init_db
+from app.db.database import close_all_thread_connections, init_db
 from app.db.task_repository import TaskQueueRepository
 from e2e_live.harness import env_gate, pikpak_probe, scratch_env, server_proc
 from e2e_live.harness import tg_reader as tg_reader_mod
@@ -44,7 +44,20 @@ from e2e_live.harness.target_verify import verify_target_messages
 pytestmark = [pytest.mark.e2e_live, pytest.mark.asyncio]
 
 
-def _require_pr_b_approval() -> dict[str, Any]:
+class _PrBConfig:
+    """Opaque config holder whose repr never prints credentials or real channel IDs."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __repr__(self) -> str:
+        return "<PrBConfig redacted>"
+
+
+def _require_pr_b_approval() -> _PrBConfig:
     if not env_gate.is_enabled():
         pytest.skip("E2E_LIVE not enabled")
     if os.environ.get("E2E_PR_B_APPROVED", "").strip() != "1":
@@ -57,14 +70,16 @@ def _require_pr_b_approval() -> dict[str, Any]:
     api_hash = os.environ.get("E2E_TG_API_HASH", "").strip()
     if not (sender_raw.isdecimal() and api_id.isdecimal() and api_hash):
         pytest.skip("Explicit E2E_SENDER, E2E_TG_API_ID, and E2E_TG_API_HASH required")
-    return {
-        "target": target,
-        "peer_id": int(target),
-        "sender": int(sender_raw),
-        "api_id": int(api_id),
-        "api_hash": api_hash,
-        "pikpak_dir": env_gate.pikpak_remote_dir(),
-    }
+    return _PrBConfig(
+        {
+            "target": target,
+            "peer_id": int(target),
+            "sender": int(sender_raw),
+            "api_id": int(api_id),
+            "api_hash": api_hash,
+            "pikpak_dir": env_gate.pikpak_remote_dir(),
+        }
+    )
 
 
 def _evidence_root() -> Path:
@@ -74,7 +89,7 @@ def _evidence_root() -> Path:
     return root
 
 
-def _forbidden_secrets(cfg: dict[str, Any]) -> list[str]:
+def _forbidden_secrets(cfg: Any) -> list[str]:
     vals = [
         cfg["target"],
         str(cfg["sender"]),
@@ -104,14 +119,14 @@ def _preserve_anomaly_evidence(scratch: Path, evidence: Path, label: str) -> Non
     """Copy non-secret DB/log files before scratch cleanup when an anomaly occurs."""
     dest = evidence / f"anomaly_{label}_{int(time.time())}"
     private_dir(dest)
-    for fname in ("tg_service.db", "server.log"):
+    for fname in ("tg_service.db", "tg_service.db-wal", "tg_service.db-shm", "server.log", "server_stdout.log"):
         src = scratch / fname
         if src.is_file():
             shutil.copy2(src, dest / fname)
 
 
 @pytest.fixture(scope="module")
-def pr_b_config() -> dict[str, Any]:
+def pr_b_config() -> _PrBConfig:
     return _require_pr_b_approval()
 
 
@@ -133,7 +148,7 @@ def pr_b_small_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return path
 
 
-async def _open_sender(scratch_dir: Path, cfg: dict[str, Any], *, model: str = "tg-hub-pr-b-sender") -> TelegramClient:
+async def _open_sender(scratch_dir: Path, cfg: Any, *, model: str = "tg-hub-pr-b-sender") -> TelegramClient:
     sender_client = TelegramClient(
         str(scratch_dir / "userbot_session.session"),
         cfg["api_id"],
@@ -152,14 +167,15 @@ async def _open_sender(scratch_dir: Path, cfg: dict[str, Any], *, model: str = "
 
 
 async def _open_isolated_clients(
-    scratch_dir: Path, cfg: dict[str, Any]
+    scratch_dir: Path, cfg: Any
 ) -> tuple[TelegramClient, tg_reader_mod.TgReader, Any, int]:
     """Open dedicated sender and reader clients from the leased scratch directory."""
     sender_client = await _open_sender(scratch_dir, cfg)
     reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
     await reader.connect()
+    await reader.resolve_chat(cfg["target"])
     peer = await sender_client.get_input_entity(cfg["peer_id"])
-    watermark = await reader.max_message_id(cfg["target"])
+    watermark = await reader.max_message_id(cfg["peer_id"])
     return sender_client, reader, peer, watermark
 
 
@@ -174,6 +190,7 @@ async def _cleanup_or_preserve(
     label: str,
     crashed: bool,
 ) -> None:
+    close_all_thread_connections()
     if crashed or _has_red_line_anomaly(records):
         _preserve_anomaly_evidence(scratch, evidence, label)
         return
@@ -198,13 +215,13 @@ def _bind_isolated_db(scratch_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
 async def _run_case(
     sender: TelegramClient,
     reader: tg_reader_mod.TgReader,
-    cfg: dict[str, Any],
+    cfg: Any,
     sample: Path,
     created_ids: list[int],
     records: list[dict[str, Any]],
     **kwargs: Any,
 ) -> dict[str, Any]:
-    wm = await reader.max_message_id(cfg["target"])
+    wm = await reader.max_message_id(cfg["peer_id"])
     rec, _ = await run_streaming_fmp4_scenario(
         client=sender,
         peer_id=cfg["peer_id"],
@@ -220,10 +237,10 @@ async def _run_case(
     return pub
 
 
-async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
     """Active drop group (#102): known total_parts control + streaming -1 part 1 & part 0 + control off."""
     cfg = pr_b_config
-    scratch_root, evidence = env_gate.resolve_scratch_dir(), _evidence_root()
+    scratch_root, evidence = Path(tmp_dir) / "scratch_active_drop", _evidence_root()
     created_ids: list[int] = []
     records: list[dict[str, Any]] = []
     crashed = False
@@ -304,24 +321,26 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             )
             await sender.disconnect()
             await reader.aclose()
+            close_all_thread_connections()
+            if records:
+                write_sanitized_report(
+                    evidence / "pr_b_active_drop.json",
+                    {"group": "prefix_repair_active_drop", "records": records},
+                    _forbidden_secrets(cfg),
+                )
 
-    write_sanitized_report(
-        evidence / "pr_b_active_drop.json",
-        {"group": "prefix_repair_active_drop", "records": records},
-        _forbidden_secrets(cfg),
-    )
     assert all(r["duplicate_count"] == 0 for r in records)
     assert records[0]["outcome"] == "pass"
     assert records[1]["outcome"] == "pass"
     assert records[2]["outcome"] == "pass"
 
 
-async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
     """Prefix edge cases (uncached part 8, double missing, repair timeout received/unreceived, pause/cancel)
     plus configurable natural-delay observation tiers (`E2E_PR_B_DELAY_TIERS_S`, default `0`).
     """
     cfg = pr_b_config
-    scratch_root, evidence = env_gate.resolve_scratch_dir(), _evidence_root()
+    scratch_root, evidence = Path(tmp_dir) / "scratch_prefix_edges", _evidence_root()
     created_ids: list[int] = []
     records: list[dict[str, Any]] = []
     delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
@@ -429,23 +448,25 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
             )
             await sender.disconnect()
             await reader.aclose()
+            close_all_thread_connections()
+            if records:
+                write_sanitized_report(
+                    evidence / "pr_b_prefix_edges_and_delay.json",
+                    {"group": "prefix_edges_and_natural_delay", "records": records},
+                    _forbidden_secrets(cfg),
+                )
 
-    write_sanitized_report(
-        evidence / "pr_b_prefix_edges_and_delay.json",
-        {"group": "prefix_edges_and_natural_delay", "records": records},
-        _forbidden_secrets(cfg),
-    )
     assert all(r["duplicate_count"] == 0 for r in records)
 
 
 async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
-    pr_b_config, pr_b_big_sample, pr_b_small_sample, monkeypatch
+    pr_b_config, pr_b_big_sample, pr_b_small_sample, tmp_dir, monkeypatch
 ) -> None:
     """Thumb transient, assembled Document reuse, raw InputFileBig reuse (same-proc & reconnect),
     assembly response lost, uncommitted media crash, small-file guard, and send-lost reconcile.
     """
     cfg = pr_b_config
-    scratch_root, evidence = env_gate.resolve_scratch_dir(), _evidence_root()
+    scratch_root, evidence = Path(tmp_dir) / "scratch_reuse_receipts", _evidence_root()
     created_ids: list[int] = []
     records: list[dict[str, Any]] = []
     crashed = False
@@ -665,16 +686,18 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             )
             await sender.disconnect()
             await reader.aclose()
+            close_all_thread_connections()
+            if records:
+                write_sanitized_report(
+                    evidence / "pr_b_reuse_and_receipts.json",
+                    {"group": "input_reuse_and_unknown_receipts", "records": records},
+                    _forbidden_secrets(cfg),
+                )
 
-    write_sanitized_report(
-        evidence / "pr_b_reuse_and_receipts.json",
-        {"group": "input_reuse_and_unknown_receipts", "records": records},
-        _forbidden_secrets(cfg),
-    )
     assert all(r["duplicate_count"] == 0 for r in records)
 
 
-async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_sample, tmp_dir, monkeypatch) -> None:
     """Unknown receipt edge cases on real Telegram:
     - Send blocked before server -> manual review None -> same random_id replay (1 visible message),
     - Send succeeded + hidden readback + cleared mapping -> manual review None -> same random_id replay (RANDOM_ID_DUPLICATE / 0 dup),
@@ -682,7 +705,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
     - Cancelled reviewed pending operation initiates zero new sends.
     """
     cfg = pr_b_config
-    scratch_root, evidence = env_gate.resolve_scratch_dir(), _evidence_root()
+    scratch_root, evidence = Path(tmp_dir) / "scratch_receipt_edges", _evidence_root()
     created_ids: list[int] = []
     records: list[dict[str, Any]] = []
     crashed = False
@@ -744,7 +767,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             )
 
             # 3. Real VolumeDelivery edit unknown response + MessageNotModifiedError reconciliation.
-            wm_edit = await reader.max_message_id(cfg["target"])
+            wm_edit = await reader.max_message_id(cfg["peer_id"])
             rec_edit = await run_edit_unknown_delivery_scenario(
                 sender,
                 cfg["peer_id"],
@@ -783,19 +806,20 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             )
             await sender.disconnect()
             await reader.aclose()
+            close_all_thread_connections()
+            if records:
+                write_sanitized_report(
+                    evidence / "pr_b_receipt_edges.json",
+                    {"group": "unknown_receipt_edges", "records": records},
+                    _forbidden_secrets(cfg),
+                )
 
-    write_sanitized_report(
-        evidence / "pr_b_receipt_edges.json",
-        {"group": "unknown_receipt_edges", "records": records},
-        _forbidden_secrets(cfg),
-    )
     assert all(r["duplicate_count"] == 0 for r in records)
 
 
 async def _run_production_arm(
-    cfg: dict[str, Any], host: str, arm_name: str, flags: dict[str, str], evidence: Path
+    cfg: Any, host: str, arm_name: str, flags: dict[str, str], evidence: Path, scratch_root: Path
 ) -> dict[str, Any]:
-    scratch_root = env_gate.resolve_scratch_dir()
     created_ids: list[int] = []
     arm_records: list[dict[str, Any]] = []
     crashed = False
@@ -805,7 +829,8 @@ async def _run_production_arm(
         api: LiveApiClient | None = None
         try:
             await reader.connect()
-            watermark = await reader.max_message_id(cfg["target"])
+            target_entity = await reader.resolve_chat(cfg["target"])
+            watermark = await reader.max_message_id(target_entity)
             server.start()
             server.wait_ready()
             api = LiveApiClient(server.base_url)
@@ -852,7 +877,7 @@ async def _run_production_arm(
             elapsed = time.monotonic() - t0
 
             inv = inventory_for(scratch / "tg_service.db", task_id)
-            msgs = await reader.collect_messages_after(cfg["target"], watermark)
+            msgs = await reader.collect_messages_after(target_entity, watermark)
             created_ids.extend(int(m.id) for m in msgs)
             audit = verify_target_messages(
                 msgs,
@@ -901,9 +926,10 @@ async def _run_production_arm(
                 crashed=crashed,
             )
             await reader.aclose()
+            close_all_thread_connections()
 
 
-async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
+async def test_pr_b_production_artifact_compare(pr_b_config, tmp_dir) -> None:
     """Production-artifact acceptance (#102): unmodified LiveServer, zero fault injection."""
     cfg = pr_b_config
     if not cfg["pikpak_dir"]:
@@ -928,7 +954,10 @@ async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
             },
         ),
     )
-    arm_reports = [await _run_production_arm(cfg, host, name, flags, evidence) for name, flags in arms]
+    arm_reports = [
+        await _run_production_arm(cfg, host, name, flags, evidence, Path(tmp_dir) / f"scratch_prod_{name}")
+        for name, flags in arms
+    ]
     write_sanitized_report(
         evidence / "pr_b_production_artifact.json",
         {"group": "production_artifact", "arms": arm_reports},

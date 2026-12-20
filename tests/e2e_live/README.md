@@ -58,7 +58,16 @@ uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline 
 
 实网入口会在读取测试配置或打开专用 Session 前检查文件权限。权限过宽时停止，保留原文件和权限。请将配置、会话、样本和证据放在被忽略的私有位置。合成媒体样本不逐个检查访问控制列表，离线示例配置仅供虚构数据使用。
 
-新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块实验独立验证，默认关闭。
+新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py tests/core/test_pr_b_harness_offline.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块与上传输入复用默认保持关闭（`PIKPAK_FMP4_PREFIX_REPAIR=false`、`PIKPAK_FMP4_REUSE_INPUT=false`）。
+
+### PR B（#102）精准补块、输入复用与未知回执实测套件
+
+- 入口为 `tests/e2e_live/test_pr_b_recovery.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_PR_B_APPROVED=1` 并显式传入 `--e2e-config`），普通 CI 默认跳过。
+- 复用组件：
+  - `tests/e2e_live/harness/target_verify.py`：独立目标频道消息核对（零重复、零越界消息）与原始 Document（`thumb=None`）SHA-256 / `ffprobe` / `ffmpeg -xerror` 解码与拖动校验，供 PR B 与 PR C 共用。
+  - `tests/e2e_live/harness/rpc_faults.py`：仅隔离测试进程内的 `MTProtoSender.send` / `TelegramClient._call` 线级 RPC 遥测与故障注入，将原始块、补发块、封面、组装、发送、编辑与回读分项计数并计入 Telethon 内部重试。
+- 自启未注入正式服务对比（`test_pr_b_production_artifact_compare`）使用 `server_proc.LiveServer(..., feature_flags=...)` 的官方 `PIKPAK_FMP4_*` 白名单，从空白 scratch 库冷启动时须在 `tests/e2e_live/.env` 同时填写与 `sender.session` 匹配的 `E2E_SENDER` 与 `E2E_TG_DEFAULT_PHONE`。未设置 `E2E_PIKPAK_TOKEN` 时，`scratch_env` 亦支持从隔离私有目录 `tests/e2e_live/private/pikpak/` 快照白名单凭证（不读写 `~/.pikpak`）。
+- 自然缺失观察档位通过进程环境变量 `E2E_PR_B_DELAY_TIERS_S` 控制（默认 `0`）。发现重复发布、媒体损坏、越权或未决状态丢失时，测试中止清理并将 scratch 数据库（含 `-wal`/`-shm`）与服务日志保留至私有证据目录。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 

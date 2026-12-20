@@ -485,16 +485,19 @@ class _StreamRunState:
     caught_control: str | None = None
 
 
-async def _verify_delivered_doc_reuse(client: Any, peer_id: int, msg: Any) -> bool:
-    """Confirm an already-delivered Document can be directly reused in an edit without re-uploading."""
-    doc = getattr(msg, "document", None)
-    if doc is None or not getattr(msg, "id", 0):
+async def _verify_delivered_doc_reuse(client: Any, peer_id: int, msg_id: int) -> bool:
+    """Confirm an already-delivered Document can be directly reused by sender without re-uploading."""
+    if msg_id <= 0:
         return False
     peer = await client.get_input_entity(peer_id)
+    own_msg = await client.get_messages(peer, ids=int(msg_id))
+    doc = getattr(own_msg, "document", None)
+    if doc is None:
+        return False
     media_ref = types.InputMediaDocument(types.InputDocument(doc.id, doc.access_hash, doc.file_reference))
-    edited_caption = f"{msg.message or ''}\n[reuse-ok]"
-    await client(functions.messages.EditMessageRequest(peer, int(msg.id), message=edited_caption, media=media_ref))
-    refreshed = await client.get_messages(peer, ids=int(msg.id))
+    edited_caption = f"{own_msg.message or ''}\n[reuse-ok]"
+    await client(functions.messages.EditMessageRequest(peer, int(msg_id), message=edited_caption, media=media_ref))
+    refreshed = await client.get_messages(peer, ids=int(msg_id))
     return bool(
         refreshed
         and refreshed.message == edited_caption
@@ -576,7 +579,7 @@ async def _audit_and_verify_stream_output(
                 )
             )
     if verify_doc_reuse and len(delivered_rows) == 1 and delivered_rows[0].mid in by_id:
-        doc_reuse_ok = await _verify_delivered_doc_reuse(active_client, peer_id, by_id[delivered_rows[0].mid])
+        doc_reuse_ok = await _verify_delivered_doc_reuse(active_client, peer_id, delivered_rows[0].mid)
     return audit, media_checks, verification_bytes, doc_reuse_ok
 
 
@@ -966,7 +969,11 @@ def _build_stream_record(
         natural_missing_observed=(
             bool(state.missing_indices) if fault_kind.startswith("artificial_delay") or fault_kind == "none" else False
         ),
-        sample_insufficient=(not state.missing_indices and fault_kind.startswith("artificial_delay")),
+        sample_insufficient=(
+            not state.missing_indices
+            and group == "prefix_repair"
+            and (fault_kind == "none" or fault_kind.startswith("artificial_delay"))
+        ),
         peak_prefix_cache_bytes=state.peak_cache_bytes,
         outcome="pass" if passed else "fail",
         notes=notes,

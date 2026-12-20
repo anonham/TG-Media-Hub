@@ -82,6 +82,8 @@ graph TD
 
 #102–#105 每轮先确认测试账号、专用会话、权限、样本范围、独立频道、预检、停机窗口、预算、干预及清理对象。旧测试默认跳过，必须显式指定进程开关、`--e2e-config` 和获授权的具体节点。自启新建 scratch、关闭库内自动恢复并拒绝旧任务，attach 无法证明隔离而拒绝接入。先持久化本轮回执再清除任务。未决、迟到或有依赖时保留现场，按账本独立重试清理。KEEP_MSGS 仍会清理旧套件任务行。不得顺带运行归档、删除账号或自动恢复用例。
 
+PR B（#102）已提供受控实测套件 `tests/e2e_live/test_pr_b_recovery.py`（需显式 `E2E_LIVE=1`、`E2E_PR_B_APPROVED=1` 与 `--e2e-config`）、离线全栈回归 `tests/core/test_pr_b_harness_offline.py` 及可供 PR C 复用的目标频道与原件核对工具 `tests/e2e_live/harness/target_verify.py`；正式产物对比与故障注入分别落盘脱敏报告，生产默认值维持关闭。
+
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。
 

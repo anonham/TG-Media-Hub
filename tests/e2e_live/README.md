@@ -67,10 +67,10 @@ uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline 
   - `tests/e2e_live/harness/target_verify.py`：独立目标频道消息核对（零重复、零越界消息）与原始 Document（`thumb=None`）SHA-256 / `ffprobe` / `ffmpeg -xerror` 解码与拖动校验，供 PR B 与 PR C 共用。
   - `tests/e2e_live/harness/rpc_faults.py`：仅隔离测试进程内的 `MTProtoSender.send` / `TelegramClient._call` 线级 RPC 遥测与故障注入，将原始块、补发块、封面、组装、发送、编辑与回读分项计数并计入 Telethon 内部重试。
 - `test_pr_b_production_artifact_compare` 以 pytest 解释器启动未注入的源码服务，仅接受单个已授权的隔离样本，预期交付第 1、2 卷。两组核对文件 ID、名称和大小，禁止额外捕获。报告为 `uninstrumented-source`。单独的无开发依赖启动检查无法证明发布使用了同一依赖环境。B7 零延迟组保留上传钩子，归入 `instrumented-control`，不得与未注入组混算。
-- 冷启动时使用测试专用的 `E2E_SENDER` 和 `E2E_TG_DEFAULT_PHONE`。未设置 `E2E_PIKPAK_TOKEN` 时，允许从隔离目录 `tests/e2e_live/private/pikpak/` 读取白名单凭证，不接触用户主目录。PR B 拒绝启用暂存、覆盖暂存频道或发送者。
+- 冷启动时使用测试专用的 `E2E_SENDER` 和 `E2E_TG_DEFAULT_PHONE`。仅源码服务对照组显式选择复制凭据。该组每次启动独立生成 API Key 和 2FA 凭据。未设置 `E2E_PIKPAK_TOKEN` 时，允许从隔离目录 `tests/e2e_live/private/pikpak/` 读取白名单凭证，不接触用户主目录。PR B 拒绝启用暂存、覆盖暂存频道或发送者。
 - 按批准的范围设置正整数 `E2E_MAX_BYTES`、`E2E_MAX_SECONDS`、`E2E_MAX_MESSAGES`。有编辑时另设 `E2E_MAX_EDITS`。同一 pytest 调用中的所有 PR B 组共享额度。插桩组在发送分块、补块、封面、发帖及编辑前计入尝试，原件按每次下载前声明的大小预留。未知结果不退款。预算单位为应用净荷，不包括协议开销。进程变量 `E2E_PR_B_DELAY_TIERS_S` 默认 0，额外延迟必须在授权时间内。
-- 未注入源码服务每组提交前预留两条消息以及 `E2E_PR_B_ARM_BYTES` 字节，默认 0 不允许提交。预留量必须覆盖源读、上传、封面及重试。轮询和退出时检查已输出的分卷日志，超额或数据不完整即停止。外部控制器无法在子进程每个 RPC 前限额，也无法撤回在途请求。若授权要求链路流量硬上限，应使用独立限流环境。预留与实测净荷分列，勿直接相加。
-- 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
+- 未注入源码服务根据账号档位、分卷阈值和 90% 安全余量筛选双卷 MP4，每组提交前预留六条消息（两卷各允许二分及一张目录卡）以及 `E2E_PR_B_ARM_BYTES` 字节，默认 0 不允许提交。预留量必须覆盖源读、上传、封面及重试。轮询和退出时检查已输出的分卷日志，超额或数据不完整即停止。外部控制器无法在子进程每个 RPC 前限额，也无法撤回在途请求。若授权要求消息或流量硬上限且无独立强制限制，禁止运行源码对照。预留与实测净荷分列，勿直接相加。
+- 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。缺少 approved.json 时，先停止所有写入并人工核对原库和回执暂存库。仅当任务已结算且无未决项，才可用 Trial.reconcile(root, db, scope, approved, reader, quiescent=True) 重建批准。approved 是独立核准的完整 new 回执到消息正文 UTF-8 SHA-256 的映射。该步骤不删除消息。缺少已结算历史的控制帖保留人工处理。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
 - 完整验收按预期卷集合核对。负对照分别检查留置、暂停、取消状态。下载校验按卷、上传代次、文档 ID 关联同一次输出。报告的额外主流运行次数不等于源重读字节，复用估算仅在同一上传输入重新组装成功时记录，不代表净流量收益。B10 为同进程重连，完整进程重启仍待验证。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）

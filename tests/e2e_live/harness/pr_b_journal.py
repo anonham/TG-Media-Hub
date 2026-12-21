@@ -33,7 +33,7 @@ def _matches(row: Receipt, msg: Any) -> bool:
 class Trial:
     """One private journal per scenario. Only audited sends can become cleanup candidates."""
 
-    def __init__(self, root: Path, db: Path, scope: Scope, watermark: int):
+    def __init__(self, root: Path, db: Path, scope: Scope, watermark: int, *, service=False):
         self.scope, self.db, self.watermark = scope, db, watermark
         self.root = root / secrets.token_hex(12)
         private_dir(self.root, exclusive=True)
@@ -41,7 +41,32 @@ class Trial:
         self.approved: dict[Receipt, str] = {}
         self.ledger: RoundLedger | None = None
         self.done: set[int] = set()
-        replace_record(self.root / "scope.json", dict(scope=asdict(scope), watermark=watermark, db=str(db)))
+        replace_record(
+            self.root / "scope.json", dict(scope=asdict(scope), watermark=watermark, db=str(db), service=service)
+        )
+
+    @classmethod
+    async def reconcile(
+        cls, root: Path, db: Path, scope: Scope, approved: dict[Receipt, str], reader: Any, *, quiescent: bool
+    ):
+        """Reconstruct missing approval from settled history and independently verified caption hashes. Never delete."""
+        binding, rows = _reconciliation_rows(root, db, scope, approved, quiescent)
+        entity = await reader.resolve_chat(scope.target)
+        msgs = await reader.get_messages(entity, [r.mid for r in rows])
+        if len(msgs) != len(rows) or any(
+            not _matches(r, m) or _fingerprint(m) != approved[replace(r, run=scope.run, kind="new")]
+            for r, m in zip(rows, msgs, strict=True)
+        ):
+            raise RuntimeError("Independent readback mismatch")
+        self = cls.__new__(cls)
+        self.root, self.db, self.scope, self.watermark = root, db, scope, binding["watermark"]
+        self.observed = set()
+        sends = root / "sends.jsonl"
+        if sends.exists():
+            self.observed = {json.loads(line)["mid"] for line in read_private_input(sends).splitlines()}
+        self.approved, self.done, self.ledger = {}, set(), None
+        self.confirm(rows, msgs, service=binding.get("service") is True, reopening=True)
+        return self
 
     @classmethod
     def resume(cls, root: Path, db: Path, scope: Scope, approved: set[Receipt]):
@@ -87,7 +112,7 @@ class Trial:
             append_record(self.root / "sends.jsonl", {"mid": mid})
             self.observed.add(mid)
 
-    def confirm(self, rows: list[Receipt], msgs: list[Any], *, service=False, setup=False) -> None:
+    def confirm(self, rows: list[Receipt], msgs: list[Any], *, service=False, setup=False, reopening=False) -> None:
         s = self.scope
         by_id = {m.id: m for m in msgs}
         ids = {r.mid for r in rows}
@@ -108,7 +133,9 @@ class Trial:
             ):
                 raise RuntimeError("Unverified or foreign delivery")
         if not setup:
-            self.ledger = RoundLedger(self.root / "receipts", self.db, s)
+            self.ledger = RoundLedger(
+                self.root / "receipts", self.db, s, resume=reopening and (self.root / "receipts").exists()
+            )
             report = self.ledger.snapshot()
             if report.status != "completed" or report.holds:
                 raise RuntimeError("Delivery is not settled")
@@ -179,9 +206,9 @@ class Trials:
         self.root, self.db, self.target, self.sender = root, db, target, sender
         self.items: list[Trial] = []
 
-    def begin(self, watermark: int, task: str = "", account: int = 1) -> Trial:
+    def begin(self, watermark: int, task: str = "", account: int = 1, *, service=False) -> Trial:
         scope = Scope(self.root.name, task or "prb_" + secrets.token_hex(12), account, self.sender, self.target)
-        trial = Trial(self.root, self.db, scope, watermark)
+        trial = Trial(self.root, self.db, scope, watermark, service=service)
         self.items.append(trial)
         return trial
 
@@ -197,3 +224,28 @@ class Trials:
             else:
                 # Intentional holds (cancel, pause, manual release) remain available privately.
                 (self.db.parent / "retain").touch()
+
+
+def _reconciliation_rows(root, db, scope, approved, quiescent):
+    private_dir(root)
+    binding = json.loads(read_private_input(root / "scope.json"))
+    if (
+        not quiescent
+        or not approved
+        or not db.is_file()
+        or binding["db"] != str(db)
+        or binding["scope"] != asdict(scope)
+        or (root / "approved.json").exists()
+    ):
+        raise ValueError("Invalid reconciliation scope or existing approval")
+    report = inventory_for(db, scope.task)
+    rows = [r for r in report.rows if r.kind in ("message", "card")]
+    expected = {replace(r, run=scope.run, kind="new") for r in rows}
+    if (
+        report.status != "completed"
+        or report.holds
+        or expected != set(approved)
+        or any(has_other_owner(db, scope.task, r.peer, r.mid) for r in rows)
+    ):
+        raise RuntimeError("Unsettled or conflicting receipts")
+    return binding, rows

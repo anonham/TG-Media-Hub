@@ -24,6 +24,8 @@ class RoundBudget:
         self.arm_bytes = int(os.environ.get("E2E_PR_B_ARM_BYTES", "0"))
         self.stopped = False
         self.sample = None
+        self.reason = None
+        self.phase = "scenario"
 
     def remaining(self):
         self.reserve()
@@ -73,14 +75,24 @@ class RoundBudget:
                 "edit_limit": self.edit_limit,
                 "per_service_arm_bytes": self.arm_bytes,
                 "stopped": self.stopped,
+                "reason": self.reason,
             },
         )
 
     def __enter__(self):
+        self.phase = "scenario"
         self.token = _current.set(self)
         return self
 
     def __exit__(self, kind, value, tb):
+        if kind or self.stopped:
+            if (self.meter.root / "STOP").exists() or (self.meter.root.parent / "STOP").exists():
+                self.reason = "operator_stop"
+            elif self.stopped or isinstance(value, (Stop, TimeoutError)):
+                self.reason = "budget_or_timeout"
+            else:
+                self.reason = self.phase + "_failure"
+            self.stopped = True
         _current.reset(self.token)
         self.save()
 

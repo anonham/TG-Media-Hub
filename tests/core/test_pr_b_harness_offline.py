@@ -1065,6 +1065,7 @@ async def test_simulated_acceptance_groups(group, monkeypatch, tmp_path, synth_b
         async with AsyncExitStack() as stack:
             yield tmp_path, sender, reader, await sender.get_input_entity(PEER_ID), trials, records, stack
         # A failed delete with the post still present must remain recoverable.
+        await _check_reconciliation(trials, reader)
         reader.delete_messages = AsyncMock(side_effect=TimeoutError("still present"))
         for i, trial in enumerate(trials.items):
             if not trial.approved:
@@ -1145,13 +1146,15 @@ def round_budget(tmp_path, monkeypatch):
     return RoundBudget(root)
 
 
-async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget):
+@pytest.mark.parametrize("mode", ["direct", "delay", "drop_response_after_server"])
+async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget, mode):
     from e2e_live.acceptance import Stop
     from e2e_live.harness.pr_b_budget import reserve_download
 
     server = FakeMtprotoServer()
     client = FakeTelethonClient(server)
-    with round_budget, RpcInterceptor(sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient):
+    rules = [] if mode == "direct" else [FaultRule("raw_part", mode, match_calls=(2,))]
+    with round_budget, RpcInterceptor(rules, sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient) as ic:
         reserve_download(NS(size=97))
         await client(functions.upload.SaveBigFilePartRequest(7, 0, 1, b"123"))
         with pytest.raises(Stop):
@@ -1159,6 +1162,7 @@ async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget):
         with pytest.raises(Stop):
             round_budget.reserve()
     assert 8 not in server.parts
+    assert (ic.summary().raw_part_rpcs, ic.summary().raw_part_sent_bytes, ic.summary().server_errors) == (1, 3, [])
     assert (round_budget.meter.root / "reservations.json").is_file()
 
 
@@ -1269,6 +1273,7 @@ async def test_cleanup_failure_always_closes_clients_stops_group_and_writes_repo
     sender.disconnect.assert_awaited_once()
     reader.aclose.assert_awaited_once()
     assert cfg.stopped and (cfg.root / "pr_b_demo.json").is_file()
+    assert round_budget.stopped and round_budget.reason == "cleanup_failure"
 
 
 @pytest.mark.parametrize(
@@ -1380,3 +1385,41 @@ async def test_round_bounds_network_phases(monkeypatch, tmp_path, round_budget, 
     if phase != "setup":
         sender.disconnect.assert_awaited_once()
         reader.aclose.assert_awaited_once()
+
+
+async def _check_reconciliation(trials, reader):
+    for trial in trials.items:
+        if trial.ledger and trial.approved:
+            (trial.root / "approved.json").unlink()
+            with pytest.raises(RuntimeError, match="mismatch"):
+                await trial.reconcile(
+                    trial.root,
+                    trial.db,
+                    trial.scope,
+                    dict.fromkeys(trial.approved, "invalid"),
+                    reader,
+                    quiescent=True,
+                )
+            await trial.reconcile(trial.root, trial.db, trial.scope, trial.approved, reader, quiescent=True)
+            break
+
+
+@pytest.mark.parametrize("delay", ["-1", "nan", "inf", "invalid", ""])
+def test_invalid_delays_rejected_before_setup(monkeypatch, delay):
+    from e2e_live import test_pr_b_recovery as suite
+
+    monkeypatch.setattr(suite.env_gate, "is_enabled", lambda: True)
+    monkeypatch.setattr(suite.env_gate, "require_channel", lambda _: str(PEER_ID))
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    for k, v in {
+        "PR_B_APPROVED": "1",
+        "PR_B_DELAY_TIERS_S": delay,
+        "TG_API_ID": "1",
+        "TG_API_HASH": "dummy",
+        "SENDER": "123",
+    }.items():
+        monkeypatch.setenv("E2E_" + k, v)
+    monkeypatch.setattr(suite, "_evidence_root", lambda: pytest.fail("unexpected setup"))
+    with pytest.raises(ValueError, match=r"Invalid assembly delays|could not convert string"):
+        suite._require_pr_b_approval()

@@ -219,7 +219,9 @@ async def _fault_group(cfg, monkeypatch, label, group):
                 yield scratch, sender, reader, peer, trials, records, senders
             close_all_thread_connections()
             cfg.budget.reserve()
+            cfg.budget.phase = "cleanup"
             await trials.cleanup(reader, keep=env_gate.keep_messages())
+            cfg.budget.phase = "scenario"
 
 
 def _bind_isolated_db(scratch_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -806,15 +808,7 @@ async def _run_production_arm(
             db = scratch / "tg_service.db"
             account = scratch_env.verified_account(db)
             chosen = _authorized_sample(api, cfg["pikpak_dir"])
-            from contextlib import closing
-
-            from e2e_live.harness.db_readonly import connect_ro
-
-            with closing(connect_ro(db)) as conn:
-                (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
-            tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
-            cfg.budget.reserve_arm(chosen, limit_mib=int(server.child_env_snapshot[tier]))
-
+            _reserve_source(cfg, server, db, account, chosen)
             t0 = time.monotonic()
             submit = api.post(
                 "/api/pikpak/publish",
@@ -844,7 +838,7 @@ async def _run_production_arm(
             submit.raise_for_status()
             task_id = str(submit.json()["task_id"])
             trials = Trials(evidence, db, cfg["target"], cfg["sender"])
-            trial = trials.begin(watermark, task_id, account)
+            trial = trials.begin(watermark, task_id, account, service=True)
 
             def check_usage():
                 logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
@@ -889,7 +883,9 @@ async def _run_production_arm(
             check_service_arm(result)
             trial.confirm([r for r in inv.rows if r.kind == "message"], msgs, service=True)
             cfg.budget.reserve()
+            cfg.budget.phase = "cleanup"
             await trials.cleanup(reader, keep=env_gate.keep_messages())
+            cfg.budget.phase = "scenario"
             return result
 
 
@@ -933,3 +929,14 @@ async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
         _forbidden_secrets(cfg),
     )
     assert all(a["task_status"] == "completed" and a["target_audit"]["ok"] for a in arm_reports)
+
+
+def _reserve_source(cfg, server, db, account, chosen):
+    from contextlib import closing
+
+    from e2e_live.harness.db_readonly import connect_ro
+
+    with closing(connect_ro(db)) as conn:
+        (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
+    tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
+    cfg.budget.reserve_arm(chosen, limit_mib=int(server.child_env_snapshot[tier]))

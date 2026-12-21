@@ -227,6 +227,15 @@ def _accumulate_event(out: RpcSummary, ev: RpcEvent, interceptions: set[str], se
         setattr(out, attr, getattr(out, attr) + 1)
 
 
+def _reserve_event(event):
+    try:
+        reserve_wire(event.category, event.payload_bytes)
+    except Exception as exc:
+        event.server_outcome = "not_sent"
+        event.local_outcome = f"error:{type(exc).__name__}"
+        raise
+
+
 class RpcInterceptor:
     """Context manager recording wire-level RPCs and applying declarative faults."""
 
@@ -426,7 +435,7 @@ class RpcInterceptor:
                 while remaining > 0:
                     await asyncio.sleep(remaining)
                     remaining = deadline - time.monotonic()
-            reserve_wire(event.category, event.payload_bytes)
+            _reserve_event(event)
             res = await orig_send(sender, request, ordered=ordered)
         except asyncio.CancelledError:
             event.local_outcome = "error:CancelledError"
@@ -434,7 +443,8 @@ class RpcInterceptor:
                 outer.cancel()
             raise
         except BaseException as exc:
-            event.server_outcome = f"server_rejected:{type(exc).__name__}"
+            if event.server_outcome != "not_sent":
+                event.server_outcome = f"server_rejected:{type(exc).__name__}"
             event.local_outcome = f"error:{type(exc).__name__}"
             if not outer.done():
                 outer.set_exception(exc)
@@ -482,7 +492,7 @@ class RpcInterceptor:
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)
         if matched is not None:
             return self._apply_fault(matched, event, sender, orig_send, request, inner, ordered)
-        reserve_wire(event.category, event.payload_bytes)
+        _reserve_event(event)
         fut = orig_send(sender, request, ordered=ordered)
         self._attach_observer(fut, event)
         return fut

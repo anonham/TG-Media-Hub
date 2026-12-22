@@ -24,7 +24,7 @@ class Scope:
 class RoundLedger:
     """One private journal per authorized task. Resume requires the identical scope and scratch."""
 
-    def __init__(self, root: Path, db: Path, scope: Scope, *, resume=False):
+    def __init__(self, root: Path, db: Path, scope: Scope, *, resume=False, repair_init=False):
         if root.resolve().is_relative_to(db.parent.resolve()) or not db.is_file():
             raise ValueError("Evidence must survive scratch removal")
         if not all((scope.run, scope.task, scope.account, scope.sender, scope.target)) or scope.stage == scope.target:
@@ -37,11 +37,17 @@ class RoundLedger:
         if not resume:
             root.mkdir(mode=0o700, parents=True, exist_ok=False)
             sync_dir(root.parent)
-        elif not self.journal.is_file():
+        elif not repair_init and not self.journal.is_file():
             raise ValueError("Missing journal")
         private_dir(root)
-        with self._writer(initialize=not resume):
-            if not resume:
+        with self._writer(initialize=not resume or repair_init):
+            if resume and repair_init:
+                if self.journal.is_file():
+                    self._load()
+                    return
+                if any(p != self.lock for p in root.iterdir()):
+                    raise ValueError("Unexpected evidence in incomplete ledger")
+            if not resume or repair_init:
                 self.data = dict(binding=self.binding, observations={}, done=[], conflict=False, retiring=[])
                 self._commit()
 
@@ -54,11 +60,14 @@ class RoundLedger:
         check_file(self.lock)
         with SingleInstanceLock(str(self.lock)):
             if not initialize:
-                check_file(self.journal)
-                self.data = json.loads(self.journal.read_text(encoding="utf-8"))
-                if self.data["binding"] != self.binding:
-                    raise ValueError("Wrong round")
+                self._load()
             yield
+
+    def _load(self):
+        check_file(self.journal)
+        self.data = json.loads(self.journal.read_text(encoding="utf-8"))
+        if self.data["binding"] != self.binding:
+            raise ValueError("Wrong round")
 
     def _commit(self):
         replace_record(self.journal, self.data)

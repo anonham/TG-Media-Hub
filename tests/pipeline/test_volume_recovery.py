@@ -3156,3 +3156,68 @@ async def test_receipt_capacity_preserves_reviewed_retry(case, monkeypatch):
     assert first_volume()["request"] == original["request"]
     assert sorted((await case.run()).message_ids) == list(range(100, 105))
     assert case.client.requests[-1].random_id == original["pending"]["random_id"]
+
+
+async def test_prefix_repair_handles_file_part_0_missing_with_exact_cached_part0(case, fault):
+    fault.streams.clear()
+    part0_bytes = b"ftyp_moov_sidx_patched_part0"
+    orig_stream = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+
+    async def stream_with_part0(self, **kw):
+        res = await orig_stream(self, **kw)
+        self.prefix_cache[0] = part0_bytes
+        return res
+
+    fault.assembly_errors = [errors.FilePart0MissingError(None)]
+    orig_method = pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram
+    pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram = stream_with_part0
+    try:
+        result = await case.run()
+    finally:
+        pipe.ZeroDiskFmp4StreamUploader.stream_to_telegram = orig_method
+    assert result.message_ids == [100]
+    assert len(fault.repairs) == 1
+    req = fault.repairs[0]
+    assert (req.file_id, req.file_part, req.file_total_parts, req.bytes) == (fault.file.id, 0, 24, part0_bytes)
+    assert fault.streams[0].prefix_cache is None
+
+
+async def test_prefix_cache_rejects_index_8_and_bounds_memory(case, monkeypatch):
+    import time
+
+    from app.config import settings
+    from app.core.pipeline.engines.pikpak import fmp4
+
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_PREFIX_REPAIR", True)
+    uploader = pipe.ZeroDiskFmp4StreamUploader(client=AsyncMock())
+    uploader.prefix_cache = {i: bytes([i]) * pipe.PART_SIZE for i in range(8)}
+    assert sum(len(v) for v in uploader.prefix_cache.values()) == 8 * pipe.PART_SIZE
+    file = types.InputFileBig(uploader.file_id, 24, "clip.mp4")
+    plan = Fmp4PartPlan(1, 1, 0, 40, 40, file.name)
+    stage = AsyncMock(side_effect=errors.FilePartMissingError(None, capture=8))
+    with pytest.raises(pipe.PartTtlExpiredError, match="uncached_part"):
+        await fmp4._stage_with_prefix_repair(stage, uploader, file, {}, case.ctx, plan, time.monotonic(), False)
+    stage.assert_awaited_once()
+    uploader.client.assert_not_awaited()
+    assert uploader.prefix_cache is None
+
+
+async def test_cancelled_reviewed_operation_never_initiates_new_send(case):
+    from app.models.task import ReconcilePartRequest
+
+    case.client.hidden = True
+    case.client.action = TimeoutError()
+    assert (await case.run()).pending_volumes == ["1"]
+    Repo.update_status("task", "failed")
+    preview = await TaskLifecycleService.get_unconfirmed_parts("task")
+    await TaskLifecycleService.reconcile_part(
+        "task",
+        ReconcilePartRequest(
+            file_id="f", part_index=1, volume_key="1", msg_id=None, expected_updated_at=preview.updated_at
+        ),
+    )
+    requests_before = len(case.client.requests)
+    case.ctx.is_cancelled = lambda: True
+    with pytest.raises(UploadCancelledError):
+        await case.run()
+    assert len(case.client.requests) == requests_before

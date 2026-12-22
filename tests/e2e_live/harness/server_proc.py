@@ -1,15 +1,25 @@
 """Start only a fresh loopback instance with an explicit environment allowlist."""
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import env_gate, scratch_env
+
+_PRODUCTION_FEATURE_FLAGS = frozenset(
+    {
+        "PIKPAK_FMP4_PREFIX_REPAIR",
+        "PIKPAK_FMP4_REUSE_INPUT",
+        "PIKPAK_FMP4_STAGING",
+    }
+)
 
 _READY_ENDPOINT = "/api/settings"
 _STDOUT_CAPTURE = "server_stdout.log"
@@ -26,7 +36,13 @@ def find_free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
+def child_env(
+    data_dir: Path,
+    port: int,
+    host: str,
+    *,
+    feature_flags: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Only explicit test credentials and scratch-local paths reach the server."""
     env = env_gate.isolated_env()
     for key in ("TG_API_ID", "TG_API_HASH", "TG_BOT_TOKENS", "TG_DEFAULT_PHONE", "PIKPAK_TOKEN"):
@@ -57,17 +73,27 @@ def child_env(data_dir: Path, port: int, host: str) -> dict[str, str]:
             "RATE_LIMIT_PER_MINUTE": "0",
         }
     )
+    if feature_flags:
+        unknown = sorted(set(feature_flags) - _PRODUCTION_FEATURE_FLAGS)
+        if unknown:
+            raise ValueError(f"Disallowed server feature flags: {unknown}")
+        for key, value in feature_flags.items():
+            if value not in ("true", "false") or (key == "PIKPAK_FMP4_STAGING" and value != "false"):
+                raise ValueError("Disallowed PR B switch value")
+            env[key] = value
     if env_gate.capture_mode():
         # E2E-LIVE-17 前置: capture 取证三件套的服务器侧开关 (getenv 类配置, env 注入有效)
         env["E2E_CAPTURE_MODE"] = "true"
     return env
 
 
-def _probe_ready(base_url: str, timeout: float = 5.0) -> bool:
+def _probe_ready(base_url: str, timeout: float = 5.0, *, headers=None) -> bool:
     """就绪探测: 空代理 handler 显式绕过环境代理 (对齐仓库 trust_env=False 传输规约)。"""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"{base_url}{_READY_ENDPOINT}", timeout=timeout) as resp:
+        with opener.open(
+            urllib.request.Request(f"{base_url}{_READY_ENDPOINT}", headers=headers or {}), timeout=timeout
+        ) as resp:
             return resp.status == 200
     except (urllib.error.URLError, ConnectionError, OSError):
         return False
@@ -76,11 +102,20 @@ def _probe_ready(base_url: str, timeout: float = 5.0) -> bool:
 class LiveServer:
     """live harness 自起的真实服务器进程。"""
 
-    def __init__(self, data_dir: Path, port: int, host: str) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        port: int,
+        host: str,
+        *,
+        feature_flags: Mapping[str, str] | None = None,
+    ) -> None:
         address = env_gate.loopback_address(host)
         self.data_dir = data_dir
         self.port = port
         self.host = str(address)
+        self.headers: dict[str, str] = {}
+        self.feature_flags = dict(feature_flags) if feature_flags else None
         url_host = f"[{self.host}]" if address.version == 6 else self.host
         self.base_url = f"http://{url_host}:{port}"
         self.proc: subprocess.Popen[bytes] | None = None
@@ -89,7 +124,9 @@ class LiveServer:
 
     def start(self) -> None:
         scratch_env.check_empty(self.data_dir)
-        env = child_env(self.data_dir, self.port, self.host)
+        env = child_env(self.data_dir, self.port, self.host, feature_flags=self.feature_flags)
+        if self.feature_flags:
+            self.headers = _secure_arm(env)
         self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}
         with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(
@@ -105,10 +142,12 @@ class LiveServer:
         while time.monotonic() < deadline:
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"服务器进程提前退出 (code={self.proc.returncode})\n{self.log_tail()}")
-            if _probe_ready(self.base_url):
+            if _probe_ready(
+                self.base_url, headers=self.headers, timeout=min(5, max(0.001, deadline - time.monotonic()))
+            ):
                 scratch_env.verified_account(self.data_dir / "tg_service.db")
                 return
-            time.sleep(1.0)
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
         raise RuntimeError(f"服务器 {timeout}s 内未就绪\n{self.log_tail()}")
 
     def log_tail(self, limit: int = 4000) -> str:
@@ -126,6 +165,7 @@ class LiveServer:
                 # 必须整树击杀, 单纯 terminate 可能只杀启动器而遗留孤儿服务器 (R-1 风险面)
                 subprocess.run(
                     ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                    timeout=10,
                     capture_output=True,
                     check=False,
                 )
@@ -158,3 +198,18 @@ class ExternalServer:
 
     def stop(self) -> None:
         return
+
+
+def _secure_arm(env):
+    from unittest.mock import patch
+
+    from app.api.auth import issue_2fa_token
+    from app.config import settings
+
+    key, secret = secrets.token_urlsafe(48), secrets.token_urlsafe(48)
+    with patch.multiple(settings, API_KEY=key, SECRET_KEY=secret):
+        token = issue_2fa_token()
+    if not token:
+        raise RuntimeError("Missing private arm authentication")
+    env.update(API_KEY=key, SECRET_KEY=secret, CONSOLE_REQUIRE_API_KEY="true")
+    return {"X-API-Key": key, "X-2FA-Token": token}

@@ -16,6 +16,22 @@ logger = logging.getLogger(__name__)
 _FLOODWAIT_RETRIES = 3
 
 
+_CLOSE_SECONDS = 5.0
+
+
+async def bounded_close(close):
+    """Limit local teardown even if the round timeout has already fired."""
+    task = asyncio.ensure_future(close())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_CLOSE_SECONDS)
+        if not done:
+            raise TimeoutError("Client shutdown exceeded its grace period")
+        task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+
+
 class ChatUnresolvableError(RuntimeError):
     """裸 ID 在该会话 (含全量对话缓存重建后) 仍不可解析 —— 该账号不可见目标频道。"""
 
@@ -54,10 +70,13 @@ class TgReader:
             self._api_hash,
             device_model="tg-hub-e2e-live-reader",
         )
-        await client.connect()
-        if not await client.is_user_authorized():
-            await client.disconnect()
-            raise RuntimeError(f"session 未授权: {self._session_file} (测试会话状态异常)")
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise RuntimeError("Reader session is not authorized")
+        except BaseException:
+            await bounded_close(client.disconnect)
+            raise
         self._client = client
 
     async def mirror_capture(self, manifest: Path) -> None:
@@ -94,6 +113,8 @@ class TgReader:
                     raise
                 logger.warning("FloodWait %ss (第 %d 次退避): %s", exc.seconds, attempt + 1, fn)
                 await asyncio.sleep(exc.seconds + 1)
+
+        raise RuntimeError("FloodWait retries exhausted")
 
     async def resolve_chat(self, chat_ref: str) -> Any:
         """解析频道实体 (与 app/core/entity_resolver.resolve_entity 同机制): 先按
@@ -141,10 +162,7 @@ class TgReader:
     async def collect_messages_after(self, chat_ref: Any, mark: int, limit: int = 500) -> list[Any]:
         """收集水位之后产生的全部消息 (清理账本发现通道 + 产物形态断言)。"""
         await self.connect()
-        out: list[Any] = []
-        async for msg in self._client.iter_messages(chat_ref, limit=limit, min_id=mark):  # type: ignore[union-attr]
-            out.append(msg)
-        return out
+        return [msg async for msg in self._client.iter_messages(chat_ref, limit=limit, min_id=mark)]  # type: ignore[union-attr]
 
     async def collect_ids_after(self, chat_ref: Any, mark: int, limit: int = 500) -> list[int]:
         """collect_messages_after 的 id 简化形态 (清理账本登记用)。"""
@@ -179,10 +197,7 @@ class TgReader:
 
     async def iter_recent(self, chat_ref: Any, limit: int = 50) -> list[Any]:
         await self.connect()
-        out: list[Any] = []
-        async for msg in self._client.iter_messages(chat_ref, limit=limit):  # type: ignore[union-attr]
-            out.append(msg)
-        return out
+        return [msg async for msg in self._client.iter_messages(chat_ref, limit=limit)]  # type: ignore[union-attr]
 
     async def delete_messages(self, chat_ref: Any, msg_ids: list[int]) -> None:
         """清理通道: 仅删除账本登记的 msg_id (§3.2 清理动作口径), 非探测路径。"""

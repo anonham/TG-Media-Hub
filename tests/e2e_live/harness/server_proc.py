@@ -165,6 +165,7 @@ class LiveServer:
                 # 必须整树击杀, 单纯 terminate 可能只杀启动器而遗留孤儿服务器 (R-1 风险面)
                 subprocess.run(
                     ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                    timeout=10,
                     capture_output=True,
                     check=False,
                 )

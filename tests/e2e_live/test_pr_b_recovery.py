@@ -166,7 +166,7 @@ async def _open_sender(scratch_dir: Path, cfg: Any, *, model: str = "tg-hub-pr-b
         device_model=model,
     )
     async with AsyncExitStack() as stack:
-        stack.push_async_callback(sender_client.disconnect)
+        stack.push_async_callback(tg_reader_mod.bounded_close, sender_client.disconnect)
         await sender_client.connect()
         if not await sender_client.is_user_authorized():
             raise RuntimeError("Dedicated sender session is not authorized")
@@ -183,9 +183,9 @@ async def _open_isolated_clients(
     """Open dedicated sender and reader clients from the leased scratch directory."""
     async with AsyncExitStack() as stack:
         sender_client = await _open_sender(scratch_dir, cfg)
-        stack.push_async_callback(sender_client.disconnect)
+        stack.push_async_callback(tg_reader_mod.bounded_close, sender_client.disconnect)
         reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
-        stack.push_async_callback(reader.aclose)
+        stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
         await reader.connect()
         await reader.resolve_chat(cfg["target"])
         peer = await sender_client.get_input_entity(cfg["peer_id"])
@@ -212,9 +212,9 @@ async def _fault_group(cfg, monkeypatch, label, group):
             )
             stack.callback(close_all_thread_connections)
             sender, reader, peer, _ = await _open_isolated_clients(scratch, cfg)
-            stack.push_async_callback(reader.aclose)
+            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
             async with AsyncExitStack() as senders:
-                senders.push_async_callback(sender.disconnect)
+                senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
                 cfg.budget.reserve()
                 yield scratch, sender, reader, peer, trials, records, senders
             close_all_thread_connections()
@@ -469,9 +469,9 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
 
         async def reconnect_sender() -> TelegramClient:
             nonlocal sender
-            await sender.disconnect()
+            await tg_reader_mod.bounded_close(sender.disconnect)
             sender = await _open_sender(scratch, cfg, model="tg-hub-pr-b-sender-restarted")
-            senders.push_async_callback(sender.disconnect)
+            senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
             return sender
 
         async def release_first_assembly(tid: str, _c: Any) -> str:
@@ -793,7 +793,7 @@ async def _run_production_arm(
         server = server_proc.LiveServer(scratch, server_proc.find_free_port(host), host, feature_flags=flags)
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
-            stack.push_async_callback(reader.aclose)
+            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
             stack.callback(server.stop)
             await reader.connect()
             target_entity = await reader.resolve_chat(cfg["target"])

@@ -16,6 +16,22 @@ logger = logging.getLogger(__name__)
 _FLOODWAIT_RETRIES = 3
 
 
+_CLOSE_SECONDS = 5.0
+
+
+async def bounded_close(close):
+    """Limit local teardown even if the round timeout has already fired."""
+    task = asyncio.ensure_future(close())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_CLOSE_SECONDS)
+        if not done:
+            raise TimeoutError("Client shutdown exceeded its grace period")
+        task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+
+
 class ChatUnresolvableError(RuntimeError):
     """裸 ID 在该会话 (含全量对话缓存重建后) 仍不可解析 —— 该账号不可见目标频道。"""
 
@@ -59,7 +75,7 @@ class TgReader:
             if not await client.is_user_authorized():
                 raise RuntimeError("Reader session is not authorized")
         except BaseException:
-            await client.disconnect()
+            await bounded_close(client.disconnect)
             raise
         self._client = client
 

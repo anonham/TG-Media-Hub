@@ -1161,6 +1161,7 @@ async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget, 
             await client(functions.upload.SaveBigFilePartRequest(8, 0, 1, b"4"))
         with pytest.raises(Stop):
             round_budget.reserve()
+    assert ic.summary().dropped_responses == 0
     assert 8 not in server.parts
     assert (ic.summary().raw_part_rpcs, ic.summary().raw_part_sent_bytes, ic.summary().server_errors) == (1, 3, [])
     assert (round_budget.meter.root / "reservations.json").is_file()
@@ -1485,3 +1486,61 @@ def test_ledger_interrupted_init(tmp_path):
     assert ledger.journal.is_file()
     with pytest.raises(ValueError, match="Wrong round"):
         RoundLedger(root, db, replace(scope, task="other"), resume=True, repair_init=True)
+
+
+@pytest.mark.parametrize("phase", ["before", "sleep", "shutdown", "sent"])
+async def test_delayed_cancellation_wire_boundary(phase):
+    started = asyncio.Event()
+
+    class Sender:
+        def send(self, *args, **kwargs):
+            started.set()
+            return asyncio.get_running_loop().create_future()
+
+    rule = FaultRule("raw_part", "delay", delay_s=0 if phase == "sent" else 5)
+    with RpcInterceptor([rule], sender_cls=Sender, hook_client_call=False) as ic:
+        f = Sender().send(functions.upload.SaveBigFilePartRequest(7, 0, 1, b"123"))
+        if phase == "sent":
+            await asyncio.wait_for(started.wait(), 1)
+        elif phase == "sleep":
+            await asyncio.sleep(0)
+        if phase != "shutdown":
+            f.cancel()
+        assert ic.summary().total_wire_rpcs == int(phase == "sent")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(f, 1)
+    assert started.is_set() == (phase == "sent")
+    assert ic.events[0].server_outcome == ("unknown" if phase == "sent" else "not_sent")
+
+
+async def test_body_failure_preserves_messages_and_bounds_disconnect(monkeypatch, tmp_path, round_budget):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from e2e_live import test_pr_b_recovery as suite
+
+    cfg = suite._PrBConfig.__new__(suite._PrBConfig)
+    cfg.root, cfg.budget, cfg.stopped = round_budget.meter.root, round_budget, False
+    cfg._data = {"sender": SENDER_ID, "target": str(PEER_ID), "api_hash": "test"}
+    sender, reader = AsyncMock(), AsyncMock()
+
+    async def stuck():
+        await asyncio.Event().wait()
+
+    sender.disconnect.side_effect = stuck
+    reader.aclose.side_effect = stuck
+    monkeypatch.setattr(suite.tg_reader_mod, "_CLOSE_SECONDS", 0.03)
+    monkeypatch.setattr(suite.scratch_env, "managed_scratch", lambda *a: nullcontext(tmp_path))
+    monkeypatch.setattr(suite, "_bind_isolated_db", lambda *a: tmp_path / "synthetic.db")
+    monkeypatch.setattr(suite, "_open_isolated_clients", AsyncMock(return_value=(sender, reader, None, 0)))
+    cleanup = AsyncMock()
+    monkeypatch.setattr(suite.Trials, "cleanup", cleanup)
+    monkeypatch.setattr(round_budget, "remaining", lambda: 0.03)
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError, match="grace period"):
+            async with suite._fault_group(cfg, monkeypatch, "demo", "demo"):
+                await asyncio.Event().wait()
+    cleanup.assert_not_awaited()
+    sender.disconnect.assert_awaited_once()
+    reader.aclose.assert_awaited_once()
+    assert cfg.stopped and (cfg.root / "pr_b_demo.json").is_file()

@@ -50,6 +50,7 @@ class RpcEvent:
     part_index: int | None
     total_parts: int | None
     payload_bytes: int
+    response_discarded: bool = False
     action: str = "none"
     interception: str = "none"
     delay_s: float = 0.0
@@ -206,7 +207,7 @@ def _accumulate_event(out: RpcSummary, ev: RpcEvent, interceptions: set[str], se
         out.artificial_dropped_parts.append(ev.part_index)
     elif ev.action == "delay":
         out.artificial_delay_s += ev.delay_s
-    elif ev.action == "drop_response_after_server":
+    elif ev.response_discarded:
         out.dropped_responses += 1
 
     if ev.server_outcome == "not_sent":
@@ -356,7 +357,13 @@ class RpcInterceptor:
     def _spawn_driver(self, outer: asyncio.Future[Any], coro: Any) -> asyncio.Future[Any]:
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def finished(driver):
+            self._tasks.discard(driver)
+            if driver.cancelled() and not outer.done():
+                outer.cancel()
+
+        task.add_done_callback(finished)
         outer.add_done_callback(lambda f: task.cancel() if f.cancelled() and not task.done() else None)
         return outer
 
@@ -399,6 +406,8 @@ class RpcInterceptor:
             fut = loop.create_future()
             fut.set_exception(err)
             return fut
+        if rule.action in ("delay", "drop_response_after_server"):
+            event.server_outcome = "not_sent"
         if rule.action == "delay":
             event.delay_s = float(rule.delay_s)
             event.interception = rule.label or f"artificial_delay:{rule.delay_s:.1f}s"
@@ -435,7 +444,10 @@ class RpcInterceptor:
                 while remaining > 0:
                     await asyncio.sleep(remaining)
                     remaining = deadline - time.monotonic()
+            if outer.cancelled():
+                raise asyncio.CancelledError
             _reserve_event(event)
+            event.server_outcome = "unknown"
             res = await orig_send(sender, request, ordered=ordered)
         except asyncio.CancelledError:
             event.local_outcome = "error:CancelledError"
@@ -452,6 +464,7 @@ class RpcInterceptor:
         self._record_result_ids(res, event)
         event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
         if drop:
+            event.response_discarded = True
             err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
             event.local_outcome = f"error:{type(err).__name__}"
             if not outer.done():

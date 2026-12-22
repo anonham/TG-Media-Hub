@@ -50,8 +50,7 @@ def bind(root, trials, *, response_id=None, quiescent=False):
     data = json.loads(read_private_input(root / "submit_pending.json"))
     payload = data["payload"]
     if (
-        (not quiescent
-        and not response_id)
+        (not quiescent and not response_id)
         or root.parent != trials.root
         or data["db"] != str(trials.db)
         or data["run"] != trials.root.name

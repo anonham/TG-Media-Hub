@@ -1423,3 +1423,65 @@ def test_invalid_delays_rejected_before_setup(monkeypatch, delay):
     monkeypatch.setattr(suite, "_evidence_root", lambda: pytest.fail("unexpected setup"))
     with pytest.raises(ValueError, match=r"Invalid assembly delays|could not convert string"):
         suite._require_pr_b_approval()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_submit_lost_response(tmp_path, count):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from e2e_live.harness import pr_b_submit
+    from e2e_live.harness.pr_b_journal import Trials
+
+    db = tmp_path / "db"
+    payload = dict(account_id=1, target_channel=str(PEER_ID), remote_files=[dict(file_id="sample")])
+    trials = Trials(tmp_path, db, str(PEER_ID), SENDER_ID)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(
+            "CREATE TABLE tg_accounts(id,user_id); CREATE TABLE task_queue(id,params_json,task_type,account_id);"
+        )
+        conn.execute("INSERT INTO tg_accounts VALUES(1,?)", (SENDER_ID,))
+
+        def insert(tid):
+            conn.execute("INSERT INTO task_queue VALUES(?,?,'pikpak_publish',1)", (tid, json.dumps(payload)))
+            conn.commit()
+
+        insert("old")
+
+        def post(*args, **kwargs):
+            assert list(tmp_path.glob("*/submit_pending.json"))
+            for n in range(count):
+                insert(str(n))
+            raise TimeoutError("lost")
+
+        api, server = Mock(), Mock()
+        api.post.side_effect = post
+        with pytest.raises(TimeoutError, match="lost"):
+            pr_b_submit.submit(api, server, trials, 100, payload, NS(remaining=lambda: 10))
+        api.post.assert_called_once()
+        server.stop.assert_called_once()
+        assert [t.scope.task for t in trials.items] == (["0"] if count == 1 else [])
+        assert len(list(tmp_path.glob("*/scope.json"))) == int(count == 1)
+
+
+def test_ledger_interrupted_init(tmp_path):
+    from e2e_live.harness.round_cleanup import RoundLedger, Scope
+
+    db = tmp_path / "scratch" / "db"
+    db.parent.mkdir()
+    db.touch()
+    scope = Scope("run", "task", 1, SENDER_ID, str(PEER_ID))
+    root = tmp_path / "receipts"
+    root.mkdir(mode=0o700)
+    extra = root / "inventory.jsonl"
+    extra.touch()
+    with pytest.raises(ValueError, match="Unexpected evidence"):
+        RoundLedger(root, db, scope, resume=True, repair_init=True)
+    assert extra.exists()
+    extra.unlink()
+    ledger = RoundLedger(root, db, scope, resume=True, repair_init=True)
+    assert ledger.journal.is_file()
+    with pytest.raises(ValueError, match="Wrong round"):
+        RoundLedger(root, db, replace(scope, task="other"), resume=True, repair_init=True)

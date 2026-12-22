@@ -33,10 +33,10 @@ def _matches(row: Receipt, msg: Any) -> bool:
 class Trial:
     """One private journal per scenario. Only audited sends can become cleanup candidates."""
 
-    def __init__(self, root: Path, db: Path, scope: Scope, watermark: int, *, service=False):
+    def __init__(self, root: Path, db: Path, scope: Scope, watermark: int, *, service=False, pending=None):
         self.scope, self.db, self.watermark = scope, db, watermark
-        self.root = root / secrets.token_hex(12)
-        private_dir(self.root, exclusive=True)
+        self.root = pending or root / secrets.token_hex(12)
+        private_dir(self.root, exclusive=pending is None)
         self.observed: set[int] = set()
         self.approved: dict[Receipt, str] = {}
         self.ledger: RoundLedger | None = None
@@ -134,7 +134,11 @@ class Trial:
                 raise RuntimeError("Unverified or foreign delivery")
         if not setup:
             self.ledger = RoundLedger(
-                self.root / "receipts", self.db, s, resume=reopening and (self.root / "receipts").exists()
+                self.root / "receipts",
+                self.db,
+                s,
+                resume=reopening and (self.root / "receipts").exists(),
+                repair_init=reopening,
             )
             report = self.ledger.snapshot()
             if report.status != "completed" or report.holds:

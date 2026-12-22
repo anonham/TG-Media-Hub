@@ -26,7 +26,7 @@ from app.config import settings
 from app.core.pipeline.placeholder import load_static_poster
 from app.db.database import close_all_thread_connections, init_db
 from app.db.task_repository import TaskQueueRepository
-from e2e_live.harness import env_gate, pikpak_probe, scratch_env, server_proc
+from e2e_live.harness import env_gate, pikpak_probe, pr_b_submit, scratch_env, server_proc
 from e2e_live.harness import tg_reader as tg_reader_mod
 from e2e_live.harness.api_client import LiveApiClient
 from e2e_live.harness.evidence import private_dir
@@ -810,35 +810,30 @@ async def _run_production_arm(
             chosen = _authorized_sample(api, cfg["pikpak_dir"])
             _reserve_source(cfg, server, db, account, chosen)
             t0 = time.monotonic()
-            submit = api.post(
-                "/api/pikpak/publish",
-                json={
-                    "account_id": account,
-                    "remote_files": [
-                        {
-                            "file_id": chosen["file_id"],
-                            "name": chosen["name"],
-                            "is_dir": False,
-                            "size_bytes": chosen.get("size_bytes") or 0,
-                            "parent_id": chosen["parent_id"],
-                        }
-                    ],
-                    "target_channel": cfg["target"],
-                    "split_strategy": "fmp4_universal",
-                    "oversize_policy": "split",
-                    "auto_cleanup_mode": "none",
-                    "force_republish": True,
-                    "upload_concurrency": 4,
-                    "upload_in_flight_per_connection": 2,
-                    "send_delay_seconds": 0.5,
-                    "send_placeholder_card": False,
-                },
-                timeout=min(60.0, cfg.budget.remaining()),
-            )
-            submit.raise_for_status()
-            task_id = str(submit.json()["task_id"])
+            payload = {
+                "account_id": account,
+                "remote_files": [
+                    {
+                        "file_id": chosen["file_id"],
+                        "name": chosen["name"],
+                        "is_dir": False,
+                        "size_bytes": chosen.get("size_bytes") or 0,
+                        "parent_id": chosen["parent_id"],
+                    }
+                ],
+                "target_channel": cfg["target"],
+                "split_strategy": "fmp4_universal",
+                "oversize_policy": "split",
+                "auto_cleanup_mode": "none",
+                "force_republish": True,
+                "upload_concurrency": 4,
+                "upload_in_flight_per_connection": 2,
+                "send_delay_seconds": 0.5,
+                "send_placeholder_card": False,
+            }
             trials = Trials(evidence, db, cfg["target"], cfg["sender"])
-            trial = trials.begin(watermark, task_id, account, service=True)
+            trial = pr_b_submit.submit(api, server, trials, watermark, payload, cfg.budget)
+            task_id = trial.scope.task
 
             def check_usage():
                 logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))

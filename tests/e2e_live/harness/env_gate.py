@@ -81,7 +81,7 @@ def base_url() -> str | None:
 
 def target_chat() -> str | None:
     """测试频道: 仅从显式测试配置读取 (不新造键)。"""
-    return os.environ.get("E2E_LIVE_TARGET_CHAT", "").strip() or os.environ.get("TEST_CHANNEL_LINK") or None
+    return os.environ.get("E2E_LIVE_TARGET_CHAT", "").strip() or os.environ.get("TEST_CHANNEL_LINK", "").strip() or None
 
 
 def sample_dir() -> Path | None:
@@ -121,7 +121,7 @@ DEFAULTS = {
     "E2E_MAX_SECONDS": 0,
     "E2E_MAX_MESSAGES": 0,
     "E2E_MAX_EDITS": 0,
-    "E2E_PR_B_ARM_BYTES": 0,
+    "E2E_SERVICE_ARM_BYTES": 0,
     "E2E_EVIDENCE_DIR": "",
     "E2E_INJECTION": "none",
     "E2E_LIVE_TARGET_CHAT": "",

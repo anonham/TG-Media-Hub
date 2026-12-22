@@ -14,9 +14,9 @@ if __package__:
     from .harness.evidence import private_dir, replace_record, sync_dir
 else:
     from harness.env_gate import load_config
-    from harness.evidence import private_dir, replace_record
+    from harness.evidence import private_dir, replace_record, sync_dir
 
-FEATURES = {"B": "prefix_repair", "C": "staging", "D": "continuous", "E": "reuse_input"}
+FEATURES = {"recovery": "prefix_repair", "staging": "staging", "volumes": "continuous", "batch": "reuse_input"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,8 @@ class Meter:
         self.count = Counters()
 
     def reserve(self, *, read=0, upload=0, verify=0, messages=0):
+        if any(type(n) is not int or n < 0 for n in (read, upload, verify, messages)):
+            raise Stop("Invalid reservation")
         c = self.count
         c.elapsed_seconds = self.clock() - self.start
         if (self.root / "STOP").exists() or c.elapsed_seconds >= self.budget.seconds:
@@ -102,7 +104,7 @@ def _simulate(meter, scenario, injected, candidate):
         c.retries += 1
         c.retransmit += 128
     rpc.upload(768)
-    if scenario == "C" and candidate:
+    if scenario == "staging" and candidate:
         meter.reserve(messages=1)
         c.rpc += 1
     meter.reserve(messages=2)
@@ -128,7 +130,7 @@ def _validate(config):
         or config.get("E2E_LIVE_PIKPAK_REMOTE_DIR") != "/synthetic"
     ):
         raise ValueError("Explicit sender and synthetic sample scope required")
-    peers = [target, stage] if stage or scenario in ("C", "E") else [target]
+    peers = [target, stage] if stage or scenario in ("staging", "batch") else [target]
     if target == stage or not all(re.fullmatch(r"-100[0-9]{10}", p) and int(p[4:]) for p in peers):
         raise ValueError("Explicit distinct channel IDs required")
     budget = Budget(*(int(config.get("E2E_MAX_" + k, "0")) for k in ("BYTES", "SECONDS", "MESSAGES")))

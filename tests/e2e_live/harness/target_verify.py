@@ -1,4 +1,4 @@
-"""Reusable target-channel message and media verifier for #102 (PR B) and #103 (PR C).
+"""Reusable target-channel message and media verifier for #102 (Telegram recovery) and #103 (private staging).
 
 Reads only independent channel readbacks and the read-only task receipt inventory.
 Never sends, edits, or deletes messages, and never imports the publisher as an oracle.
@@ -15,12 +15,13 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .pr_b_budget import reserve_download
 from .receipts import Inventory, Receipt
+from .round_budget import reserve_download
+from .round_cleanup import Scope
 from .tg_reader import is_photo_message, is_video_message
 from .volume_assertions import assert_delivery
 
@@ -63,7 +64,7 @@ class MediaIntegrity:
 
 @dataclass
 class TargetMessageAudit:
-    """Sanitized target-channel verification result reusable across PR B and PR C."""
+    """Sanitized target-channel verification result reusable across Telegram recovery and private staging."""
 
     ok: bool
     visible_messages: int
@@ -109,15 +110,19 @@ def _check_single_row(
     peer_id: int,
     expected_token: str | None,
     errors: list[str],
+    expected_name: str | None = None,
 ) -> str | None:
     if getattr(msg, "chat_id", None) != peer_id:
         errors.append(f"volume {row.volume}: message chat_id mismatch")
+    if row.media <= 0:
+        errors.append(f"volume {row.volume}: missing media id")
     if row.kind == "card":
         if not is_photo_message(msg) or getattr(getattr(msg, "photo", None), "id", None) != row.media:
             errors.append(f"volume {row.volume}: card photo mismatch")
     elif not is_video_message(msg) or getattr(getattr(msg, "document", None), "id", None) != row.media:
         errors.append(f"volume {row.volume}: video document mismatch")
-    marker = _extract_marker(getattr(msg, "message", "") or "")
+    text = getattr(msg, "message", "") or ""
+    marker = _extract_marker(text)
     if marker is None:
         errors.append(f"volume {row.volume}: missing volume marker")
         return None
@@ -126,6 +131,11 @@ def _check_single_row(
         errors.append(f"volume {row.volume}: marker suffix mismatch ({suffix})")
     if expected_token is not None and token != expected_token:
         errors.append(f"volume {row.volume}: marker token mismatch")
+    if expected_name is not None:
+        if row.kind != "message" or row.volume != "1":
+            errors.append(f"volume {row.volume}: unexpected singleton layout")
+        elif text != f"[01/01] {expected_name[:380]}\n#{token}_1":
+            errors.append(f"volume {row.volume}: caption mismatch")
     return token
 
 
@@ -198,11 +208,16 @@ def _validate_matched_rows(
 
     if not allow_partial and inventory.holds:
         errors.append(f"inventory retains holds: {sorted(inventory.holds)}")
+    singleton_name = name if (not allow_partial and delivered_count == 1) else None
     tokens = {
         tok
         for row in rows
         if (msg := by_id.get(row.mid)) is not None
-        and (tok := _check_single_row(msg, row, peer_id=peer_id, expected_token=token, errors=errors))
+        and (
+            tok := _check_single_row(
+                msg, row, peer_id=peer_id, expected_token=token, errors=errors, expected_name=singleton_name
+            )
+        )
     }
     if len(tokens) > 1:
         errors.append("multiple volume plan tokens observed in single-task verification")
@@ -289,6 +304,91 @@ def verify_target_messages(
         untracked_ids=untracked_ids,
         errors=errors,
     )
+
+
+def verify_stage_messages(msgs, inventory: Inventory, scope: Scope, *, watermark: int, expected_keys: set[str]):
+    """Audit a separate staging watermark, including zero-write controls. Never approve deletion."""
+    if not scope.stage or scope.stage == scope.target or inventory.stage_targets - {scope.target}:
+        raise ValueError("Invalid staging scope")
+    rows = [r for r in inventory.rows if r.kind == "stage"]
+    # A waiting plan retains its intent even after the separate index acquires
+    # a source message. An intent alone never proves a successful post.
+    bindings = {(r.task, r.peer, r.sender, r.account, r.volume, r.media) for r in rows}
+    intents = {
+        (r.task, r.peer, r.sender, r.account, r.volume, r.media) for r in inventory.rows if r.kind == "stage-intent"
+    }
+    recent = [m for m in msgs if m.id > watermark]
+    by_id = {m.id: m for m in recent}
+    if (
+        inventory.holds & {"unknown", "conflict", "late-update", "unreadable-spool"}
+        or inventory.task != scope.task
+        or intents - bindings
+        or len(by_id) != len(recent)
+        or len(rows) != len(recent)
+        or {r.mid for r in rows} != by_id.keys()
+        or {r.volume for r in rows} != expected_keys
+        or len(rows) != len(expected_keys)
+    ):
+        raise AssertionError("Unconfirmed staging inventory")
+    for r in rows:
+        m = by_id[r.mid]
+        if (
+            (r.task, r.sender, r.account, r.peer) != (scope.task, scope.sender, scope.account, scope.stage)
+            or str(m.chat_id) != scope.stage
+            or not r.media
+            or getattr(getattr(m, "document", None), "id", None) != r.media
+        ):
+            raise AssertionError("Staged media or ownership mismatch")
+    return {"visible": len(recent), "held": len(rows), "dependency": "dependency" in inventory.holds}
+
+
+@dataclass(frozen=True)
+class ExpectedFile:
+    name: str
+    keys: frozenset[str]
+    token: str | None = None
+
+
+def verify_batch(
+    msgs, inventory: Inventory, scope: Scope, expected: dict[str, ExpectedFile], *, watermark: int, edits=()
+):
+    """Bind repeated volume numbers to their file. Require an independent complete manifest."""
+    rows = [r for r in inventory.rows if r.kind in {"message", "card"}]
+    if (
+        not expected
+        or inventory.task != scope.task
+        or inventory.status != "completed"
+        or inventory.holds
+        or {r.file_id for r in rows} != expected.keys()
+        or any(
+            r.account != scope.account or r.peer != scope.target or (r.mid <= watermark and r.mid not in edits)
+            for r in rows
+        )
+    ):
+        raise AssertionError("Incomplete or foreign batch")
+    ids = {r.mid for r in rows}
+    if len(ids) != len(rows) or len(msgs) != len(ids) or {m.id for m in msgs} != ids:
+        raise AssertionError("Unexpected or duplicate batch messages")
+    audits = []
+    for file_id, spec in expected.items():
+        own = [r for r in rows if r.file_id == file_id]
+        own_ids = {r.mid for r in own}
+        audit = verify_target_messages(
+            [m for m in msgs if m.id in own_ids],
+            replace(inventory, rows=own),
+            task=scope.task,
+            peer=scope.target,
+            sender=scope.sender,
+            name=spec.name,
+            token=spec.token,
+            expected_keys=set(spec.keys),
+            watermark=watermark,
+            edits=edits,
+        )
+        if not audit.ok:
+            raise AssertionError("File delivery differs from manifest")
+        audits.append(audit.to_public_dict())
+    return audits
 
 
 def _probe_media_file(sample: Path, errors: list[str]) -> tuple[float, str, str]:

@@ -1,4 +1,4 @@
-"""Private PR B receipts. Channel discovery alone never authorizes removal."""
+"""Private delivery receipts. Channel discovery alone never authorizes removal."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from .evidence import append_record, private_dir, read_private_input, replace_record
-from .pr_b_budget import reserve_wire
 from .receipts import Receipt, has_other_owner, inventory_for
+from .round_budget import reserve_wire
 from .round_cleanup import RoundLedger, Scope
 
 
@@ -206,12 +206,17 @@ class Trial:
 
 
 class Trials:
-    def __init__(self, root: Path, db: Path, target: str, sender: int):
+    def __init__(self, root: Path, db: Path, target: str, sender: int, *, stage: str = ""):
+        if stage == target:
+            raise ValueError("Distinct staging channel required")
+        self.stage = stage
         self.root, self.db, self.target, self.sender = root, db, target, sender
         self.items: list[Trial] = []
 
     def begin(self, watermark: int, task: str = "", account: int = 1, *, service=False) -> Trial:
-        scope = Scope(self.root.name, task or "prb_" + secrets.token_hex(12), account, self.sender, self.target)
+        scope = Scope(
+            self.root.name, task or "trial_" + secrets.token_hex(12), account, self.sender, self.target, self.stage
+        )
         trial = Trial(self.root, self.db, scope, watermark, service=service)
         self.items.append(trial)
         return trial

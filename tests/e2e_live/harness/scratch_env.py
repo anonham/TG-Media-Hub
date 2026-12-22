@@ -6,12 +6,35 @@ import shutil
 import socket
 import sqlite3
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from unittest.mock import patch
 
 from . import env_gate
 from .db_readonly import connect_ro
 from .evidence import check_file, open_private_input, private_dir
+
+_leased: ContextVar[dict[Path, os.stat_result] | None] = ContextVar("leased_sessions", default=None)
+
+
+@contextmanager
+def _allow_session_copies(dest: Path):
+    files = {p: p.lstat() for p in (dest / "userbot_session.session", dest / "reader.session")}
+    token = _leased.set(files)
+    try:
+        yield dest
+    finally:
+        files.clear()  # Also revoke access in contexts copied by asyncio tasks.
+        _leased.reset(token)
+
+
+def is_leased_session(path: Path) -> bool:
+    """Only the original two scratch files, while their owning context is alive."""
+    files = _leased.get()
+    if not files or path not in files:
+        return False
+    current = path.lstat()
+    return current.st_nlink == 1 and os.path.samestat(files[path], current)
 
 
 def ensure_no_real_server(host: str, port: int) -> None:
@@ -94,6 +117,7 @@ def managed_scratch(dest: Path, target: str, *, seed_pikpak=False):
     private = tests / "e2e_live/private"
     if (
         dest.resolve() in {tests / "tmp", tests / ".tmp"}
+        or dest.resolve() != dest.absolute()
         or private.resolve() != private
         or not any(dest.resolve().is_relative_to(tests / name) for name in ("tmp", ".tmp"))
     ):
@@ -109,7 +133,8 @@ def managed_scratch(dest: Path, target: str, *, seed_pikpak=False):
         except BaseException:
             shutil.rmtree(dest)
             raise
-        yield dest
+        with _allow_session_copies(dest):
+            yield dest
         if not env_gate.keep_scratch() and not (dest / "retain").exists():
             shutil.rmtree(dest)
     finally:

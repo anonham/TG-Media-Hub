@@ -503,6 +503,7 @@ def test_pyright_rejects_malformed_error_count(tmp_path, value):
     ("relative_path", "fixture"),
     [
         ("tests/core/test_acceptance_offline.py", "012345" + "6789ab"),
+        ("tests/core/test_telegram_recovery_offline.py", "012345" + "6789ab"),
         ("tests/core/test_acceptance_offline.py", "abcd12" + "345678"),
         ("tests/db/test_foreign_keys_closure.py", "abcdef0123456789" + "abcdef"),
         ("tests/api/test_media_ticket.py", "synth_ticket_" + "secret_9876543210"),
@@ -575,7 +576,7 @@ def test_web_benchmark_uses_credentials_progress_and_incremental_logs(monkeypatc
     assert "50.0%" in output and "3.00 MB/s" in output and "working" in output
 
 
-def test_gitleaks_workflow_detects_merge_only_secret(tmp_path):
+def test_gitleaks_workflow_detects_merge_only_secret(tmp_path, monkeypatch):
     import re
     import secrets
     import shutil
@@ -583,6 +584,12 @@ def test_gitleaks_workflow_detects_merge_only_secret(tmp_path):
     gitleaks = shutil.which("gitleaks")
     if gitleaks is None:
         pytest.skip("Gitleaks CLI required for merge-history integration regression")
+
+    # This disposable repository must not inherit signing, hooks or partial
+    # GIT_CONFIG_KEY/VALUE pairs after Windows environment restoration.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def git(*args):
         return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()

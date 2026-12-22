@@ -58,3 +58,31 @@ def check_acl(path: Path):
         if text:
             ctypes.windll.kernel32.LocalFree(text)
         ctypes.windll.kernel32.LocalFree(descriptor)
+
+
+def restrict_acl(path: Path):
+    """Replace the entire DACL, including explicit grants, with locale-independent SIDs."""
+    adv = ctypes.windll.advapi32
+    flags = "OICI" if path.is_dir() else ""
+    acl = "D:P" + "".join(f"(A;{flags};FA;;;{sid})" for sid in (_user_sid(), "S-1-5-18", "S-1-5-32-544"))
+    descriptor = c_void_p()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, byref(descriptor), None):
+        raise ctypes.WinError()
+    try:
+        # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        if not adv.SetFileSecurityW(str(path), wintypes.DWORD(0x80000004), descriptor):
+            raise ctypes.WinError()
+    finally:
+        ctypes.windll.kernel32.LocalFree(descriptor)
+    check_acl(path)
+
+
+def check_closed(path: Path):
+    """An exclusive, read-only open fails if another process has the SQLite file open."""
+    kernel = ctypes.windll.kernel32
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x80000000, 0, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ValueError("Session busy or inaccessible")
+    kernel.CloseHandle(wintypes.HANDLE(handle))

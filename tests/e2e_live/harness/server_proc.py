@@ -38,7 +38,7 @@ def feature_env(domain, flags):
     result = dict(flags)
     if flags.get("PIKPAK_FMP4_STAGING") == "true":
         sender = os.environ.get("E2E_SENDER", "")
-        target = env_gate.require_channel(os.environ.get("E2E_LIVE_TARGET_CHAT", ""))
+        target = env_gate.require_channel(env_gate.target_chat() or "")
         stage = env_gate.require_channel(os.environ.get("E2E_STAGE_CHANNEL", ""))
         forward = env_gate.chat_ref_from_link(os.environ.get("E2E_LIVE_FORWARD_TARGET", ""))
         if (

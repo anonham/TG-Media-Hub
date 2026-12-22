@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -178,6 +179,7 @@ class FakeTelethonClient:
         self._sender_id = sender_id
         self._request_retries = request_retries
         self._handlers: list[Any] = []
+        self._next_upload_id = itertools.count(9_999_001)
 
     def add_event_handler(self, callback: Any, event: Any) -> None:
         self._handlers.append((callback, event))
@@ -204,7 +206,7 @@ class FakeTelethonClient:
 
     async def upload_file(self, data: Any, file_name: str = "file.bin") -> Any:
         raw = data.read() if hasattr(data, "read") else bytes(data)
-        fid = 9_999_001
+        fid = next(self._next_upload_id)
         await self(functions.upload.SaveFilePartRequest(file_id=fid, file_part=0, bytes=raw))
         return types.InputFile(id=fid, parts=1, name=file_name, md5_checksum="")
 

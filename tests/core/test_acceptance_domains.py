@@ -45,6 +45,17 @@ def test_domain_switches_only_reach_the_isolated_child(tmp_path, monkeypatch):
     monkeypatch.setenv("E2E_STAGE_CHANNEL", SCOPE.stage)
     env = server_proc.child_env(tmp_path, 8500, "127.0.0.1", domain="staging", feature_flags=flags)
     assert env["PIKPAK_FMP4_STAGE_SENDER"] == "72" and env["PIKPAK_FMP4_STAGE_CHANNEL"] == SCOPE.stage
+    # Staging target resolution must match require_approval/child_env fallback to TEST_CHANNEL_LINK.
+    monkeypatch.delenv("E2E_LIVE_TARGET_CHAT", raising=False)
+    monkeypatch.setenv("TEST_CHANNEL_LINK", SCOPE.target)
+    fallback_env = server_proc.child_env(tmp_path, 8500, "127.0.0.1", domain="staging", feature_flags=flags)
+    assert fallback_env["DEFAULT_TARGET_CHANNEL"] == SCOPE.target
+    assert fallback_env["PIKPAK_FMP4_STAGE_CHANNEL"] == SCOPE.stage
+    monkeypatch.setenv("TEST_CHANNEL_LINK", SCOPE.stage)
+    with pytest.raises(ValueError, match="distinct"):
+        server_proc.feature_env("staging", flags)
+    monkeypatch.delenv("TEST_CHANNEL_LINK", raising=False)
+    monkeypatch.setenv("E2E_LIVE_TARGET_CHAT", SCOPE.target)
     assert "PIKPAK_FMP4_STAGE_CHANNEL" not in server_proc.child_env(tmp_path, 8500, "127.0.0.1")
     volumes = dict(
         PIKPAK_FMP4_SPLIT_FANOUT="3",
@@ -126,6 +137,29 @@ def test_batch_repeat_volume_numbers_and_missing_middle_file(tmp_path):
     msgs[2].document.id += 1
     with pytest.raises(AssertionError):
         verify_batch(msgs, inv, SCOPE, expected, watermark=100)
+
+
+def test_batch_singleton_file_validates_manifest_filename():
+    token = f"{170:012x}"
+    row = Receipt("task", SCOPE.target, 101, "message", 72, 1, "1", 601, file_id="solo")
+    inv = Inventory(rows=[row], task="task", status="completed", account=1)
+    expected = {"solo": ExpectedFile("solo.mp4", frozenset({"1"}), token)}
+    ok_msg = message(row, f"[01/01] solo.mp4\n#{token}_1")
+    assert len(verify_batch([ok_msg], inv, SCOPE, expected, watermark=100)) == 1
+    wrong_name = message(row, f"[01/01] other.mp4\n#{token}_1")
+    with pytest.raises(AssertionError, match="manifest"):
+        verify_batch([wrong_name], inv, SCOPE, expected, watermark=100)
+    wrong_key_row = replace(row, volume="2")
+    wrong_key_inv = Inventory(rows=[wrong_key_row], task="task", status="completed", account=1)
+    wrong_key_msg = message(wrong_key_row, f"[01/01] solo.mp4\n#{token}_2")
+    with pytest.raises(AssertionError, match="manifest"):
+        verify_batch(
+            [wrong_key_msg],
+            wrong_key_inv,
+            SCOPE,
+            {"solo": ExpectedFile("solo.mp4", frozenset({"2"}), token)},
+            watermark=100,
+        )
 
 
 def test_pending_submission_binds_the_exact_ordered_batch(tmp_path):

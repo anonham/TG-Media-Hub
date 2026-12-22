@@ -941,6 +941,16 @@ async def test_budget_blocks_wire_attempt_before_send_and_latches(round_budget, 
     assert (round_budget.meter.root / "reservations.json").is_file()
 
 
+async def test_fake_client_upload_file_assigns_unique_ids():
+    server = FakeMtprotoServer()
+    client = FakeTelethonClient(server)
+    first = await client.upload_file(b"first-payload", file_name="a.bin")
+    second = await client.upload_file(b"second-payload", file_name="b.bin")
+    assert first.id != second.id
+    assert server.parts[first.id][0][1] == b"first-payload"
+    assert server.parts[second.id][0][1] == b"second-payload"
+
+
 @pytest.mark.parametrize("kind", ["STOP", "elapsed", "edit", "message", "sample", "service", "bytes"])
 def test_round_budget_enforces_all_limits(round_budget, kind):
     from e2e_live.acceptance import Stop

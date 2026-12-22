@@ -284,6 +284,66 @@ def test_failed_install_keeps_both_explicit_sources(root, monkeypatch):
     assert not (root / "private/sessions.lock").exists()
 
 
+def test_new_file_rolls_back_config_after_post_link_failure_without_touching_existing(root, monkeypatch):
+    args = bootstrap(root)
+    before = [args[i].read_bytes() for i in (7, 9)]
+    real_check = prep_local.check_file
+
+    def fail_on_env(path):
+        if path == root / ".env":
+            raise ValueError("Unsafe evidence file")
+        real_check(path)
+
+    monkeypatch.setattr(prep_local, "check_file", fail_on_env)
+    assert cli(root, "init-env", *args, "--apply") == 2
+    assert not (root / ".env").exists()
+    assert all(not p.exists() for p in prep_local.sessions(root))
+    assert before == [args[i].read_bytes() for i in (7, 9)]
+
+    # Pre-existing .env must never be unlinked if os.link fails with FileExistsError.
+    monkeypatch.setattr(prep_local, "check_file", real_check)
+    existing = root / ".env"
+    existing.write_bytes(b"keep=1\n")
+    with pytest.raises(FileExistsError):
+        prep_local._new_file(existing, b"new=1\n")
+    assert existing.read_bytes() == b"keep=1\n"
+    existing.unlink()
+    assert cli(root, "init-env", *args, "--apply") == 0
+
+
+def test_directory_creation_syncs_parent_directories(root, monkeypatch):
+    synced = []
+    monkeypatch.setattr(prep_local, "sync_dir", synced.append)
+    assert cli(root, "fix-acl", "--apply") == 0
+    assert synced == [root, root.parent, root.parent]
+
+    synced.clear()
+    # Remove private/ to exercise init-env creating private/ and syncing root.
+    shutil.rmtree(root / "private")
+    outside = root.parents[2] / "outside"
+    outside.mkdir(mode=0o700)
+    sender, reader = outside / "s.session", outside / "r.session"
+    seed(sender, b"first")
+    seed(reader, b"second")
+    assert (
+        cli(
+            root,
+            "init-env",
+            "--sender",
+            "72",
+            "--target",
+            TARGET,
+            "--sender-session",
+            sender,
+            "--reader-session",
+            reader,
+            "--apply",
+        )
+        == 0
+    )
+    assert root in synced
+
+
 def test_busy_seed_is_not_usable(root):
     assert cli(root, "init-env", *bootstrap(root), "--apply") == 0
     with prep_local.sessions(root)[0].open("rb") as busy:

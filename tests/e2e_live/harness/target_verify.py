@@ -110,15 +110,19 @@ def _check_single_row(
     peer_id: int,
     expected_token: str | None,
     errors: list[str],
+    expected_name: str | None = None,
 ) -> str | None:
     if getattr(msg, "chat_id", None) != peer_id:
         errors.append(f"volume {row.volume}: message chat_id mismatch")
+    if row.media <= 0:
+        errors.append(f"volume {row.volume}: missing media id")
     if row.kind == "card":
         if not is_photo_message(msg) or getattr(getattr(msg, "photo", None), "id", None) != row.media:
             errors.append(f"volume {row.volume}: card photo mismatch")
     elif not is_video_message(msg) or getattr(getattr(msg, "document", None), "id", None) != row.media:
         errors.append(f"volume {row.volume}: video document mismatch")
-    marker = _extract_marker(getattr(msg, "message", "") or "")
+    text = getattr(msg, "message", "") or ""
+    marker = _extract_marker(text)
     if marker is None:
         errors.append(f"volume {row.volume}: missing volume marker")
         return None
@@ -127,6 +131,11 @@ def _check_single_row(
         errors.append(f"volume {row.volume}: marker suffix mismatch ({suffix})")
     if expected_token is not None and token != expected_token:
         errors.append(f"volume {row.volume}: marker token mismatch")
+    if expected_name is not None:
+        if row.kind != "message" or row.volume != "1":
+            errors.append(f"volume {row.volume}: unexpected singleton layout")
+        elif text != f"[01/01] {expected_name[:380]}\n#{token}_1":
+            errors.append(f"volume {row.volume}: caption mismatch")
     return token
 
 
@@ -199,11 +208,16 @@ def _validate_matched_rows(
 
     if not allow_partial and inventory.holds:
         errors.append(f"inventory retains holds: {sorted(inventory.holds)}")
+    singleton_name = name if (not allow_partial and delivered_count == 1) else None
     tokens = {
         tok
         for row in rows
         if (msg := by_id.get(row.mid)) is not None
-        and (tok := _check_single_row(msg, row, peer_id=peer_id, expected_token=token, errors=errors))
+        and (
+            tok := _check_single_row(
+                msg, row, peer_id=peer_id, expected_token=token, errors=errors, expected_name=singleton_name
+            )
+        )
     }
     if len(tokens) > 1:
         errors.append("multiple volume plan tokens observed in single-task verification")

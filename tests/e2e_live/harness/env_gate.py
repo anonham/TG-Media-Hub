@@ -81,7 +81,7 @@ def base_url() -> str | None:
 
 def target_chat() -> str | None:
     """测试频道: 仅从显式测试配置读取 (不新造键)。"""
-    return os.environ.get("E2E_LIVE_TARGET_CHAT", "").strip() or os.environ.get("TEST_CHANNEL_LINK") or None
+    return os.environ.get("E2E_LIVE_TARGET_CHAT", "").strip() or os.environ.get("TEST_CHANNEL_LINK", "").strip() or None
 
 
 def sample_dir() -> Path | None:

@@ -163,7 +163,8 @@ async def _deliver_and_verify_doc(
     )
     if not integrity.ok:
         raise RuntimeError("Original control document failed verification")
-    edit_caption = f"[01/01] {sample_name} (reused)\n#{token}_1"
+    reused_name = f"{sample_name} (reused)"
+    edit_caption = f"[01/01] {reused_name[:380]}\n#{token}_1"
     await client(functions.messages.EditMessageRequest(peer, mid, message=edit_caption, media=media_ref))
     edited = await client.get_messages(peer, ids=mid)
     reused_ok = bool(
@@ -180,7 +181,7 @@ async def _deliver_and_verify_doc(
         task=task,
         peer=peer_id,
         sender=sender_id,
-        name=sample_name,
+        name=reused_name,
         token=token,
         expected_keys={"1"},
         watermark=watermark,

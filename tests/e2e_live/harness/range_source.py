@@ -57,7 +57,7 @@ async def loopback_range_server(file_path: Path):
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = (site._server.sockets if site._server else [])[0].getsockname()[1]
+    port = runner.addresses[0][1]
     try:
         yield f"http://127.0.0.1:{port}{route}", stats
     finally:

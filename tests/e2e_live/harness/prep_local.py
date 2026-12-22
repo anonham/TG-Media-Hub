@@ -76,9 +76,12 @@ def fix_acl(root, *, apply):
     files = [safe_path(p) for p in (*sessions(root), root / ".env")]
     if apply:
         for folder in dirs:
+            created = not folder.exists()
             folder.mkdir(mode=0o700, exist_ok=True)
             restrict(folder)
             check_directory(folder)
+            if created:
+                sync_dir(folder.parent)
         for path in files:
             if path.exists():
                 restrict(path)
@@ -177,17 +180,24 @@ def doctor(root):
 def _new_file(path, content):
     # Write only inside the already-private directory. Hard-link publication is
     # atomic and, unlike replace(), cannot overwrite a concurrently created .env.
-    with tempfile.TemporaryDirectory(dir=path.parent / "private") as tmp:
-        stage = Path(tmp) / "config"
-        stage.touch(mode=0o600, exist_ok=False)
-        check_file(stage)
-        with stage.open("wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(stage, path)
-    sync_dir(path.parent)
-    check_file(path)
+    published = False
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent / "private") as tmp:
+            stage = Path(tmp) / "config"
+            stage.touch(mode=0o600, exist_ok=False)
+            check_file(stage)
+            with stage.open("wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(stage, path)
+            published = True
+        sync_dir(path.parent)
+        check_file(path)
+    except BaseException:
+        if published:
+            path.unlink(missing_ok=True)
+        raise
 
 
 def init_env(root, args):
@@ -210,10 +220,13 @@ def init_env(root, args):
         sources.append(safe_path(path))
     text, cached = _render_env(args, private, sources)
     if args.apply:
-        if not private.exists():
+        created = not private.exists()
+        if created:
             private.mkdir(mode=0o700)
             restrict(private)
         check_directory(private)
+        if created:
+            sync_dir(root)
         with lease(root):
             _install(sources, destinations, config_path, text)
     return {"applied": args.apply, "sender_from_cache": bool(cached), "credentials_supplied": bool(args.settings)}
@@ -269,7 +282,7 @@ def _install(sources, destinations, config_path, text):
         _new_file(config_path, text.encode())
     except BaseException:
         for dst in linked:
-            dst.unlink()
+            dst.unlink(missing_ok=True)
         raise
     for src, dst in zip(sources, destinations, strict=True):
         if not src.samefile(dst):

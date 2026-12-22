@@ -13,7 +13,7 @@ uv run --no-dev python scripts/check_production.py
 从仓库根目录执行。按 [.env.example](.env.example) 在同目录新建 `.env.offline`，写入下列虚构参数即可。每次只选一个场景和一种观测方式，无需任何凭据。控制器不导入 pytest，不收集旧套件，不启动服务。
 
 ```dotenv
-E2E_SCENARIO=C
+E2E_SCENARIO=staging
 E2E_SENDER=72
 E2E_LIVE_TARGET_CHAT=-1001234567890
 E2E_STAGE_CHANNEL=-1001234567891
@@ -22,17 +22,65 @@ E2E_MAX_BYTES=4096
 E2E_MAX_SECONDS=15
 E2E_MAX_MESSAGES=3
 E2E_INJECTION=none
-E2E_EVIDENCE_DIR=demo-c
+E2E_EVIDENCE_DIR=demo-staging
 ```
 
 ```bash
 uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline --commit "$(git rev-parse HEAD)"
 ```
 
-- B 记录补块与组装，C 记录私有暂存，D 记录分卷与顺读，E 记录混合恢复。C、E 必须填写独立暂存频道。只接受明确的发送身份、数字频道 ID 和固定合成样本范围。修改 `E2E_INJECTION=mock_ack` 并选择新目录，即可演示隔离进程内临时包装模拟 RPC 的确认方法。示例只展示统计与控制接口，具体故障由后续各 PR 实现。
-- 在 `tests/tmp/demo-c/` 查看 `baseline.json` 和 `candidate.json`。每组独立限制源读、上传和验证下载之和、单调时钟耗时及消息数。目录不可复用。按 Ctrl+C 或在本轮目录创建 `STOP`，下一个计费点停止，退出码 2，保留未完成报告。重复发布、损坏、越权、误删或未决证据丢失时立即停止并隔离现场。
+- `recovery` 记录补块与组装，`staging` 记录私有暂存，`volumes` 记录分卷与顺读，`batch` 记录混合恢复。暂存和混合恢复 必须填写独立暂存频道。只接受明确的发送身份、数字频道 ID 和固定合成样本范围。修改 `E2E_INJECTION=mock_ack` 并选择新目录，即可演示隔离进程内临时包装模拟 RPC 的确认方法。示例只展示统计与控制接口，具体故障由后续各 PR 实现。
+- 在 `tests/tmp/demo-staging/` 查看 `baseline.json` 和 `candidate.json`。每组独立限制源读、上传和验证下载之和、单调时钟耗时及消息数。目录不可复用。按 Ctrl+C 或在本轮目录创建 `STOP`，下一个计费点停止，退出码 2，保留未完成报告。重复发布、损坏、越权、误删或未决证据丢失时立即停止并隔离现场。
 - 报告始终标记 `offline=true`。两种模式分别演示未干预的正式产物报告和故障注入报告，指标来自假数据。示例命中、回退和 RSS 均无实测含义。链路字节未采集时填 null，应用请求净荷、确认净荷与验证下载单列。只发布白名单字段，不公开私有目录、账本、日志、账号、频道、地址、媒体及引用。
 - 正式产物验收要求固定未经干预的候选镜像摘要或纯生产依赖源码。故障注入使用同一业务提交，记录控制器干预点、命中、额外 RPC 与开销。两者分别记录版本、依赖、样本摘要、开关、基线和候选、观测来源及缺口。控制器不提供 HTTP 控制路由。已有离线单镜像 `docker save` 归档时，可给生产检查传 `--image-tar <归档路径>`，逐层核对应用文件、命令、用户及工具。常规 CI 检查构建输入和干净源码，实际构建另验。
+
+## 准备测试环境
+
+从仓库根目录执行 [prep.py](prep.py)。不导入应用设置，不读仓库根目录的 `.env`、业务会话或用户目录的 PikPak 登录态。默认只做本地检查或预览，退出码 2 表示失败。任何真实账号、会话、网络预检、上传和清理都须先取得当轮授权。
+
+```bash
+uv run python tests/e2e_live/prep.py fix-acl --root tests/e2e_live
+uv run python tests/e2e_live/prep.py make-sample --profile recovery --output-dir tests/tmp/synthetic
+uv run python tests/e2e_live/prep.py doctor --root tests/e2e_live
+```
+
+1. `fix-acl` 加 `--apply` 创建或收紧 `private/`、`tests/tmp/`、`tests/.tmp/` 及已存在的专用 `.env`、`sender.session`、`reader.session`。不递归改写历史文件。POSIX 使用 0700/0600，Windows 仅给当前用户、SYSTEM 和本地管理员授权。拒绝链接、共享文件或遗留会话锁。
+2. 可直接放置独立测试输入，或使用 `init-env --root tests/e2e_live --sender-session <专用文件> --reader-session <另一个专用文件> --target <发布频道> --stage <暂存频道> --remote-dir /synthetic --sender <用户数字ID>`。两份输入须关闭、权限私有，位于同一磁盘的仓库外或 `tests/e2e_live/private/`。仅加 `--apply` 才移动文件并新建配置，不覆盖已有文件。遇到部分失败先保留源和目标，核对后再处理。
+3. 可用 `--settings tests/e2e_live/private/seed.env` 显式提供 `E2E_TG_API_ID`、`E2E_TG_API_HASH`、`E2E_TG_BOT_TOKENS`、`E2E_TG_DEFAULT_PHONE`、`E2E_PIKPAK_TOKEN`。缺项在测试配置中手工补齐。省略 `--sender` 时必须给出专用手机号，且发送会话实体缓存中只能有一个匹配用户。缓存只能辅助填写，联网后仍须核实账号。预算和开关另按 [.env.example](.env.example) 填写，准备工具不授予任何运行权限。
+4. `doctor` 只读校验专用配置、频道去重、目录和文件权限、会话锁、SQLite 旁文件和不同的授权密钥。Windows 探测独占打开，POSIX 检查文件锁。没有锁不能证明其他进程未持有授权副本，仍须人工确认独占。不会探测业务端口、扫描进程或自动修复。
+5. `make-sample` 加 `--apply` 才在显式指定的 `tests/tmp/` 下用 FFmpeg 生成文件。再次执行校验清单和 SHA-256，不覆盖不匹配的文件。用 ffprobe 读取关键帧，用 `plan_video_fmp4_parts` 预演，默认 `--limit-mib 8` 仅影响预演。按时长比例估算每卷字节数，不能证明实际切点或优化命中。测试服务阈值需另行显式设置。输出中的上传模板仅说明参数格式，需在隔离凭据环境中替换目录 ID。
+
+| 样本 `--profile` | 内容与用途 |
+|---|---|
+| `recovery` | 超过 10 MiB 的 H.264 + AAC MP4，低阈值双卷对照 |
+| `staging` | 较长 MP4，供子卷等待与暂存对照 |
+| `volumes` | 固定帧率、闭合 GOP、无音轨 H.264 TS |
+| `volumes-audio` | H.264 B 帧和 AAC 的 TS 回退对照 |
+| `batch` | 多卷 MP4，和其他样本组成混合批次 |
+
+### 联网操作单独授权
+
+以下入口默认关闭。均要求进程设置 `E2E_LIVE=1`，禁止 CI 和 xdist，不能用配置文件开启。授权范围须涵盖按路径逐级列举父目录。PikPak CLI 只用测试配置中的 PAT 和临时 `PIKPAK_DIR`。原始命令输出、密钥、频道、私有文件路径和真实 ID 不进报告。
+
+- `doctor --online --sample <单个文件名>` 另需 `E2E_PREP_DOCTOR_APPROVED=1`。在独占租约下串行连接临时会话副本，检查发布频道及已配置暂存频道的发、编、删权限，断开后销毁副本，不回写原会话。检查 PikPak 账号信息、隔离目录和指定样本的完成状态。不会发帖、改权、上传或删除。
+- `make-sample --apply --upload` 另需 `E2E_PREP_UPLOAD_APPROVED=1`、`--root tests/e2e_live`、`--folder-id`、`--sha256` 和正整数 `--max-bytes`。核对目标目录 ID、样本摘要、源文件大小和同名冲突，仅尝试一次，结果不明先对账。源大小上限不涵盖 CLI 内部重试或链路开销。
+
+## 共享夹具与验证范围
+
+| 模块 | 使用边界 |
+|---|---|
+| `round_context`、`round_budget` | 按功能域核准身份和开关，按轮累计时间、净荷、消息和编辑次数。按完整有序样本集预留服务预算 |
+| `service_arm`、`server_proc` | 隔离源码服务。只放行该功能域的开关值，私有暂存的频道和身份仅来自测试配置。恢复组始终禁止暂存 |
+| `publish_submission`、`delivery_journal`、`round_cleanup` | 按账号、目标、完整有序文件列表和任务差集匹配唯一提交。暂存和发布分开核对，观察结果不授予删除权限 |
+| `target_verify` | `verify_stage_messages` 核对独立水位与暂存媒体，`verify_batch` 按文件和预期卷集合核对完整批次。未决任务保留原账本 |
+| `synthetic_media`、`range_source`、`fake_telegram` | 合成视频、带重读计数的回环字节范围请求、内存 MTProto 模拟。回环响应字节只用于模拟，不代表实际链路流量 |
+| `reporting` | 汇总含失败尝试在内的传输日志。上传包含补块，确认净荷、验证下载和不可测的链路流量分列。仅对相同观测类型、相同完整交付摘要计算差额 |
+
+#103–#105 在此提供共用工具和离线回归，真实场景仍待逐轮授权和验收。`E2E_SCENARIO` 只供离线演示，实测配置留空。进程开关按功能域分别为 `E2E_RECOVERY_APPROVED`、`E2E_STAGING_APPROVED`、`E2E_VOLUMES_APPROVED`、`E2E_BATCH_APPROVED`，各自独立。旧阶段开关不会启用新入口。升级测试配置时以新模板为准，服务组预留改用 `E2E_SERVICE_ARM_BYTES`，额外组装延迟改用进程变量 `E2E_ASSEMBLY_DELAY_TIERS_S`。保留 #102 的 B1–B17 场景编号供历史证据对照。
+
+```bash
+uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline.py tests/core/test_telegram_recovery_offline.py
+```
 
 ## 授权与清理边界
 
@@ -58,19 +106,19 @@ uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline 
 
 实网入口会在读取测试配置或打开专用 Session 前检查文件权限。权限过宽时停止，保留原文件和权限。请将配置、会话、样本和证据放在被忽略的私有位置。合成媒体样本不逐个检查访问控制列表，离线示例配置仅供虚构数据使用。
 
-新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py tests/core/test_pr_b_harness_offline.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块与上传输入复用默认保持关闭（`PIKPAK_FMP4_PREFIX_REPAIR=false`、`PIKPAK_FMP4_REUSE_INPUT=false`）。
+新建 PikPak fMP4 分卷与生产共用分页代理，无需额外开关。离线回归可在仓库根目录运行 `uv run pytest tests/core/test_fmp4_transfer.py tests/pipeline/test_volume_recovery.py tests/core/test_telegram_recovery_offline.py`。受控部署验证时对同一组授权样本核对媒体输出、代理源读取、上传与确认字节、预读浪费、耗时和容器内存峰值。仅保留脱敏计数。前缀补块与上传输入复用默认保持关闭（`PIKPAK_FMP4_PREFIX_REPAIR=false`、`PIKPAK_FMP4_REUSE_INPUT=false`）。
 
-### PR B（#102）精准补块、输入复用与未知回执实测套件
+### Telegram 恢复（#102）精准补块、输入复用与未知回执实测套件
 
-- 入口为 `tests/e2e_live/test_pr_b_recovery.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_PR_B_APPROVED=1` 并显式传入 `--e2e-config`），普通 CI 默认跳过。
+- 入口为 `tests/e2e_live/test_telegram_recovery.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_RECOVERY_APPROVED=1` 并显式传入 `--e2e-config`），普通 CI 默认跳过。
 - 复用组件：
-  - `tests/e2e_live/harness/target_verify.py`：独立目标频道消息核对（零重复、零越界消息）与原始 Document（`thumb=None`）SHA-256 / `ffprobe` / `ffmpeg -xerror` 解码与拖动校验，供 PR B 与 PR C 共用。
+  - `tests/e2e_live/harness/target_verify.py`：独立目标频道消息核对（零重复、零越界消息）与原始 Document（`thumb=None`）SHA-256 / `ffprobe` / `ffmpeg -xerror` 解码与拖动校验，供 Telegram 恢复 与 私有暂存 共用。
   - `tests/e2e_live/harness/rpc_faults.py`：仅隔离测试进程内的 `MTProtoSender.send` / `TelegramClient._call` 线级 RPC 遥测与故障注入，将原始块、补发块、封面、组装、发送、编辑与回读分项计数并计入 Telethon 内部重试。
-- `test_pr_b_production_artifact_compare` 以 pytest 解释器启动未注入的源码服务，仅接受单个已授权的隔离样本，预期交付第 1、2 卷。两组核对文件 ID、名称和大小，禁止额外捕获。报告为 `uninstrumented-source`。单独的无开发依赖启动检查无法证明发布使用了同一依赖环境。B7 零延迟组保留上传钩子，归入 `instrumented-control`，不得与未注入组混算。
-- 冷启动时使用测试专用的 `E2E_SENDER` 和 `E2E_TG_DEFAULT_PHONE`。仅源码服务对照组显式选择复制凭据。该组每次启动独立生成 API Key 和 2FA 凭据。未设置 `E2E_PIKPAK_TOKEN` 时，允许从隔离目录 `tests/e2e_live/private/pikpak/` 读取白名单凭证，不接触用户主目录。PR B 拒绝启用暂存、覆盖暂存频道或发送者。
-- 按批准的范围设置正整数 `E2E_MAX_BYTES`、`E2E_MAX_SECONDS`、`E2E_MAX_MESSAGES`。有编辑时另设 `E2E_MAX_EDITS`。同一 pytest 调用中的所有 PR B 组共享额度。插桩组在发送分块、补块、封面、发帖及编辑前计入尝试，原件按每次下载前声明的大小预留。未知结果不退款。预算单位为应用净荷，不包括协议开销。进程变量 `E2E_PR_B_DELAY_TIERS_S` 默认 0，额外延迟必须在授权时间内。
-- 未注入源码服务根据账号档位、分卷阈值和 90% 安全余量筛选双卷 MP4，每组提交前预留六条消息（两卷各允许二分及一张目录卡）以及 `E2E_PR_B_ARM_BYTES` 字节，默认 0 不允许提交。预留量必须覆盖源读、上传、封面及重试。轮询和退出时检查已输出的分卷日志，超额或数据不完整即停止。外部控制器无法在子进程每个 RPC 前限额，也无法撤回在途请求。若授权要求消息或流量硬上限且无独立强制限制，禁止运行源码对照。预留与实测净荷分列，勿直接相加。
-- 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。客户端断开各有最多 5 秒独立收尾时间，不延长发布或删除授权。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。缺少 approved.json 时，先停止所有写入并人工核对原库和回执暂存库。仅当任务已结算且无未决项，才可用 Trial.reconcile(root, db, scope, approved, reader, quiescent=True) 重建批准。approved 是独立核准的完整 new 回执到消息正文 UTF-8 SHA-256 的映射。该步骤不删除消息。缺少已结算历史的控制帖保留人工处理。源码组提交前写入私有 submit_pending.json。响应未知时停止服务，仅将唯一匹配的新任务绑定到 scope.json，禁止重发。进程中断后可在确认写入停止后用原目录及原 Trials 配置调用 pr_b_submit.bind(root, trials, quiescent=True)。绑定不授权删除。人工核对时仅允许补建空目录或仅含锁文件的未初始化账本。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
+- `test_recovery_production_artifact_compare` 以 pytest 解释器启动未注入的源码服务，仅接受单个已授权的隔离样本，预期交付第 1、2 卷。两组核对文件 ID、名称和大小，禁止额外捕获。报告为 `uninstrumented-source`。单独的无开发依赖启动检查无法证明发布使用了同一依赖环境。B7 零延迟组保留上传钩子，归入 `instrumented-control`，不得与未注入组混算。
+- 冷启动时使用测试专用的 `E2E_SENDER` 和 `E2E_TG_DEFAULT_PHONE`。仅源码服务对照组显式选择复制凭据。该组每次启动独立生成 API Key 和 2FA 凭据。未设置 `E2E_PIKPAK_TOKEN` 时，允许从隔离目录 `tests/e2e_live/private/pikpak/` 读取白名单凭证，不接触用户主目录。Telegram 恢复 拒绝启用暂存、覆盖暂存频道或发送者。
+- 按批准的范围设置正整数 `E2E_MAX_BYTES`、`E2E_MAX_SECONDS`、`E2E_MAX_MESSAGES`。有编辑时另设 `E2E_MAX_EDITS`。同一 pytest 调用中的所有 Telegram 恢复 组共享额度。插桩组在发送分块、补块、封面、发帖及编辑前计入尝试，原件按每次下载前声明的大小预留。未知结果不退款。预算单位为应用净荷，不包括协议开销。进程变量 `E2E_ASSEMBLY_DELAY_TIERS_S` 默认 0，额外延迟必须在授权时间内。
+- 未注入源码服务根据账号档位、分卷阈值和 90% 安全余量筛选双卷 MP4，每组提交前预留六条消息（两卷各允许二分及一张目录卡）以及 `E2E_SERVICE_ARM_BYTES` 字节，默认 0 不允许提交。预留量必须覆盖源读、上传、封面及重试。轮询和退出时检查已输出的分卷日志，超额或数据不完整即停止。外部控制器无法在子进程每个 RPC 前限额，也无法撤回在途请求。若授权要求消息或流量硬上限且无独立强制限制，禁止运行源码对照。预留与实测净荷分列，勿直接相加。
+- 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。客户端断开各有最多 5 秒独立收尾时间，不延长发布或删除授权。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。缺少 approved.json 时，先停止所有写入并人工核对原库和回执暂存库。仅当任务已结算且无未决项，才可用 Trial.reconcile(root, db, scope, approved, reader, quiescent=True) 重建批准。approved 是独立核准的完整 new 回执到消息正文 UTF-8 SHA-256 的映射。该步骤不删除消息。缺少已结算历史的控制帖保留人工处理。源码组提交前写入私有 submit_pending.json。响应未知时停止服务，仅将唯一匹配的新任务绑定到 scope.json，禁止重发。进程中断后可在确认写入停止后用原目录及原 Trials 配置调用 publish_submission.bind(root, trials, quiescent=True)。绑定不授权删除。人工核对时仅允许补建空目录或仅含锁文件的未初始化账本。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
 - 完整验收按预期卷集合核对。负对照分别检查留置、暂停、取消状态。下载校验按卷、上传代次、文档 ID 关联同一次输出。报告的额外主流运行次数不等于源重读字节，复用估算仅在同一上传输入重新组装成功时记录，不代表净流量收益。B10 为同进程重连，完整进程重启仍待验证。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）

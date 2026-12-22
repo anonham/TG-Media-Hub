@@ -6,8 +6,8 @@ import secrets
 from contextlib import closing
 
 from .db_readonly import connect_ro
+from .delivery_journal import Trial
 from .evidence import private_dir, read_private_input, replace_record
-from .pr_b_journal import Trial
 from .round_cleanup import Scope
 
 
@@ -16,6 +16,16 @@ def _digest(payload):
 
 
 def prepare(trials, watermark, payload):
+    files = payload["remote_files"]
+    ids = [f.get("file_id") for f in files]
+    if (
+        not ids
+        or not all(ids)
+        or len(set(ids)) != len(ids)
+        or any(f.get("is_dir") for f in files)
+        or payload["target_channel"] != trials.target
+    ):
+        raise ValueError("Invalid submission scope")
     root = trials.root / secrets.token_hex(12)
     private_dir(root, exclusive=True)
     with closing(connect_ro(trials.db)) as conn:
@@ -27,6 +37,7 @@ def prepare(trials, watermark, payload):
             db=str(trials.db),
             sender=trials.sender,
             target=trials.target,
+            stage=trials.stage,
             watermark=watermark,
             before=before,
             payload=payload,
@@ -39,8 +50,12 @@ def prepare(trials, watermark, payload):
 def _matches(params, payload):
     files = params.get("remote_files", [])
     return (
-        len(files) == 1
-        and all(files[0].get(k) == v for k, v in payload["remote_files"][0].items())
+        bool(files)
+        and len(files) == len(payload["remote_files"])
+        and all(
+            all(got.get(k) == v for k, v in expected.items())
+            for got, expected in zip(files, payload["remote_files"], strict=True)
+        )
         and all(params.get(k) == v for k, v in payload.items() if k not in ("account_id", "remote_files"))
     )
 
@@ -55,6 +70,7 @@ def bind(root, trials, *, response_id=None, quiescent=False):
         or data["db"] != str(trials.db)
         or data["run"] != trials.root.name
         or data["sender"] != trials.sender
+        or data.get("stage", "") != trials.stage
         or data["target"] != trials.target
         or payload["target_channel"] != trials.target
         or _digest(payload) != data["digest"]
@@ -75,7 +91,7 @@ def bind(root, trials, *, response_id=None, quiescent=False):
         or (response_id is not None and ids != [response_id])
     ):
         raise RuntimeError("No unique verified submission")
-    scope = Scope(data["run"], ids[0], account, trials.sender, trials.target)
+    scope = Scope(data["run"], ids[0], account, trials.sender, trials.target, trials.stage)
     trial = Trial(trials.root, trials.db, scope, data["watermark"], service=True, pending=root)
     trials.items.append(trial)
     return trial

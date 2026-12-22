@@ -118,6 +118,7 @@ class RoundLedger:
             and r.account in (0, s.account)
             and (not r.media or r.media == row.media)
             and (not r.volume or r.volume == row.volume)
+            and (not row.file_id or r.file_id == row.file_id or r.kind not in {"message", "card"})
             for r in matches
         )
 

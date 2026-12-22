@@ -13,13 +13,45 @@ from pathlib import Path
 
 from . import env_gate, scratch_env
 
-_PRODUCTION_FEATURE_FLAGS = frozenset(
-    {
-        "PIKPAK_FMP4_PREFIX_REPAIR",
-        "PIKPAK_FMP4_REUSE_INPUT",
-        "PIKPAK_FMP4_STAGING",
-    }
-)
+_BOOL = {"true", "false"}
+_MODES = {"off", "observe", "apply"}
+_RECOVERY = {"PIKPAK_FMP4_PREFIX_REPAIR": _BOOL, "PIKPAK_FMP4_REUSE_INPUT": _BOOL}
+_VOLUMES = {
+    "PIKPAK_FMP4_SPLIT_FANOUT": {"0", "2", "3", "4"},
+    "PIKPAK_FMP4_SIZING": _MODES,
+    "PIKPAK_FMP4_EARLY_CLOSE": _MODES,
+    "PIKPAK_FMP4_CONTINUOUS": _BOOL,
+}
+_STAGING = {"PIKPAK_FMP4_STAGING": _BOOL}
+_FEATURES = {
+    "recovery": _RECOVERY | {"PIKPAK_FMP4_STAGING": {"false"}},
+    "volumes": _VOLUMES,
+    "staging": _STAGING | {"PIKPAK_FMP4_SPLIT_FANOUT": _VOLUMES["PIKPAK_FMP4_SPLIT_FANOUT"]},
+    "batch": _RECOVERY | _VOLUMES | _STAGING,
+}
+
+
+def feature_env(domain, flags):
+    allowed = _FEATURES[domain]
+    if any(key not in allowed or value not in allowed[key] for key, value in flags.items()):
+        raise ValueError("Disallowed experiment switch or value")
+    result = dict(flags)
+    if flags.get("PIKPAK_FMP4_STAGING") == "true":
+        sender = os.environ.get("E2E_SENDER", "")
+        target = env_gate.require_channel(os.environ.get("E2E_LIVE_TARGET_CHAT", ""))
+        stage = env_gate.require_channel(os.environ.get("E2E_STAGE_CHANNEL", ""))
+        forward = env_gate.chat_ref_from_link(os.environ.get("E2E_LIVE_FORWARD_TARGET", ""))
+        if (
+            not sender.isascii()
+            or not sender.isdecimal()
+            or sender.startswith("0")
+            or len(sender) > 18
+            or len({target, stage, forward}) != 3
+        ):
+            raise ValueError("Require explicit sender and distinct channels")
+        result.update(PIKPAK_FMP4_STAGE_SENDER=sender, PIKPAK_FMP4_STAGE_CHANNEL=stage)
+    return result
+
 
 _READY_ENDPOINT = "/api/settings"
 _STDOUT_CAPTURE = "server_stdout.log"
@@ -42,6 +74,7 @@ def child_env(
     host: str,
     *,
     feature_flags: Mapping[str, str] | None = None,
+    domain: str = "recovery",
 ) -> dict[str, str]:
     """Only explicit test credentials and scratch-local paths reach the server."""
     env = env_gate.isolated_env()
@@ -74,13 +107,7 @@ def child_env(
         }
     )
     if feature_flags:
-        unknown = sorted(set(feature_flags) - _PRODUCTION_FEATURE_FLAGS)
-        if unknown:
-            raise ValueError(f"Disallowed server feature flags: {unknown}")
-        for key, value in feature_flags.items():
-            if value not in ("true", "false") or (key == "PIKPAK_FMP4_STAGING" and value != "false"):
-                raise ValueError("Disallowed PR B switch value")
-            env[key] = value
+        env.update(feature_env(domain, feature_flags))
     if env_gate.capture_mode():
         # E2E-LIVE-17 前置: capture 取证三件套的服务器侧开关 (getenv 类配置, env 注入有效)
         env["E2E_CAPTURE_MODE"] = "true"
@@ -109,12 +136,14 @@ class LiveServer:
         host: str,
         *,
         feature_flags: Mapping[str, str] | None = None,
+        domain: str = "recovery",
     ) -> None:
         address = env_gate.loopback_address(host)
         self.data_dir = data_dir
         self.port = port
         self.host = str(address)
         self.headers: dict[str, str] = {}
+        self.domain = domain
         self.feature_flags = dict(feature_flags) if feature_flags else None
         url_host = f"[{self.host}]" if address.version == 6 else self.host
         self.base_url = f"http://{url_host}:{port}"
@@ -124,7 +153,11 @@ class LiveServer:
 
     def start(self) -> None:
         scratch_env.check_empty(self.data_dir)
-        env = child_env(self.data_dir, self.port, self.host, feature_flags=self.feature_flags)
+        if self.feature_flags and not (
+            env_gate.is_enabled() and os.environ.get(f"E2E_{self.domain.upper()}_APPROVED") == "1"
+        ):
+            raise RuntimeError("Missing domain-specific approval")
+        env = child_env(self.data_dir, self.port, self.host, feature_flags=self.feature_flags, domain=self.domain)
         if self.feature_flags:
             self.headers = _secure_arm(env)
         self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}

@@ -1,4 +1,4 @@
-"""Independent acceptance criteria for the approved PR B scenarios."""
+"""Independent acceptance criteria for the approved Telegram recovery scenarios."""
 
 from typing import Any
 

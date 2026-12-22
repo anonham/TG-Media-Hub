@@ -78,11 +78,13 @@ graph TD
 
 ### 2.2 #85 分卷验收
 
-按 [单场景示例与清理协议](../../tests/e2e_live/README.md) 填写 tests/e2e_live/.env.offline。选 B 补块、C 暂存、D 顺读或 E 混合恢复。运行 `uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline --commit "$(git rev-parse HEAD)"`。每轮固定样本、发送身份、目标、字节、消息、时长与新证据目录，C 和 E 要求两个不同频道。按 Ctrl+C 或在输出目录创建 STOP，保留部分结果。只用假数据演示正式产物与故障注入两类脱敏报告，分别记录干预、命中、回退、应用净荷、链路测量和验证读回。真实验收、播放与启用结论仍未验证。
+按 [单场景示例与清理协议](../../tests/e2e_live/README.md) 填写 tests/e2e_live/.env.offline。选 `recovery` 补块、`staging` 暂存、`volumes` 顺读或 `batch` 混合恢复。运行 `uv run python tests/e2e_live/acceptance.py --config tests/e2e_live/.env.offline --commit "$(git rev-parse HEAD)"`。每轮固定样本、发送身份、目标、字节、消息、时长与新证据目录，暂存和混合恢复要求两个不同频道。按 Ctrl+C 或在输出目录创建 STOP，保留部分结果。只用假数据演示正式产物与故障注入两类脱敏报告，分别记录干预、命中、回退、应用净荷、链路测量和验证读回。真实验收、播放与启用结论仍未验证。
 
 #102–#105 每轮先确认测试账号、专用会话、权限、样本范围、独立频道、预检、停机窗口、预算、干预及清理对象。旧测试默认跳过，必须显式指定进程开关、`--e2e-config` 和获授权的具体节点。自启新建 scratch、关闭库内自动恢复并拒绝旧任务，attach 无法证明隔离而拒绝接入。先持久化本轮回执再清除任务。未决、迟到或有依赖时保留现场，按账本独立重试清理。KEEP_MSGS 仍会清理旧套件任务行。不得顺带运行归档、删除账号或自动恢复用例。
 
-PR B（#102）已提供受控实测套件 `tests/e2e_live/test_pr_b_recovery.py`（需显式 `E2E_LIVE=1`、`E2E_PR_B_APPROVED=1` 与 `--e2e-config`）、离线全栈回归 `tests/core/test_pr_b_harness_offline.py` 及可供 PR C 复用的目标频道与原件核对工具 `tests/e2e_live/harness/target_verify.py`。未注入源码服务、零延迟插桩对照和故障注入分开记录。整轮预算、停止文件、独立回执与异常保留见 [PR B 验收说明](../../tests/e2e_live/README.md)。生产默认值维持关闭。
+环境准备通过 [prep.py](../../tests/e2e_live/prep.py) 单独执行，默认只读、离线。详见 [准备步骤与授权边界](../../tests/e2e_live/README.md)。
+
+Telegram 恢复（#102）已提供受控实测套件 `tests/e2e_live/test_telegram_recovery.py`（需显式 `E2E_LIVE=1`、`E2E_RECOVERY_APPROVED=1` 与 `--e2e-config`）、离线全栈回归 `tests/core/test_telegram_recovery_offline.py` 及可供 私有暂存 复用的目标频道与原件核对工具 `tests/e2e_live/harness/target_verify.py`。未注入源码服务、零延迟插桩对照和故障注入分开记录。整轮预算、停止文件、独立回执与异常保留见 [Telegram 恢复 验收说明](../../tests/e2e_live/README.md)。生产默认值维持关闭。
 
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。

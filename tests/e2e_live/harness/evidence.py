@@ -24,14 +24,18 @@ def private_dir(path: Path, *, exclusive: bool = False):
             break
         missing.append(entry)
     path.mkdir(mode=0o700, parents=True, exist_ok=not exclusive)
-    if path.resolve() != path.absolute() or (os.name != "nt" and path.stat().st_mode & 0o077):
+    check_directory(path)
+    for entry in missing:
+        sync_dir(entry.parent)
+
+
+def check_directory(path: Path):
+    if not path.is_dir() or path.resolve() != path.absolute() or (os.name != "nt" and path.stat().st_mode & 0o077):
         raise ValueError("Unsafe evidence directory")
     if os.name == "nt":
         from .windows_acl import check_acl
 
         check_acl(path)
-    for entry in missing:
-        sync_dir(entry.parent)
 
 
 def evidence_dir(db: Path) -> Path:

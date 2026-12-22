@@ -266,6 +266,7 @@ def admitted_business_api_unit_tests(request, monkeypatch):
 def sandbox_telethon_sessions(tmp_dir, monkeypatch, request):
     """允许本用例的临时会话和 E2E 夹具已创建的 scratch 副本。"""
     import telethon
+    from e2e_live.harness.scratch_env import is_leased_session
 
     roots = [Path(tmp_dir).resolve()]
     roots.extend(
@@ -281,7 +282,7 @@ def sandbox_telethon_sessions(tmp_dir, monkeypatch, request):
             if not str(path).endswith(".session"):
                 path = Path(str(path) + ".session")
             path = path.resolve()
-            if not any(path.is_relative_to(root) for root in roots):
+            if not any(path.is_relative_to(root) for root in roots) and not is_leased_session(path):
                 raise ValueError("Telegram session outside test sandbox")
             session = str(path)
         return orig_init(self, session, *args, **kwargs)

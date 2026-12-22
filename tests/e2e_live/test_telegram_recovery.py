@@ -1,236 +1,72 @@
-"""PR B (#102) live acceptance suite: prefix repair, input reuse, and unknown receipts.
+"""Telegram recovery (#102) live acceptance suite: prefix repair, input reuse, and unknown receipts.
 
 STRICTLY GATED:
 - Skipped by default in ordinary pytest and CI (`tests/e2e_live/conftest.py`).
-- Additionally requires explicit process-level `E2E_PR_B_APPROVED=1` authorization
+- Additionally requires explicit process-level `E2E_RECOVERY_APPROVED=1` authorization
   plus explicit test configuration (`--e2e-config tests/e2e_live/.env`).
 - Never runs without explicit user authorization for the round.
 """
 
 from __future__ import annotations
 
-import asyncio
-import math
-import os
-import re
-import secrets
-import time
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from telethon import TelegramClient
 
-from app.config import settings
 from app.core.pipeline.placeholder import load_static_poster
-from app.db.database import close_all_thread_connections, init_db
 from app.db.task_repository import TaskQueueRepository
-from e2e_live.harness import env_gate, pikpak_probe, pr_b_submit, scratch_env, server_proc
+from e2e_live.harness import env_gate
 from e2e_live.harness import tg_reader as tg_reader_mod
-from e2e_live.harness.api_client import LiveApiClient
-from e2e_live.harness.evidence import private_dir
-from e2e_live.harness.pr_b_budget import RoundBudget, reserve_wire
-from e2e_live.harness.pr_b_expectations import check_scenario, check_service_arm
-from e2e_live.harness.pr_b_journal import Trials
-from e2e_live.harness.pr_b_runner import (
-    generate_synthetic_mp4,
+from e2e_live.harness.delivery_journal import Trials
+from e2e_live.harness.recovery_expectations import check_scenario
+from e2e_live.harness.reporting import write_sanitized_report
+from e2e_live.harness.round_budget import reserve_wire
+from e2e_live.harness.round_context import (
+    RoundConfig,
+    fault_group,
+    forbidden_secrets,
+    guard,
+    open_sender,
+    require_approval,
+)
+from e2e_live.harness.rpc_faults import FaultRule
+from e2e_live.harness.service_arm import run_production_arm
+from e2e_live.harness.synthetic_media import generate_synthetic_video
+from e2e_live.harness.telegram_recovery import (
     mark_manual_review_missing,
-    parse_fmp4_transfer_logs,
     release_pending_assembly,
     reset_pending_receipt_mapping,
     run_edit_unknown_delivery_scenario,
     run_known_total_active_drop,
     run_streaming_fmp4_scenario,
-    write_sanitized_report,
 )
-from e2e_live.harness.receipts import inventory_for
-from e2e_live.harness.rpc_faults import FaultRule
-from e2e_live.harness.target_verify import verify_target_messages
 
 pytestmark = [pytest.mark.e2e_live, pytest.mark.asyncio]
 
 
-class _PrBConfig:
-    """Opaque config holder whose repr never prints credentials or real channel IDs."""
-
-    def __init__(self, data: dict[str, Any]) -> None:
-        self._data = data
-        self.stopped = False
-        self.root = _evidence_root()
-        self.budget = RoundBudget(self.root)
-
-    def __getitem__(self, key: str) -> Any:
-        return self._data[key]
-
-    def __repr__(self) -> str:
-        return "<PrBConfig redacted>"
-
-
-def _require_pr_b_approval() -> _PrBConfig:
-    if not env_gate.is_enabled():
-        pytest.skip("E2E_LIVE not enabled")
-    if os.environ.get("E2E_PR_B_APPROVED", "").strip() != "1":
-        pytest.skip("PR B live experiments require explicit E2E_PR_B_APPROVED=1 authorization")
-    if os.environ.get("PYTEST_XDIST_WORKER") or os.environ.get("CI"):
-        pytest.skip("PR B live experiments are serial and excluded from CI")
-    target = env_gate.require_channel(env_gate.target_chat() or "")
-    sender_raw = os.environ.get("E2E_SENDER", "").strip()
-    api_id = os.environ.get("E2E_TG_API_ID", "").strip()
-    api_hash = os.environ.get("E2E_TG_API_HASH", "").strip()
-    if not (sender_raw.isdecimal() and api_id.isdecimal() and api_hash):
-        pytest.skip("Explicit E2E_SENDER, E2E_TG_API_ID, and E2E_TG_API_HASH required")
-    delay_tiers = [float(x) for x in os.environ.get("E2E_PR_B_DELAY_TIERS_S", "0").split(",") if x.strip()]
-
-    if not delay_tiers or any(not math.isfinite(sec) or sec < 0 for sec in delay_tiers):
-        raise ValueError("Invalid assembly delays")
-    return _PrBConfig(
-        {
-            "target": target,
-            "delay_tiers": delay_tiers,
-            "peer_id": int(target),
-            "sender": int(sender_raw),
-            "api_id": int(api_id),
-            "api_hash": api_hash,
-            "pikpak_dir": env_gate.pikpak_remote_dir(),
-        }
-    )
-
-
-def _evidence_root() -> Path:
-    label = os.environ.get("E2E_EVIDENCE_DIR", "").strip() or f"pr_b_{int(time.time())}"
-    if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", label):
-        raise ValueError("Invalid evidence label")
-    parent = env_gate.REPO_ROOT / "tests" / "tmp" / label
-    private_dir(parent)
-    root = parent / secrets.token_hex(12)
-    private_dir(root, exclusive=True)
-    return root
-
-
-def _forbidden_secrets(cfg: Any) -> list[str]:
-    vals = [
-        cfg["target"],
-        str(cfg["sender"]),
-        cfg["api_hash"],
-        os.environ.get("E2E_STAGE_CHANNEL", ""),
-        os.environ.get("E2E_PIKPAK_TOKEN", ""),
-        os.environ.get("E2E_TG_BOT_TOKENS", ""),
-        os.environ.get("E2E_TG_DEFAULT_PHONE", ""),
-    ]
-    return [v for v in vals if v]
-
-
-@contextmanager
-def _guard(cfg):
-    if cfg.stopped:
-        pytest.skip("PR B stopped after a failed scenario")
-    try:
-        with cfg.budget:
-            cfg.budget.reserve()
-            yield
-            cfg.budget.reserve()
-    except BaseException:
-        cfg.stopped = True
-        raise
+@pytest.fixture(scope="module")
+def recovery_config() -> RoundConfig:
+    return require_approval("recovery")
 
 
 @pytest.fixture(scope="module")
-def pr_b_config() -> _PrBConfig:
-    return _require_pr_b_approval()
-
-
-@pytest.fixture(scope="module")
-def pr_b_big_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def recovery_big_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Deterministic >10 MiB (~12.5 MiB) synthetic H.264/AAC MP4 sample."""
-    out = tmp_path_factory.mktemp("pr_b_samples") / "pr_b_synth_big_12m.mp4"
-    path, size, _ = generate_synthetic_mp4(out, duration_s=16, video_bitrate="6500k")
+    out = tmp_path_factory.mktemp("recovery_samples") / "recovery_synth_big_12m.mp4"
+    path, size, _ = generate_synthetic_video(out, duration_s=16, video_bitrate="6500k")
     assert size > 10 * 1024 * 1024, f"Synthetic big sample must exceed 10 MiB, got {size}"
     return path
 
 
 @pytest.fixture(scope="module")
-def pr_b_small_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def recovery_small_sample(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Deterministic <4 MiB synthetic H.264/AAC MP4 sample for small-file non-reuse guards."""
-    out = tmp_path_factory.mktemp("pr_b_samples_small") / "pr_b_synth_small_3m.mp4"
-    path, size, _ = generate_synthetic_mp4(out, duration_s=8, video_bitrate="2500k", width=480, height=270)
+    out = tmp_path_factory.mktemp("recovery_samples_small") / "recovery_synth_small_3m.mp4"
+    path, size, _ = generate_synthetic_video(out, duration_s=8, video_bitrate="2500k", width=480, height=270)
     assert size < 8 * 1024 * 1024, f"Synthetic small sample must stay under 10 MiB, got {size}"
     return path
-
-
-async def _open_sender(scratch_dir: Path, cfg: Any, *, model: str = "tg-hub-pr-b-sender") -> TelegramClient:
-    sender_client = TelegramClient(
-        str(scratch_dir / "userbot_session.session"),
-        cfg["api_id"],
-        cfg["api_hash"],
-        device_model=model,
-    )
-    async with AsyncExitStack() as stack:
-        stack.push_async_callback(tg_reader_mod.bounded_close, sender_client.disconnect)
-        await sender_client.connect()
-        if not await sender_client.is_user_authorized():
-            raise RuntimeError("Dedicated sender session is not authorized")
-        me = await sender_client.get_me()
-        if int(me.id) != cfg["sender"]:
-            raise RuntimeError("Dedicated sender session identity does not match E2E_SENDER")
-        stack.pop_all()
-    return sender_client
-
-
-async def _open_isolated_clients(
-    scratch_dir: Path, cfg: Any
-) -> tuple[TelegramClient, tg_reader_mod.TgReader, Any, int]:
-    """Open dedicated sender and reader clients from the leased scratch directory."""
-    async with AsyncExitStack() as stack:
-        sender_client = await _open_sender(scratch_dir, cfg)
-        stack.push_async_callback(tg_reader_mod.bounded_close, sender_client.disconnect)
-        reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
-        stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
-        await reader.connect()
-        await reader.resolve_chat(cfg["target"])
-        peer = await sender_client.get_input_entity(cfg["peer_id"])
-        watermark = await reader.max_message_id(cfg["peer_id"])
-        stack.pop_all()
-    return sender_client, reader, peer, watermark
-
-
-@asynccontextmanager
-async def _fault_group(cfg, monkeypatch, label, group):
-    # This private database must survive tmp_dir/session teardown after a crash.
-    root = cfg.root
-    records = []
-    with _guard(cfg), scratch_env.managed_scratch(root / f"scratch_{label}", cfg["target"]) as scratch:
-        db = _bind_isolated_db(scratch, monkeypatch)
-        trials = Trials(root, db, cfg["target"], cfg["sender"])
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
-            stack.callback(
-                write_sanitized_report,
-                root / f"pr_b_{label}.json",
-                {"group": group, "records": records},
-                _forbidden_secrets(cfg),
-            )
-            stack.callback(close_all_thread_connections)
-            sender, reader, peer, _ = await _open_isolated_clients(scratch, cfg)
-            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
-            async with AsyncExitStack() as senders:
-                senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
-                cfg.budget.reserve()
-                yield scratch, sender, reader, peer, trials, records, senders
-            close_all_thread_connections()
-            cfg.budget.reserve()
-            cfg.budget.phase = "cleanup"
-            await trials.cleanup(reader, keep=env_gate.keep_messages())
-            cfg.budget.phase = "scenario"
-
-
-def _bind_isolated_db(scratch_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    db_path = scratch_dir / "tg_service.db"
-    monkeypatch.setattr(settings, "DATA_DIR", str(scratch_dir))
-    monkeypatch.setattr(settings, "DB_PATH", str(db_path))
-    monkeypatch.setattr(settings, "PIKPAK_FMP4_STAGING", False)
-    init_db(str(db_path))
-    return db_path
 
 
 async def _run_case(
@@ -261,11 +97,11 @@ async def _run_case(
     return pub
 
 
-async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_recovery_fault_prefix_repair_active_drop(recovery_config, recovery_big_sample, monkeypatch) -> None:
     """Active drop group (#102): known total_parts control + streaming -1 part 1 & part 0 + control off."""
-    cfg = pr_b_config
+    cfg = recovery_config
 
-    async with _fault_group(cfg, monkeypatch, "active_drop", "prefix_repair_active_drop") as (
+    async with fault_group(cfg, monkeypatch, "active_drop", "prefix_repair_active_drop") as (
         _scratch,
         sender,
         reader,
@@ -278,7 +114,7 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             sender,
             peer,
             cfg["peer_id"],
-            pr_b_big_sample,
+            recovery_big_sample,
             drop_part=1,
             evidence_tier="real_observed",
             trial=trials.begin(await reader.max_message_id(cfg["peer_id"])),
@@ -293,7 +129,7 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B2_stream_drop_p1_repair_on",
@@ -310,7 +146,7 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B2_stream_drop_p0_repair_on",
@@ -329,7 +165,7 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B2_stream_drop_p1_repair_off",
@@ -342,11 +178,11 @@ async def test_pr_b_fault_prefix_repair_active_drop(pr_b_config, pr_b_big_sample
         )
 
 
-async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_recovery_fault_prefix_edges_and_natural_delay(recovery_config, recovery_big_sample, monkeypatch) -> None:
     """Prefix edge cases (uncached part 8, double missing, repair timeout received/unreceived, pause/cancel)
-    plus configurable natural-delay observation tiers (`E2E_PR_B_DELAY_TIERS_S`, default `0`).
+    plus configurable natural-delay observation tiers (`E2E_ASSEMBLY_DELAY_TIERS_S`, default `0`).
     """
-    cfg = pr_b_config
+    cfg = recovery_config
     delay_tiers = cfg["delay_tiers"]
     edge_specs: list[dict[str, Any]] = [
         {
@@ -403,7 +239,7 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
         },
     ]
 
-    async with _fault_group(cfg, monkeypatch, "prefix_edges_and_delay", "prefix_edges_and_natural_delay") as (
+    async with fault_group(cfg, monkeypatch, "prefix_edges_and_delay", "prefix_edges_and_natural_delay") as (
         _scratch,
         sender,
         reader,
@@ -417,7 +253,7 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
                 sender,
                 reader,
                 cfg,
-                pr_b_big_sample,
+                recovery_big_sample,
                 trials,
                 records,
                 group="prefix_repair",
@@ -435,7 +271,7 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
                 sender,
                 reader,
                 cfg,
-                pr_b_big_sample,
+                recovery_big_sample,
                 trials,
                 records,
                 scenario_id=f"B7_natural_delay_{int(delay_s)}s",
@@ -448,16 +284,16 @@ async def test_pr_b_fault_prefix_edges_and_natural_delay(pr_b_config, pr_b_big_s
             )
 
 
-async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
-    pr_b_config, pr_b_big_sample, pr_b_small_sample, monkeypatch
+async def test_recovery_fault_assembly_reuse_and_unknown_receipts(
+    recovery_config, recovery_big_sample, recovery_small_sample, monkeypatch
 ) -> None:
     """Thumb transient, assembled Document reuse, raw InputFileBig reuse (same-proc & reconnect),
     assembly response lost, uncommitted media crash, small-file guard, and send-lost reconcile.
     """
-    cfg = pr_b_config
+    cfg = recovery_config
     poster_bytes = load_static_poster()
 
-    async with _fault_group(cfg, monkeypatch, "reuse_and_receipts", "input_reuse_and_unknown_receipts") as (
+    async with fault_group(cfg, monkeypatch, "reuse_and_receipts", "input_reuse_and_unknown_receipts") as (
         scratch,
         sender,
         reader,
@@ -470,7 +306,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
         async def reconnect_sender() -> TelegramClient:
             nonlocal sender
             await tg_reader_mod.bounded_close(sender.disconnect)
-            sender = await _open_sender(scratch, cfg, model="tg-hub-pr-b-sender-restarted")
+            sender = await open_sender(scratch, cfg, model="tg-hub-acceptance-sender-restarted")
             senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
             return sender
 
@@ -485,7 +321,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B9a_thumb_transient_no_main_rerun",
@@ -503,7 +339,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B9b_assembled_document_reuse",
@@ -522,7 +358,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B9c_uploaded_same_proc_reuse_on",
@@ -541,7 +377,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B9d_uploaded_reuse_off_control",
@@ -561,7 +397,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B10_uploaded_crash_reconnect_reuse_on",
@@ -581,7 +417,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B11_assembly_response_lost_after_server",
@@ -598,7 +434,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B11b_assembly_media_uncommitted_crash",
@@ -617,7 +453,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_small_sample,
+            recovery_small_sample,
             trials,
             records,
             scenario_id="B12_small_file_non_reuse_guard",
@@ -636,7 +472,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B13_send_response_lost_reconcile",
@@ -653,7 +489,7 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B13b_send_lost_reconnect_reconcile",
@@ -670,14 +506,14 @@ async def test_pr_b_fault_assembly_reuse_and_unknown_receipts(
         )
 
 
-async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_sample, monkeypatch) -> None:
+async def test_recovery_fault_send_duplicate_edit_and_cancel(recovery_config, recovery_big_sample, monkeypatch) -> None:
     """Unknown receipt edge cases on real Telegram:
     - Send blocked before server -> manual review None -> same random_id replay (1 visible message),
     - Send succeeded + hidden readback + cleared mapping -> manual review None -> same random_id replay (RANDOM_ID_DUPLICATE / 0 dup),
     - Real VolumeDelivery card edit unknown response + MessageNotModifiedError (in-place, 0 dup),
     - Cancelled reviewed pending operation initiates zero new sends.
     """
-    cfg = pr_b_config
+    cfg = recovery_config
 
     async def review_first(tid: str, _c: Any) -> str:
         row = TaskQueueRepository.get_by_id(tid)
@@ -689,7 +525,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
         reset_pending_receipt_mapping(tid)
         return await review_first(tid, _c)
 
-    async with _fault_group(cfg, monkeypatch, "receipt_edges", "unknown_receipt_edges") as (
+    async with fault_group(cfg, monkeypatch, "receipt_edges", "unknown_receipt_edges") as (
         _scratch,
         sender,
         reader,
@@ -703,7 +539,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B14_send_blocked_same_random_id_replay",
@@ -722,7 +558,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B15_send_lost_replay_random_id_duplicate",
@@ -757,7 +593,7 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
             sender,
             reader,
             cfg,
-            pr_b_big_sample,
+            recovery_big_sample,
             trials,
             records,
             scenario_id="B17_cancelled_reviewed_no_new_send",
@@ -773,120 +609,9 @@ async def test_pr_b_fault_send_duplicate_edit_and_cancel(pr_b_config, pr_b_big_s
         )
 
 
-def _authorized_sample(api, remote_dir):
-    if pikpak_probe.auth_state(api) != "logged_in":
-        pytest.skip("Isolated PikPak authentication unavailable")
-    folder = pikpak_probe.resolve_remote_folder(api, remote_dir)
-    if not folder:
-        raise RuntimeError("Expected a dedicated non-root sample folder")
-    items = pikpak_probe.list_remote_page(api, folder)
-    if len(items) != 1 or items[0].get("is_dir"):
-        raise RuntimeError("Expected one authorized sample")
-    return {**items[0], "parent_id": folder}
-
-
-async def _run_production_arm(
-    cfg: Any, host: str, arm_name: str, flags: dict[str, str], evidence: Path, scratch_root: Path
-) -> dict[str, Any]:
-    with scratch_env.managed_scratch(scratch_root, cfg["target"], seed_pikpak=True) as scratch:
-        reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
-        server = server_proc.LiveServer(scratch, server_proc.find_free_port(host), host, feature_flags=flags)
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
-            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
-            stack.callback(server.stop)
-            await reader.connect()
-            target_entity = await reader.resolve_chat(cfg["target"])
-            watermark = await reader.max_message_id(target_entity)
-            cfg.budget.reserve()
-            server.start()
-            server.wait_ready(timeout=min(300.0, cfg.budget.remaining()))
-            api = LiveApiClient(server.base_url, headers=server.headers, remaining=cfg.budget.remaining)
-            stack.callback(api.close)
-
-            cfg.budget.reserve()
-            db = scratch / "tg_service.db"
-            account = scratch_env.verified_account(db)
-            chosen = _authorized_sample(api, cfg["pikpak_dir"])
-            _reserve_source(cfg, server, db, account, chosen)
-            t0 = time.monotonic()
-            payload = {
-                "account_id": account,
-                "remote_files": [
-                    {
-                        "file_id": chosen["file_id"],
-                        "name": chosen["name"],
-                        "is_dir": False,
-                        "size_bytes": chosen.get("size_bytes") or 0,
-                        "parent_id": chosen["parent_id"],
-                    }
-                ],
-                "target_channel": cfg["target"],
-                "split_strategy": "fmp4_universal",
-                "oversize_policy": "split",
-                "auto_cleanup_mode": "none",
-                "force_republish": True,
-                "upload_concurrency": 4,
-                "upload_in_flight_per_connection": 2,
-                "send_delay_seconds": 0.5,
-                "send_placeholder_card": False,
-            }
-            trials = Trials(evidence, db, cfg["target"], cfg["sender"])
-            trial = pr_b_submit.submit(api, server, trials, watermark, payload, cfg.budget)
-            task_id = trial.scope.task
-
-            def check_usage():
-                logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
-                cfg.budget.check_arm(logs)
-
-            final = api.wait_terminal(task_id, timeout=min(1800.0, cfg.budget.remaining()), checkpoint=check_usage)
-            elapsed = time.monotonic() - t0
-
-            server.stop()
-            inv = inventory_for(db, task_id)
-            msgs = await reader.collect_messages_after(target_entity, watermark)
-            audit = verify_target_messages(
-                msgs,
-                inv,
-                task=task_id,
-                peer=cfg["peer_id"],
-                sender=cfg["sender"],
-                name=str(chosen.get("name") or ""),
-                watermark=watermark,
-                expected_keys={"1", "2"},
-            )
-            parsed_logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
-            natural_missing = any(
-                r.get("repair_attempts", 0) > 0 or r.get("result") == "PartTtlExpiredError" for r in parsed_logs
-            )
-            result = {
-                "arm": arm_name,
-                "mode": "uninstrumented-source",
-                "production_dependencies_verified": False,
-                "evidence_tier": "real_observed",
-                "switches": flags,
-                "task_status": final.get("status"),
-                "elapsed_seconds": round(elapsed, 3),
-                "transfer_logs": parsed_logs,
-                "natural_missing_observed": natural_missing,
-                "sample_insufficient": not natural_missing,
-                "duplicate_count": audit.duplicate_count,
-                "target_audit": audit.to_public_dict(),
-            }
-            write_sanitized_report(evidence / f"pr_b_{arm_name}.json", result, _forbidden_secrets(cfg))
-            cfg.budget.check_arm(parsed_logs)
-            check_service_arm(result)
-            trial.confirm([r for r in inv.rows if r.kind == "message"], msgs, service=True)
-            cfg.budget.reserve()
-            cfg.budget.phase = "cleanup"
-            await trials.cleanup(reader, keep=env_gate.keep_messages())
-            cfg.budget.phase = "scenario"
-            return result
-
-
-async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
+async def test_recovery_production_artifact_compare(recovery_config) -> None:
     """Uninstrumented source comparison. The pytest interpreter cannot attest to production-only dependencies."""
-    cfg = pr_b_config
+    cfg = recovery_config
     if cfg.budget.arm_bytes <= 0 or env_gate.capture_mode():
         raise ValueError("Explicit service arm allowance and disabled capture required")
     if not cfg["pikpak_dir"]:
@@ -912,26 +637,15 @@ async def test_pr_b_production_artifact_compare(pr_b_config) -> None:
         ),
     )
     arm_reports = []
-    with _guard(cfg):
+    with guard(cfg):
         for name, flags in arms:
             cfg.budget.reserve()
             arm_reports.append(
-                await _run_production_arm(cfg, host, name, flags, evidence, evidence / f"scratch_prod_{name}")
+                await run_production_arm(cfg, host, name, flags, evidence, evidence / f"scratch_prod_{name}")
             )
     write_sanitized_report(
-        evidence / "pr_b_source_comparison.json",
+        evidence / "recovery_source_comparison.json",
         {"group": "uninstrumented_source", "arms": arm_reports},
-        _forbidden_secrets(cfg),
+        forbidden_secrets(cfg),
     )
     assert all(a["task_status"] == "completed" and a["target_audit"]["ok"] for a in arm_reports)
-
-
-def _reserve_source(cfg, server, db, account, chosen):
-    from contextlib import closing
-
-    from e2e_live.harness.db_readonly import connect_ro
-
-    with closing(connect_ro(db)) as conn:
-        (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
-    tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
-    cfg.budget.reserve_arm(chosen, limit_mib=int(server.child_env_snapshot[tier]))

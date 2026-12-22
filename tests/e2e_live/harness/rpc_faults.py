@@ -1,4 +1,4 @@
-"""Wire-level Telethon RPC telemetry and isolated fault injection for #102 (PR B).
+"""Wire-level Telethon RPC telemetry and isolated fault injection for #102 (Telegram recovery).
 
 Lives strictly under ``tests/e2e_live/harness/`` and is never imported by ``app/``.
 Intercepts ``MTProtoSender.send`` (plus ``TelegramClient._call`` for logical-op
@@ -21,10 +21,10 @@ from telethon.tl import functions, types
 
 from app.core.fmp4_pipe_uploader import ZeroDiskFmp4StreamUploader
 
-from .pr_b_budget import reserve_wire
+from .round_budget import reserve_wire
 
-_IN_REPAIR: contextvars.ContextVar[bool] = contextvars.ContextVar("pr_b_in_repair", default=False)
-_LOGICAL_OP: contextvars.ContextVar[int] = contextvars.ContextVar("pr_b_logical_op", default=0)
+_IN_REPAIR: contextvars.ContextVar[bool] = contextvars.ContextVar("recovery_in_repair", default=False)
+_LOGICAL_OP: contextvars.ContextVar[int] = contextvars.ContextVar("recovery_logical_op", default=0)
 _READBACK_TYPES = (
     functions.channels.GetMessagesRequest,
     functions.messages.GetMessagesRequest,

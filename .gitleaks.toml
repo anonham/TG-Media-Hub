@@ -8,10 +8,18 @@ useDefault = true
 [[rules]]
 id = "generic-api-key"
 [[rules.allowlists]]
-description = "Synthetic PR B volume marker"
+description = "Historical recovery fixture before the domain rename"
 condition = "AND"
+commits = ["18a7d47c787cc0abde9dcd660dd60225851c2531"]
 regexTarget = "secret"
 paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_pr_b_harness_offline\.py$''']
+regexes = ['^0123456789ab$']
+
+[[rules.allowlists]]
+description = "Synthetic Telegram recovery volume marker"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_telegram_recovery_offline\.py$''']
 regexes = ['^0123456789ab$']
 
 [[rules.allowlists]]

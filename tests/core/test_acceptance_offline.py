@@ -33,7 +33,7 @@ CONFIG = dict(
     E2E_MAX_BYTES="4096",
     E2E_MAX_SECONDS="15",
     E2E_MAX_MESSAGES="3",
-    E2E_SCENARIO="B",
+    E2E_SCENARIO="recovery",
 )
 
 
@@ -237,7 +237,7 @@ def test_children_edited_card_truncation_links_and_legacy():
     assert_legacy(legacy, "movie", peer=int(TARGET), video=False)
 
 
-@pytest.mark.parametrize("scenario", list("BCDE"))
+@pytest.mark.parametrize("scenario", ["recovery", "staging", "volumes", "batch"])
 @pytest.mark.parametrize("injection", ["none", "mock_ack"])
 def test_public_examples(tmp_path, scenario, injection):
     before = FakeRPC.acknowledge
@@ -252,7 +252,7 @@ def test_public_examples(tmp_path, scenario, injection):
         report = json.loads(raw)
         assert report["offline"] and report["triggered"] == (injection == "mock_ack")
         assert report["metrics"]["rpc"] == 4 + int(injection == "mock_ack") + int(
-            scenario == "C" and arm == "candidate"
+            scenario == "staging" and arm == "candidate"
         )
         assert report["metrics"]["wire_bytes"] is None
         assert report["metrics"]["upload_payload"] == (1024 if injection == "mock_ack" else 896)
@@ -273,7 +273,7 @@ def test_public_examples(tmp_path, scenario, injection):
     ],
 )
 def test_fail_closed(tmp_path, key):
-    config = dict(CONFIG, E2E_SCENARIO="C")
+    config = dict(CONFIG, E2E_SCENARIO="staging")
     del config[key]
     with pytest.raises(ValueError, match=r"required|Select|limits|Unknown|E2E_MAX_BYTES"):
         compare(config, tmp_path / "proof", "a" * 40)

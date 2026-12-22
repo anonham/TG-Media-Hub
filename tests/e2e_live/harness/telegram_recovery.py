@@ -1,4 +1,4 @@
-"""PR B (#102) isolated experiment runner for prefix repair, input reuse, and unknown receipts.
+"""Telegram recovery (#102) isolated experiment runner for prefix repair, input reuse, and unknown receipts.
 
 Runs identical verification logic in two strictly separated modes:
 - offline (against an in-process fake MTProto server in unit tests), and
@@ -16,9 +16,7 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import secrets
-import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -26,7 +24,6 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
 from telethon import errors
 from telethon.tl import functions, types
 
@@ -46,8 +43,8 @@ from app.models.task import ReconcilePartRequest, ReleaseAssemblyRequest
 from app.services.task_lifecycle_service import TaskLifecycleService
 from app.volume_plan import Record, signature
 
-from .evidence import private_dir, replace_record
-from .pr_b_journal import Trial
+from .delivery_journal import Trial
+from .range_source import loopback_range_server
 from .receipts import Inventory, Receipt, inventory_for
 from .rpc_faults import FaultRule, RpcInterceptor
 from .target_verify import (
@@ -109,133 +106,6 @@ class ScenarioRecord:
 
     def to_public_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def generate_synthetic_mp4(
-    dest: Path,
-    *,
-    duration_s: int = 16,
-    video_bitrate: str = "6500k",
-    width: int = 1280,
-    height: int = 720,
-    fps: int = 30,
-    include_audio: bool = True,
-) -> tuple[Path, int, str]:
-    """Generate a deterministic synthetic H.264 (+ optional AAC) MP4 using FFmpeg."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        f"testsrc2=size={width}x{height}:rate={fps}:duration={duration_s}",
-    ]
-    if include_audio:
-        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={duration_s}"])
-    cmd.extend(
-        [
-            "-vf",
-            "noise=alls=35:allf=t",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-g",
-            str(fps),
-            "-sc_threshold",
-            "0",
-            "-b:v",
-            video_bitrate,
-            "-minrate",
-            video_bitrate,
-            "-maxrate",
-            video_bitrate,
-            "-bufsize",
-            video_bitrate,
-            "-pix_fmt",
-            "yuv420p",
-        ]
-    )
-    if include_audio:
-        cmd.extend(["-c:a", "aac", "-b:a", "128k", "-shortest"])
-    cmd.extend(["-movflags", "+faststart", str(dest)])
-    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
-    data = dest.read_bytes()
-    return dest, len(data), hashlib.sha256(data).hexdigest()
-
-
-@asynccontextmanager
-async def loopback_range_server(file_path: Path):
-    """Serve a local synthetic file over loopback HTTP with Range support and byte counters."""
-    data = await asyncio.to_thread(file_path.read_bytes)
-    total = len(data)
-    stats = {"requests": 0, "bytes_served": 0}
-
-    async def handle(request: web.Request) -> web.StreamResponse:
-        stats["requests"] += 1
-        if request.method == "HEAD":
-            return web.Response(
-                status=200,
-                headers={"Content-Length": str(total), "Accept-Ranges": "bytes", "Content-Type": "video/mp4"},
-            )
-        range_hdr = request.headers.get("Range")
-        if range_hdr and range_hdr.startswith("bytes="):
-            start_s, _, end_s = range_hdr[6:].split(",", 1)[0].strip().partition("-")
-            start = int(start_s) if start_s else 0
-            end = min(int(end_s) if end_s else total - 1, total - 1)
-            if start < 0 or start > end or start >= total:
-                return web.Response(status=416, headers={"Content-Range": f"bytes */{total}"})
-            chunk = data[start : end + 1]
-            stats["bytes_served"] += len(chunk)
-            return web.Response(
-                status=206,
-                body=chunk,
-                headers={
-                    "Content-Range": f"bytes {start}-{end}/{total}",
-                    "Content-Length": str(len(chunk)),
-                    "Accept-Ranges": "bytes",
-                    "Content-Type": "video/mp4",
-                },
-            )
-        stats["bytes_served"] += total
-        return web.Response(
-            status=200,
-            body=data,
-            headers={"Content-Length": str(total), "Accept-Ranges": "bytes", "Content-Type": "video/mp4"},
-        )
-
-    app = web.Application()
-    app.router.add_route("GET", "/media.mp4", handle)
-    app.router.add_route("HEAD", "/media.mp4", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = (site._server.sockets if site._server else [])[0].getsockname()[1]
-    try:
-        yield f"http://127.0.0.1:{port}/media.mp4", stats
-    finally:
-        await runner.cleanup()
-
-
-def assert_report_sanitized(payload: dict[str, Any], forbidden_tokens: list[str]) -> None:
-    """Fail closed if any real secret, channel ID, phone, or reference leaks into report JSON."""
-    raw = json.dumps(payload, ensure_ascii=False)
-    for token in forbidden_tokens:
-        if token and len(token) >= 4 and token in raw:
-            raise ValueError("Sanitization check failed: forbidden value appeared in public report")
-    if re.search(r"-100\d{10}", raw):
-        raise ValueError("Sanitization check failed: raw channel ID appeared in public report")
-
-
-def write_sanitized_report(dest: Path, report: dict[str, Any], forbidden_tokens: list[str]) -> None:
-    """Validate report sanitization and persist atomically inside a private directory."""
-    assert_report_sanitized(report, forbidden_tokens)
-    private_dir(dest.parent)
-    replace_record(dest, report, indent=2)
 
 
 class _PartCaptureBuffer:
@@ -508,28 +378,6 @@ class _CrashInjectingTaskStore:
                     await self._inner.save_volume_plan(task_id, file_id, plan, revision)
                 raise _InjectedCrash(f"injected_crash_at_{self._crash_point}")
         await self._inner.save_volume_plan(task_id, file_id, plan, revision)
-
-
-def parse_fmp4_transfer_logs(log_text: str) -> list[dict[str, Any]]:
-    """Parse sanitized fMP4 TransferBudget lines emitted by unmodified production server logs."""
-    records: list[dict[str, Any]] = []
-    for line in log_text.splitlines():
-        if "fMP4 part=" not in line or " result=" not in line:
-            continue
-        parsed: dict[str, Any] = {}
-        for match in re.finditer(r"\b([a-zA-Z0-9_]+)=([^\s]+)", line):
-            key, val = match.group(1), match.group(2)
-            if val == "None":
-                parsed[key] = None
-            elif re.fullmatch(r"-?\d+", val):
-                parsed[key] = int(val)
-            elif re.fullmatch(r"-?\d+\.\d+", val):
-                parsed[key] = float(val)
-            else:
-                parsed[key] = val
-        if "part" in parsed and "result" in parsed:
-            records.append(parsed)
-    return records
 
 
 @dataclass
@@ -900,7 +748,7 @@ async def run_streaming_fmp4_scenario(
         sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
         sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
         task_id, file_id = (
-            trial.scope.task if trial else f"prb_{scenario_id}_{secrets.token_hex(4)}",
+            trial.scope.task if trial else f"trial_{scenario_id}_{secrets.token_hex(4)}",
             f"fid_{secrets.token_hex(4)}",
         )
         TaskQueueRepository.create(
@@ -987,7 +835,9 @@ async def run_streaming_fmp4_scenario(
             trial=trial,
         )
         rpc_summary = ic.summary()
-    notes.append(f"loopback_http_requests={http_stats['requests']},bytes={http_stats['bytes_served']}")
+    notes.append(
+        f"loopback_http_requests={http_stats['requests']},bytes={http_stats['bytes_served']},repeated={http_stats['repeated_bytes']}"
+    )
     if state.caught_control:
         notes.append(f"control_signal={state.caught_control}")
     if doc_reuse_ok is not None:
@@ -1191,7 +1041,7 @@ async def run_edit_unknown_delivery_scenario(
     peer = await client.get_input_entity(peer_id)
     sender_id = int((await client.get_me()).id)
     task_id, file_id = (
-        trial.scope.task if trial else f"prb_B16_edit_{secrets.token_hex(4)}",
+        trial.scope.task if trial else f"trial_B16_edit_{secrets.token_hex(4)}",
         f"fid_{secrets.token_hex(4)}",
     )
     token = secrets.token_hex(6)

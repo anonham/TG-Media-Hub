@@ -25,6 +25,7 @@ class Receipt:
     volume: str = ""
     media: int = 0
     run: str = ""
+    file_id: str = ""
 
 
 @dataclass
@@ -46,7 +47,7 @@ class Inventory:
         )
         append_record(path, record)
 
-    def add_plan(self, task, plan, account):
+    def add_plan(self, task, plan, account, file_id=""):
         identity = plan["identity"]
         peer, sender = str(identity["peer"]), identity["sender"]
         self.holds.add("unsettled")
@@ -63,6 +64,7 @@ class Inventory:
                             identity.get("account") or account,
                             v["key"],
                             receipt["media_id"],
+                            file_id=file_id,
                         )
                     )
             if op := v.get("pending"):
@@ -76,6 +78,7 @@ class Inventory:
                         account,
                         v["key"],
                         op["media_id"],
+                        file_id=file_id,
                     )
                 )
             if stage := v.get("stage"):
@@ -89,6 +92,7 @@ class Inventory:
                         stage["account"],
                         v["key"],
                         stage["media_id"],
+                        file_id=file_id,
                     )
                 )
 
@@ -136,7 +140,7 @@ def _read_task(db, task, inventory):
                     task, str(params.get("target_chat_id", "")), mid, "checkpoint", account=account or 0, volume=key
                 )
             )
-    for mapping in params.get("volume_history", {}).values():
+    for file_id, mapping in params.get("volume_history", {}).items():
         for key, volume in mapping["messages"].items():
             for kind, receipt in volume.items():
                 inventory.rows.append(
@@ -149,10 +153,11 @@ def _read_task(db, task, inventory):
                         account or 0,
                         key,
                         receipt["media_id"],
+                        file_id=file_id,
                     )
                 )
-    for plan in params.get("volume_plans", {}).values():
-        inventory.add_plan(task, plan, account or 0)
+    for file_id, plan in params.get("volume_plans", {}).items():
+        inventory.add_plan(task, plan, account or 0, file_id)
 
 
 def inventory_for(path: Path, task: str) -> Inventory:

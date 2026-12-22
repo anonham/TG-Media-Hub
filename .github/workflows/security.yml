@@ -120,6 +120,9 @@ jobs:
         uses: pypa/gh-action-pip-audit@1220774d901786e6f652ae159f7b6bc8fea6d266 # v1.1.0
         with:
           inputs: requirements.audit.txt
+          # Temporary waiver until Pillow 13.1.0 is released (planned 2027-01-02; fix: python-pillow/Pillow#10641).
+          # Unreachable: codebase never imports or calls PIL.ImageMath. Tracked in #113; remove after pillow >= 13.1.0.
+          ignore-vulns: CVE-2026-137940
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

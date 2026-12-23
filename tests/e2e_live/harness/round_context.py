@@ -62,15 +62,20 @@ def require_approval(domain: str) -> RoundConfig:
         raise ValueError("Distinct staging channel required")
     raw = os.environ.get("E2E_ASSEMBLY_DELAY_TIERS_S", "0") if domain == "recovery" else "0"
     delay_tiers = [float(x) for x in raw.split(",") if x.strip()]
-
     if not delay_tiers or any(not math.isfinite(sec) or sec < 0 for sec in delay_tiers):
         raise ValueError("Invalid assembly delays")
+    raw_wait = os.environ.get("E2E_STAGING_WAIT_TIERS_S", "0") if domain == "staging" else "0"
+    wait_tiers = [float(x) for x in raw_wait.split(",") if x.strip()]
+    if not wait_tiers or any(not math.isfinite(sec) or sec < 0 for sec in wait_tiers):
+        raise ValueError("Invalid staging wait tiers")
     return RoundConfig(
         {
             "target": target,
             "domain": domain,
             "stage": stage,
+            "stage_peer_id": int(stage) if stage else 0,
             "delay_tiers": delay_tiers,
+            "wait_tiers": wait_tiers,
             "peer_id": int(target),
             "sender": int(sender_raw),
             "api_id": int(api_id),
@@ -180,6 +185,76 @@ async def fault_group(cfg, monkeypatch, label, group):
             cfg.budget.phase = "cleanup"
             await trials.cleanup(reader, keep=env_gate.keep_messages())
             cfg.budget.phase = "scenario"
+
+
+async def open_isolated_staging_clients(
+    scratch_dir: Path, cfg: Any
+) -> tuple[TelegramClient, tg_reader_mod.TgReader, Any, Any, int, int]:
+    """Open dedicated sender and reader clients and resolve both target and staging channels."""
+    if not cfg["stage"] or not cfg["stage_peer_id"]:
+        raise ValueError("Distinct staging channel required")
+    async with AsyncExitStack() as stack:
+        sender_client = await open_sender(scratch_dir, cfg)
+        stack.push_async_callback(tg_reader_mod.bounded_close, sender_client.disconnect)
+        reader = tg_reader_mod.TgReader(scratch_dir / "reader.session", cfg["api_id"], cfg["api_hash"])
+        stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
+        await reader.connect()
+        await reader.resolve_chat(cfg["target"])
+        await reader.resolve_chat(cfg["stage"])
+        target_peer = await sender_client.get_input_entity(cfg["peer_id"])
+        stage_peer = await sender_client.get_input_entity(cfg["stage_peer_id"])
+        target_wm = await reader.max_message_id(cfg["peer_id"])
+        stage_wm = await reader.max_message_id(cfg["stage_peer_id"])
+        stack.pop_all()
+    return sender_client, reader, target_peer, stage_peer, target_wm, stage_wm
+
+
+@asynccontextmanager
+async def staging_fault_group(cfg, monkeypatch, label, group):
+    """Dual-channel fault-injection group with segregated target & staging ledgers."""
+    root = cfg.root
+    records: list[dict[str, Any]] = []
+    with guard(cfg), scratch_env.managed_scratch(root / f"scratch_{label}", cfg["target"]) as scratch:
+        db = _bind_isolated_db(scratch, monkeypatch)
+        _seed_test_account(db, account_id=1, sender_id=cfg["sender"])
+        trials = Trials(root, db, cfg["target"], cfg["sender"], stage=cfg["stage"])
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
+            stack.callback(
+                write_sanitized_report,
+                root / f"{label}.json",
+                {"group": group, "records": records},
+                forbidden_secrets(cfg),
+            )
+            stack.callback(close_all_thread_connections)
+            sender, reader, target_peer, stage_peer, _twm, _swm = await open_isolated_staging_clients(scratch, cfg)
+            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
+            async with AsyncExitStack() as senders:
+                senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
+                cfg.budget.reserve()
+                yield scratch, sender, reader, target_peer, stage_peer, trials, records, senders
+            close_all_thread_connections()
+            cfg.budget.reserve()
+            cfg.budget.phase = "cleanup"
+            await trials.cleanup(reader, keep=env_gate.keep_messages())
+            cfg.budget.phase = "scenario"
+
+
+def _seed_test_account(db_path: Path, *, account_id: int, sender_id: int) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO tg_accounts
+            (id, account_name, phone, session_file, api_id, api_hash, is_active, is_default,
+             status, max_concurrency, user_id, created_at, updated_at)
+            VALUES (?, 'E2E Sender', '+10000000000', 'userbot_session.session', 1, 'redacted',
+                    1, 1, 'ready', 2, ?, 0.0, 0.0)
+            """,
+            (account_id, sender_id),
+        )
 
 
 def _bind_isolated_db(scratch_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

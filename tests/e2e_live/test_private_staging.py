@@ -131,7 +131,7 @@ async def test_staging_fault_controls_refresh_and_gap(staging_config, staging_sa
             verify_download_keys=set(),
         )
 
-        # C2a: Control (PIKPAK_FMP4_STAGING=false) with waiting child + stale ref -> re-streams & re-uploads 1.1.
+        # C2a: Control (PIKPAK_FMP4_STAGING=false) with waiting child + expired ref rejection -> re-streams 1.1.
         await _run_case(
             sender,
             reader,
@@ -145,9 +145,9 @@ async def test_staging_fault_controls_refresh_and_gap(staging_config, staging_sa
             forced_parts=1,
             split_root_key="1",
             fail_child_keys={"1.2"},
-            corrupt_staged_ref=True,
+            inject_target_expired_calls=(1,),
             use_retry_missing=True,
-            fault_kind="waiting_child_stale_ref_staging_off",
+            fault_kind="waiting_child_expired_ref_staging_off",
             verify_download_keys=set(),
         )
 

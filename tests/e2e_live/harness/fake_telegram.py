@@ -224,10 +224,9 @@ class FakeMtprotoServer:
         if msg.document is None:
             return NS(**{**msg.__dict__, "noforwards": bool(flags.get("noforwards", False))})
         doc_id = int(msg.document.id)
-        key = (cid, doc_id)
-        if key not in self.channel_doc_refs:
-            self.channel_doc_refs[key] = self._mint_ref(doc_id, "stage" if cid == self.stage_channel_id else "read")
-        fresh_ref = self.channel_doc_refs[key]
+        # Mirror real Telegram: every readback returns a freshly minted opaque file_reference.
+        fresh_ref = self._mint_ref(doc_id, "stage" if cid == self.stage_channel_id else "read")
+        self.channel_doc_refs[(cid, doc_id)] = fresh_ref
         fresh_doc = NS(**{**msg.document.__dict__, "file_reference": fresh_ref})
         return NS(
             **{

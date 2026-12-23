@@ -15,7 +15,7 @@ from app.core.scheduler import task_scheduler
 from app.db import volume_staging as ledger
 from app.db.task_cleanup_claims import claim_idle_tasks
 from app.models.task import StageAction, StageGapRequest, StageStatus
-from app.volume_plan import Record, digest, reference, reference_digest, stage_repairable
+from app.volume_plan import Record, digest, stage_repairable
 
 logger = logging.getLogger(__name__)
 
@@ -106,16 +106,19 @@ def validate_action(row: Record, req: StageAction) -> None:
         raise HTTPException(409, "已确认原消息不存在，请恢复原任务或回收记录")
 
 
-def check_rejected_reference(doc: Any, rejected_ref: str | None) -> None:
-    if not rejected_ref:
+def check_rejected_reference(doc: Any, expected_media: Record | None) -> None:
+    if not expected_media:
         return
     if doc is None:
         raise HTTPException(409, "原暂存消息已不存在，请核对暂存记录")
-    if reference_digest(reference(doc)) != rejected_ref:
+    # Real Telegram embeds a per-second server timestamp and MAC inside file_reference
+    # on every channels.GetMessagesRequest, so opaque ref bytes rotate across reads even
+    # for an unmodified stage message. Verify document identity and presence instead.
+    if doc.id != expected_media["id"] or doc.access_hash != expected_media["access_hash"] or not doc.file_reference:
         raise HTTPException(409, "原暂存引用已变化，请先普通重试")
 
 
-async def perform_review(row: Record, req: StageAction, *, rejected_ref: str | None = None) -> str:
+async def perform_review(row: Record, req: StageAction, *, expected_media: Record | None = None) -> str:
     validate_action(row, req)
     op = row["stage"]
     owner = client_manager.get_account(op["account"])
@@ -139,7 +142,7 @@ async def perform_review(row: Record, req: StageAction, *, rejected_ref: str | N
         doc = await source.run(cleanup=req.cleanup and not verify_only, reviewed=req.message_id)
         if verify_only and doc is not None:
             raise HTTPException(409, "指定副本仍存在，未删除任何消息")
-        check_rejected_reference(doc, rejected_ref)
+        check_rejected_reference(doc, expected_media)
         if doc is None and (await asyncio.to_thread(ledger.read, op))["phase"] != "gone":
             raise HTTPException(409, "没有可核对的暂存消息，请刷新记录")
         if req.cleanup:
@@ -171,7 +174,7 @@ async def mark_stage_gap(task: str, req: StageGapRequest, plan: Record) -> None:
             if not ledger.repair_source(row, task, plan["token"], leaf):
                 raise ledger.StageConflict("请先核对暂存记录")
             # Recheck the actual source and protection flags before relinquishing the reference.
-            await perform_review(row, StageAction(record_id=row["seal"]), rejected_ref=leaf["stage_rejected_ref"])
+            await perform_review(row, StageAction(record_id=row["seal"]), expected_media=leaf["media"])
             await commit_decision(ledger.mark_gap, task, req.file_id, req.volume_key, req.expected_updated_at, row)
     except HTTPException:
         raise

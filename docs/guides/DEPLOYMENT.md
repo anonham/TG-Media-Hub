@@ -14,6 +14,8 @@ PikPak 分卷发布请保留同一份 SQLite 数据库和原发送账号。`PIKP
 
 生产保持 `PIKPAK_FMP4_EARLY_CLOSE=off`，真实验证与启用决策留待 #85。离线回放可用 `observe` 查看候选和放弃原因，或在新建计划前同时设置 `apply` 和 `PIKPAK_FMP4_SPLIT_FANOUT=2`、`3` 或 `4`。只在分页代理下尝试经验证的单视频轨 H.264。回退时改回 `off` 并重启，保留同一数据库和源文件。已提交的子卷会继续按保存的解码边界恢复，校验失败时在缺卷中处理。请勿用缺少该功能的版本接管新计划。
 
+生产默认保持 `PIKPAK_FMP4_STAGING=false`（最终启用建议由 #105 汇总）；即使显式启用，私有位置也始终由运维人员显式配置，不得隐式回退到默认目标、中转群或收藏夹。启用时须同时设置 `PIKPAK_FMP4_STAGE_SENDER`（实际发送账号的 Telegram 正整数用户 ID）与 `PIKPAK_FMP4_STAGE_CHANNEL`（独立私密广播频道 `-100` + 10 位数字，无公开用户名、关联讨论组及防转发限制，且发送账号具备发帖与删帖权限）。停用时将 `PIKPAK_FMP4_STAGING=false` 并用 `docker compose up -d` 重建容器（切勿用 `restart`），保留同一 SQLite 数据库与原发送账号：系统立即停止新建暂存消息，存量暂存记录仍可正常核对、刷新引用并交付。存量积压回收路径独立于发布与 PikPak 清理：通过 `GET /api/tasks/staging/records` 查看待回收项，待关联任务补齐确认（刷新后仍被目标拒绝时可经 `POST /api/tasks/{task_id}/stage-gap` 转为缺卷补传）后，调用 `POST /api/tasks/staging/review`（`cleanup=true`）逐条执行独立业务回收；存量未清零前请勿删除并重新添加同一 Userbot（跨本地账号 ID 接管由 #100 单独跟踪）。
+
 Docker 是运行 TG-Media-Hub 最推荐的方式，项目提供了多阶段构建的生产级镜像、非特权用户隔离及自动健康检查配置。
 
 ### 1.1 准备环境与配置文件

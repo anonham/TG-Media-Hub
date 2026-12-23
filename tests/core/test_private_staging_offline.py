@@ -143,9 +143,9 @@ async def test_c1_c2a_c2b_c3_switch_comparison_and_refresh_offline(synth_staging
         forced_parts=1,
         split_root_key="1",
         fail_child_keys={"1.2"},
-        corrupt_staged_ref=True,
+        inject_target_expired_calls=(1,),
         use_retry_missing=True,
-        fault_kind="waiting_child_stale_ref_staging_off",
+        fault_kind="waiting_child_expired_ref_staging_off",
         verify_download_keys=set(),
     )
     assert pub_c2a["source_repeated_bytes"] > 0

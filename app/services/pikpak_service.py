@@ -338,10 +338,21 @@ async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOU
     stdout_text = stdout_b.decode("utf-8", "replace")
     if not json_mode:
         return stdout_text
+    return _parse_cli_json(stdout_text, cmd_name)
+
+
+def _parse_cli_json(stdout_text: str, cmd_name: str) -> Any:
+    """Parse JSON from CLI stdout, tolerating a non-fatal diagnostic preamble line (e.g. VIP 502/503)."""
     try:
         return json.loads(stdout_text)
-    except json.JSONDecodeError:
-        raise PikPakCliError(f"PikPak CLI 输出 JSON 解析失败 ({cmd_name})") from None
+    except json.JSONDecodeError as exc:
+        logger.debug("PikPak CLI %s stdout 存在非 JSON 前置行，尝试提取 JSON 主体 (%s)", cmd_name, exc)
+    lines = stdout_text.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith(("{", "[")):
+            with suppress(json.JSONDecodeError):
+                return json.loads("".join(lines[idx:]))
+    raise PikPakCliError(f"PikPak CLI 输出 JSON 解析失败 ({cmd_name})")
 
 
 # ---------------------------------------------------------------------------

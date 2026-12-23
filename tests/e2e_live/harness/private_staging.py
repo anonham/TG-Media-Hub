@@ -1031,9 +1031,10 @@ async def _handle_run3_repairs(
     real_ops: list[str],
     notes: list[str],
 ) -> tuple[Any, Any]:
-    if not staging_enabled and corrupt_staged_ref and _is_unfinished(outcome):
+    if not staging_enabled and (corrupt_staged_ref or inject_target_expired_calls) and _is_unfinished(outcome):
         leaf1 = _volume_by_key(_plan_for(task_id, file_id), "1.1")
         assert leaf1.get("gap") and not leaf1.get("media")
+        ic.rules.clear()
         notes.append("staging_off_expired_ref_required_second_repair")
         repaired_keys2 = await _prepare_missing_only_repair(task_id)
         manual_actions.append("retry_missing_expired_1_1")

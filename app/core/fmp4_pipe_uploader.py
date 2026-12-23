@@ -1442,7 +1442,13 @@ class ZeroDiskFmp4StreamUploader:
             if isinstance(fut, list):
                 fut = fut[0]
             if hasattr(fut, "__await__") or isinstance(fut, (asyncio.Future, asyncio.Task)):
-                res = await asyncio.wait_for(fut, timeout=30.0)
+                try:
+                    res = await asyncio.wait_for(fut, timeout=30.0)
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                    raise ConnectionError("Telegram worker sender cancelled in-flight part request") from None
             else:
                 res = fut
         else:

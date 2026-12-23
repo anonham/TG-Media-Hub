@@ -121,6 +121,15 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 - 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。客户端断开各有最多 5 秒独立收尾时间，不延长发布或删除授权。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。缺少 approved.json 时，先停止所有写入并人工核对原库和回执暂存库。仅当任务已结算且无未决项，才可用 Trial.reconcile(root, db, scope, approved, reader, quiescent=True) 重建批准。approved 是独立核准的完整 new 回执到消息正文 UTF-8 SHA-256 的映射。该步骤不删除消息。缺少已结算历史的控制帖保留人工处理。源码组提交前写入私有 submit_pending.json。响应未知时停止服务，仅将唯一匹配的新任务绑定到 scope.json，禁止重发。进程中断后可在确认写入停止后用原目录及原 Trials 配置调用 publish_submission.bind(root, trials, quiescent=True)。绑定不授权删除。人工核对时仅允许补建空目录或仅含锁文件的未初始化账本。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
 - 完整验收按预期卷集合核对。负对照分别检查留置、暂停、取消状态。下载校验按卷、上传代次、文档 ID 关联同一次输出。报告的额外主流运行次数不等于源重读字节，复用估算仅在同一上传输入重新组装成功时记录，不代表净流量收益。B10 为同进程重连，完整进程重启仍待验证。
 
+### 私有暂存（#103）双频道暂存、引用刷新、原位补发与独立回收实测套件
+
+- 入口为 `tests/e2e_live/test_private_staging.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_STAGING_APPROVED=1` 并显式传入 `--e2e-config`），且必须同时配置两个互异的专用私有广播频道 `E2E_LIVE_TARGET_CHAT` 与 `E2E_STAGE_CHANNEL`（均不同于中转群，无公开用户名、关联讨论组或防转发限制，发送者与只读账号均具备发、编、删权限），普通 CI 与 xdist 默认跳过。
+- 复用与扩展组件：
+  - `tests/e2e_live/harness/private_staging.py` 与 `tests/e2e_live/harness/staging_expectations.py`：离线与实网共用全栈场景运行器（C1–C11）及独立不变量断言；对应离线回归见 `tests/core/test_private_staging_offline.py` 与 `tests/pipeline/test_private_stage.py`（含 C12 九类准入/权限/中转重合拒绝与 Telegram 每读 `file_reference` 旋转回归）。
+  - `tests/e2e_live/harness/rpc_faults.py`、`delivery_journal.py`、`target_verify.py`、`service_arm.py`：按 `target` / `stage` 分频道计数发帖、编辑、读回、搜索与删帖 RPC，分账落盘 `sends.jsonl` 与 `stage_sends.jsonl`；暂存消息仅走业务回收路径（`/api/tasks/staging/review` 或 `private_stage_service.review_stage(cleanup=True)`），禁止对暂存频道执行绕过依赖的裸删。
+- `test_staging_production_artifact_compare`（Track 1）以未注入源码服务对照 `PIKPAK_FMP4_STAGING=false` 与 `true`（仅接受单个隔离远端 MP4 样本，如 `staging.mp4`，`auto_cleanup_mode=none`），独立检查两频道水位与残余，若未自然触发等待分卷则标记 `natural_staging_observed=false` 与 `sample_insufficient=true`。
+- 故障注入组（Track 2，C-G1 / C-G2 / C-G3）按进程变量 `E2E_STAGING_WAIT_TIERS_S`（默认 `0`）附加真实等待档位（如 `60`）；若真实 `file_reference` 未在该档位内自然过期则诚实标注 `sample_insufficient=true`。原件验真下载原始 `Document`（`thumb=None`）核对 SHA-256 与 `ffprobe`/`ffmpeg -xerror`。生产默认值保持 `PIKPAK_FMP4_STAGING=false`，且私有暂存位置始终须由使用者显式配置。
+
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，

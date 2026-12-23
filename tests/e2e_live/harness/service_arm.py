@@ -21,10 +21,18 @@ from .target_verify import verify_stage_messages, verify_target_messages
 
 
 def _authorized_sample(api, remote_dir):
-    if pikpak_probe.auth_state(api) != "logged_in":
+    state = pikpak_probe.auth_state(api)
+    if state == "not_bound":
         pytest.skip("Isolated PikPak authentication unavailable")
-    folder = pikpak_probe.resolve_remote_folder(api, remote_dir)
+    try:
+        folder = pikpak_probe.resolve_remote_folder(api, remote_dir)
+    except Exception:
+        if state != "logged_in":
+            pytest.skip("Isolated PikPak authentication unavailable")
+        raise
     if not folder:
+        if state != "logged_in":
+            pytest.skip("Isolated PikPak authentication unavailable")
         raise RuntimeError("Expected a dedicated non-root sample folder")
     items = pikpak_probe.list_remote_page(api, folder)
     if len(items) != 1 or items[0].get("is_dir"):

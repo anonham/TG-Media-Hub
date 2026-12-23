@@ -80,11 +80,15 @@ def child_env(
     env = env_gate.isolated_env()
     for key in ("TG_API_ID", "TG_API_HASH", "TG_BOT_TOKENS", "TG_DEFAULT_PHONE", "PIKPAK_TOKEN"):
         env[key] = os.environ.get("E2E_" + key, "")
+    pikpak_dir = str(data_dir.resolve() / ".pikpak")
     env.update(
         {
             "DATA_DIR": str(data_dir),
             "TG_RUNTIME_DIR": str(data_dir.resolve()),
-            "PIKPAK_DIR": str(data_dir.resolve() / ".pikpak"),
+            "PIKPAK_DIR": pikpak_dir,
+            "PIKPAK_NO_SKILL_SYNC": "1",
+            "HOME": pikpak_dir,
+            "USERPROFILE": pikpak_dir,
             "AUTO_RESUME_TASKS_ON_STARTUP": "false",
             "DEFAULT_TARGET_CHANNEL": env_gate.chat_ref_from_link(
                 os.environ.get("E2E_UI_TARGET_CHAT")

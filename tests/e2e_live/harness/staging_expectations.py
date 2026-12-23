@@ -30,7 +30,9 @@ def check_staging_scenario(rec: dict[str, Any]) -> None:
     if code == "C2a":
         require(not rec["switches"]["PIKPAK_FMP4_STAGING"] and not rec["stage_hit"], "C2a control must disable staging")
         require(rec["stage_added_messages"] == 0 and rpc["stage_send_rpcs"] == 0, "C2a must not touch stage channel")
-        require(rec["stream_runs"] == 3, "C2a stale ref without staging must re-upload 1.1 (3 total streams)")
+        require(rec["stream_runs"] == 3, "C2a expired ref without staging must re-upload 1.1 (3 total streams)")
+        if rec["expiry_mode"] == "injected_target_rejection":
+            require("inject_target_ref_expired" in rpc["interception_points"], "C2a expiry fault did not fire")
         require(rec["card_in_place_edited"] is True and rec["directory_links_verified"] is True, "C2a dir card check")
         return
 

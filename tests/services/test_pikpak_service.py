@@ -166,6 +166,18 @@ async def test_cli_error_mapping_quadrants(fake_pikpak):
         await _run_cli(["auth", "status"])  # exit 0 但 stdout 非 JSON
 
 
+def test_parse_cli_json_recovers_after_non_fatal_vip_preamble():
+    """Real pikpak CLI may prefix stdout with a non-fatal VIP 502/503 line before valid JSON."""
+    from app.services.pikpak_service import _parse_cli_json
+
+    prefixed = 'VIP Error: [REQUEST_FAILED] get VIP info failed with status 502\n{"logged_in": true, "user_id": "u1"}\n'
+    parsed = _parse_cli_json(prefixed, "auth")
+    assert parsed == {"logged_in": True, "user_id": "u1"}
+
+    with pytest.raises(PikPakCliError):
+        _parse_cli_json("VIP Error: 502\n{broken json", "auth")
+
+
 @pytest.mark.asyncio
 async def test_spawn_semaphore_caps_concurrency(fake_pikpak):
     """spawn 限流: 8 并发下按 journal enter/exit 区间计算峰值并发 ≤ _CLI_SPAWN_LIMIT"""

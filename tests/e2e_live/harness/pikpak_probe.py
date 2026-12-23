@@ -19,7 +19,7 @@ from . import api_client
 
 def auth_state(live_api: api_client.LiveApiClient) -> str:
     """PikPak 登录态 (logged_in / 其他)。"""
-    resp = live_api.get("/api/pikpak/auth/status")
+    resp = live_api.get("/api/pikpak/auth/status", timeout=65.0)
     resp.raise_for_status()
     return str(resp.json().get("state", ""))
 
@@ -32,7 +32,7 @@ def list_remote_page(live_api: api_client.LiveApiClient, folder_id: str) -> list
         params: dict[str, Any] = {"folder_id": folder_id}
         if token:
             params["page_token"] = token
-        resp = live_api.get("/api/pikpak/files/list", params=params)
+        resp = live_api.get("/api/pikpak/files/list", params=params, timeout=65.0)
         resp.raise_for_status()
         data = resp.json()
         items.extend(data.get("items", []))

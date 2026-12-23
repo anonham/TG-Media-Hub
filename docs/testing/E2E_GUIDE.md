@@ -86,6 +86,8 @@ graph TD
 
 Telegram 恢复（#102）已提供受控实测套件 `tests/e2e_live/test_telegram_recovery.py`（需显式 `E2E_LIVE=1`、`E2E_RECOVERY_APPROVED=1` 与 `--e2e-config`）、离线全栈回归 `tests/core/test_telegram_recovery_offline.py` 及可供 私有暂存 复用的目标频道与原件核对工具 `tests/e2e_live/harness/target_verify.py`。未注入源码服务、零延迟插桩对照和故障注入分开记录。整轮预算、停止文件、独立回执与异常保留见 [Telegram 恢复 验收说明](../../tests/e2e_live/README.md)。生产默认值维持关闭。
 
+私有暂存（#103）已提供受控双频道实测套件 `tests/e2e_live/test_private_staging.py`（需显式 `E2E_LIVE=1`、`E2E_STAGING_APPROVED=1`、`--e2e-config` 及两个互异的私密广播频道 `E2E_LIVE_TARGET_CHAT` / `E2E_STAGE_CHANNEL`，可选 `E2E_STAGING_WAIT_TIERS_S` 控制真实等待档位）与离线全栈回归 `tests/core/test_private_staging_offline.py`。未注入源码对照与故障注入场景（C1–C11）分列记录两频道增量、残留、刷新、原件校验与独立回收；停用、显式配置与存量回收见 [部署指南](../guides/DEPLOYMENT.md) 与 [配置手册](../guides/CONFIGURATION.md)。生产默认保持 `PIKPAK_FMP4_STAGING=false`，私有位置始终由使用者显式指定。
+
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。
 

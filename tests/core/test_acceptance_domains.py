@@ -173,7 +173,7 @@ def test_pending_submission_binds_the_exact_ordered_batch(tmp_path):
         )
         with pytest.raises(ValueError, match="Invalid submission scope"):
             publish_submission.prepare(trials, 100, dict(payload, remote_files=files * 2))
-        root = publish_submission.prepare(trials, 100, payload)
+        root = publish_submission.prepare(trials, 100, payload, stage_watermark=205)
         for i, subset in enumerate((files[:1], files[::-1], [*files, dict(file_id="d")], files)):
             conn.execute(
                 "INSERT INTO task_queue VALUES(?,'pikpak_publish',1,?)",
@@ -184,6 +184,7 @@ def test_pending_submission_binds_the_exact_ordered_batch(tmp_path):
             publish_submission.bind(root, Trials(tmp_path, db, SCOPE.target, 72), quiescent=True)
         trial = publish_submission.bind(root, trials, quiescent=True)
         assert trial.scope.task == "3" and trial.scope.stage == SCOPE.stage
+        assert trial.stage_watermark == json.loads((root / "scope.json").read_text())["stage_watermark"] == 205
         assert not trial.approved
 
 

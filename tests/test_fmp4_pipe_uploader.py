@@ -3420,3 +3420,42 @@ async def test_fmp4_worker_aborts_on_per_part_consecutive_premium_wait_no_progre
     assert uploader._error_event.is_set()
     assert isinstance(uploader._worker_exception, FloodPremiumWaitError)
     reconnect_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_await", [False, True])
+async def test_send_part_rpc_converts_cancelled_sender_future_to_connection_error(during_await):
+    """Telethon MTProtoSender cancels in-flight futures on reconnect; worker task itself is not cancelled."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[bool] = loop.create_future()
+    if not during_await:
+        fut.cancel()
+
+    class _DroppingSender:
+        def send(self, _req):
+            if during_await:
+                assert not fut.done()
+                loop.call_soon(fut.cancel)
+            return fut
+
+    uploader = ZeroDiskFmp4StreamUploader(client=None, max_workers=1, queue_size=4)
+    with pytest.raises(ConnectionError, match="cancelled in-flight"):
+        await uploader._send_part_rpc(_DroppingSender(), object())
+
+
+@pytest.mark.asyncio
+async def test_send_part_rpc_preserves_genuine_task_cancellation():
+    """Genuine cancellation of the worker task itself must still propagate asyncio.CancelledError."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[bool] = loop.create_future()
+
+    class _SlowSender:
+        def send(self, _req):
+            return fut
+
+    uploader = ZeroDiskFmp4StreamUploader(client=None, max_workers=1, queue_size=4)
+    task = asyncio.create_task(uploader._send_part_rpc(_SlowSender(), object()))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

@@ -52,7 +52,7 @@ def _validate_children(videos):
     return groups
 
 
-def assert_delivery(msgs, inventory: Inventory, task, peer, sender, name, *, token=None, edits=()):
+def assert_delivery(msgs, inventory: Inventory, task, peer, sender, name, *, token=None, edits=(), repaired=()):
     rows = [r for r in inventory.rows if r.kind in ("message", "card")]
     assert rows and not inventory.holds
     assert all((r.task, r.peer, r.sender) == (task, str(peer), sender) for r in rows)
@@ -63,7 +63,10 @@ def assert_delivery(msgs, inventory: Inventory, task, peer, sender, name, *, tok
     videos = sorted((r for r in rows if r.kind == "message"), key=lambda r: _order(r.volume))
     roots = {_order(r.volume)[0] for r in videos}
     assert roots == set(range(1, len(roots) + 1)) and len(videos) >= 2
-    assert [r.mid for r in videos if r.mid not in edits] == sorted(r.mid for r in videos if r.mid not in edits)
+    out_of_order = set(edits) | set(repaired)
+    assert [r.mid for r in videos if r.mid not in out_of_order] == sorted(
+        r.mid for r in videos if r.mid not in out_of_order
+    )
     assert all(r.mid > 0 and r.media > 0 for r in rows)
     children_by_root = _validate_children(videos)
     tokens = set()
@@ -75,7 +78,7 @@ def assert_delivery(msgs, inventory: Inventory, task, peer, sender, name, *, tok
         tokens.add(match[1])
         children = children_by_root.get(_order(row.volume)[0], [])
         if row.kind == "card":
-            _check_card(msg, row, children, match[0])
+            _check_card(msg, row, children if len(_order(row.volume)) == 1 else [], match[0])
         else:
             _check_volume(msg, row, children, len(roots), name, match[0])
     assert len(tokens) == 1 and (token is None or tokens == {token})

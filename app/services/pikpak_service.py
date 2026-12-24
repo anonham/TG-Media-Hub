@@ -338,10 +338,23 @@ async def _run_cli(args: Sequence[str], *, timeout_s: float = DEFAULT_CLI_TIMEOU
     stdout_text = stdout_b.decode("utf-8", "replace")
     if not json_mode:
         return stdout_text
+    return _parse_cli_json(stdout_text, cmd_name, auth_status=argv[:2] == ["auth", "status"])
+
+
+def _parse_cli_json(stdout_text: str, cmd_name: str, *, auth_status: bool = False) -> Any:
+    """Only auth status can prefix its JSON object with a non-fatal VIP diagnostic."""
     try:
         return json.loads(stdout_text)
     except json.JSONDecodeError:
-        raise PikPakCliError(f"PikPak CLI 输出 JSON 解析失败 ({cmd_name})") from None
+        # Never resynchronize inside an incomplete response, even at a valid nested object.
+        if auth_status:
+            diagnostic, _, body = stdout_text.lstrip().partition("\n")
+            if diagnostic.startswith("VIP Error: [REQUEST_FAILED] get VIP info failed") and body.lstrip().startswith(
+                "{"
+            ):
+                with suppress(json.JSONDecodeError):
+                    return json.loads(body)
+    raise PikPakCliError(f"PikPak CLI 输出 JSON 解析失败 ({cmd_name})")
 
 
 # ---------------------------------------------------------------------------

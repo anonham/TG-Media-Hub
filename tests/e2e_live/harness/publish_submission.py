@@ -15,7 +15,7 @@ def _digest(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def prepare(trials, watermark, payload):
+def prepare(trials, watermark, payload, *, stage_watermark=0):
     files = payload["remote_files"]
     ids = [f.get("file_id") for f in files]
     if (
@@ -39,6 +39,7 @@ def prepare(trials, watermark, payload):
             target=trials.target,
             stage=trials.stage,
             watermark=watermark,
+            stage_watermark=stage_watermark,
             before=before,
             payload=payload,
             digest=_digest(payload),
@@ -92,13 +93,21 @@ def bind(root, trials, *, response_id=None, quiescent=False):
     ):
         raise RuntimeError("No unique verified submission")
     scope = Scope(data["run"], ids[0], account, trials.sender, trials.target, trials.stage)
-    trial = Trial(trials.root, trials.db, scope, data["watermark"], service=True, pending=root)
+    trial = Trial(
+        trials.root,
+        trials.db,
+        scope,
+        data["watermark"],
+        service=True,
+        pending=root,
+        stage_watermark=data.get("stage_watermark", 0),
+    )
     trials.items.append(trial)
     return trial
 
 
-def submit(api, server, trials, watermark, payload, budget):
-    root = prepare(trials, watermark, payload)
+def submit(api, server, trials, watermark, payload, budget, *, stage_watermark=0):
+    root = prepare(trials, watermark, payload, stage_watermark=stage_watermark)
     try:
         response = api.post("/api/pikpak/publish", json=payload, timeout=min(60.0, budget.remaining()))
         response.raise_for_status()

@@ -121,6 +121,23 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 - 私有证据按 `tests/tmp/<E2E_EVIDENCE_DIR>/<run>/` 分轮。创建标签目录或本轮目录下的 `STOP` 文件可在下一检查点停止。客户端断开各有最多 5 秒独立收尾时间，不延长发布或删除授权。异常跳过剩余组且不删除消息，保留原 scratch、主库、独立回执库及其日志，私有文件不得公开。若需跨进程继续清理，停止写入后使用原库、相同 Scope 及独立核准的回执集合调用 `Trial.resume(...)` 和 `recover(reader)`。缺少 approved.json 时，先停止所有写入并人工核对原库和回执暂存库。仅当任务已结算且无未决项，才可用 Trial.reconcile(root, db, scope, approved, reader, quiescent=True) 重建批准。approved 是独立核准的完整 new 回执到消息正文 UTF-8 SHA-256 的映射。该步骤不删除消息。缺少已结算历史的控制帖保留人工处理。源码组提交前写入私有 submit_pending.json。响应未知时停止服务，仅将唯一匹配的新任务绑定到 scope.json，禁止重发。进程中断后可在确认写入停止后用原目录及原 Trials 配置调用 publish_submission.bind(root, trials, quiescent=True)。绑定不授权删除。人工核对时仅允许补建空目录或仅含锁文件的未初始化账本。目标水位只用于发现异常。删除前后均需独立核对，响应丢失时优先读回。B1、B16 单独核对本轮直接创建的控制消息。保留消息或未决操作时保留恢复现场。
 - 完整验收按预期卷集合核对。负对照分别检查留置、暂停、取消状态。下载校验按卷、上传代次、文档 ID 关联同一次输出。报告的额外主流运行次数不等于源重读字节，复用估算仅在同一上传输入重新组装成功时记录，不代表净流量收益。B10 为同进程重连，完整进程重启仍待验证。
 
+### 私有暂存（#103）双频道暂存、引用刷新、原位补发与独立回收实测套件
+
+- 入口为 `tests/e2e_live/test_private_staging.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_STAGING_APPROVED=1` 并显式传入 `--e2e-config`），且必须同时配置两个互异的专用私有广播频道 `E2E_LIVE_TARGET_CHAT` 与 `E2E_STAGE_CHANNEL`（均不同于中转群，无公开用户名、关联讨论组或防转发限制，发送者与只读账号均具备发、编、删权限），普通 CI 与 xdist 默认跳过。
+- 复用与扩展组件：
+  - `tests/e2e_live/harness/private_staging.py` 与 `tests/e2e_live/harness/staging_expectations.py`：离线与实网共用全栈场景运行器（C1–C11）及独立不变量断言；对应离线回归见 `tests/core/test_private_staging_offline.py` 与 `tests/pipeline/test_private_stage.py`（含 C12 九类准入/权限/中转重合拒绝与 Telegram 每读 `file_reference` 旋转回归）。
+  - `tests/e2e_live/harness/rpc_faults.py`、`delivery_journal.py`、`target_verify.py`、`service_arm.py`：注入期间，目标频道单列发帖、编辑和读回 RPC，暂存频道单列发帖、读回、搜索和删除 RPC。`delete_rpcs` 是拦截期间的删除总数，不能据此确定目标清理次数。未单列的操作不能记作零次。两频道的发送观测分存于 `sends.jsonl` 和 `stage_sends.jsonl`。暂存消息始终由业务服务核对依赖后回收，禁止直接删除。
+- `test_staging_production_artifact_compare`（Track 1）以未注入源码服务对照 `PIKPAK_FMP4_STAGING=false` 与 `true`（仅接受单个隔离远端 MP4 样本，如 `staging.mp4`，`auto_cleanup_mode=none`），独立检查两频道水位与残余，若未自然触发等待分卷则标记 `natural_staging_observed=false` 与 `sample_insufficient=true`。默认要求两组暂存残留为零。显式保留消息时（`E2E_LIVE_KEEP_MSGS=1`），仅候选组可保留与业务库存、独立读回一致的暂存消息。基线仍须零暂存。该开关不取消 Track 2 场景内必需的业务回收。
+- 故障注入组（Track 2，C-G1 / C-G2 / C-G3）按进程变量 `E2E_STAGING_WAIT_TIERS_S`（默认 `0`）附加真实等待档位（如 `60`）；若真实 `file_reference` 未在该档位内自然过期则诚实标注 `sample_insufficient=true`。原件验真下载原始 `Document`（`thumb=None`）核对 SHA-256 与 `ffprobe`/`ffmpeg -xerror`。生产默认值保持 `PIKPAK_FMP4_STAGING=false`，且私有暂存位置始终须由使用者显式配置。
+
+#### 中断后的双频道恢复
+
+只在获准的清理范围内操作。停止所有写入者，独占原试验目录和会话，使用原隔离数据库、原账号、原双频道和同一 `Scope`。先核对私有发送日志、数据库库存和两频道消息。水位和发送日志仅供发现待核对项。
+
+1. 缺少 `approved.json` 时，用 `Trial.reconcile(root, db, scope, approved, reader, quiescent=True)` 重建。独立核准的映射应覆盖所有目标 `new` 和暂存 `stage` 回执，值为各自正文的 UTF-8 SHA-256。该步骤核验归属、两侧水位和实际读回，不执行删除。未结算、存在未核准的发送或缺失凭证时保留现场，转人工核对。
+2. 已有批准时，传入完整的独立核准回执集合调用 `Trial.resume(root, db, scope, approved)`。普通 `recover(reader)` 无权直接删除暂存消息。需要回收时，在隔离测试进程中绑定原 `settings.DB_PATH` 和专用客户端，调用 `await private_staging.recover_staging_trial(trial, reader, sender)`。它先通过 `private_stage_service.review_stage` 回收暂存，再清理目标。读回已缺失时只核验缺失和释放业务依赖。
+3. 业务回收成功后，私有目录中的 `retired_<mid>.json` 记录本轮回收证明。重试时若原业务行已移除，须有匹配的回收意图、持久化证明和缺失读回。缺少证明、晚到未知回执或旧记录无法将回收结果绑定到具体消息时，停止自动清理并人工复核。不要从空库存推断已回收。
+
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，

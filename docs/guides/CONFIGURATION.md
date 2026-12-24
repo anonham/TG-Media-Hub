@@ -89,7 +89,7 @@
 | `PIKPAK_FMP4_SPLIT_FANOUT` | `int` | 否 | `0` | `app/core/pipeline/engines/pikpak/volume_publish.py` | 实验性。0 沿用原二分，2、3、4 指定新布局主卷首次切分份数。已保存计划沿用原布局。其他值启动时报错。 |
 | `PIKPAK_FMP4_SIZING` | `str` | 否 | `observe` | `app/config.py`、`app/core/pipeline/engines/pikpak/volume_publish.py` | 实验性，仅队列 fMP4。`off` 关闭预测，`observe` 只记录建议，`apply` 仅供离线验证。其他值启动时报错。只有新建计划时同时设置 `apply` 和 `PIKPAK_FMP4_SPLIT_FANOUT=2`、`3` 或 `4` 才能按体积和耗时选择子卷数，其他计划的 `apply` 回退为 `observe`。保存的扇出值是预测上限及强制重切默认份数。 |
 | `PIKPAK_FMP4_CONTINUOUS` | `bool` | 否 | `false` | `app/config.py`、`app/core/fmp4_continuous.py` | 仅供离线回放。新建时同时开启 `PIKPAK_FMP4_SPLIT_FANOUT=2`、`3` 或 `4`。分页代理下单视频轨 H.264 TS 的相邻待上传卷可共享 FFmpeg。关闭后逐卷恢复。 |
-| `PIKPAK_FMP4_STAGING` | `bool` | 否 | `false` | `app/config.py`、`app/core/private_stage.py` | 仅供离线验证。启用时必须同时配置 `PIKPAK_FMP4_STAGE_SENDER` 和 `PIKPAK_FMP4_STAGE_CHANNEL`，缺失或格式错误会阻止启动。关闭后仍可核对、刷新及回收旧记录 |
+| `PIKPAK_FMP4_STAGING` | `bool` | 否 | `false` | `app/config.py`、`app/core/private_stage.py` | 默认关闭（须由使用者显式配置私有位置，最终决策交 #105）。启用时必须同时配置 `PIKPAK_FMP4_STAGE_SENDER` 和 `PIKPAK_FMP4_STAGE_CHANNEL`，缺失或格式错误会阻止启动。停用后立即停止新建暂存，存量记录仍可经 `/api/tasks/staging/records` 与 `/api/tasks/staging/review` 核对、刷新及独立回收 |
 | `PIKPAK_FMP4_STAGE_SENDER` | `str` | 启用暂存时 | `""` | `app/config.py`、`app/core/private_stage.py` | 实际发送账号的 Telegram 用户 ID（正整数）。账号不匹配时按原流程交付，跳过新建暂存 |
 | `PIKPAK_FMP4_STAGE_CHANNEL` | `str` | 启用暂存时 | `""` | `app/config.py`、`app/core/private_stage.py` | 专用私有广播频道 ID（`-100` 后接 10 位数字）。不得使用发布目标、中转群或收藏夹。与发布目标相同时跳过新建暂存 |
 | `PIKPAK_FMP4_EARLY_CLOSE` | `str` | 否 | `off` | `app/config.py`、`app/core/pipeline/engines/pikpak/volume_publish.py` | 队列 fMP4。仅接受 `off`、`observe`（只记候选）、`apply`（仅供离线验证）。新建时同时开启 `PIKPAK_FMP4_SPLIT_FANOUT=2`、`3` 或 `4` 才允许提前收卷。独立于卷数预测。关闭后继续验证已保存的边界。 |

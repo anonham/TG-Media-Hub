@@ -1180,8 +1180,8 @@ async def rejected_stage(pair):
 @pytest.mark.parametrize("retry", [True, False])
 async def test_rejection_cannot_authorize_a_different_reference(pair, retry):
     req = await rejected_stage(pair)
-    pair.private.fresh_ref = b"different"
     if retry:
+        pair.private.fresh_ref = b"different"
         pair.client.action = errors.BadRequestError(None, "OTHER")
         with pytest.raises(errors.BadRequestError):
             await pair.run()
@@ -1192,6 +1192,8 @@ async def test_rejection_cannot_authorize_a_different_reference(pair, retry):
         task = Repo.get_by_id("task")
         req.expected_updated_at = task["updated_at"]
         assert not any(v.stage_expired for v in TaskResponse.model_validate(task).volume_gaps)
+    else:
+        pair.private.messages[100].document.access_hash += 1
     with pytest.raises(HTTPException) as caught:
         await TaskLifecycleService.stage_gap("task", req)
     assert caught.value.status_code == 409
@@ -1219,9 +1221,8 @@ async def test_stage_gap_distinguishes_missing_source_from_changed_reference(pai
     if missing:
         pair.private.messages.clear()
     else:
-        message.document.file_reference = b"new-reference"
-        pair.private.fresh_ref = b"new-reference"
-        # The exact read returns the current reference without modifying the plan.
+        message.document.access_hash += 1
+        # The exact read returns a document with changed identity without modifying the plan.
         pair.private.reads.extend([100, 100])
     before = params()
     with pytest.raises(HTTPException) as caught:
@@ -1229,6 +1230,22 @@ async def test_stage_gap_distinguishes_missing_source_from_changed_reference(pai
     expected = "原暂存消息已不存在，请核对暂存记录" if missing else "原暂存引用已变化，请先普通重试"
     assert caught.value.status_code == 409 and caught.value.detail == expected
     assert params() == before and not pair.private.deletes
+
+
+async def test_stage_gap_allows_per_read_file_reference_rotation(pair):
+    """Real Telegram signs file_reference with a per-second timestamp+MAC on every GetMessages read."""
+    req = await rejected_stage(pair)
+    op = nodes()["3.1"]["stage"]
+    message = pair.private.messages[100]
+    message.document.file_reference = b"rotated-ts-mac-ref"
+    pair.private.fresh_ref = b"rotated-ts-mac-ref"
+    await TaskLifecycleService.stage_gap("task", req)
+    assert nodes()["3.1"]["stage_retired"] and nodes()["3.1"]["gap"]
+    assert not ledger.pending(ledger.read(op)) and not pair.private.deletes
+    assert len((await resume(pair)).message_ids) == 6
+    assert ledger.pending(ledger.read(op))
+    await service.review_stage(StageAction(record_id=ledger.read(op)["seal"], cleanup=True))
+    assert pair.private.deletes == [[100]] and not ledger.records()
 
 
 async def test_manual_stage_gap_preserves_source_until_replacement(pair):

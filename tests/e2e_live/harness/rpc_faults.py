@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from telethon.network import MTProtoSender
 from telethon.tl import functions, types
 
@@ -30,9 +30,15 @@ _READBACK_TYPES = (
     functions.messages.GetMessagesRequest,
     functions.messages.GetHistoryRequest,
 )
+_DELETE_TYPES = (
+    functions.channels.DeleteMessagesRequest,
+    functions.messages.DeleteMessagesRequest,
+)
 _SIMPLE_CATEGORIES = (
     (functions.messages.SendMediaRequest, "send"),
     (functions.messages.EditMessageRequest, "edit"),
+    (_DELETE_TYPES, "delete"),
+    (functions.messages.SearchRequest, "search"),
     (_READBACK_TYPES, "readback"),
 )
 
@@ -50,6 +56,7 @@ class RpcEvent:
     part_index: int | None
     total_parts: int | None
     payload_bytes: int
+    channel_role: str = "other"
     response_discarded: bool = False
     action: str = "none"
     interception: str = "none"
@@ -58,27 +65,44 @@ class RpcEvent:
     local_outcome: str = "pending"
 
 
+def _extract_request_peer_id(req: Any) -> int | None:
+    raw = getattr(req, "peer", None)
+    if raw is None:
+        raw = getattr(req, "channel", None)
+    if raw is None:
+        return None
+    try:
+        return int(utils.get_peer_id(raw))
+    except Exception:
+        return None
+
+
 @dataclass
 class FaultRule:
     """Declarative interception rule evaluated at wire-level ``MTProtoSender.send``."""
 
     category: str
-    action: str  # drop_part_fake_ok | delay | drop_response_after_server | fail_before_send | return_false_before_send | return_empty_history
+    action: str  # drop_part_fake_ok | delay | drop_response_after_server | fail_before_send | return_false_before_send | return_empty_history | return_empty_exact | transform_response_after_server
     part_indices: tuple[int, ...] = ()
     match_calls: tuple[int, ...] = ()
     delay_s: float = 0.0
     error_factory: Callable[[Any], BaseException] | None = None
+    response_transform: Callable[[Any, Any], Any] | None = None
     only_file_id: int | None = None
+    only_peer_id: int | None = None
+    caption_contains: str | None = None
     file_id_predicate: Callable[[int], bool] | None = None
     label: str = ""
     _matched: int = field(default=0, init=False, repr=False)
 
     def matches(self, category: str, req: Any) -> bool:
-        if category != self.category:
-            return False
-        if self.part_indices and getattr(req, "file_part", None) not in self.part_indices:
-            return False
-        if self.only_file_id is not None and getattr(req, "file_id", None) != self.only_file_id:
+        if (
+            category != self.category
+            or (self.part_indices and getattr(req, "file_part", None) not in self.part_indices)
+            or (self.only_file_id is not None and getattr(req, "file_id", None) != self.only_file_id)
+            or (self.only_peer_id is not None and _extract_request_peer_id(req) != self.only_peer_id)
+            or (self.caption_contains is not None and self.caption_contains not in (getattr(req, "message", "") or ""))
+        ):
             return False
         if self.file_id_predicate is not None:
             fid = getattr(req, "file_id", None)
@@ -109,8 +133,18 @@ class RpcSummary:
     send_wire_retries: int = 0
     edit_rpcs: int = 0
     edit_wire_retries: int = 0
+    delete_rpcs: int = 0
+    delete_wire_retries: int = 0
+    search_rpcs: int = 0
     readback_rpcs: int = 0
     other_rpcs: int = 0
+    target_send_rpcs: int = 0
+    target_edit_rpcs: int = 0
+    target_readback_rpcs: int = 0
+    stage_send_rpcs: int = 0
+    stage_readback_rpcs: int = 0
+    stage_delete_rpcs: int = 0
+    stage_search_rpcs: int = 0
     total_wire_rpcs: int = 0
     artificial_dropped_parts: list[int] = field(default_factory=list)
     artificial_delay_s: float = 0.0
@@ -179,11 +213,22 @@ _RETRYABLE_COUNTER_MAP = {
     "assembly": ("assembly_rpcs", "assembly_wire_retries"),
     "send": ("send_rpcs", "send_wire_retries"),
     "edit": ("edit_rpcs", "edit_wire_retries"),
+    "delete": ("delete_rpcs", "delete_wire_retries"),
 }
 _SIMPLE_COUNTER_MAP = {
     "poster_upload": "poster_upload_rpcs",
     "readback": "readback_rpcs",
+    "search": "search_rpcs",
     "other": "other_rpcs",
+}
+_CHANNEL_COUNTER_MAP = {
+    ("target", "send"): "target_send_rpcs",
+    ("target", "edit"): "target_edit_rpcs",
+    ("target", "readback"): "target_readback_rpcs",
+    ("stage", "send"): "stage_send_rpcs",
+    ("stage", "readback"): "stage_readback_rpcs",
+    ("stage", "delete"): "stage_delete_rpcs",
+    ("stage", "search"): "stage_search_rpcs",
 }
 
 
@@ -194,6 +239,25 @@ def _accumulate_part_event(out: RpcSummary, ev: RpcEvent, prefix: str) -> None:
         setattr(out, f"{prefix}_wire_retries", getattr(out, f"{prefix}_wire_retries") + 1)
     if ev.server_outcome == "succeeded_on_server":
         setattr(out, f"{prefix}_confirmed_bytes", getattr(out, f"{prefix}_confirmed_bytes") + ev.payload_bytes)
+
+
+def _accumulate_sent_event(out: RpcSummary, ev: RpcEvent) -> None:
+    out.total_wire_rpcs += 1
+    if ev.category in ("raw_part", "repair_part"):
+        _accumulate_part_event(out, ev, ev.category)
+    elif ev.category == "thumb_part":
+        out.thumb_part_rpcs += 1
+        out.thumb_part_sent_bytes += ev.payload_bytes
+    elif ev.category in _RETRYABLE_COUNTER_MAP:
+        rpc_attr, retry_attr = _RETRYABLE_COUNTER_MAP[ev.category]
+        setattr(out, rpc_attr, getattr(out, rpc_attr) + 1)
+        if ev.wire_attempt > 1:
+            setattr(out, retry_attr, getattr(out, retry_attr) + 1)
+    else:
+        attr = _SIMPLE_COUNTER_MAP.get(ev.category, "other_rpcs")
+        setattr(out, attr, getattr(out, attr) + 1)
+    if ch_attr := _CHANNEL_COUNTER_MAP.get((ev.channel_role, ev.category)):
+        setattr(out, ch_attr, getattr(out, ch_attr) + 1)
 
 
 def _accumulate_event(out: RpcSummary, ev: RpcEvent, interceptions: set[str], server_errors: list[str]) -> None:
@@ -209,23 +273,8 @@ def _accumulate_event(out: RpcSummary, ev: RpcEvent, interceptions: set[str], se
         out.artificial_delay_s += ev.delay_s
     elif ev.response_discarded:
         out.dropped_responses += 1
-
-    if ev.server_outcome == "not_sent":
-        return
-    out.total_wire_rpcs += 1
-    if ev.category in ("raw_part", "repair_part"):
-        _accumulate_part_event(out, ev, ev.category)
-    elif ev.category == "thumb_part":
-        out.thumb_part_rpcs += 1
-        out.thumb_part_sent_bytes += ev.payload_bytes
-    elif ev.category in _RETRYABLE_COUNTER_MAP:
-        rpc_attr, retry_attr = _RETRYABLE_COUNTER_MAP[ev.category]
-        setattr(out, rpc_attr, getattr(out, rpc_attr) + 1)
-        if ev.wire_attempt > 1:
-            setattr(out, retry_attr, getattr(out, retry_attr) + 1)
-    else:
-        attr = _SIMPLE_COUNTER_MAP.get(ev.category, "other_rpcs")
-        setattr(out, attr, getattr(out, attr) + 1)
+    if ev.server_outcome != "not_sent":
+        _accumulate_sent_event(out, ev)
 
 
 def _reserve_event(event):
@@ -248,10 +297,17 @@ class RpcInterceptor:
         client_cls: type[Any] = TelegramClient,
         hook_client_call: bool = True,
         on_send: Callable[[int], None] | None = None,
+        on_peer_send: Callable[[int, int], None] | None = None,
+        target_peer_id: int | None = None,
+        stage_peer_id: int | None = None,
     ) -> None:
         self.on_send = on_send
+        self.on_peer_send = on_peer_send
+        self.target_peer_id = target_peer_id
+        self.stage_peer_id = stage_peer_id
         self.receipt_error: Exception | None = None
         self.send_ids: set[int] = set()
+        self.peer_send_ids: dict[str, set[int]] = {"target": set(), "stage": set(), "other": set()}
         self.rules: list[FaultRule] = list(rules or [])
         self._sender_cls = sender_cls
         self._client_cls = client_cls
@@ -340,12 +396,15 @@ class RpcInterceptor:
             return op_id, attempt
         return op_id, 1
 
-    def _record_result_ids(self, result: Any, event: RpcEvent) -> None:
+    def _record_result_ids(self, result: Any, event: RpcEvent, peer_id: int | None = None) -> None:
         mids, dids = _extract_server_ids(result)
         for mid in mids:
-            if self.on_send and event.category == "send":
+            if event.category == "send":
                 try:
-                    self.on_send(mid)
+                    if self.on_peer_send and peer_id is not None:
+                        self.on_peer_send(peer_id, mid)
+                    elif self.on_send:
+                        self.on_send(mid)
                 except Exception as exc:
                     self.receipt_error = exc
             if mid not in self.server_msg_ids:
@@ -367,6 +426,47 @@ class RpcInterceptor:
         outer.add_done_callback(lambda f: task.cancel() if f.cancelled() and not task.done() else None)
         return outer
 
+    def _apply_local_fault(
+        self, rule: FaultRule, event: RpcEvent, inner: Any, loop: asyncio.AbstractEventLoop
+    ) -> asyncio.Future[Any] | None:
+        if rule.action in ("drop_part_fake_ok", "return_false_before_send"):
+            event.interception = rule.label or rule.action
+            event.server_outcome, event.local_outcome = "not_sent", "ok"
+            fut: asyncio.Future[Any] = loop.create_future()
+            fut.set_result(rule.action == "drop_part_fake_ok")
+            return fut
+        if rule.action in ("return_empty_history", "return_empty_exact"):
+            event.interception = rule.label or rule.action
+            event.server_outcome, event.local_outcome = "not_sent", "ok"
+            fut = loop.create_future()
+            if rule.action == "return_empty_exact":
+                peer_id = _extract_request_peer_id(inner)
+                peer_obj = (
+                    types.PeerChannel(int(str(peer_id)[4:])) if peer_id and str(peer_id).startswith("-100") else None
+                )
+                empty_msgs = [
+                    types.MessageEmpty(id=int(item.id if hasattr(item, "id") else item), peer_id=peer_obj)
+                    for item in (getattr(inner, "id", None) or [])
+                ]
+                fut.set_result(
+                    types.messages.ChannelMessages(pts=0, count=0, messages=empty_msgs, topics=[], chats=[], users=[])
+                )
+            elif isinstance(inner, functions.messages.GetHistoryRequest):
+                fut.set_result(
+                    types.messages.ChannelMessages(pts=0, count=0, messages=[], topics=[], chats=[], users=[])
+                )
+            else:
+                fut.set_result(types.messages.Messages(messages=[], topics=[], chats=[], users=[]))
+            return fut
+        if rule.action == "fail_before_send":
+            err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_before_send")
+            event.interception = rule.label or "fail_before_send"
+            event.server_outcome, event.local_outcome = "not_sent", f"error:{type(err).__name__}"
+            fut = loop.create_future()
+            fut.set_exception(err)
+            return fut
+        return None
+
     def _apply_fault(
         self,
         rule: FaultRule,
@@ -379,49 +479,32 @@ class RpcInterceptor:
     ) -> asyncio.Future[Any]:
         loop = asyncio.get_running_loop()
         event.action = rule.action
-        if rule.action in ("drop_part_fake_ok", "return_false_before_send"):
-            event.interception = rule.label or rule.action
-            event.server_outcome = "not_sent"
-            event.local_outcome = "ok"
-            fut: asyncio.Future[Any] = loop.create_future()
-            fut.set_result(rule.action == "drop_part_fake_ok")
-            return fut
-        if rule.action == "return_empty_history":
-            event.interception = rule.label or "return_empty_history"
-            event.server_outcome = "not_sent"
-            event.local_outcome = "ok"
-            fut = loop.create_future()
-            if isinstance(inner, functions.messages.GetHistoryRequest):
-                fut.set_result(
-                    types.messages.ChannelMessages(pts=0, count=0, messages=[], topics=[], chats=[], users=[])
-                )
-            else:
-                fut.set_result(types.messages.Messages(messages=[], topics=[], chats=[], users=[]))
-            return fut
-        if rule.action == "fail_before_send":
-            err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_before_send")
-            event.interception = rule.label or "fail_before_send"
-            event.server_outcome = "not_sent"
-            event.local_outcome = f"error:{type(err).__name__}"
-            fut = loop.create_future()
-            fut.set_exception(err)
-            return fut
-        if rule.action in ("delay", "drop_response_after_server"):
-            event.server_outcome = "not_sent"
+        if local_fut := self._apply_local_fault(rule, event, inner, loop):
+            return local_fut
+        if rule.action not in ("delay", "drop_response_after_server", "transform_response_after_server"):
+            raise ValueError(f"Unsupported fault action: {rule.action!r}")
+        event.server_outcome = "not_sent"
         if rule.action == "delay":
             event.delay_s = float(rule.delay_s)
             event.interception = rule.label or f"artificial_delay:{rule.delay_s:.1f}s"
-            outer: asyncio.Future[Any] = loop.create_future()
-            return self._spawn_driver(
-                outer, self._drive_send(outer, rule, event, sender, orig_send, request, inner, ordered, drop=False)
-            )
-        if rule.action == "drop_response_after_server":
-            event.interception = rule.label or "drop_response_after_server"
-            outer = loop.create_future()
-            return self._spawn_driver(
-                outer, self._drive_send(outer, rule, event, sender, orig_send, request, inner, ordered, drop=True)
-            )
-        raise ValueError(f"Unsupported fault action: {rule.action!r}")
+        else:
+            event.interception = rule.label or rule.action
+        outer: asyncio.Future[Any] = loop.create_future()
+        return self._spawn_driver(
+            outer,
+            self._drive_send(
+                outer,
+                rule,
+                event,
+                sender,
+                orig_send,
+                request,
+                inner,
+                ordered,
+                drop=rule.action == "drop_response_after_server",
+                transform=rule.action == "transform_response_after_server",
+            ),
+        )
 
     async def _drive_send(
         self,
@@ -435,9 +518,10 @@ class RpcInterceptor:
         ordered: bool,
         *,
         drop: bool,
+        transform: bool = False,
     ) -> None:
         try:
-            if not drop and rule.delay_s > 0:
+            if not drop and not transform and rule.delay_s > 0:
                 # The event loop can wake a timer up to one clock tick early.
                 deadline = time.monotonic() + rule.delay_s
                 remaining = rule.delay_s
@@ -449,34 +533,43 @@ class RpcInterceptor:
             _reserve_event(event)
             event.server_outcome = "unknown"
             res = await orig_send(sender, request, ordered=ordered)
+            event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
+            self._record_result_ids(res, event, _extract_request_peer_id(inner))
+            if drop:
+                event.response_discarded = True
+                raise rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
+            if transform and rule.response_transform is not None:
+                res = rule.response_transform(inner, res)
         except asyncio.CancelledError:
             event.local_outcome = "error:CancelledError"
             if not outer.done():
                 outer.cancel()
             raise
         except BaseException as exc:
-            if event.server_outcome != "not_sent":
+            # Failures after receipt are local. Keep the actual wire outcome.
+            if event.server_outcome == "unknown":
                 event.server_outcome = f"server_rejected:{type(exc).__name__}"
             event.local_outcome = f"error:{type(exc).__name__}"
             if not outer.done():
                 outer.set_exception(exc)
             return
-        self._record_result_ids(res, event)
-        event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
-        if drop:
-            event.response_discarded = True
-            err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
-            event.local_outcome = f"error:{type(err).__name__}"
-            if not outer.done():
-                outer.set_exception(err)
-            return
         event.local_outcome = "ok"
         if not outer.done():
             outer.set_result(res)
 
+    def _channel_role(self, peer_id: int | None) -> str:
+        if peer_id is not None:
+            if self.target_peer_id is not None and peer_id == self.target_peer_id:
+                return "target"
+            if self.stage_peer_id is not None and peer_id == self.stage_peer_id:
+                return "stage"
+        return "other"
+
     def _handle_single_send(self, sender: Any, orig_send: Any, request: Any, ordered: bool) -> Any:
         inner = _unwrap_request(request)
         category, part_index, total_parts, payload_bytes = classify_request(inner, in_repair=_IN_REPAIR.get())
+        peer_id = _extract_request_peer_id(inner)
+        channel_role = self._channel_role(peer_id)
         self._seq += 1
         op_id, attempt = self._next_attempt(category, inner)
         now = time.monotonic()
@@ -496,21 +589,23 @@ class RpcInterceptor:
             part_index=part_index,
             total_parts=total_parts,
             payload_bytes=payload_bytes,
+            channel_role=channel_role,
         )
         if self.receipt_error:
             raise RuntimeError("Unable to persist send evidence") from self.receipt_error
         if category == "send":
             self.send_ids.add(inner.random_id)
+            self.peer_send_ids[channel_role].add(inner.random_id)
         self.events.append(event)
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)
         if matched is not None:
             return self._apply_fault(matched, event, sender, orig_send, request, inner, ordered)
         _reserve_event(event)
         fut = orig_send(sender, request, ordered=ordered)
-        self._attach_observer(fut, event)
+        self._attach_observer(fut, event, peer_id)
         return fut
 
-    def _attach_observer(self, fut: Any, event: RpcEvent) -> None:
+    def _attach_observer(self, fut: Any, event: RpcEvent, peer_id: int | None = None) -> None:
         if not hasattr(fut, "add_done_callback"):
             event.server_outcome = "succeeded_on_server" if fut is not False else "server_rejected:False"
             event.local_outcome = "ok"
@@ -527,7 +622,7 @@ class RpcInterceptor:
                 event.local_outcome = f"error:{type(exc).__name__}"
                 return
             res = done_fut.result()
-            self._record_result_ids(res, event)
+            self._record_result_ids(res, event, peer_id)
             event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
             event.local_outcome = "ok"
 

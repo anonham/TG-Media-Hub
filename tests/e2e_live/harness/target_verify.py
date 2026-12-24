@@ -160,10 +160,11 @@ def _scan_readback_anomalies(
     if untracked_ids:
         errors.append(f"untracked messages created after watermark: {len(untracked_ids)}")
 
-    marker_hits: Counter[tuple[str, str]] = Counter()
+    marker_hits: Counter[tuple[str, str, str]] = Counter()
     for mid, msg in by_id.items():
         if (mid > watermark or mid in expected_ids) and (parsed := _extract_marker(getattr(msg, "message", "") or "")):
-            marker_hits[parsed] += 1
+            msg_kind = "card" if is_photo_message(msg) else "message"
+            marker_hits[(msg_kind, *parsed)] += 1
     duplicate_markers = sum(count - 1 for count in marker_hits.values() if count > 1)
     if duplicate_markers:
         errors.append(f"duplicate volume markers observed in channel: {duplicate_markers}")
@@ -193,6 +194,7 @@ def _validate_matched_rows(
     name: str,
     token: str | None,
     edit_set: set[int],
+    repaired_set: set[int],
     allow_partial: bool,
     delivered_count: int,
     errors: list[str],
@@ -201,7 +203,17 @@ def _validate_matched_rows(
     matched_msgs = [by_id[mid] for mid in sorted(expected_ids) if mid in by_id]
     if not allow_partial and not inventory.holds and delivered_count >= 2 and not errors:
         try:
-            assert_delivery(matched_msgs, inventory, task, peer_str, sender, name, token=token, edits=edit_set)
+            assert_delivery(
+                matched_msgs,
+                inventory,
+                task,
+                peer_str,
+                sender,
+                name,
+                token=token,
+                edits=edit_set,
+                repaired=repaired_set,
+            )
         except AssertionError as exc:
             errors.append(f"assert_delivery failed: {exc or 'delivery invariant mismatch'}")
         return
@@ -233,6 +245,7 @@ def verify_target_messages(
     name: str,
     token: str | None = None,
     edits: set[int] | tuple[int, ...] = (),
+    repaired: set[int] | tuple[int, ...] = (),
     watermark: int = 0,
     allow_partial: bool = False,
     expected_volumes: int | None = None,
@@ -243,6 +256,7 @@ def verify_target_messages(
     peer_str = str(peer)
     peer_id = int(peer_str)
     edit_set = set(edits)
+    repaired_set = set(repaired)
     allowed_extra = set(allowed_extra_ids)
     errors: list[str] = []
 
@@ -287,6 +301,7 @@ def verify_target_messages(
         name=name,
         token=token,
         edit_set=edit_set,
+        repaired_set=repaired_set,
         allow_partial=allow_partial,
         delivered_count=len(delivered_vols),
         errors=errors,

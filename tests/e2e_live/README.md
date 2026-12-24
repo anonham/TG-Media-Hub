@@ -138,6 +138,16 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 2. 已有批准时，传入完整的独立核准回执集合调用 `Trial.resume(root, db, scope, approved)`。普通 `recover(reader)` 无权直接删除暂存消息。需要回收时，在隔离测试进程中绑定原 `settings.DB_PATH` 和专用客户端，调用 `await private_staging.recover_staging_trial(trial, reader, sender)`。它先通过 `private_stage_service.review_stage` 回收暂存，再清理目标。读回已缺失时只核验缺失和释放业务依赖。
 3. 业务回收成功后，私有目录中的 `retired_<mid>.json` 记录本轮回收证明。重试时若原业务行已移除，须有匹配的回收意图、持久化证明和缺失读回。缺少证明、晚到未知回执或旧记录无法将回收结果绑定到具体消息时，停止自动清理并人工复核。不要从空库存推断已回收。
 
+### 动态分卷、提前收卷、连续顺读与播放质量（#104）实测套件
+
+- 入口为 `tests/e2e_live/test_volumes_acceptance.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_VOLUMES_APPROVED=1` 并显式传入 `--e2e-config`），普通 CI 与 xdist 默认跳过。
+- 复用与扩展组件：
+  - `tests/e2e_live/harness/media_quality.py`：面向下载或捕获的 fMP4 分卷校验 `sidx`、`mfhd=1`、`tfdt=0`、`ffprobe` 流结构、`ffmpeg -xerror` 全量解码、前/中/尾随机拖动、跨卷视频帧/包哈希连续性以及音轨覆盖、非静音 RMS 与音画预滚。
+  - `tests/e2e_live/harness/volume_acceptance.py` 与 `tests/e2e_live/harness/volumes_expectations.py`：离线与实网共用全栈场景运行器（D1–D12）与独立不变量断言；对应离线回归见 `tests/core/test_volumes_acceptance_offline.py`。
+- `test_volumes_production_artifact_compare`（Track 1）以未注入源码服务对照四组配置（`baseline_fanout0_off`、`candidate_fanout3_observe`、`candidate_fanout3_early_close`、`candidate_fanout3_continuous`），可通过进程变量 `E2E_VOLUMES_SAMPLE`（指定隔离远端样本如 `volumes.ts` / `volumes-audio.ts`，`auto_cleanup_mode=none`）、`E2E_VOLUMES_ARMS`（子集分组控制每轮流量上限）与 `E2E_VOLUMES_VERIFY_DOWNLOADS=1`（对末组下载原始 `Document` 验真）控制范围。启用 `E2E_LIVE_KEEP_MSGS=true` 时仅保留末组交付消息供人工客户端抽测，其余各组均自动清理至零残余。
+- 故障注入组（Track 2：`test_volumes_fault_layout_and_sizing`、`test_volumes_fault_early_close`、`test_volumes_fault_continuous_and_playback`）覆盖多卷切分/卷数建议（D1–D3）、容量/时间/`FloodPremiumWaitError` 提前收卷与回退（D4–D7）、连续顺读/盲切对齐/暂停禁用恢复/稀疏补卷（D8–D9）、TS/MP4/MKV 实网原件解码拖动及 AAC 重叠相加反例（D10–D12）。
+- 生产开关默认值维持不变（`PIKPAK_FMP4_SPLIT_FANOUT=0`、`PIKPAK_FMP4_SIZING=observe`、`PIKPAK_FMP4_EARLY_CLOSE=off`、`PIKPAK_FMP4_CONTINUOUS=false`）。
+
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，

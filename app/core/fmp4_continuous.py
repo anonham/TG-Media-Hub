@@ -103,6 +103,11 @@ class ContinuousRead:
         pos = cmd.index("-i")
         if not self.start and cmd[pos + 1].startswith("http://"):
             cmd[pos:pos] = ["-seekable", "0"]
+            if "-ss" in cmd:
+                ss_pos = cmd.index("-ss")
+                del cmd[ss_pos : ss_pos + 2]
+            if "-noaccurate_seek" in cmd:
+                cmd.remove("-noaccurate_seek")
         self.proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )

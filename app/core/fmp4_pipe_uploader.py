@@ -603,8 +603,15 @@ def _validate_part_duration(
     expected_dur = end_sec - start_sec
     if expected_dur <= 0:
         return
-    # A TS container duration can include a different audio end time or a timestamp gap.
-    min_dur = expected_dur - (max(1.0, expected_dur * 0.05) if full_stream else max(0.5, expected_dur * 0.01))
+    # A TS container duration can include a different audio end time, a timestamp gap,
+    # or a blind -noaccurate_seek forward jump to the next keyframe (up to ~1 GOP).
+    if full_stream:
+        min_dur_allowance = max(1.0, expected_dur * 0.05)
+    elif is_blind:
+        min_dur_allowance = min(expected_dur * 0.25, max(10.0, expected_dur * 0.02))
+    else:
+        min_dur_allowance = max(0.5, expected_dur * 0.01)
+    min_dur = expected_dur - min_dur_allowance
     max_dur_allowance = max(30.0, expected_dur * 0.15) if is_blind else max(2.0, expected_dur * 0.05)
     max_dur = expected_dur + max_dur_allowance
     if real_duration < min_dur:

@@ -15,6 +15,7 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -929,3 +930,203 @@ async def verify_remote_mpeg_ts_head(
     if len(head) < MPEG_TS_MIN_REJECTION_BYTES or (len(head) < file_size and not is_plain_utf8_text(head)):
         return None, None
     return False, f"非有效 MPEG-TS 视频格式 ({ext} 疑似文本源码或不合规封包)，已自动过滤"
+
+
+_TS_TAIL_DURATION_BYTES = 262144  # 256 KiB bounded tail read for MPEG-TS PES PTS duration
+_TS_AUDIO_HEAD_MAX_BYTES = 1024 * 1024  # 1 MiB bounded head extension when PMT declares audio not yet seen in 128 KiB
+_TS_DURATION_PROBE_DEADLINE_S = 15.0  # Remote CDN budget covering head+tail (384 KiB) + optional audio-lead scan
+_TS_PTS_CLOCK = 90000.0
+_TS_PTS_MOD = 1 << 33
+_TS_MAX_PLAUSIBLE_DURATION_S = 24 * 3600.0
+_TS_AUDIO_STREAM_TYPES = frozenset({0x03, 0x04, 0x0F, 0x11, 0x81, 0x82, 0x86, 0x87})
+
+
+def _detect_ts_sync(buf: bytes) -> tuple[int, int]:
+    """Return ``(packet_stride, sync_offset)`` for 188- or 192-byte MPEG-TS packets, or ``(0, -1)``."""
+    for stride in (188, 192):
+        limit = min(stride * 2, len(buf))
+        for off in range(limit):
+            if off + stride * 4 < len(buf) and all(buf[off + k * stride] == 0x47 for k in range(5)):
+                return stride, off
+    return 0, -1
+
+
+def _ts_pmt_declares_audio(buf: bytes) -> bool:
+    """Return True if the first PAT/PMT in ``buf`` declares any audio elementary stream."""
+    stride, off = _detect_ts_sync(buf)
+    if not stride:
+        return False
+    pmt_pids: set[int] = set()
+    for pos in range(off, len(buf) - stride + 1, stride):
+        pkt = buf[pos : pos + 188] if stride == 188 else buf[pos + 4 : pos + 192]
+        if pkt[0] != 0x47 or not (pkt[1] & 0x40):
+            continue
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        afc = (pkt[3] >> 4) & 0x3
+        idx = 4 + (1 + pkt[4] if afc in (2, 3) else 0)
+        if afc in (0, 2) or idx >= 188:
+            continue
+        idx += 1 + pkt[idx]  # PSI pointer_field
+        if idx + 12 > 188:
+            continue
+        sec_len = ((pkt[idx + 1] & 0x0F) << 8) | pkt[idx + 2]
+        sec_end = min(188, idx + 3 + sec_len - 4)
+        if pid == 0 and pkt[idx] == 0x00:
+            for cur in range(idx + 8, sec_end - 3, 4):
+                prog = (pkt[cur] << 8) | pkt[cur + 1]
+                if prog != 0:
+                    pmt_pids.add(((pkt[cur + 2] & 0x1F) << 8) | pkt[cur + 3])
+        elif pid in pmt_pids and pkt[idx] == 0x02:
+            prog_info_len = ((pkt[idx + 10] & 0x0F) << 8) | pkt[idx + 11]
+            cur = idx + 12 + prog_info_len
+            while cur + 5 <= sec_end:
+                if pkt[cur] in _TS_AUDIO_STREAM_TYPES:
+                    return True
+                es_info_len = ((pkt[cur + 3] & 0x0F) << 8) | pkt[cur + 4]
+                cur += 5 + es_info_len
+            return False
+    return False
+
+
+def _scan_mpeg_ts_pes_pts(buf: bytes, *, target_pid: int | None = None) -> tuple[int | None, list[int], int | None]:
+    """Extract 90 kHz 33-bit PES PTS timestamps for video streams and earliest audio stream in ``buf``."""
+    stride, off = _detect_ts_sync(buf)
+    if not stride:
+        return None, [], None
+    pts_by_pid: dict[int, list[int]] = {}
+    audio_pts: list[int] = []
+    for pos in range(off, len(buf) - stride + 1, stride):
+        pkt = buf[pos : pos + 188] if stride == 188 else buf[pos + 4 : pos + 192]
+        if pkt[0] != 0x47 or not (pkt[1] & 0x40):
+            continue
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        afc = (pkt[3] >> 4) & 0x3
+        idx = 4 + (1 + pkt[4] if afc in (2, 3) else 0)
+        if afc in (0, 2) or idx + 14 > 188 or pkt[idx : idx + 3] != b"\x00\x00\x01" or not (pkt[idx + 7] & 0x80):
+            continue
+        stream_id = pkt[idx + 3]
+        p = pkt[idx + 9 : idx + 14]
+        pts = (((p[0] >> 1) & 0x07) << 30) | (p[1] << 22) | ((p[2] >> 1) << 15) | (p[3] << 7) | (p[4] >> 1)
+        if 0xE0 <= stream_id <= 0xEF:
+            if target_pid is None or pid == target_pid:
+                pts_by_pid.setdefault(pid, []).append(pts)
+        elif target_pid is None and (0xC0 <= stream_id <= 0xDF or stream_id == 0xBD):
+            audio_pts.append(pts)
+    if not pts_by_pid:
+        return None, [], None
+    pid = target_pid if target_pid in pts_by_pid else max(pts_by_pid, key=lambda k: len(pts_by_pid[k]))
+    return pid, pts_by_pid[pid], (min(audio_pts) if audio_pts else None)
+
+
+def estimate_mpeg_ts_duration_from_head_tail(head: bytes, tail: bytes) -> float:
+    """Compute exact MPEG-TS format duration from bounded head and tail slices via PES PTS."""
+    pid, head_pts, earliest_audio = _scan_mpeg_ts_pes_pts(head)
+    if pid is None or not head_pts:
+        return 0.0
+    _, tail_pts, _ = _scan_mpeg_ts_pes_pts(tail, target_pid=pid)
+    if not tail_pts:
+        return 0.0
+    first_video = min(head_pts)
+    origin_pts = first_video
+    if earliest_audio is not None:
+        audio_lead = (first_video - earliest_audio) % _TS_PTS_MOD
+        if 0 < audio_lead <= int(_TS_PTS_CLOCK):
+            origin_pts = earliest_audio
+    last_pts = max(tail_pts)
+    span = (last_pts - origin_pts) % _TS_PTS_MOD
+    if span <= 0:
+        return 0.0
+    step = 0
+    for pts_group in (head_pts, tail_pts):
+        ordered = sorted(set(pts_group))
+        diffs = [b - a for a, b in itertools.pairwise(ordered) if 0 < b - a <= int(_TS_PTS_CLOCK)]
+        if diffs:
+            candidate = min(diffs)
+            step = candidate if step == 0 else min(step, candidate)
+    duration_s = (span + step) / _TS_PTS_CLOCK
+    if not math.isfinite(duration_s) or duration_s <= 0.0 or duration_s > _TS_MAX_PLAUSIBLE_DURATION_S:
+        return 0.0
+    return duration_s
+
+
+async def _fetch_and_estimate_ts_duration(reader: BudgetedRangeReader, file_size: int) -> float:
+    head_len = min(REMOTE_PREFIX_PROBE_BYTES, file_size, reader.remaining_bytes)
+    head = await reader.fetch_range(0, head_len - 1) if head_len >= 188 * 5 else b""
+    if len(head) < 188 * 5:
+        return 0.0
+    if file_size <= head_len:
+        return estimate_mpeg_ts_duration_from_head_tail(head, head)
+    tail_len = min(_TS_TAIL_DURATION_BYTES, file_size - len(head), reader.remaining_bytes)
+    if tail_len < 188 * 5:
+        return estimate_mpeg_ts_duration_from_head_tail(head, head)
+    tail = await reader.fetch_range(file_size - tail_len, file_size - 1)
+    if len(tail) < 188 * 5:
+        return 0.0
+    base_dur = estimate_mpeg_ts_duration_from_head_tail(head, tail)
+    if _scan_mpeg_ts_pes_pts(head)[2] is None and _ts_pmt_declares_audio(head):
+        ext_target = min(_TS_AUDIO_HEAD_MAX_BYTES, file_size - tail_len)
+        ext_len = min(ext_target - len(head), reader.remaining_bytes)
+        if ext_len >= 188 * 5 and (extra := await reader.fetch_range(len(head), len(head) + ext_len - 1)):
+            refined = estimate_mpeg_ts_duration_from_head_tail(head + extra, tail)
+            if refined > 0.0:
+                return refined
+    return base_dur
+
+
+async def probe_remote_ts_duration(
+    url_or_provider: UrlOrProvider,
+    *,
+    file_size: int,
+    deadline_s: float = _TS_DURATION_PROBE_DEADLINE_S,
+    max_bytes: int = _TS_AUDIO_HEAD_MAX_BYTES + _TS_TAIL_DURATION_BYTES,
+    is_cancelled: Callable[[], bool] | None = None,
+    is_paused: Callable[[], bool] | None = None,
+) -> float:
+    """Bounded head+tail HTTP 206 Range PES PTS duration probe for MPEG-TS entering fMP4 splitting.
+
+    Reads 128 KiB head + 256 KiB tail (<= 384 KiB) for video-only TS; when PMT declares audio not
+    yet seen in the first 128 KiB, extends the head slice up to 1 MiB to capture audio-lead origin.
+    """
+    _check_control_signals(is_cancelled, is_paused)
+    if file_size <= 0 or (isinstance(url_or_provider, str) and not url_or_provider.startswith(("http://", "https://"))):
+        return 0.0
+
+    budget_s = max(0.1, float(deadline_s))
+    deadline_mono = time.monotonic() + budget_s
+    sem = _get_remote_probe_semaphore()
+    resolved_url = url_or_provider if isinstance(url_or_provider, str) else ""
+
+    async def _run() -> float:
+        nonlocal resolved_url
+        async with sem:
+            _check_control_signals(is_cancelled, is_paused)
+            url = await _resolve_remote_url(url_or_provider)
+            if not url:
+                return 0.0
+            resolved_url = url
+            reader = BudgetedRangeReader(
+                url,
+                max_bytes=max_bytes,
+                deadline_monotonic=deadline_mono,
+                file_size=file_size,
+                is_cancelled=is_cancelled,
+                is_paused=is_paused,
+            )
+            return await _fetch_and_estimate_ts_duration(reader, file_size)
+
+    try:
+        duration_s = await asyncio.wait_for(_run(), timeout=budget_s)
+    except (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+        raise
+    except TimeoutError:
+        logger.debug("远端 TS 时长探测超时 (%.1fs, 非致命): %s", budget_s, _safe_url_for_log(resolved_url or "remote"))
+        duration_s = 0.0
+    except Exception as exc:
+        logger.debug(
+            "远端 TS 时长探测异常 (非致命): %s (%s)",
+            _sanitize_err_with_url(str(exc), resolved_url),
+            _safe_url_for_log(resolved_url or "remote"),
+        )
+        duration_s = 0.0
+    _check_control_signals(is_cancelled, is_paused)
+    return duration_s

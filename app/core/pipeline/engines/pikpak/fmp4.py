@@ -28,7 +28,7 @@ from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff import fragmented as frag_mod
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
-from app.core.media_metadata import apply_probed_metadata, probe_remote_video_metadata
+from app.core.media_metadata import apply_probed_metadata, probe_remote_ts_duration, probe_remote_video_metadata
 from app.core.pikpak.taxonomy import (
     PikPakAuthError,
     PikPakNotFoundError,
@@ -251,6 +251,12 @@ async def probe_fmp4_media(
         apply_probed_metadata(item, meta)
         if total_duration <= 0.0:
             total_duration = meta.duration_s
+    if ext in REMUX_TARGET_EXTENSIONS and total_duration <= 0.0 and item.size_bytes > 0:
+        ts_dur = await probe_remote_ts_duration(
+            url, file_size=item.size_bytes, is_cancelled=context.is_cancelled, is_paused=context.is_paused
+        )
+        if ts_dur > 0.0:
+            probed_dur = ts_dur
 
     if probed_dur > 0.0:
         total_duration = probed_dur
@@ -536,7 +542,7 @@ async def _attempt_fmp4_part_upload(
     res_file, actual_dur = await transfer.watch(
         stream,
         lambda: _raise_if_control_signal(context),
-        lambda: uploader._flood_wait_until > time.time() or uploader._error_event.is_set(),
+        lambda: uploader._ordinary_flood_wait_until > time.time() or uploader._error_event.is_set(),
         uploader.chunk_queue.full,
     )
     last_speed = uploader.last_speed

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from app.core.iso_bmff.fragmented import _iter_iso_boxes, parse_trun_layout
 
 MAX_MOOF = 64 * 1024
-MAX_ACCESS_UNIT = 256 * 1024
+MAX_ACCESS_UNIT = 2 * 1024 * 1024
 MAX_SAMPLES = 4096
 
 
@@ -128,8 +128,12 @@ class Run:
         traf = _one(body, b"traf")
         tfhd, tfdt, trun = _one(traf, b"tfhd"), _one(traf, b"tfdt"), _one(traf, b"trun")
         # movenc default-base-is-moof, default duration/size/flags, one run
-        # with explicit offset, first sample flags, sizes and optional CTS.
-        flags, count, offset, first = struct.unpack_from(">4I", trun)
+        # with explicit offset, first-sample or per-sample flags, sizes and optional CTS.
+        flags, count, offset = struct.unpack_from(">3I", trun)
+        has_first_flags = bool(flags & 0x004)
+        has_sample_flags = bool(flags & 0x400)
+        allowed_first = flags in (0x105, 0x205, 0x305, 0x905, 0xA05, 0xB05) or (count == 1 and flags in (5, 0x805))
+        allowed_sample = flags in (0x501, 0x601, 0x701, 0xD01, 0xE01, 0xF01) or (count == 1 and flags in (0x401, 0xC01))
         if (
             _u32(_one(body, b"mfhd"), 4) != seq
             or len(tfhd) != 20
@@ -137,11 +141,16 @@ class Run:
             or _u32(tfhd, 4) != video.track
             or len(tfdt) != 12
             or _u32(tfdt, 0) != 0x1000000
-            or (flags not in (0x105, 0x205, 0x305, 0x905, 0xA05, 0xB05) and not (count == 1 and flags in (5, 0x805)))
+            or not (allowed_first or allowed_sample)
             or not count
             or offset != len(moof) + header
-            or first != 0x2000000
         ):
+            raise ValueError("run_layout")
+        table_start = 16 if has_first_flags else 12
+        first_flag_pos = (
+            12 if has_first_flags else table_start + (4 if flags & 0x100 else 0) + (4 if flags & 0x200 else 0)
+        )
+        if first_flag_pos + 4 > len(trun) or _u32(trun, first_flag_pos) != 0x2000000:
             raise ValueError("run_layout")
         tick = _u32(tfhd, 8)
         dts = int(struct.unpack_from(">Q", tfdt, 4)[0])
@@ -150,29 +159,30 @@ class Run:
         if flags & 0x100 or count > MAX_SAMPLES:
             _validate_fallback_table(trun, tfhd, payload)
             raise UnsupportedRun("sample_limit" if count > MAX_SAMPLES else "explicit_durations", dts)
-        if not flags & 0x200:
-            # A one-frame tail may omit trun sizes and use the tfhd default.
-            trun = trun[:16] + tfhd[12:16] + trun[16:]
-        stride = 8 if flags & 0x800 else 4
-        if len(trun) != 16 + count * stride:
+        has_size = bool(flags & 0x200)
+        has_cts = bool(flags & 0x800)
+        stride = (4 if has_size else 0) + (4 if has_sample_flags else 0) + (4 if has_cts else 0)
+        if len(trun) != table_start + count * stride:
             raise ValueError("samples")
-        delay = _u32(trun, 20) if stride == 8 else 0
+        default_size = _u32(tfhd, 12)
+        cts_off = (4 if has_size else 0) + (4 if has_sample_flags else 0)
+        delay = _u32(trun, table_start + cts_off) if has_cts else 0
         total = 0
         # The presentation order must be a permutation of exactly this
         # fragment's decode slots. Reject leading pictures and cross-GOP CTS.
         sizes = []
         seen = bytearray(count)
         for i in range(count):
-            at = 16 + i * stride
-            size = _u32(trun, at)
+            at = table_start + i * stride
+            size = _u32(trun, at) if has_size else default_size
             sizes.append(size)
             total += size
-            cts = _u32(trun, at + 4) if stride == 8 else 0
+            cts = _u32(trun, at + cts_off) if has_cts else 0
             slot, rem = divmod(i * tick + cts - delay, tick)
             if not size or rem or not 0 <= slot < count or seen[slot]:
                 raise ValueError("presentation")
             seen[slot] = 1
-        first_size = _u32(trun, 16)
+        first_size = sizes[0]
         if total != payload or count * tick > 0xFFFFFFFF:
             raise ValueError("payload")
         if first_size > MAX_ACCESS_UNIT:

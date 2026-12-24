@@ -225,7 +225,7 @@ def test_capacity_and_invalid_nals_disable_early_close():
     assert reader.disabled and reader.reason == "index_capacity"
     reader.init(b"", False)
     assert reader.reason == "init_space"
-    assert MAX_ACCESS_UNIT < pipe.PART_SIZE
+    assert pipe.PART_SIZE <= MAX_ACCESS_UNIT <= 2 * 1024 * 1024
 
 
 @requires_media

@@ -273,8 +273,9 @@ async def run_staging_production_arm(
             "send_placeholder_card": False,
         }
         trials = Trials(evidence, db, cfg["target"], cfg["sender"], stage=cfg["stage"])
-        trial = publish_submission.submit(api, server, trials, watermark, payload, cfg.budget)
-        trial.stage_watermark = stage_watermark
+        trial = publish_submission.submit(
+            api, server, trials, watermark, payload, cfg.budget, stage_watermark=stage_watermark
+        )
         task_id = trial.scope.task
 
         def check_usage():
@@ -339,7 +340,14 @@ async def run_staging_production_arm(
             final, audit, delivered_keys, flags, stage_audit, stage_before, stage_after, stage_msgs
         )
         target_rows = [r for r in inv.rows if r.kind in ("message", "card") and r.peer == cfg["target"]]
-        trial.confirm(target_rows, msgs, service=True, stage_reclaimed=bool(reclaimed_count))
+        trial.confirm(
+            target_rows,
+            msgs,
+            service=True,
+            stage_reclaimed=bool(reclaimed_count),
+            stage_rows=[r for r in inv.rows if r.kind == "stage"],
+            stage_msgs=stage_msgs,
+        )
         cfg.budget.reserve()
         cfg.budget.phase = "cleanup"
         await trials.cleanup(reader, keep=env_gate.keep_messages())

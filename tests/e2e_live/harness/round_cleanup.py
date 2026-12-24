@@ -140,6 +140,8 @@ class RoundLedger:
             return
         if len(kinds) != 1 or (kinds == ["gone-stage"] and state != "absent"):
             raise RuntimeError("Conflicting stage evidence")
+        if retire_stage is None:
+            raise RuntimeError("Stage receipts require business retirement")
         if not started:
             self.data["retiring"].append(key)
             self._commit()

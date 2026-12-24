@@ -504,6 +504,8 @@ def test_pyright_rejects_malformed_error_count(tmp_path, value):
     [
         ("tests/core/test_acceptance_offline.py", "012345" + "6789ab"),
         ("tests/core/test_telegram_recovery_offline.py", "012345" + "6789ab"),
+        ("tests/core/test_private_staging_offline.py", "a1b2c3" + "d4e5f6"),
+        ("tests/e2e_live/harness/private_staging.py", "fail_child_keys=" + "fail_child_keys"),
         ("tests/core/test_acceptance_offline.py", "abcd12" + "345678"),
         ("tests/db/test_foreign_keys_closure.py", "abcdef0123456789" + "abcdef"),
         ("tests/api/test_media_ticket.py", "synth_ticket_" + "secret_9876543210"),

@@ -16,6 +16,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import json
 import logging
 import secrets
 import time
@@ -52,8 +53,10 @@ from app.services.task_lifecycle_service import TaskLifecycleService, _volume_re
 from app.volume_plan import Record, card_binding, card_caption, reference, reference_digest
 
 from .delivery_journal import Trial
+from .evidence import read_private_input, replace_record
 from .range_source import loopback_range_server
-from .receipts import inventory_for
+from .receipts import Receipt, inventory_for
+from .round_budget import reserve_wire
 from .round_cleanup import Scope
 from .rpc_faults import FaultRule, RpcInterceptor
 from .target_verify import (
@@ -254,6 +257,60 @@ def _bind_staging_client_manager(account_id: int, client_getter: Callable[[], An
         client_manager.get_client_for_task = orig_get_client  # type: ignore[method-assign]
         private_stage_service._premium_until.clear()
         private_stage_service._premium_until.update(orig_premium)
+
+
+def _check_staging_scratch(trial: Trial) -> None:
+    tests = Path(__file__).resolve().parents[2]
+    db = trial.db.resolve()
+    if (
+        not trial.scope.stage
+        or Path(settings.DB_PATH).resolve() != db
+        or not any(db.is_relative_to(tests / d) for d in ("tmp", ".tmp"))
+    ):
+        raise ValueError("Recovery requires the original isolated staging database")
+
+
+async def recover_staging_trial(trial: Trial, reader: Any, sender: Any) -> None:
+    """Resume approved cleanup in the original, quiescent test scratch with its dedicated clients."""
+    _check_staging_scratch(trial)
+    scope = trial.scope
+
+    def proof(row: Receipt) -> dict[str, Any]:
+        return dict(scope=asdict(scope), receipt=asdict(row), caption_hash=trial.approved_stage[row])
+
+    async def retire_stage(row: Receipt, *, remote_absent: bool) -> bool:
+        candidates = [
+            rec
+            for rec in await asyncio.to_thread(volume_staging.review_records, scope.task)
+            if rec["source"] == row.mid and str(rec["stage"]["peer"]) == row.peer
+        ]
+        if len(candidates) != 1:
+            raise RuntimeError("No unique stage source for retirement")
+        record = candidates[0]
+        op = record["stage"]
+        if (
+            (op["account"], op["sender"], str(op["target"]), op["media_id"], op["volume"])
+            != (scope.account, scope.sender, scope.target, row.media, row.volume)
+            or record.get("copies")
+            or volume_staging.mapping_conflict(record)
+            or not volume_staging.pending(record)
+        ):
+            raise RuntimeError("Stage owner or dependencies changed")
+        reserve_wire("checkpoint")
+        # If absent, request verification only. A reappearing copy must never be deleted here.
+        action = StageAction(record_id=record["seal"], cleanup=True, message_id=row.mid if remote_absent else None)
+        result = await private_stage_service.review_stage(action)
+        if result.get("status") != "success":
+            return False
+        replace_record(trial.root / f"retired_{row.mid}.json", proof(row))
+        return True
+
+    async def confirm_retired(row: Receipt) -> bool:
+        path = trial.root / f"retired_{row.mid}.json"
+        return path.exists() and json.loads(read_private_input(path)) == proof(row)
+
+    with _bind_staging_client_manager(scope.account, lambda: sender):
+        await trial.recover(reader, retire_stage=retire_stage, confirm_retired=confirm_retired)
 
 
 def _interceptor_kwargs(

@@ -26,6 +26,7 @@ from e2e_live.harness.fake_telegram import (
 )
 from e2e_live.harness.private_staging import (
     build_staging_summary,
+    recover_staging_trial,
     run_cancel_preservation_scenario,
     run_edit_refusal_staging_scenario,
     run_multi_dependency_scenario,
@@ -674,8 +675,8 @@ async def test_offline_actual_source_deleted_marks_gone_without_blind_reupload(s
     assert exc_info.value.status_code == 409
 
 
-async def test_trial_held_stage_business_reclaim_and_resume_offline(tmp_path: Path) -> None:
-    """Verify Trial.confirm(stage_rows=...) + Trial.resume() + Trial.recover(retire_stage=...) uses business retirement only."""
+@pytest.fixture
+def held_trial(tmp_path: Path):
     import json
 
     _seed_account()
@@ -738,11 +739,17 @@ async def test_trial_held_stage_business_reclaim_and_resume_offline(tmp_path: Pa
     inv = inventory_for(db, "t_held")
     t_rows = [r for r in inv.rows if r.kind == "message"]
     s_rows = [r for r in inv.rows if r.kind == "stage"]
+    return trial, op, target_msg, stage_msg, t_rows, s_rows
+
+
+async def test_trial_held_stage_business_reclaim_and_resume_offline(held_trial) -> None:
+    """The reader must never delete stage posts directly."""
+    trial, op, target_msg, stage_msg, t_rows, s_rows = held_trial
     trial.confirm(t_rows, [target_msg], stage_rows=s_rows, stage_msgs=[stage_msg])
 
     # Resume from disk and recover using business retire_stage (never raw delete on stage channel).
     approved = set(trial.approved) | set(trial.approved_stage)
-    resumed = Trial.resume(trial.root, db, trial.scope, approved)
+    resumed = Trial.resume(trial.root, trial.db, trial.scope, approved)
     live_msgs: dict[tuple[str, int], Any] = {(str(PEER_ID), 101): target_msg, (str(STAGE_PEER_ID), 201): stage_msg}
     deleted_calls: list[tuple[str, list[int]]] = []
     retired_rows: list[Receipt] = []
@@ -770,10 +777,106 @@ async def test_trial_held_stage_business_reclaim_and_resume_offline(tmp_path: Pa
     async def confirm_retired(row: Receipt) -> bool:
         return row in retired_rows
 
+    with pytest.raises(RuntimeError, match="business retirement"):
+        await resumed.recover(_MockReader())
+    assert not deleted_calls and not resumed.ledger.data["retiring"]
     await resumed.recover(_MockReader(), retire_stage=retire_stage, confirm_retired=confirm_retired)
     assert deleted_calls == [(str(PEER_ID), [101])], "Raw delete must target only the target channel"
     assert len(retired_rows) == 1 and retired_rows[0].mid == 201
     assert not live_msgs
+
+
+@pytest.mark.parametrize("absent", [False, True])
+async def test_rebuild_requires_both_approvals_and_durable_retirement(held_trial, monkeypatch, absent):
+    import hashlib
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    trial, _, target, staged, t_rows, s_rows = held_trial
+    server, client = _make_dual_server()
+    client.resolve_chat = AsyncMock(side_effect=lambda ref: ref)
+    server.messages[101] = target
+    staged.out = True
+    staged.peer_id = types.PeerChannel(STAGE_CHANNEL_RAW_ID)
+    copies = server.channel_messages[STAGE_CHANNEL_RAW_ID]
+    copies[201] = staged
+    args = trial.root, trial.db, trial.scope
+    approved = {
+        replace(t_rows[0], run=trial.scope.run, kind="new"): hashlib.sha256(target.message.encode()).hexdigest()
+    }
+    with pytest.raises(RuntimeError, match="conflicting"):
+        await Trial.reconcile(*args, approved, client, quiescent=True)
+    stage = replace(s_rows[0], run=trial.scope.run)
+    approved[stage] = "invalid"
+    with pytest.raises(RuntimeError, match="mismatch"):
+        await Trial.reconcile(*args, approved, client, quiescent=True)
+    assert not (trial.root / "approved.json").exists()
+    approved[stage] = hashlib.sha256(staged.message.encode()).hexdigest()
+    await Trial.reconcile(*args, approved, client, quiescent=True)
+    resumed = Trial.resume(*args, set(approved))
+    if absent:
+        copies.clear()
+
+    # Lose the ledger commit after the service and its separate proof both committed.
+    commit = resumed.ledger._commit
+
+    def crash():
+        if resumed.ledger.data["done"]:
+            raise TimeoutError
+        commit()
+
+    monkeypatch.setattr(resumed.ledger, "_commit", crash)
+    with pytest.raises(TimeoutError):
+        await recover_staging_trial(resumed, client, client)
+    assert not copies and not volume_staging.records() and server.messages
+    proof = trial.root / "retired_201.json"
+    saved = proof.read_bytes()
+    proof.write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="Missing retirement proof"):
+        await recover_staging_trial(Trial.resume(*args, set(approved)), client, client)
+    assert server.messages
+    proof.write_bytes(saved)
+    await recover_staging_trial(Trial.resume(*args, set(approved)), client, client)
+    assert not server.messages
+
+
+async def test_unmatched_stage_send_survives_rebuild_and_resume(held_trial):
+    from dataclasses import replace
+
+    trial, op, target, _, t_rows, _ = held_trial
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM system_settings WHERE key=?", (volume_staging.key(op),))
+    args = trial.root, trial.db, trial.scope
+    approved = {replace(t_rows[0], run=trial.scope.run, kind="new"): "test"}
+    with pytest.raises(RuntimeError, match="Unverified stage send"):
+        await Trial.reconcile(*args, approved, None, quiescent=True)
+    assert not (trial.root / "approved.json").exists()
+    with pytest.raises(RuntimeError, match="Unverified stage send"):
+        trial.confirm(t_rows, [target])
+    trial.confirm(t_rows, [target], stage_reclaimed=True)
+    assert Trial.resume(*args, set(approved)).reclaimed_ids == {201}
+    trial.received_stage(202)
+    with pytest.raises(RuntimeError, match="Unverified stage send"):
+        Trial.resume(*args, set(approved))
+    with pytest.raises(RuntimeError, match="Unverified stage send"):
+        await trial.recover(None)
+
+
+async def test_service_stage_recovery_needs_inventory_even_without_wire_log(held_trial):
+    trial, _, target, staged, t_rows, s_rows = held_trial
+    trials = Trials(trial.root.parent, trial.db, str(PEER_ID), SENDER_ID, stage=str(STAGE_PEER_ID))
+    arm = trials.begin(100, task=trial.scope.task, stage_watermark=200, service=True)
+    with pytest.raises(RuntimeError, match="Unverified stage inventory"):
+        arm.confirm(t_rows, [target], service=True)
+    arm.confirm(t_rows, [target], service=True, reopening=True, stage_rows=s_rows, stage_msgs=[staged])
+    approved = set(arm.approved) | set(arm.approved_stage)
+    resumed = Trial.resume(arm.root, arm.db, arm.scope, approved)
+    assert resumed.observed_stage == {201}
+    assert not (arm.root / "stage_sends.jsonl").exists()
+    with pytest.raises(RuntimeError, match="business retirement"):
+        await trials.cleanup(None, keep=False)
+    await trials.cleanup(None, keep=True)
+    assert (arm.db.parent / "retain").exists()
 
 
 async def test_staging_production_arm_dual_watermark_and_reclaim_offline(
@@ -885,8 +988,9 @@ async def test_staging_production_arm_dual_watermark_and_reclaim_offline(
         },
     )
 
-    def fake_submit(_api, _srv, trials_obj, watermark, _payload, _budget):
-        return trials_obj.begin(watermark, task="t_arm", account=1, service=True)
+    def fake_submit(_api, _srv, trials_obj, watermark, _payload, _budget, *, stage_watermark):
+        assert stage_watermark == 200
+        return trials_obj.begin(watermark, task="t_arm", account=1, service=True, stage_watermark=stage_watermark)
 
     monkeypatch.setattr(publish_submission, "submit", fake_submit)
 

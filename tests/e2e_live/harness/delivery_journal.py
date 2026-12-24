@@ -30,6 +30,25 @@ def _matches(row: Receipt, msg: Any) -> bool:
     )
 
 
+def _send_ids(path: Path) -> set[int]:
+    if not path.exists():
+        return set()
+    return {json.loads(line)["mid"] for line in read_private_input(path).splitlines()}
+
+
+async def _verified_messages(reader, peer, rows, approved, run, kind):
+    if not rows:
+        return []
+    entity = await reader.resolve_chat(peer)
+    msgs = await reader.get_messages(entity, [r.mid for r in rows])
+    if len(msgs) != len(rows) or any(
+        not _matches(r, m) or _fingerprint(m) != approved[replace(r, run=run, kind=kind)]
+        for r, m in zip(rows, msgs, strict=True)
+    ):
+        raise RuntimeError("Independent readback mismatch")
+    return msgs
+
+
 class Trial:
     """One private journal per scenario. Only audited sends can become cleanup candidates."""
 
@@ -53,6 +72,7 @@ class Trial:
         self.approved: dict[Receipt, str] = {}
         self.approved_stage: dict[Receipt, str] = {}
         self.stage_reclaimed: bool = False
+        self.reclaimed_ids: set[int] = set()
         self.ledger: RoundLedger | None = None
         self.done: set[int] = set()
         record: dict[str, Any] = dict(scope=asdict(scope), watermark=watermark, db=str(db), service=service)
@@ -65,27 +85,18 @@ class Trial:
         cls, root: Path, db: Path, scope: Scope, approved: dict[Receipt, str], reader: Any, *, quiescent: bool
     ):
         """Reconstruct missing approval from settled history and independently verified caption hashes. Never delete."""
-        binding, rows = _reconciliation_rows(root, db, scope, approved, quiescent)
-        entity = await reader.resolve_chat(scope.target)
-        msgs = await reader.get_messages(entity, [r.mid for r in rows])
-        if len(msgs) != len(rows) or any(
-            not _matches(r, m) or _fingerprint(m) != approved[replace(r, run=scope.run, kind="new")]
-            for r, m in zip(rows, msgs, strict=True)
-        ):
-            raise RuntimeError("Independent readback mismatch")
+        binding, rows, staged = _reconciliation_rows(root, db, scope, approved, quiescent)
+        msgs = await _verified_messages(reader, scope.target, rows, approved, scope.run, "new")
+        stage_msgs = await _verified_messages(reader, scope.stage, staged, approved, scope.run, "stage")
         self = cls.__new__(cls)
         self.root, self.db, self.scope, self.watermark = root, db, scope, binding["watermark"]
         self.stage_watermark = int(binding.get("stage_watermark", 0))
-        self.observed = set()
-        self.observed_stage = set()
-        sends = root / "sends.jsonl"
-        if sends.exists():
-            self.observed = {json.loads(line)["mid"] for line in read_private_input(sends).splitlines()}
-        stage_sends = root / "stage_sends.jsonl"
-        if stage_sends.exists():
-            self.observed_stage = {json.loads(line)["mid"] for line in read_private_input(stage_sends).splitlines()}
+        self.observed = _send_ids(root / "sends.jsonl")
+        self.observed_stage = _send_ids(root / "stage_sends.jsonl")
         self.approved, self.approved_stage, self.stage_reclaimed, self.done, self.ledger = {}, {}, False, set(), None
-        self.confirm(rows, msgs, service=binding.get("service") is True, reopening=True)
+        self.confirm(
+            rows, msgs, service=binding.get("service") is True, reopening=True, stage_rows=staged, stage_msgs=stage_msgs
+        )
         return self
 
     @classmethod
@@ -102,10 +113,12 @@ class Trial:
         self.approved = {Receipt(**item["receipt"]): item["caption_hash"] for item in saved["rows"]}
         self.approved_stage = {Receipt(**item["receipt"]): item["caption_hash"] for item in saved.get("stage_rows", [])}
         self.stage_reclaimed = bool(saved.get("stage_reclaimed", False))
+        self.reclaimed_ids = set(saved.get("reclaimed_stage_ids", []))
         all_approved = set(self.approved) | set(self.approved_stage)
         if (
             not approved
             or all_approved != approved
+            or (saved["setup"] and self.approved_stage)
             or any(
                 (r.run, r.task, r.peer, r.account, r.sender, r.kind)
                 != (scope.run, scope.task, scope.target, scope.account, scope.sender, "new")
@@ -122,7 +135,8 @@ class Trial:
         ):
             raise ValueError("Wrong cleanup approval")
         self.observed = {r.mid for r in self.approved}
-        self.observed_stage = {r.mid for r in self.approved_stage}
+        self.observed_stage = {r.mid for r in self.approved_stage} if binding.get("service") else set()
+        self._check_stage_evidence()
         self.done = set()
         self.ledger = None
         if saved["setup"]:
@@ -162,16 +176,28 @@ class Trial:
             return
         raise ValueError("Foreign send peer outside trial scope")
 
-    def _validate_stage_confirm(self, s_rows: list[Receipt], s_msgs: list[Any], *, service: bool) -> dict[int, Any]:
+    def _validate_stage_confirm(
+        self, s_rows: list[Receipt], s_msgs: list[Any], *, service: bool, setup: bool, reclaimed: bool
+    ) -> dict[int, Any]:
         s = self.scope
+        # Each fault scenario can reclaim one shared copy. Never let its
+        # success cover a second send or one that arrived after approval.
+        if reclaimed and (s_rows or len(self.observed_stage) > 1):
+            raise RuntimeError("Ambiguous stage retirement")
+        if not s_rows:
+            if s_msgs or (self.observed_stage and not reclaimed):
+                raise RuntimeError("Unverified stage send retained")
+            return {}
         s_by_id = {m.id: m for m in s_msgs}
         s_ids = {r.mid for r in s_rows}
         if (
-            not s.stage
+            setup
+            or not s.stage
             or s_ids != set(s_by_id)
             or len(s_ids) != len(s_rows)
             or len(s_ids) != len(s_msgs)
             or (not service and s_ids != self.observed_stage)
+            or self.observed_stage - s_ids
         ):
             raise RuntimeError("Stage readback and confirmed stage sends differ")
         for row in s_rows:
@@ -216,7 +242,12 @@ class Trial:
             ):
                 raise RuntimeError("Unverified or foreign delivery")
         s_rows = list(stage_rows or [])
-        s_by_id = self._validate_stage_confirm(s_rows, list(stage_msgs or []), service=service) if s_rows else {}
+        s_by_id = self._validate_stage_confirm(
+            s_rows, list(stage_msgs or []), service=service, setup=setup, reclaimed=stage_reclaimed
+        )
+        if service:
+            self.observed_stage.update(s_by_id)
+        self.reclaimed_ids = self.observed_stage.copy() if stage_reclaimed else set()
         if not setup:
             self.ledger = RoundLedger(
                 self.root / "receipts",
@@ -228,6 +259,8 @@ class Trial:
             report = self.ledger.snapshot()
             if report.status != "completed" or report.holds:
                 raise RuntimeError("Delivery is not settled")
+            if {r for r in report.rows if r.kind == "stage"} != set(s_rows):
+                raise RuntimeError("Unverified stage inventory retained")
         for row in rows:
             new = replace(row, run=s.run, kind="new")
             if self.ledger:
@@ -246,10 +279,31 @@ class Trial:
         if self.approved_stage or self.stage_reclaimed:
             payload["stage_rows"] = [dict(receipt=asdict(r), caption_hash=d) for r, d in self.approved_stage.items()]
             payload["stage_reclaimed"] = self.stage_reclaimed
+            payload["reclaimed_stage_ids"] = sorted(self.reclaimed_ids)
         replace_record(self.root / "approved.json", payload)
+
+    def _check_stage_evidence(self) -> None:
+        self.observed_stage.update(_send_ids(self.root / "stage_sends.jsonl"))
+        approved_ids = {r.mid for r in self.approved_stage}
+        if (
+            (self.reclaimed_ids and not self.stage_reclaimed)
+            or any(mid <= self.stage_watermark for mid in self.reclaimed_ids)
+            or self.reclaimed_ids & approved_ids
+            or self.observed_stage != approved_ids | self.reclaimed_ids
+        ):
+            raise RuntimeError("Unverified stage send retained for manual reconciliation")
+        if self.scope.stage:
+            inventory = inventory_for(self.db, self.scope.task)
+            if any(
+                replace(r, run=self.scope.run, kind="stage") not in self.approved_stage
+                for r in inventory.rows
+                if r.kind in ("stage", "gone-stage")
+            ):
+                raise RuntimeError("Unverified stage inventory retained")
 
     async def recover(self, reader: Any, *, retire_stage=None, confirm_retired=None) -> None:
         """Run after writers stop. Read back every deletion, including lost responses."""
+        self._check_stage_evidence()
         target_entity = await reader.resolve_chat(self.scope.target)
         stage_entity = await reader.resolve_chat(self.scope.stage) if self.approved_stage and self.scope.stage else None
 
@@ -280,15 +334,24 @@ class Trial:
             return await readback(row) == "absent"
 
         if self.ledger:
-            await self.ledger.recover(
-                set(self.approved) | set(self.approved_stage),
-                quiescent=True,
-                readback=readback,
-                delete=delete,
-                retire_stage=retire_stage,
-                confirm_retired=confirm_retired,
-            )
+            # Finish business retirement (including proof after a lost response)
+            # before allowing any target deletion for this trial.
+            for batch in (self.approved_stage, self.approved):
+                if batch:
+                    await self.ledger.recover(
+                        set(batch),
+                        quiescent=True,
+                        readback=readback,
+                        delete=delete,
+                        retire_stage=retire_stage,
+                        confirm_retired=confirm_retired,
+                    )
+                    if any(f"{row.peer}/{row.mid}" not in self.ledger.data["done"] for row in batch):
+                        raise RuntimeError("Approved receipt missing from recovery ledger")
             return
+        await self._recover_setup(readback, delete)
+
+    async def _recover_setup(self, readback, delete) -> None:
         # B1/B16 create their own synthetic control posts outside file settlement.
         # They require both a direct send receipt and an exact independent readback.
         for row in self.approved:
@@ -331,8 +394,10 @@ class Trials:
     async def cleanup(self, reader: Any, *, keep: bool, retire_stage=None, confirm_retired=None) -> None:
         if any(trial.observed and not trial.approved for trial in self.items):
             raise RuntimeError("Unverified send retained")
-        if any(trial.observed_stage and not (trial.approved_stage or trial.stage_reclaimed) for trial in self.items):
-            raise RuntimeError("Unverified stage send retained")
+        for trial in self.items:
+            trial._check_stage_evidence()
+            if not keep and trial.approved_stage and retire_stage is None:
+                raise RuntimeError("Stage receipts require business retirement")
         if keep:
             (self.db.parent / "retain").touch()
             return
@@ -358,12 +423,20 @@ def _reconciliation_rows(root, db, scope, approved, quiescent):
         raise ValueError("Invalid reconciliation scope or existing approval")
     report = inventory_for(db, scope.task)
     rows = [r for r in report.rows if r.kind in ("message", "card")]
+    staged = [r for r in report.rows if r.kind == "stage"]
+    if any(r.kind == "gone-stage" for r in report.rows) or _send_ids(root / "stage_sends.jsonl") - {
+        r.mid for r in staged
+    }:
+        raise RuntimeError("Unverified stage send retained for manual reconciliation")
+    if any(r.peer != scope.stage or r.mid <= binding.get("stage_watermark", 0) for r in staged):
+        raise RuntimeError("Foreign stage receipt")
     expected = {replace(r, run=scope.run, kind="new") for r in rows}
+    expected.update(replace(r, run=scope.run) for r in staged)
     if (
         report.status != "completed"
         or report.holds
         or expected != set(approved)
-        or any(has_other_owner(db, scope.task, r.peer, r.mid) for r in rows)
+        or any(has_other_owner(db, scope.task, r.peer, r.mid) for r in rows + staged)
     ):
         raise RuntimeError("Unsettled or conflicting receipts")
-    return binding, rows
+    return binding, rows, staged

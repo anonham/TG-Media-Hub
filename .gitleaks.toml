@@ -16,6 +16,20 @@ paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_pr_b_harness_offline\.py$''']
 regexes = ['^0123456789ab$']
 
 [[rules.allowlists]]
+description = "Synthetic private staging volume marker"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]core[/\\]test_private_staging_offline\.py$''']
+regexes = ['^a1b2c3d4e5f6$']
+
+[[rules.allowlists]]
+description = "Private staging fault injection keyword argument"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^(?:\.[/\\])?tests[/\\]e2e_live[/\\]harness[/\\]private_staging\.py$''']
+regexes = ['^fail_child_keys=fail_child_keys$']
+
+[[rules.allowlists]]
 description = "Synthetic Telegram recovery volume marker"
 condition = "AND"
 regexTarget = "secret"

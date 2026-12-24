@@ -116,7 +116,7 @@ def _check_scenario_specifics(code: str, rec: dict[str, Any], rpc: dict[str, Any
         _check_lifecycle_and_reclaim_group(code, rec, rpc, notes, require)
 
 
-def check_staging_service_comparison(arms: list[dict[str, Any]]) -> None:
+def check_staging_service_comparison(arms: list[dict[str, Any]], *, keep_messages: bool = False) -> None:
     """Validate Track 1 uninstrumented staging on/off comparison arms."""
     if len(arms) != 2:
         raise AssertionError("Expected baseline and candidate staging service arms")
@@ -126,7 +126,15 @@ def check_staging_service_comparison(arms: list[dict[str, Any]]) -> None:
     for arm in (base, cand):
         if arm["task_status"] != "completed" or not arm["target_audit"]["ok"] or arm["duplicate_count"]:
             raise AssertionError(f"Service arm {arm['arm']} failed target delivery verification")
-        if arm["stage_audit"]["residual_stage_messages"] != 0:
+        stage = arm["stage_audit"]
+        residual = stage["residual_stage_messages"]
+        if keep_messages and arm is cand:
+            if any(
+                stage.get(k, 0) != residual
+                for k in ("visible", "held", "records_before_reclaim", "records_after_reclaim")
+            ):
+                raise AssertionError("Retained staging messages do not match the verified inventory")
+        elif residual or stage.get("records_after_reclaim", 0):
             raise AssertionError(f"Service arm {arm['arm']} left residual staging messages")
     if base["stage_audit"]["visible"] != 0 or base["stage_audit"]["records_before_reclaim"] != 0:
         raise AssertionError("Baseline arm with PIKPAK_FMP4_STAGING=false touched staging channel")

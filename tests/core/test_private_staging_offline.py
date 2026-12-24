@@ -25,6 +25,7 @@ from e2e_live.harness.fake_telegram import (
     FakeTelethonClient,
 )
 from e2e_live.harness.private_staging import (
+    _check_shared_target,
     build_staging_summary,
     recover_staging_trial,
     run_cancel_preservation_scenario,
@@ -578,8 +579,30 @@ async def test_dual_channel_trial_ledger_and_business_reclaim_offline(synth_stag
     assert not server.channel_messages[STAGE_CHANNEL_RAW_ID], "Stage channel remains zero-residue"
 
 
-def test_staging_approval_gate_and_service_comparison_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ids", [(101, 102, 103), (101,), (101, 101), (101, 102, 102), (101, 103)])
+def test_c9_rejects_incomplete_or_untracked_target_readback(ids):
+    from types import SimpleNamespace
+
+    with pytest.raises(AssertionError, match="shared target"):
+        _check_shared_target([SimpleNamespace(id=mid) for mid in ids], {101}, {102})
+
+
+@pytest.mark.parametrize("flag", ["CI", "PYTEST_XDIST_WORKER"])
+def test_staging_guard_excludes_live_in_ci_and_workers(monkeypatch, flag):
+    monkeypatch.setattr(env_gate, "is_enabled", lambda: True)
+    monkeypatch.setenv("E2E_STAGING_APPROVED", "1")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setenv(flag, "1")
+    with pytest.raises(pytest.skip.Exception, match="excluded from CI"):
+        round_context.require_approval("staging")
+
+
+def test_staging_approval_gate_and_service_comparison_checks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify E2E_STAGING_APPROVED, distinct stage channel, wait-tier parsing, and Track 1 checks."""
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(round_context, "_evidence_root", lambda _: tmp_path)
     monkeypatch.setattr(env_gate, "is_enabled", lambda: True)
     monkeypatch.setenv("E2E_STAGING_APPROVED", "1")
     monkeypatch.setenv("E2E_LIVE_TARGET_CHAT", str(PEER_ID))
@@ -626,6 +649,12 @@ def test_staging_approval_gate_and_service_comparison_checks(monkeypatch: pytest
         check_staging_service_comparison(
             [base, {**cand, "stage_audit": {**cand["stage_audit"], "residual_stage_messages": 1}}]
         )
+    retained = dict(visible=1, held=1, records_before_reclaim=1, records_after_reclaim=1, residual_stage_messages=1)
+    check_staging_service_comparison([base, {**cand, "stage_audit": retained}], keep_messages=True)
+    with pytest.raises(AssertionError, match="residual"):
+        check_staging_service_comparison([{**base, "stage_audit": retained}, cand], keep_messages=True)
+    with pytest.raises(AssertionError, match="verified inventory"):
+        check_staging_service_comparison([base, {**cand, "stage_audit": {**retained, "held": 0}}], keep_messages=True)
 
 
 async def test_offline_actual_source_deleted_marks_gone_without_blind_reupload(synth_staging_mp4: Path) -> None:

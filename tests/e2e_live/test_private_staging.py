@@ -4,7 +4,7 @@ STRICTLY GATED:
 - Skipped by default in ordinary pytest and CI (`tests/e2e_live/conftest.py`).
 - Additionally requires explicit process-level `E2E_STAGING_APPROVED=1` authorization,
   two distinct private broadcast channels (`E2E_LIVE_TARGET_CHAT` + `E2E_STAGE_CHANNEL`),
-  and explicit test configuration (`--e2e-config tests/e2e_live/.env`).
+   and explicit test configuration (`--e2e-config` loads `tests/e2e_live/.env`).
 - Never runs without explicit user authorization for the round.
 """
 
@@ -478,4 +478,4 @@ async def test_staging_production_artifact_compare(staging_config) -> None:
         {"group": "uninstrumented_source", "arms": arm_reports, "summary": summary},
         forbidden_secrets(cfg),
     )
-    check_staging_service_comparison(arm_reports)
+    check_staging_service_comparison(arm_reports, keep_messages=env_gate.keep_messages())

@@ -2134,6 +2134,12 @@ def _seed_shared_plan_b(plan_a: Record, task_b: str, file_id: str) -> None:
     TaskQueueRepository.save_volume_plan(task_b, file_id, plan_b, 0)
 
 
+def _check_shared_target(messages: list[Any], a_ids: set[int], b_ids: set[int]) -> None:
+    expected = a_ids | b_ids
+    if a_ids & b_ids or len(messages) != len(expected) or {int(m.id) for m in messages} != expected:
+        raise AssertionError("C9: shared target has missing, duplicate, overlapping or untracked messages")
+
+
 async def _settle_and_audit_two_tasks(
     *,
     task_a: str,
@@ -2164,6 +2170,7 @@ async def _settle_and_audit_two_tasks(
     stage_after = await _collect_after(read_client, stage_peer_id, stage_wm)
     a_ids = {r.mid for r in inv_a.rows if r.kind in ("message", "card")}
     b_ids = {r.mid for r in inv_b.rows if r.kind in ("message", "card")}
+    _check_shared_target(all_target, a_ids, b_ids)
     audit_a = verify_target_messages(
         [m for m in all_target if int(m.id) in a_ids],
         inv_a,
@@ -2188,7 +2195,7 @@ async def _settle_and_audit_two_tasks(
         watermark=target_wm,
         expected_keys={"1.1", "1.2"},
     )
-    assert audit_a.ok and audit_b.ok and not (a_ids & b_ids)
+    assert audit_a.ok and audit_b.ok
     for trial_obj, inv_obj, ids_set, audit_obj in (
         (trial_a, inv_a, a_ids, audit_a),
         (trial_b, inv_b, b_ids, audit_b),

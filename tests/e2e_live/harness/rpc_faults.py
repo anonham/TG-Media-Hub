@@ -533,29 +533,26 @@ class RpcInterceptor:
             _reserve_event(event)
             event.server_outcome = "unknown"
             res = await orig_send(sender, request, ordered=ordered)
+            event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
+            self._record_result_ids(res, event, _extract_request_peer_id(inner))
+            if drop:
+                event.response_discarded = True
+                raise rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
+            if transform and rule.response_transform is not None:
+                res = rule.response_transform(inner, res)
         except asyncio.CancelledError:
             event.local_outcome = "error:CancelledError"
             if not outer.done():
                 outer.cancel()
             raise
         except BaseException as exc:
-            if event.server_outcome != "not_sent":
+            # Failures after receipt are local. Keep the actual wire outcome.
+            if event.server_outcome == "unknown":
                 event.server_outcome = f"server_rejected:{type(exc).__name__}"
             event.local_outcome = f"error:{type(exc).__name__}"
             if not outer.done():
                 outer.set_exception(exc)
             return
-        self._record_result_ids(res, event, _extract_request_peer_id(inner))
-        event.server_outcome = "succeeded_on_server" if res is not False else "server_rejected:False"
-        if drop:
-            event.response_discarded = True
-            err = rule.error_factory(inner) if rule.error_factory else TimeoutError("injected_dropped_response")
-            event.local_outcome = f"error:{type(err).__name__}"
-            if not outer.done():
-                outer.set_exception(err)
-            return
-        if transform and rule.response_transform is not None:
-            res = rule.response_transform(inner, res)
         event.local_outcome = "ok"
         if not outer.done():
             outer.set_result(res)

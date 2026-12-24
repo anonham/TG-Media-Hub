@@ -119,6 +119,21 @@ async def test_wire_telemetry_counts_telethon_internal_retries_and_restores():
     assert s2.dropped_responses == 2
 
 
+async def test_response_transform_failure_reaches_caller_after_successful_read():
+    client = FakeTelethonClient(FakeMtprotoServer())
+
+    def fail_transform(_req, _response):
+        raise ValueError("bad simulated response")
+
+    rule = FaultRule("readback", "transform_response_after_server", response_transform=fail_transform)
+    with RpcInterceptor([rule], sender_cls=FakeMtprotoSender, client_cls=FakeTelethonClient) as ic:
+        with pytest.raises(ValueError, match="bad simulated response"):
+            await asyncio.wait_for(client.get_messages(PEER_ID, ids=[101]), timeout=2)
+        assert ic.events[0].server_outcome == "succeeded_on_server"
+        assert ic.events[0].local_outcome == "error:ValueError"
+        assert ic.summary().total_wire_rpcs == 1 and not ic.summary().server_errors
+
+
 async def test_target_verify_detects_duplicates_untracked_and_media_integrity(synth_big_mp4):
     raw = synth_big_mp4.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()

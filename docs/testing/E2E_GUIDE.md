@@ -88,6 +88,8 @@ Telegram 恢复（#102）已提供受控实测套件 `tests/e2e_live/test_telegr
 
 私有暂存（#103）已提供受控双频道实测套件 `tests/e2e_live/test_private_staging.py`（需显式 `E2E_LIVE=1`、`E2E_STAGING_APPROVED=1`、`--e2e-config` 及两个互异的私密广播频道 `E2E_LIVE_TARGET_CHAT` / `E2E_STAGE_CHANNEL`，可选 `E2E_STAGING_WAIT_TIERS_S` 控制真实等待档位）与离线全栈回归 `tests/core/test_private_staging_offline.py`。未注入源码对照与故障注入场景（C1–C11）分列记录两频道增量、残留、刷新、原件校验与独立回收；停用、显式配置与存量回收见 [部署指南](../guides/DEPLOYMENT.md) 与 [配置手册](../guides/CONFIGURATION.md)。生产默认保持 `PIKPAK_FMP4_STAGING=false`，私有位置始终由使用者显式指定。
 
+动态分卷、提前收卷、连续顺读与播放质量（#104）已提供受控实测套件 `tests/e2e_live/test_volumes_acceptance.py`（需显式 `E2E_LIVE=1`、`E2E_VOLUMES_APPROVED=1` 与 `--e2e-config`）与离线全栈回归 `tests/core/test_volumes_acceptance_offline.py`。未注入源码服务对照（支持 `volumes.ts` 与 `volumes-audio.ts` 双样本）与故障注入矩阵（D1–D12）分列记录源读、代理服务字节、上传确认、早收命中、连续顺读、原件 `ffprobe`/`ffmpeg -xerror` 拖动及音轨覆盖，并与 H-01/H-02/H-03 实机客户端抽测互补。生产默认开关保持不变。
+
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。
 

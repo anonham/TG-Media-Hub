@@ -46,7 +46,13 @@ from app.core.pipeline.engines.pikpak.volume_input import checkpoint_input, drop
 from app.core.pipeline.interfaces import TaskStorePort
 from app.core.pipeline.models import TransportOutcome
 from app.core.scheduler import RetryableTaskError
-from app.core.volume_timing import UnsafeCut, cut_candidates, nearby_keyframe, probe_cut_candidates
+from app.core.volume_timing import (
+    UnsafeCut,
+    cut_candidates,
+    nearby_keyframe,
+    probe_cut_candidates,
+    probe_keyframe_before,
+)
 from app.volume_plan import (
     MAX_FANOUT,
     MIN_SECONDS,
@@ -605,11 +611,52 @@ class VolumePublisher:
             return result
         raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
+    async def align_blind_right_edge(self, v: Record, advice: Advice | None = None) -> None:
+        """Snap an untouched blind join right of ``v`` to a real keyframe before splitting ``v``."""
+        if (
+            (advice and advice.cuts)
+            or v["parent"]
+            or self.plan["identity"].get("timing_version") != 2
+            or (v.keys() - {"key", "parent", "spec", "cues", "cue"})
+        ):
+            return
+        roots = children_by_parent(self.plan)[""]
+        idx = v["spec"]["part_index"]
+        if idx >= len(roots):
+            return
+        following = roots[idx]
+        if not following["spec"].get("is_blind") or (following.keys() - {"key", "parent", "spec", "cues", "cue"}):
+            return
+        if not self.started:
+            await self.url()
+        url = self.ch.stream_input_url if self.ch.proxy is not None else self.ch.current_url
+        source = url if isinstance(url, str) else url[0]
+        hi = float(v["spec"]["end_sec"])
+        lo = max(float(v["spec"]["start_sec"]) + MIN_SECONDS, hi - min(float(v["spec"]["duration_sec"]) / 4, 18.0))
+        proxy = self.ch.proxy
+        if proxy:
+            proxy.read_error = None
+            proxy.set_backpressure(True)
+        try:
+            cut = await probe_keyframe_before(source, lo, hi)
+        finally:
+            if proxy:
+                await proxy.end_read()
+        if cut is None:
+            return
+        _raise_if_control_signal(self.ctx)
+        left, right = align_roots(v, following, cut)
+        v.update(left)
+        following.update(right)
+        self.plan["signature"] = signature(self.plan)
+        await self.save()
+
     async def split(self, v: Record, *, predictive: bool = False, advice: Advice | None = None) -> list[Record]:
         await self.stop_reader()
         count = 2 if v["parent"] else self.plan.get("fanout", 2)
         if advice and advice.cuts:
             count = len(advice.cuts) + 1
+        await self.align_blind_right_edge(v, advice)
         if not predictive and not v.get("needs_cut"):
             # Only a definitive failure (including exhausted missing-part repair)
             # can retire an input. An uncertain assembly never reaches here.
@@ -809,6 +856,14 @@ class VolumePublisher:
             if verified and not self.ctx.volume_repair:
                 self.start_reader(v)
         _raise_if_control_signal(self.ctx)
+        # A standalone seek cannot inherit the reader's live alignment. Move
+        # only an untouched join, then verify BOTH endpoints even if probing
+        # failed or the adjacent root already has a durable receipt.
+        blind_ts = self.ch.ext in REMUX_TARGET_EXTENSIONS and any(
+            root["spec"].get("is_blind") for root in children_by_parent(self.plan)[""]
+        )
+        if not self.reader and not v["parent"] and (verified or blind_ts):
+            await self.align_blind_right_edge(v)
         spec = await self.stream_spec(v)
         self.history.decision = None
         self.history.evaluate = None
@@ -862,7 +917,7 @@ class VolumePublisher:
             proxy=self.ch.proxy,
             stage=store,
             checkpoint=checkpoint,
-            strict=verified or bool(v["parent"]),
+            strict=verified or blind_ts or bool(v["parent"]),
             continuous=self.reader,
             early=early,
         )

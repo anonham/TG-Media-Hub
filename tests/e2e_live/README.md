@@ -138,6 +138,18 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 2. 已有批准时，传入完整的独立核准回执集合调用 `Trial.resume(root, db, scope, approved)`。普通 `recover(reader)` 无权直接删除暂存消息。需要回收时，在隔离测试进程中绑定原 `settings.DB_PATH` 和专用客户端，调用 `await private_staging.recover_staging_trial(trial, reader, sender)`。它先通过 `private_stage_service.review_stage` 回收暂存，再清理目标。读回已缺失时只核验缺失和释放业务依赖。
 3. 业务回收成功后，私有目录中的 `retired_<mid>.json` 记录本轮回收证明。重试时若原业务行已移除，须有匹配的回收意图、持久化证明和缺失读回。缺少证明、晚到未知回执或旧记录无法将回收结果绑定到具体消息时，停止自动清理并人工复核。不要从空库存推断已回收。
 
+### 动态分卷、提前收卷、连续顺读与播放质量（#104）实测套件
+
+- 入口为 `tests/e2e_live/test_volumes_acceptance.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_VOLUMES_APPROVED=1` 并显式传入 `--e2e-config`），普通 CI 与 xdist 默认跳过。
+- 复用与扩展组件：
+  - `tests/e2e_live/harness/media_quality.py`：面向下载或捕获的 fMP4 分卷校验 `sidx`、`mfhd=1`、`tfdt=0`、`ffprobe` 流结构、`ffmpeg -xerror` 全量解码、前/中/尾随机拖动、跨卷视频帧/包哈希连续性以及音轨覆盖、非静音 RMS 与音画预滚。
+  - `tests/e2e_live/harness/volume_acceptance.py` 与 `tests/e2e_live/harness/volumes_expectations.py`：离线与实网共用全栈场景运行器（D1–D12）与独立不变量断言；对应离线回归见 `tests/core/test_volumes_acceptance_offline.py`。
+- Track 1 的 `test_volumes_production_artifact_compare` 运行未插桩源码服务。`E2E_VOLUMES_SAMPLE` 指定隔离样本，自动源清理保持关闭。`E2E_VOLUMES_ARMS` 未设置时运行全部组，可指定 `baseline_fanout0_off`、`candidate_fanout3_observe`、`candidate_fanout3_early_close`、`candidate_fanout3_continuous` 的子集。空值、重复项和未知组会在传输前被拒绝。单组选取只保存单组证据。多组比较要求远端样本元数据摘要与大小一致，摘要不代表文件内容哈希。
+- `E2E_VOLUMES_VERIFY_DOWNLOADS=1` 会回拉末组每一卷原始 Document。卷号集合、数量或媒体检查异常时保留失败证据，停止确认与自动清理。`E2E_LIVE_KEEP_MSGS=true` 只对末组生效。单卷解码通过不能证明整段音画连续，序列验证另查每轨起止相对视频的有符号偏移和总覆盖。
+- Track 2 的 D1–D2 覆盖切分、预测、抖动和换链，D4–D7 覆盖提前收卷和回退，D8–D11 覆盖连续顺读、恢复和播放。D3 为离线降级检查，D12 在本机验证两种 B 帧布局的 AAC 反例。强制边界、尺寸上限、虚拟时钟与故障注入均记录为人为干预。`secondary_splits` 按实际拆分的父卷计数，包含提前收卷，`nested_splits` 仅统计非根父卷。
+- D6 使用约 24 MB 的合成 TS 让保留前缀超过 10 MiB 缓存阈值。必须捕获同一文件在选定边界前的 Premium 等待以及已确认分片。实网重跑前请重新核算本轮流量与时间预算，原有审批和限额保持不变。
+- 生产开关默认值维持不变（`PIKPAK_FMP4_SPLIT_FANOUT=0`、`PIKPAK_FMP4_SIZING=observe`、`PIKPAK_FMP4_EARLY_CLOSE=off`、`PIKPAK_FMP4_CONTINUOUS=false`）。
+
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 
 切片引擎仅在 PikPak 流式发布通道生效（`PublishFolderRequest` 无 `split_strategy`，

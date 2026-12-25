@@ -187,7 +187,7 @@ def align_roots(left: Record, right: Record, cut: float) -> tuple[Record, Record
     """Move an estimated join once, before either root has any saved work."""
     a, b = left["spec"], right["spec"]
     if (
-        any(v["parent"] or v.keys() - {"key", "parent", "spec", "cues"} for v in (left, right))
+        any(v["parent"] or v.keys() - {"key", "parent", "spec", "cues", "cue"} for v in (left, right))
         or not b["is_blind"]
         or a["part_index"] + 1 != b["part_index"]
         or a["end_sec"] != b["start_sec"]
@@ -203,7 +203,8 @@ def align_roots(left: Record, right: Record, cut: float) -> tuple[Record, Record
 
 def check_alignment(previous: Record, current: Record, updated: dict[str, Record]) -> set[str]:
     """Authorize only the exact two-root CAS. No other state may advance in this write."""
-    if previous["identity"].get("continuous_version") != 1 or not previous.get("fanout"):
+    identity = previous["identity"]
+    if identity.get("continuous_version") != 1 and identity.get("timing_version") != 2:
         return set()
     old = previous["volumes"]
     changed = [v for v in old if v["spec"] != updated.get(v["key"], {}).get("spec")]

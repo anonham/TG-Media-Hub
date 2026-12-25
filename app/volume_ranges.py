@@ -35,9 +35,19 @@ def verify_range(ranges: dict[str, list[float]], start: float, end: float, *, le
         if len(span) != 4 or span[2] <= 0 or span[3] <= 0:
             raise UnsafeCut("缺少子卷时间基")
         scale, packet = span[2:]
+        # At file origin (start == 0), MPEG-TS AAC priming can pull format.start_time
+        # slightly ahead of video frame 0 while audio begins at 0.0.
+        origin_audio_lead = (
+            key == "v0"
+            and start == 0.0
+            and 0.0 < span[0] <= 0.1
+            and any(k != "v0" and len(sp) >= 2 and sp[0] < span[0] for k, sp in ranges.items())
+        )
         # Copied audio uses half-open packet selection. The first included
         # packet (and first excluded packet) must be less than one packet late.
-        for actual, expected in zip(span[:2], (start, end), strict=True):
+        for edge, (actual, expected) in enumerate(zip(span[:2], (start, end), strict=True)):
+            if edge == 0 and origin_audio_lead:
+                continue
             verify_offset(key, (actual - expected) * scale, packet, scale, max(abs(actual), abs(expected)))
 
 

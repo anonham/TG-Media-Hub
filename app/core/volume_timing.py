@@ -9,7 +9,7 @@ from typing import Any
 
 from app.volume_ranges import UnsafeCut, verify_join, verify_offset, verify_range
 
-__all__ = ["OutputTiming", "UnsafeCut", "nearby_keyframe", "verify_join"]
+__all__ = ["OutputTiming", "UnsafeCut", "nearby_keyframe", "probe_keyframe_before", "verify_join"]
 
 
 async def nearby_keyframe(url: str, start: float, end: float, cached: list[float]) -> float:
@@ -65,6 +65,38 @@ async def probe_cut_candidates(url: str, start: float, end: float) -> list[float
     except (OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
         raise UnsafeCut("无法验证局部关键帧") from exc
     raise UnsafeCut("父卷内没有可靠的关键帧切点")
+
+
+async def probe_keyframe_before(url: str, low: float, high: float) -> float | None:
+    """Find the latest video keyframe in ``[low, high)``, or ``None`` if ``high`` is already aligned."""
+    if high <= low:
+        return None
+    try:
+        async with asyncio.timeout(20):
+            header = await _probe(url, "-show_entries", "format=start_time")
+            offset = float(header["format"]["start_time"])
+            if not math.isfinite(offset):
+                return None
+            parsed = await _probe(
+                url,
+                "-read_intervals",
+                f"{offset + low:.6f}%{offset + high + 0.25:.6f}",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,flags",
+            )
+        pts = [
+            float(packet["pts_time"]) - offset
+            for packet in parsed["packets"]
+            if "K" in packet["flags"] and "pts_time" in packet
+        ]
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, UnsafeCut):
+        return None
+    if any(abs(p - high) <= 0.0005 for p in pts):
+        return None
+    eligible = [p for p in pts if low <= p < high - 0.0005]
+    return max(eligible) if eligible else None
 
 
 async def _probe(url: str, *options: str) -> dict[str, Any]:
@@ -140,16 +172,26 @@ class OutputTiming:
             self.invalid = True
         track.update(first=min(track["first"], pts), end=max(track["end"], pts + ticks), next=dts + ticks)
 
+    def _origin_video_lead(self, start: float) -> float:
+        if start != 0.0 or "v0" not in self.tracks:
+            return 0.0
+        v0 = self.tracks["v0"]
+        lead = v0["first"] / v0["scale"]
+        if 0.0 < lead <= 0.1 and any(k != "v0" and tr["first"] / tr["scale"] < lead for k, tr in self.tracks.items()):
+            return float(lead)
+        return 0.0
+
     def verify(
         self, start: float, end: float, fragments: list[tuple[int, int, bool | None]], timescale: int, audio_count: int
     ) -> dict[str, list[float]]:
+        v_lead = self._origin_video_lead(start)
         if (
             self.invalid
             or "v0" not in self.tracks
             or not fragments
             or fragments[0][2] is not True
             or timescale <= 0
-            or abs(sum(f[1] for f in fragments) / timescale - (end - start)) > 0.001
+            or abs(sum(f[1] for f in fragments) / timescale - (end - start - v_lead)) > 0.001
             or not {"v0", *(f"a{i + 1}" for i in range(audio_count))}.issubset(self.tracks)
         ):
             raise UnsafeCut("输出分卷关键帧、轨道或时间戳无法验证")
@@ -158,6 +200,7 @@ class OutputTiming:
     def verify_packets(self, start: float, end: float) -> dict[str, list[float]]:
         if self.invalid or "v0" not in self.tracks:
             raise UnsafeCut("输出视频时间戳无法验证")
+        v_lead = self._origin_video_lead(start)
         result = {}
         for key, t in self.tracks.items():
             while t["reorder"]:
@@ -165,12 +208,15 @@ class OutputTiming:
                     raise UnsafeCut("输出分卷存在重复或缺失的音视频采样")
             first = t["first"] / t["scale"]
             last = t["end"] / t["scale"]
+            allow_lead = key == "v0" and v_lead > 0.0
             tolerance = 0.001 if key == "v0" else min(0.05, t["packet"] / t["scale"] + 0.001)
-            if not -0.001 <= first <= tolerance or not -0.001 <= last - (end - start) <= tolerance:
+            first_ok = (0.0 < first <= 0.1) if allow_lead else (-0.001 <= first <= tolerance)
+            if not first_ok or not -0.001 <= last - (end - start) <= tolerance:
                 raise UnsafeCut("输出分卷的音视频范围偏离父卷")
             # The original packet ticks are still exact here. Adding a large
             # source offset first can make a missing AAC packet appear in range.
-            verify_offset(key, t["first"], t["packet"], t["scale"], 0.0)
+            if not allow_lead:
+                verify_offset(key, t["first"], t["packet"], t["scale"], 0.0)
             verify_offset(key, t["end"] - (end - start) * t["scale"], t["packet"], t["scale"], end)
             # Store the clock alongside the absolute endpoints. A rounded
             # duration in seconds alone cannot distinguish one audio tick.

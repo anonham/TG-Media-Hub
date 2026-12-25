@@ -28,7 +28,7 @@ from app.core.fmp4_early_close import ClosePolicy
 from app.core.fmp4_transfer import SlowVolumeError, TransferBudget, TransferHistory
 from app.core.iso_bmff import fragmented as frag_mod
 from app.core.iso_bmff.fragmented import Fmp4PartPlan
-from app.core.media_metadata import apply_probed_metadata, probe_remote_video_metadata
+from app.core.media_metadata import apply_probed_metadata, probe_remote_ts_duration, probe_remote_video_metadata
 from app.core.pikpak.taxonomy import (
     PikPakAuthError,
     PikPakNotFoundError,
@@ -223,7 +223,7 @@ async def probe_fmp4_media(
     """fMP4 头部 MKV/MP4 探测回填段:
     关键帧/时长/宽高/编解码回填 + 编码提示; 探测值回填 item, 探测失败 logger.debug 静默。
     支持透传 Stage 0 的 probed_metadata 消除二次跨洋 HTTP Range 探测。
-    返回 (ext, copy_audio, total_duration, keyframe_pts); 时长兜底 (size / 2MBps, 下限 10s) 在此收口。
+    返回 (ext, copy_audio, total_duration, keyframe_pts); TS 分卷必须取得可信时长。
     """
     ext = _media_ext(item)
     audio_codec = (item.audio_codec or "").lower().strip()
@@ -251,6 +251,12 @@ async def probe_fmp4_media(
         apply_probed_metadata(item, meta)
         if total_duration <= 0.0:
             total_duration = meta.duration_s
+    if ext in REMUX_TARGET_EXTENSIONS and total_duration <= 0.0 and item.size_bytes > 0:
+        ts_dur = await probe_remote_ts_duration(
+            url, file_size=item.size_bytes, is_cancelled=context.is_cancelled, is_paused=context.is_paused
+        )
+        if ts_dur > 0.0:
+            probed_dur = ts_dur
 
     if probed_dur > 0.0:
         total_duration = probed_dur
@@ -258,7 +264,9 @@ async def probe_fmp4_media(
 
     await _maybe_log_codec_compat_hint(item, context)
 
-    if total_duration <= 0.0:
+    if not math.isfinite(total_duration) or total_duration <= 0.0:
+        if ext in REMUX_TARGET_EXTENSIONS:
+            raise PikPakPublishRetryableError("transient", "无法确认 MPEG-TS 源时长，已暂停分卷以避免截断")
         total_duration = max(10.0, item.size_bytes / (2 * 1024 * 1024))
     return ext, copy_audio, total_duration, keyframe_pts
 
@@ -536,8 +544,9 @@ async def _attempt_fmp4_part_upload(
     res_file, actual_dur = await transfer.watch(
         stream,
         lambda: _raise_if_control_signal(context),
-        lambda: uploader._flood_wait_until > time.time() or uploader._error_event.is_set(),
+        lambda: uploader._ordinary_flood_wait_until > time.time() or uploader._error_event.is_set(),
         uploader.chunk_queue.full,
+        waiting=lambda: uploader._flood_wait_until > time.time(),
     )
     last_speed = uploader.last_speed
     raw_emitted = uploader.total_emitted_bytes

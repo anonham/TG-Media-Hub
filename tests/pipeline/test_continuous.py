@@ -312,7 +312,7 @@ class Replay:
     def report(self, mode, seconds, rss):
         delivered = self.uploaders
         files = self.delivered_files()
-        if self.scenario == "early" and mode:
+        if self.scenario == "early":
             assert nodes()["1.1"]["boundary"]
             assert delivered[0].early.align is None and delivered[0].early.closed
         assert len(files) == len(self.chunks) == 3
@@ -344,7 +344,7 @@ class Replay:
         if self.scenario == "refresh":
             assert sum(p.provider.expired_links for p in self.proxies) == 1
         expected = 1 if mode and self.ext == ".ts" and self.scenario not in ("cancel", "sparse", "exit") else 3
-        assert starts == (4 if self.scenario in ("early", "cancel") and not mode else expected)
+        assert starts == (4 if self.scenario == "cancel" and not mode else expected)
         return files
 
 
@@ -415,7 +415,13 @@ def unsupported_sample(path, kind):
 @pytest.mark.parametrize("kind", ["vfr", "idr", "non_idr"])
 @pytest.mark.parametrize("scenario", ["child", "saved"])
 async def test_strict_child_fallback(queue_case, tmp_path, monkeypatch, kind, scenario):
+    from app.core import fmp4_continuous
+    from app.core.iso_bmff import early_close as iso_early_close
     from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
+
+    if kind in ("idr", "non_idr"):
+        monkeypatch.setattr(iso_early_close, "MAX_ACCESS_UNIT", 256 * 1024)
+        monkeypatch.setattr(fmp4_continuous, "MAX_ACCESS_UNIT", 256 * 1024)
 
     async def split_second(publisher, root):
         if root["key"] == "2":
@@ -481,10 +487,14 @@ def verify_fallback(path, files, durations):
 
 
 @pytest.mark.parametrize("kind", ["jump", "idr"])
-async def test_standalone_rejects_jump_or_unverifiable_proof(tmp_path, kind):
+async def test_standalone_rejects_jump_or_unverifiable_proof(tmp_path, monkeypatch, kind):
     from app.core.fmp4_early_close import ClosePolicy
     from app.core.fmp4_transfer import TransferBudget
+    from app.core.iso_bmff import early_close as iso_early_close
     from app.volume_ranges import UnsafeCut
+
+    if kind == "idr":
+        monkeypatch.setattr(iso_early_close, "MAX_ACCESS_UNIT", 256 * 1024)
 
     path = tmp_path / "unsafe.ts"
     unsupported_sample(path, kind)

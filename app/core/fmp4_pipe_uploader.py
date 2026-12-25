@@ -603,7 +603,8 @@ def _validate_part_duration(
     expected_dur = end_sec - start_sec
     if expected_dur <= 0:
         return
-    # A TS container duration can include a different audio end time or a timestamp gap.
+    # A guessed GOP allowance also admits missing tails. Queue TS joins are
+    # aligned before independent reads and checked against actual packet times.
     min_dur = expected_dur - (max(1.0, expected_dur * 0.05) if full_stream else max(0.5, expected_dur * 0.01))
     max_dur_allowance = max(30.0, expected_dur * 0.15) if is_blind else max(2.0, expected_dur * 0.05)
     max_dur = expected_dur + max_dur_allowance

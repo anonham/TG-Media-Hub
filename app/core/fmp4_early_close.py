@@ -116,7 +116,7 @@ class BoundaryReader:
         assert video is not None
         self.probed += len(sample)
         try:
-            digest = idr_digest(sample, video.parameter_sets if self.policy.required or self.policy.expected else ())
+            digest = idr_digest(sample, video.parameter_sets)
         except (ValueError, struct.error) as exc:
             self.reject(str(exc))
             return False

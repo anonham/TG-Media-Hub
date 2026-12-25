@@ -197,12 +197,12 @@ class TransferBudget:
                 raise SlowVolumeError("persistent_slow_flow")
         return predictive
 
-    def check(self, now: float, *, cooling: bool = False) -> None:
+    def check(self, now: float, *, cooling: bool = False, waiting: bool = False) -> None:
         if self.started is None or not self.queued:
             return
         self.peak_backlog = max(self.peak_backlog, self.emitted - self.confirmed)
         progress = (self.emitted, self.confirmed)
-        if cooling or progress != self._previous:
+        if cooling or waiting or progress != self._previous:
             self._last_progress = now
             self._previous = progress
         if cooling:
@@ -210,6 +210,10 @@ class TransferBudget:
             # this entire attempt's rates for sizing, including after it ends.
             self._cooldown = True
             self.reason = "cooldown"
+            return
+        if waiting:
+            # Server-directed rate shaping suspends stall detection without
+            # tainting sizing/early-close evidence or resetting the part TTL.
             return
         if now - max(self._last_progress, self.started) >= STALL_S:
             self.reason = "stall"
@@ -316,6 +320,8 @@ class TransferBudget:
         control: Callable[[], None],
         cooling: Callable[[], bool],
         blocked: Callable[[], bool],
+        *,
+        waiting: Callable[[], bool] | None = None,
     ) -> T:
         """Only cancel the data plane. Never race uploadMedia or journal writes."""
         proxy = self.proxy
@@ -333,7 +339,7 @@ class TransferBudget:
                     self._blocked = blocked()
                     if proxy:
                         proxy.set_backpressure(self._blocked or self.media_s >= self.duration * 0.95)
-                    self.check(time.monotonic(), cooling=cooling())
+                    self.check(time.monotonic(), cooling=cooling(), waiting=bool(waiting and waiting()))
             return task.result()
         finally:
             if not task.done():

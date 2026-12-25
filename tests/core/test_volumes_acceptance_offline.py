@@ -6,6 +6,8 @@ and isolated SQLite DB (no real Telegram/PikPak credentials, sessions, or networ
 
 from __future__ import annotations
 
+import asyncio
+import json
 import shutil
 import struct
 import time
@@ -38,6 +40,7 @@ from telethon import errors as tg_errors
 
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe_mod
+from app.core import media_metadata
 from app.core.fmp4_transfer import TransferBudget
 from app.core.iso_bmff.early_close import Run, Video
 from app.core.media_metadata import estimate_mpeg_ts_duration_from_head_tail, probe_remote_ts_duration
@@ -162,13 +165,78 @@ async def test_probe_remote_ts_duration_and_fmp4_wiring(offline_samples: dict[st
         dur_a_tight = await probe_remote_ts_duration(url_a, file_size=len(raw_audio), max_bytes=393216)
         assert dur_a_tight == pytest.approx(12.0, abs=0.05)
 
-    # Opt-6 unit checks: blind TS tail (-noaccurate_seek forward jump ~0.67s on 1s GOP) must not false-truncate,
-    # while true truncation (>25% short on short blind part or >0.5s on non-blind) still raises PartTruncatedError.
-    pipe_mod._validate_part_duration(3, 10.0, 21.333333, 32.0, is_blind=True)
+    # An unproven forward seek must not hide a missing tail.
+    for duration, observed in ((20, 15), (60, 50), (3600, 3528), (10.666667, 10.0)):
+        with pytest.raises(pipe_mod.PartTruncatedError):
+            pipe_mod._validate_part_duration(3, observed, 0, duration, is_blind=True)
     with pytest.raises(pipe_mod.PartTruncatedError):
         pipe_mod._validate_part_duration(3, 7.0, 21.333333, 32.0, is_blind=True)
     with pytest.raises(pipe_mod.PartTruncatedError):
         pipe_mod._validate_part_duration(3, 10.0, 21.333333, 32.0, is_blind=False)
+
+
+def test_m2ts_packets_and_window_wrap(offline_samples: dict[str, Path]) -> None:
+    raw = offline_samples["ts_audio_bf"].read_bytes()
+    m2ts = b"".join(bytes(4) + raw[i : i + 188] for i in range(0, len(raw), 188))
+    assert media_metadata._ts_pmt_declares_audio(m2ts[:131072])
+    assert estimate_mpeg_ts_duration_from_head_tail(m2ts[:1048576], m2ts[-262144:]) == pytest.approx(
+        12.021333, abs=0.002
+    )
+
+    def pes(t: int, stream: int = 0xE0) -> bytes:
+        pts = t % (1 << 33)
+        stamp = bytes(
+            [
+                0x21 | ((pts >> 29) & 14),
+                (pts >> 22) & 255,
+                1 | ((pts >> 14) & 254),
+                (pts >> 7) & 255,
+                1 | ((pts << 1) & 254),
+            ]
+        )
+        return (bytes([0x47, 0x41, 0, 0x10, 0, 0, 1, stream, 0, 0, 0x80, 0x80, 5]) + stamp).ljust(188, b"\xff")
+
+    for base in (-900000, -3000, 0):
+        head = b"".join(pes(base + i * 3000) for i in (0, 3, 1, 2, 4))
+        head += pes(base - 1920, 0xC0) + pes(base + 3000, 0xC0)
+        tail = b"".join(pes(base + 900000 + i * 3000) for i in (-2, -1, 2, 0, 1, 3))
+        assert estimate_mpeg_ts_duration_from_head_tail(head, tail) == pytest.approx((912000 + 1920) / 90000)
+
+
+@pytest.mark.asyncio
+async def test_ts_refinement_deadline_and_control(offline_samples, monkeypatch):
+    from app.core.scheduler import UploadCancelledError, UploadPausedError
+
+    data = offline_samples["ts_audio_bf"].read_bytes()
+    extension = AsyncMock()
+
+    async def fetch(_reader, start, end):
+        if start == 131072:
+            return await extension()
+        return data[start : end + 1]
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(media_metadata.BudgetedRangeReader, "fetch_range", fetch)
+    extension.side_effect = stall
+    url = "https://example.invalid/sample.ts"
+    assert await probe_remote_ts_duration(url, file_size=len(data), deadline_s=0.2) == pytest.approx(12.0, abs=0.05)
+    extension.assert_awaited_once()
+    for error in (UploadCancelledError, UploadPausedError, asyncio.CancelledError):
+        extension.side_effect = error("stop")
+        with pytest.raises(error):
+            await probe_remote_ts_duration(url, file_size=len(data))
+
+
+@pytest.mark.asyncio
+async def test_unknown_ts_duration_does_not_use_bitrate_guess(monkeypatch):
+    monkeypatch.setattr(fmp4_mod, "probe_remote_ts_duration", AsyncMock(return_value=0.0))
+    item = PublishItem(item_id="ts", name="unknown.ts", size_bytes=27000000, audio_codecs=("aac",))
+    with pytest.raises(fmp4_mod.PikPakPublishRetryableError):
+        await fmp4_mod.probe_fmp4_media(
+            "https://example.invalid/test", item, PublishContext(task_id="t", target_chat_id=PEER_ID)
+        )
 
 
 @pytest.mark.asyncio
@@ -247,7 +315,7 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
         ],
         check=True,
     )
-    first_pkt_size = int(
+    packet_info = json.loads(
         subprocess.check_output(
             [
                 "ffprobe",
@@ -260,12 +328,13 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
                 "-show_entries",
                 "packet=size",
                 "-of",
-                "csv=p=0",
+                "json",
                 str(large_idr_ts),
             ],
             text=True,
         ).strip()
     )
+    first_pkt_size = int(packet_info["packets"][0]["size"])
     assert first_pkt_size > pipe_mod.PART_SIZE  # strictly > 512 KiB PART_SIZE (and > old 256 KiB cap)
 
     # 7A: Both CONTINUOUS=true (blind-cut alignment) and EARLY_CLOSE=apply succeed on >512 KiB IDR!
@@ -326,8 +395,7 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
     assert rec_ec["early_close_committed"] is True
     assert rec_ec["gaps"] == 0 and rec_ec["quality_report"]["ok"] is True
 
-    # 7B: When UnsupportedContinuous triggers on an unaligned blind TS, standalone fallback must NOT force
-    # strict=True onto blind roots (zero UnsafeCut, zero bogus 3-way split, zero gap cards!).
+    # 7B: realign untouched joins and require full coverage after standalone fallback.
     monkeypatch.setattr(iso_early_close, "MAX_ACCESS_UNIT", 256 * 1024)
     monkeypatch.setattr(fmp4_continuous, "MAX_ACCESS_UNIT", 256 * 1024)
     _, c_fb = _fake_client()
@@ -347,13 +415,15 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
             continuous=True,
             forced_cuts=[0.0, 4.3, 8.5, 12.0],
             forced_blind=True,
-            verify_quality=False,
+            verify_quality=True,
             expect_audio_tracks=0,
             sender_cls=FakeMtprotoSender,
             client_cls=FakeTelethonClient,
             hook_client_call=False,
         )
     ).to_public_dict()
+    assert rec_fb["quality_report"]["video_packets_exact_match"] is True
+    assert rec_fb["quality_report"]["video_frames_exact_match"] is True
     assert rec_fb["delivered_parts"] == 3
     assert rec_fb["gaps"] == 0
     assert rec_fb["applied_parts"] == []
@@ -816,8 +886,21 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
     assert delta["source_bytes"]["saved"] >= 0
 
     # D9: Pause + disable continuous + resume AND sparse retry-missing (zero re-read of middle volume)
+    for blind in (False, True):
+        d9_pause = await _pause_resume(ts_1s, blind)
+        check_volumes_scenario(d9_pause)
+        assert d9_pause["pause_preserved_prior_volume"] is True
+        assert d9_pause["quality_report"]["video_frames_exact_match"] is True
+        assert d9_pause["quality_report"]["video_packets_exact_match"] is True
+    _, c_sparse = _fake_client()
+    d9_sparse = await _sparse(ts_1s, c_sparse)
+    check_volumes_scenario(d9_sparse)
+    await _playback(offline_samples, d8, d9_pause, d9_sparse)
+
+
+async def _pause_resume(ts_1s, blind):
     _, c_pause = _fake_client()
-    d9_pause = (
+    return (
         await run_volume_scenario(
             scenario_id="D9a_ts_continuous_pause_disable",
             group="continuous",
@@ -831,7 +914,8 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
             network_profile="pause_resume",
             fanout=2,
             continuous=True,
-            forced_cuts=[0.0, 4.0, 8.0, 12.0],
+            forced_cuts=[0.0, 4.3, 8.5, 12.0] if blind else [0.0, 4.0, 8.0, 12.0],
+            forced_blind=blind,
             pause_after_first_volume=True,
             disable_continuous_on_resume=True,
             verify_quality=True,
@@ -841,10 +925,10 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
             hook_client_call=False,
         )
     ).to_public_dict()
-    check_volumes_scenario(d9_pause)
 
-    _, c_sparse = _fake_client()
-    d9_sparse = (
+
+async def _sparse(ts_1s, c_sparse):
+    return (
         await run_volume_scenario(
             scenario_id="D9b_ts_continuous_sparse_repair",
             group="continuous",
@@ -867,7 +951,9 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
             hook_client_call=False,
         )
     ).to_public_dict()
-    check_volumes_scenario(d9_sparse)
+
+
+async def _playback(offline_samples, d8, d9_pause, d9_sparse):
 
     # D10 & D11: Fallback on MP4, MKV, audio TS, multitrack TS, HEVC TS + full playback/audio quality matrix!
     all_records = [d8["D8a_ts_continuous_false"], d8["D8b_ts_continuous_true_aligned"], d9_pause, d9_sparse]

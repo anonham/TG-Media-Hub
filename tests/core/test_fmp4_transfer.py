@@ -51,6 +51,16 @@ def test_periodic_premium_wait_preserves_evidence_and_wall_time():
         sample(budget, 400, 80)
 
 
+def test_premium_backoff_suspends_stall_only():
+    budget = TransferBudget(900, True, None, None)
+    budget.started = budget.first_part = budget.created
+    budget.check(budget.created + 241, waiting=True)
+    assert budget.close_reason(budget.created + 242, 1000, 500, 1200) == "size"
+    budget.check(budget.created + 250)
+    with pytest.raises(SlowVolumeError, match="stall"):
+        budget.check(budget.created + 482)
+
+
 def test_first_part_starts_ttl_but_not_media_processing():
     history = TransferHistory()
     history.record(5, slow=True)

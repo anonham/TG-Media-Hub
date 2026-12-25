@@ -957,8 +957,8 @@ def _ts_pmt_declares_audio(buf: bytes) -> bool:
     if not stride:
         return False
     pmt_pids: set[int] = set()
-    for pos in range(off, len(buf) - stride + 1, stride):
-        pkt = buf[pos : pos + 188] if stride == 188 else buf[pos + 4 : pos + 192]
+    for pos in range(off, len(buf) - 188 + 1, stride):
+        pkt = buf[pos : pos + 188]
         if pkt[0] != 0x47 or not (pkt[1] & 0x40):
             continue
         pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
@@ -995,8 +995,8 @@ def _scan_mpeg_ts_pes_pts(buf: bytes, *, target_pid: int | None = None) -> tuple
         return None, [], None
     pts_by_pid: dict[int, list[int]] = {}
     audio_pts: list[int] = []
-    for pos in range(off, len(buf) - stride + 1, stride):
-        pkt = buf[pos : pos + 188] if stride == 188 else buf[pos + 4 : pos + 192]
+    for pos in range(off, len(buf) - 188 + 1, stride):
+        pkt = buf[pos : pos + 188]
         if pkt[0] != 0x47 or not (pkt[1] & 0x40):
             continue
         pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
@@ -1015,11 +1015,19 @@ def _scan_mpeg_ts_pes_pts(buf: bytes, *, target_pid: int | None = None) -> tuple
     if not pts_by_pid:
         return None, [], None
     pid = target_pid if target_pid in pts_by_pid else max(pts_by_pid, key=lambda k: len(pts_by_pid[k]))
-    return pid, pts_by_pid[pid], (min(audio_pts) if audio_pts else None)
+    # Each bounded window is much shorter than half a PTS cycle. Express all
+    # packets relative to the same video anchor before ordering (including B frames).
+    anchor = pts_by_pid[pid][0]
+    half = _TS_PTS_MOD // 2
+
+    def unwrap(value: int) -> int:
+        return anchor + (value - anchor + half) % _TS_PTS_MOD - half
+
+    return pid, [unwrap(t) for t in pts_by_pid[pid]], min(map(unwrap, audio_pts), default=None)
 
 
 def estimate_mpeg_ts_duration_from_head_tail(head: bytes, tail: bytes) -> float:
-    """Compute exact MPEG-TS format duration from bounded head and tail slices via PES PTS."""
+    """Estimate MPEG-TS format duration from bounded head and tail slices via PES PTS."""
     pid, head_pts, earliest_audio = _scan_mpeg_ts_pes_pts(head)
     if pid is None or not head_pts:
         return 0.0
@@ -1049,28 +1057,22 @@ def estimate_mpeg_ts_duration_from_head_tail(head: bytes, tail: bytes) -> float:
     return duration_s
 
 
-async def _fetch_and_estimate_ts_duration(reader: BudgetedRangeReader, file_size: int) -> float:
+async def _fetch_ts_windows(reader: BudgetedRangeReader, file_size: int) -> tuple[bytes, bytes]:
     head_len = min(REMOTE_PREFIX_PROBE_BYTES, file_size, reader.remaining_bytes)
     head = await reader.fetch_range(0, head_len - 1) if head_len >= 188 * 5 else b""
-    if len(head) < 188 * 5:
-        return 0.0
-    if file_size <= head_len:
-        return estimate_mpeg_ts_duration_from_head_tail(head, head)
-    tail_len = min(_TS_TAIL_DURATION_BYTES, file_size - len(head), reader.remaining_bytes)
-    if tail_len < 188 * 5:
-        return estimate_mpeg_ts_duration_from_head_tail(head, head)
+    if len(head) != head_len or not head:
+        return b"", b""
+    if file_size == head_len:
+        return head, head
+    tail_len = min(_TS_TAIL_DURATION_BYTES, file_size - head_len, reader.remaining_bytes)
+    if not tail_len:
+        return b"", b""
     tail = await reader.fetch_range(file_size - tail_len, file_size - 1)
-    if len(tail) < 188 * 5:
-        return 0.0
-    base_dur = estimate_mpeg_ts_duration_from_head_tail(head, tail)
-    if _scan_mpeg_ts_pes_pts(head)[2] is None and _ts_pmt_declares_audio(head):
-        ext_target = min(_TS_AUDIO_HEAD_MAX_BYTES, file_size - tail_len)
-        ext_len = min(ext_target - len(head), reader.remaining_bytes)
-        if ext_len >= 188 * 5 and (extra := await reader.fetch_range(len(head), len(head) + ext_len - 1)):
-            refined = estimate_mpeg_ts_duration_from_head_tail(head + extra, tail)
-            if refined > 0.0:
-                return refined
-    return base_dur
+    if len(tail) != tail_len:
+        return b"", b""
+    if head_len + tail_len == file_size:
+        return head + tail, head + tail
+    return head, tail
 
 
 async def probe_remote_ts_duration(
@@ -1096,8 +1098,10 @@ async def probe_remote_ts_duration(
     sem = _get_remote_probe_semaphore()
     resolved_url = url_or_provider if isinstance(url_or_provider, str) else ""
 
+    base_dur = 0.0
+
     async def _run() -> float:
-        nonlocal resolved_url
+        nonlocal resolved_url, base_dur
         async with sem:
             _check_control_signals(is_cancelled, is_paused)
             url = await _resolve_remote_url(url_or_provider)
@@ -1112,7 +1116,16 @@ async def probe_remote_ts_duration(
                 is_cancelled=is_cancelled,
                 is_paused=is_paused,
             )
-            return await _fetch_and_estimate_ts_duration(reader, file_size)
+            head, tail = await _fetch_ts_windows(reader, file_size)
+            # Retain the completed estimate even if wait_for cancels the refinement.
+            base_dur = estimate_mpeg_ts_duration_from_head_tail(head, tail)
+            ext_target = min(_TS_AUDIO_HEAD_MAX_BYTES, file_size - len(tail))
+            ext_len = min(ext_target - len(head), reader.remaining_bytes)
+            if head and ext_len >= 188 * 5 and _scan_mpeg_ts_pes_pts(head)[2] is None and _ts_pmt_declares_audio(head):
+                extra = await reader.fetch_range(len(head), len(head) + ext_len - 1)
+                if extra:
+                    return estimate_mpeg_ts_duration_from_head_tail(head + extra, tail) or base_dur
+            return base_dur
 
     try:
         duration_s = await asyncio.wait_for(_run(), timeout=budget_s)
@@ -1120,13 +1133,13 @@ async def probe_remote_ts_duration(
         raise
     except TimeoutError:
         logger.debug("远端 TS 时长探测超时 (%.1fs, 非致命): %s", budget_s, _safe_url_for_log(resolved_url or "remote"))
-        duration_s = 0.0
+        duration_s = base_dur
     except Exception as exc:
         logger.debug(
             "远端 TS 时长探测异常 (非致命): %s (%s)",
             _sanitize_err_with_url(str(exc), resolved_url),
             _safe_url_for_log(resolved_url or "remote"),
         )
-        duration_s = 0.0
+        duration_s = base_dur
     _check_control_signals(is_cancelled, is_paused)
     return duration_s

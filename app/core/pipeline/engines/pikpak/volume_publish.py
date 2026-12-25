@@ -644,6 +644,7 @@ class VolumePublisher:
                 await proxy.end_read()
         if cut is None:
             return
+        _raise_if_control_signal(self.ctx)
         left, right = align_roots(v, following, cut)
         v.update(left)
         following.update(right)
@@ -844,17 +845,6 @@ class VolumePublisher:
             await self.stop_reader()
         return result
 
-    def _has_unaligned_blind_edge(self, v: Record, spec: Fmp4PartPlan) -> bool:
-        if v["parent"]:
-            return False
-        if spec.is_blind and spec.start_sec > 0:
-            return True
-        if spec.part_index < spec.total_parts:
-            roots = children_by_parent(self.plan)[""]
-            if spec.part_index < len(roots) and roots[spec.part_index]["spec"].get("is_blind"):
-                return True
-        return False
-
     async def stream_leaf(self, v: Record) -> list[Record] | None:
         if v.get("media"):
             return None
@@ -866,6 +856,14 @@ class VolumePublisher:
             if verified and not self.ctx.volume_repair:
                 self.start_reader(v)
         _raise_if_control_signal(self.ctx)
+        # A standalone seek cannot inherit the reader's live alignment. Move
+        # only an untouched join, then verify BOTH endpoints even if probing
+        # failed or the adjacent root already has a durable receipt.
+        blind_ts = self.ch.ext in REMUX_TARGET_EXTENSIONS and any(
+            root["spec"].get("is_blind") for root in children_by_parent(self.plan)[""]
+        )
+        if not self.reader and not v["parent"] and (verified or blind_ts):
+            await self.align_blind_right_edge(v)
         spec = await self.stream_spec(v)
         self.history.decision = None
         self.history.evaluate = None
@@ -875,8 +873,7 @@ class VolumePublisher:
             self.history.evaluate = self.evaluator(v)
 
         early = self.early_policy(v, spec)
-        strict_continuous = verified and (self.reader is not None or not self._has_unaligned_blind_edge(v, spec))
-        if strict_continuous:
+        if verified:
             early = early or ClosePolicy(spec)
             early.required = True
             if self.reader:
@@ -920,7 +917,7 @@ class VolumePublisher:
             proxy=self.ch.proxy,
             stage=store,
             checkpoint=checkpoint,
-            strict=strict_continuous or bool(v["parent"]),
+            strict=verified or blind_ts or bool(v["parent"]),
             continuous=self.reader,
             early=early,
         )

@@ -30,7 +30,12 @@ from e2e_live.harness.volume_acceptance import (
     run_volume_scenario,
     verify_aac_overlap_counterexample,
 )
-from e2e_live.harness.volumes_expectations import check_volumes_scenario, check_volumes_service_comparison
+from e2e_live.harness.volumes_expectations import (
+    check_aac_counterexample,
+    check_volumes_scenario,
+    check_volumes_service_comparison,
+    select_volume_arms,
+)
 
 pytestmark = [pytest.mark.e2e_live, pytest.mark.asyncio]
 
@@ -67,7 +72,11 @@ async def _run_case(
     pub = rec.to_public_dict()
     records.append(pub)
     reserve_wire("checkpoint")
-    check_volumes_scenario(pub)
+    try:
+        check_volumes_scenario(pub)
+    except AssertionError:
+        pub["outcome"] = "fail"
+        raise
     return pub
 
 
@@ -244,14 +253,14 @@ async def test_volumes_fault_early_close(volumes_config, volumes_samples, monkey
             scenario_id="D6_ts_no_audio_early_apply_flood_premium",
             group="early_close",
             focus="early_close",
-            sample_path=ts_1s,
+            sample_path=volumes_samples["ts_premium"],
             container="ts",
             tracks="h264_only_cgop_1s",
             network_profile="flood_premium_wait",
             fanout=2,
             early_close="apply",
             forced_cuts=[0.0, 12.0],
-            max_part_bytes_override=cap_bytes,
+            max_part_bytes_override=int(volumes_samples["ts_premium"].stat().st_size * 0.65),
             rpc_rules=[premium_rule],
             verify_quality=False,
         )
@@ -393,6 +402,7 @@ async def test_volumes_fault_continuous_and_playback(volumes_config, volumes_sam
             )
 
         aac_check = verify_aac_overlap_counterexample()
+        check_aac_counterexample(aac_check)
         summary = build_volumes_summary(records, aac_check=aac_check)
         write_sanitized_report(
             cfg.root / "volumes_fault_summary.json",
@@ -450,8 +460,7 @@ async def test_volumes_production_artifact_compare(volumes_config) -> None:
             },
         ),
     )
-    requested_arms = {x.strip() for x in os.environ.get("E2E_VOLUMES_ARMS", "").split(",") if x.strip()}
-    selected_arms = tuple((n, f) for n, f in arms if not requested_arms or n in requested_arms)
+    selected_arms = select_volume_arms(arms, os.environ.get("E2E_VOLUMES_ARMS"))
     arm_reports: list[dict[str, Any]] = []
     keep_last = env_gate.keep_messages()
     with guard(cfg):
@@ -470,10 +479,13 @@ async def test_volumes_production_artifact_compare(volumes_config) -> None:
                     keep_messages=keep_last and idx == len(selected_arms) - 1,
                 )
             )
+    if len(arm_reports) == 1:
+        # The individual arm was already validated and persisted by the runner.
+        return
+    check_volumes_service_comparison(arm_reports)
     summary = build_volumes_summary([], service_arms=arm_reports)
     write_sanitized_report(
         evidence / "volumes_source_comparison.json",
         {"group": "uninstrumented_source", "arms": arm_reports, "summary": summary},
         forbidden_secrets(cfg),
     )
-    check_volumes_service_comparison(arm_reports)

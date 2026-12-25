@@ -1,6 +1,8 @@
 """Isolated source-service runs and independently observed delivery."""
 
 import asyncio
+import hashlib
+import json
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -31,6 +33,7 @@ from .target_verify import (
     verify_stage_messages,
     verify_target_messages,
 )
+from .volumes_expectations import check_volumes_service_arm
 
 
 def _authorized_sample(api, remote_dir):
@@ -460,6 +463,12 @@ def _extract_volumes_arm_telemetry(log_text: str) -> dict[str, Any]:
     }
 
 
+def _sample_identity(chosen: dict[str, Any]) -> str:
+    """Stable digest of the selected remote metadata. Not a content hash."""
+    identity = [chosen.get(k) for k in ("file_id", "parent_id", "name", "size_bytes", "hash", "md5_checksum")]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
+
+
 async def run_volumes_production_arm(
     cfg: Any,
     host: str,
@@ -548,6 +557,8 @@ async def run_volumes_production_arm(
             "mode": "uninstrumented-source",
             "production_dependencies_verified": False,
             "evidence_tier": "real_observed",
+            "sample_identity_sha256": _sample_identity(chosen),
+            "verify_downloads": verify_downloads,
             "sample_ext": Path(str(chosen.get("name") or "")).suffix.lower(),
             "sample_size_bytes": int(chosen.get("size_bytes") or 0),
             "limit_mib": limit_mib,
@@ -565,8 +576,7 @@ async def run_volumes_production_arm(
             result["metrics"] = transfer_totals(parsed_logs, verification_bytes=verification_dl_bytes)
         write_sanitized_report(evidence / f"{arm_name}.json", result, forbidden_secrets(cfg))
         cfg.budget.check_arm(parsed_logs)
-        if final.get("status") != "completed" or not audit.ok or audit.duplicate_count or len(delivered_keys) < 2:
-            raise AssertionError(f"Volumes service arm {arm_name} failed complete multi-volume delivery")
+        check_volumes_service_arm(result)
         target_rows = [r for r in inv.rows if r.kind in ("message", "card") and r.peer == cfg["target"]]
         trial.confirm(target_rows, msgs, service=True)
         cfg.budget.reserve()

@@ -71,9 +71,8 @@ async def loopback_range_server(file_path: Path):
 
 
 def _effective_rate_bps(
-    started: float, rate_limit_bps: float | None, jitter_schedule: Sequence[tuple[float, float, float | None]]
+    elapsed: float, rate_limit_bps: float | None, jitter_schedule: Sequence[tuple[float, float, float | None]]
 ) -> float | None:
-    elapsed = time.monotonic() - started
     for lo, hi, bps in jitter_schedule:
         if lo <= elapsed < hi:
             return bps
@@ -101,19 +100,29 @@ async def _write_throttled_response(
     rate_limit_bps: float | None,
     jitter_schedule: Sequence[tuple[float, float, float | None]],
     chunk_bytes: int,
+    covered: list[tuple[int, int]],
+    stats: dict[str, Any],
 ) -> web.StreamResponse:
-    bps = _effective_rate_bps(started, rate_limit_bps, jitter_schedule)
-    if not bps or bps <= 0:
-        return web.Response(status=status, body=data[start:end], headers=resp_headers)
     resp = web.StreamResponse(status=status, headers=resp_headers)
     await resp.prepare(request)
     pos, step = start, max(4096, int(chunk_bytes))
     while pos < end:
-        cur_bps = _effective_rate_bps(started, rate_limit_bps, jitter_schedule)
+        elapsed = time.monotonic() - started
+        cur_bps = _effective_rate_bps(elapsed, rate_limit_bps, jitter_schedule)
         take = min(step, end - pos)
         if cur_bps and cur_bps > 0:
-            await asyncio.sleep(take / cur_bps)
+            # Never pre-book a whole chunk across the next rate change.
+            remaining = min(
+                (t - elapsed for lo, hi, _ in jitter_schedule for t in (lo, hi) if t > elapsed), default=float("inf")
+            )
+            delay = min(take / cur_bps, remaining)
+            await asyncio.sleep(delay)
+            if delay == remaining:
+                take = min(take, int(delay * cur_bps))
+                if not take:
+                    continue
         await resp.write(data[pos : pos + take])
+        _record_span(covered, stats, pos, pos + take)
         pos += take
     await resp.write_eof()
     return resp
@@ -170,13 +179,30 @@ async def impaired_loopback_range_server(
         if window is None:
             return web.Response(status=416, headers={"Content-Range": f"bytes */{total}"})
         start, end, status = window
-        _record_span(covered, stats, start, end)
         resp_headers = dict(headers, **{"Content-Length": str(end - start)})
         if status == 206:
             resp_headers["Content-Range"] = f"bytes {start}-{end - 1}/{total}"
-        return await _write_throttled_response(
-            request, data, start, end, status, resp_headers, started, rate_limit_bps, jitter_schedule, chunk_bytes
-        )
+        try:
+            return await _write_throttled_response(
+                request,
+                data,
+                start,
+                end,
+                status,
+                resp_headers,
+                started,
+                rate_limit_bps,
+                jitter_schedule,
+                chunk_bytes,
+                covered,
+                stats,
+            )
+        except ConnectionError:
+            # FFmpeg closes outstanding range reads on seek. The completed
+            # writes have already been accounted for by the streaming loop.
+            if request.transport is not None and not request.transport.is_closing():
+                raise
+            return web.Response(status=499)
 
     app = web.Application()
     app.router.add_route("GET", "/{link}" + tail, handle)

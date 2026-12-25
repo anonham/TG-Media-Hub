@@ -35,7 +35,12 @@ from e2e_live.harness.volume_acceptance import (
     run_volume_scenario,
     verify_aac_overlap_counterexample,
 )
-from e2e_live.harness.volumes_expectations import check_volumes_scenario, check_volumes_service_comparison
+from e2e_live.harness.volumes_expectations import (
+    check_aac_counterexample,
+    check_volumes_scenario,
+    check_volumes_service_arm,
+    check_volumes_service_comparison,
+)
 from telethon import errors as tg_errors
 
 from app.config import settings
@@ -285,7 +290,8 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
     from app.core.iso_bmff import early_close as iso_early_close
 
     large_idr_ts = tmp_path / "large_idr.ts"
-    subprocess.run(
+    await asyncio.to_thread(
+        subprocess.run,
         [
             "ffmpeg",
             "-y",
@@ -316,7 +322,8 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
         check=True,
     )
     packet_info = json.loads(
-        subprocess.check_output(
+        await asyncio.to_thread(
+            subprocess.check_output,
             [
                 "ffprobe",
                 "-v",
@@ -332,7 +339,7 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
                 str(large_idr_ts),
             ],
             text=True,
-        ).strip()
+        )
     )
     first_pkt_size = int(packet_info["packets"][0]["size"])
     assert first_pkt_size > pipe_mod.PART_SIZE  # strictly > 512 KiB PART_SIZE (and > old 256 KiB cap)
@@ -481,6 +488,11 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         assert_report_sanitized(pub, [str(PEER_ID), str(SENDER_ID)])
         check_volumes_scenario(pub)
         d1_results[sid] = pub
+        assert pub["artificial_fault"] and "forced_cuts" in pub["interventions"]
+        assert pub["upload_sent_bytes"] == pub["upload_confirmed_bytes"] > 0
+        # A second at-risk root may also be split. Match independent application logs.
+        assert pub["secondary_splits"] == len(pub["applied_parts"])
+        assert pub["delivered_parts"] == 2 + sum(n - 1 for n in pub["applied_parts"])
 
     # Verify the key #104 container-specific finding on unindexed slow TS:
     # - fanout=0/off splits Root 1 into 2 (bisection) + precut Root 2 into 2 -> 4 delivered parts
@@ -521,6 +533,8 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         )
     ).to_public_dict()
     check_volumes_scenario(d2_apply)
+    with pytest.raises(AssertionError, match="sizing attribution"):
+        check_volumes_scenario({**d2_apply, "hit_status": "control"})
     assert d2_apply["hit_status"] == "hit" and d2_apply["applied_parts"][0] == 3
 
     _, jitter_client = _fake_client()
@@ -548,6 +562,8 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         )
     ).to_public_dict()
     check_volumes_scenario(d2_jitter)
+    with pytest.raises(AssertionError, match="short jitter"):
+        check_volumes_scenario({**d2_jitter, "false_aborts": 1})
     assert d2_jitter["delivered_parts"] == 2 and not d2_jitter["applied_parts"]
 
     _, mkv_client = _fake_client()
@@ -579,6 +595,8 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         )
     ).to_public_dict()
     check_volumes_scenario(d2_mkv)
+    with pytest.raises(AssertionError, match="refresh"):
+        check_volumes_scenario({**d2_mkv, "expired_403_count": 0})
 
     # D3: FANOUT=0 + SIZING=apply must downgrade to observe (no predictive 3-way split!).
     _, guard_client = _fake_client()
@@ -606,6 +624,8 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         )
     ).to_public_dict()
     check_volumes_scenario(d3_guard)
+    with pytest.raises(AssertionError, match="downgrade"):
+        check_volumes_scenario({**d3_guard, "sizing_modes": ["apply"]})
     assert d3_guard["delivered_parts"] in (3, 4) and d3_guard["applied_parts"][0] == 2
 
 
@@ -684,6 +704,9 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
         )
     ).to_public_dict()
     check_volumes_scenario(d4_2s)
+    assert "part_cap" in d4_2s["interventions"] and d4_2s["artificial_fault"]
+    with pytest.raises(AssertionError, match="failed to commit"):
+        check_volumes_scenario({**d4_2s, "early_close_committed": False})
 
     # D5: Time-pressure early close ('slow' warning without hitting byte cap)
     _, c_time = _fake_client()
@@ -720,7 +743,7 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
         action="fail_before_send",
         match_calls=(1,),
         error_factory=lambda req: tg_errors.FloodPremiumWaitError(req, capture=1),
-        label="inject_flood_premium_1s",
+        label="inject_flood_premium_wait_1s",
     )
     d6 = (
         await run_volume_scenario(
@@ -729,7 +752,7 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
             focus="early_close",
             client=c_fp,
             target_peer_id=PEER_ID,
-            sample_path=ts_1s,
+            sample_path=offline_samples["ts_premium"],
             evidence_tier="offline_simulated",
             container="ts",
             tracks="h264_only_cgop_1s",
@@ -737,7 +760,7 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
             fanout=2,
             early_close="apply",
             forced_cuts=[0.0, 12.0],
-            max_part_bytes_override=cap_1s,
+            max_part_bytes_override=int(offline_samples["ts_premium"].stat().st_size * 0.65),
             rpc_rules=[fp_rule],
             verify_quality=True,
             expect_audio_tracks=0,
@@ -747,6 +770,16 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
         )
     ).to_public_dict()
     check_volumes_scenario(d6)
+    assert d6["premium_wait_before_commit"] and d6["early_close_confirmed_bytes"] > 0
+    for key, value in (
+        ("interception_points", []),
+        ("premium_wait_before_commit", False),
+        ("early_close_no_oob_bytes", False),
+        ("quality_report", None),
+        ("planned_parts", 0),
+    ):
+        with pytest.raises(AssertionError):
+            check_volumes_scenario({**d6, key: value})
 
     # D7: Unsupported layouts (audio TS, HEVC TS, VFR TS, open-GOP MP4) safely fall back!
     for sid, key, cont, tracks_lbl, audio_n, use_time in (
@@ -895,6 +928,8 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
     _, c_sparse = _fake_client()
     d9_sparse = await _sparse(ts_1s, c_sparse)
     check_volumes_scenario(d9_sparse)
+    with pytest.raises(AssertionError, match="sparse"):
+        check_volumes_scenario({**d9_sparse, "sparse_skipped_delivered_middle": False})
     await _playback(offline_samples, d8, d9_pause, d9_sparse)
 
 
@@ -997,12 +1032,9 @@ async def _playback(offline_samples, d8, d9_pause, d9_sparse):
 
     # D12: AAC overlap-add counterexample confirmation
     aac_check = verify_aac_overlap_counterexample()
-    for key in ("bf_0", "bf_3"):
-        assert aac_check[key]["video_frames_match"] is True
-        assert aac_check[key]["audio_sample_counts_match"] is True
-        assert aac_check[key]["first_aac_frame_differs_without_preroll"] is True
-        assert aac_check[key]["subsequent_aac_frames_match"] is True
-        assert aac_check[key]["preroll_fragment_restores_exact_pcm"] is True
+    check_aac_counterexample(aac_check)
+    with pytest.raises(AssertionError, match="bf_3"):
+        check_aac_counterexample({**aac_check, "bf_3": {}})
 
     summary = build_volumes_summary(all_records, aac_check=aac_check)
     assert summary["failed"] == 0 and summary["optimization_hits"] >= 1 and summary["safe_fallbacks"] >= 4
@@ -1056,9 +1088,21 @@ def test_volumes_live_approval_gate_and_service_comparison_contract(monkeypatch:
         "duplicate_count": 0,
         "sample_size_bytes": 25_000_000,
         "target_audit": {"ok": True, "delivered_volumes": ["1", "2"]},
-        "media_checks": [{"ok": True}],
+        "verify_downloads": True,
+        "sample_identity_sha256": "a" * 64,
+        "media_checks": [{"volume": "1", "ok": True}, {"volume": "2", "ok": True}],
     }
     check_volumes_service_comparison([good_arm, {**good_arm, "arm": "candidate_fanout3_continuous"}])
+    for checks in (
+        [],
+        good_arm["media_checks"][:1],
+        good_arm["media_checks"][:1] * 2,
+        [{"volume": "1", "ok": True}, {"volume": "2", "ok": False}],
+    ):
+        with pytest.raises(AssertionError):
+            check_volumes_service_arm({**good_arm, "media_checks": checks})
+    with pytest.raises(AssertionError, match="same remote sample"):
+        check_volumes_service_comparison([good_arm, {**good_arm, "arm": "other", "sample_identity_sha256": "b" * 64}])
     with pytest.raises(AssertionError, match="same remote sample"):
         check_volumes_service_comparison([good_arm, {**good_arm, "arm": "other", "sample_size_bytes": 24_000_000}])
     assert (

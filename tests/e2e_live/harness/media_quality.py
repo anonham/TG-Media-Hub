@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.core.iso_bmff.fragmented import _iter_iso_boxes
+
 from .env_gate import isolated_env
 
 
@@ -37,6 +39,8 @@ class VolumeQuality:
     video_frames: int
     decodable: bool
     seek_points_ok: bool
+    av_start_offset_s: list[float] = field(default_factory=list)
+    av_end_offset_s: list[float] = field(default_factory=list)
     av_preroll_s: list[float] = field(default_factory=list)
     audio_covered_s: list[float] = field(default_factory=list)
     audio_rms_nonzero: list[bool] = field(default_factory=list)
@@ -109,35 +113,74 @@ class SequenceQualityReport:
 
 
 def _inspect_box_headers(data: bytes) -> tuple[bool, int | None, int | None]:
-    has_sidx = b"sidx" in data[: 512 * 1024]
-    mfhd_seq: int | None = None
-    tfdt_start: int | None = None
-    mfhd_pos = data.find(b"mfhd")
-    if mfhd_pos >= 0 and mfhd_pos + 12 <= len(data):
-        mfhd_seq = int(struct.unpack_from(">I", data, mfhd_pos + 8)[0])
-    tfdt_pos = data.find(b"tfdt")
-    if tfdt_pos >= 0 and tfdt_pos + 16 <= len(data):
-        version = data[tfdt_pos + 4]
-        if version == 1:
-            tfdt_start = int(struct.unpack_from(">Q", data, tfdt_pos + 8)[0])
-        elif tfdt_pos + 12 <= len(data):
-            tfdt_start = int(struct.unpack_from(">I", data, tfdt_pos + 8)[0])
-    return has_sidx, mfhd_seq, tfdt_start
+    has_sidx = False
+    for kind, pos, header, size in _iter_iso_boxes(data, 0, len(data)):
+        if kind == b"sidx" and size >= header + 24:
+            has_sidx = True
+        if kind != b"moof":
+            continue
+        seq = None
+        origins: list[int | None] = []
+        for child, p, h, n in _iter_iso_boxes(data, pos + header, pos + size):
+            if child == b"mfhd" and n >= h + 8:
+                seq = int.from_bytes(data[p + h + 4 : p + h + 8], "big")
+            if child != b"traf":
+                continue
+            origin = None
+            for tag, off, hdr, length in _iter_iso_boxes(data, p + h, p + n):
+                if tag != b"tfdt" or length < hdr + 8:
+                    continue
+                version = data[off + hdr]
+                width = 8 if version == 1 else 4
+                if version in (0, 1) and length >= hdr + 4 + width:
+                    start = off + hdr + 4
+                    origin = int.from_bytes(data[start : start + width], "big")
+                break
+            origins.append(origin)
+        if not origins or None in origins:
+            return has_sidx, seq, None
+        return has_sidx, seq, max(x for x in origins if x is not None)
+    return has_sidx, None, None
 
 
-def _ffprobe_streams_and_packets(path: Path, *, include_packets: bool) -> dict[str, Any]:
+def _audio_offsets(info: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Signed audio minus video presentation offsets, independent of decode order."""
+    spans: dict[int, tuple[float, float]] = {}
+    for packet in info.get("packets", []):
+        if "pts_time" not in packet:
+            continue
+        key = packet["stream_index"]
+        start = float(packet["pts_time"])
+        end = start + float(packet.get("duration_time") or 0)
+        lo, hi = spans.get(key, (start, end))
+        spans[key] = min(start, lo), max(end, hi)
+    streams = info.get("streams", [])
+    video = next((s["index"] for s in streams if s["codec_type"] == "video"), None)
+    audio = [s["index"] for s in streams if s["codec_type"] == "audio"]
+    if video not in spans or any(i not in spans for i in audio):
+        return [], []
+    return (
+        [round(spans[i][0] - spans[video][0], 6) for i in audio],
+        [round(spans[i][1] - spans[video][1], 6) for i in audio],
+    )
+
+
+def _ffprobe_streams_and_packets(path: Path, *, include_packets: bool, audio_timing: bool = False) -> dict[str, Any]:
     cmd = [
         "ffprobe",
         "-v",
         "error",
         "-show_entries",
-        "format=duration,start_time:stream=index,codec_type,codec_name,duration,start_time,sample_rate",
+        "format=duration,start_time:stream=index,codec_type,codec_name,duration,start_time,sample_rate"
+        + (":packet=stream_index,pts_time,duration_time" if audio_timing else ""),
         "-of",
         "json",
         str(path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=True, env=isolated_env())
     data = dict(json.loads(res.stdout or "{}"))
+    data["offsets"] = _audio_offsets(data)
+    data.pop("packets", None)
     if include_packets:
         pkt_res = subprocess.run(
             [
@@ -208,10 +251,12 @@ def _check_seeks(path: Path, duration_s: float, errors: list[str]) -> bool:
                 f"{point:.3f}",
                 "-i",
                 str(path),
+                "-map",
+                "0:v:0",
                 "-frames:v",
                 "1",
                 "-f",
-                "null",
+                "framemd5",
                 "-",
             ],
             capture_output=True,
@@ -220,7 +265,7 @@ def _check_seeks(path: Path, duration_s: float, errors: list[str]) -> bool:
             check=False,
             env=isolated_env(),
         )
-        if res.returncode != 0:
+        if res.returncode != 0 or not any(line.startswith("0,") for line in res.stdout.splitlines()):
             errors.append(f"seek({point:.3f}s) failed: {res.stderr.strip()[:120]}")
             return False
     return True
@@ -277,7 +322,9 @@ def _probe_single_volume(
     has_sidx, mfhd_seq, tfdt_start = _inspect_box_headers(data)
     part_path = tmp / f"vol_{idx:03d}.mp4"
     part_path.write_bytes(data)
-    info = _ffprobe_streams_and_packets(part_path, include_packets=include_packets)
+    info = _ffprobe_streams_and_packets(
+        part_path, include_packets=include_packets, audio_timing=expect_audio_tracks > 0
+    )
     streams = info.get("streams") or []
     v_streams = [s for s in streams if s.get("codec_type") == "video"]
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
@@ -320,6 +367,8 @@ def _probe_single_volume(
         video_frames=len(frame_hashes),
         decodable=decodable,
         seek_points_ok=seek_ok,
+        av_start_offset_s=info["offsets"][0],
+        av_end_offset_s=info["offsets"][1],
         av_preroll_s=prerolls,
         audio_covered_s=covered,
         audio_rms_nonzero=rms_ok,
@@ -354,6 +403,28 @@ def _reference_video_packets(tmp: Path, source_path: Path) -> list[str]:
     return [str(p.get("data_hash") or "") for p in info.get("packets") or []]
 
 
+def _check_audio_offsets(
+    src_info: dict[str, Any], vol_reports: list[VolumeQuality], expect_audio_tracks: int
+) -> list[str]:
+    errors: list[str] = []
+    src_start, src_end = src_info["offsets"]
+    for idx, report in enumerate(vol_reports):
+        if any(
+            len(offsets) != expect_audio_tracks
+            for offsets in (src_start, src_end, report.av_start_offset_s, report.av_end_offset_s)
+        ):
+            errors.append(f"volume {report.volume} missing audio or video presentation timestamps")
+            continue
+        for track in range(expect_audio_tracks):
+            start_delta = report.av_start_offset_s[track] - (src_start[track] if idx == 0 else 0.0)
+            end_delta = report.av_end_offset_s[track] - (src_end[track] if idx == len(vol_reports) - 1 else 0.0)
+            if not all(math.isfinite(x) and abs(x) <= 0.25 for x in (start_delta, end_delta)):
+                errors.append(
+                    f"volume {report.volume} track {track} A/V offsets differ by {start_delta:.3f}s / {end_delta:.3f}s"
+                )
+    return errors
+
+
 def verify_volume_sequence_quality(
     volume_blobs: list[tuple[str, bytes]],
     source_path: Path,
@@ -369,7 +440,9 @@ def verify_volume_sequence_quality(
         raise ValueError("At least one volume payload is required")
     with tempfile.TemporaryDirectory(prefix="tg_vol_quality_") as td:
         tmp = Path(td)
-        src_info = _ffprobe_streams_and_packets(source_path, include_packets=False)
+        src_info = _ffprobe_streams_and_packets(
+            source_path, include_packets=False, audio_timing=expect_audio_tracks > 0
+        )
         src_dur = float((src_info.get("format") or {}).get("duration") or 0.0)
         src_frames = _decode_video_frame_hashes(source_path) if check_exact_video_frames else []
         src_pkts = _reference_video_packets(tmp, source_path) if check_exact_video_packets else []
@@ -408,6 +481,9 @@ def verify_volume_sequence_quality(
     total_dur = round(sum(v.duration_s for v in vol_reports), 6)
     audio_cov_ok = True
     if expect_audio_tracks > 0:
+        offset_errors = _check_audio_offsets(src_info, vol_reports, expect_audio_tracks)
+        errors.extend(offset_errors)
+        audio_cov_ok = not offset_errors
         tol = max(0.25, 0.08 * len(vol_reports))
         for t_idx, total_cov in enumerate(audio_totals):
             if not math.isfinite(total_cov) or abs(total_cov - src_dur) > tol:

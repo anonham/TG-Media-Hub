@@ -27,12 +27,15 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import psutil
 from telethon.tl import functions
 
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe_mod
+from app.core.fmp4_early_close import BoundaryReader
+from app.core.fmp4_transfer import SlowVolumeError
 from app.core.iso_bmff.fragmented import Fmp4PartPlan, _iter_iso_boxes
 from app.core.pipeline.engines.pikpak import engine as pikpak_engine_mod
 from app.core.pipeline.engines.pikpak import fmp4 as fmp4_mod
@@ -52,9 +55,8 @@ from .reporting import (
     parse_fmp4_early_close_logs,
     parse_fmp4_proxy_logs,
     parse_fmp4_sizing_logs,
-    parse_fmp4_transfer_logs,
 )
-from .rpc_faults import FaultRule, RpcInterceptor
+from .rpc_faults import FaultRule, RpcEvent, RpcInterceptor
 from .target_verify import download_original_document, verify_target_messages
 
 logger = logging.getLogger(__name__)
@@ -83,6 +85,11 @@ class VolumeScenarioRecord:
     hit_status: str  # hit | observed_only | fallback | not_applicable | control
     fallback_reason: str
     artificial_fault: bool
+    interventions: list[str]
+    quality_requested: bool
+    expired_403_count: int
+    fresh_requests: int
+    premium_wait_before_commit: bool
     interception_points: list[str]
     sample_sha256: str
     sample_size_bytes: int
@@ -94,6 +101,8 @@ class VolumeScenarioRecord:
     undelivered_s: float
     gaps: int
     secondary_splits: int
+    nested_splits: int
+    sizing_modes: list[str]
     false_aborts: int
     ffmpeg_starts: int
     continuous_shared: bool
@@ -206,6 +215,18 @@ def generate_matrix_samples(root: Path, *, live: bool = False) -> dict[str, Path
     """Build deterministic TS / MP4 / MKV samples (compact offline and budget-bounded live Track 2)."""
     w, h, br, dur = (640, 360, "1800k", 12) if live else (384, 216, "1800k", 12)
     specs: dict[str, dict[str, Any]] = {
+        # A small InputFile is staged entirely before any RPC. D6 needs a
+        # retained prefix above the 10 MiB streaming threshold.
+        "ts_premium": dict(
+            name="ts_premium.ts",
+            duration_s=12,
+            width=1280,
+            height=720,
+            fps=30,
+            gop=30,
+            b_frames=0,
+            video_bitrate="15000k",
+        ),
         "ts_no_audio_1s": dict(
             name="ts_no_audio_1s.ts", duration_s=dur, width=w, height=h, fps=30, gop=30, b_frames=0, video_bitrate=br
         ),
@@ -386,15 +407,13 @@ class _RunTelemetry:
     file_ids: list[int] = field(default_factory=list)
     continuous_used: bool = False
     early_committed: bool = False
-    early_file_id: int | None = None
+    early_file_ids: list[int] = field(default_factory=list)
     reopen_file_ids: list[int] = field(default_factory=list)
-    early_emitted_bytes: int = 0
-    early_max_part_bytes: int = 0
+    premium_wait_before_commit: bool = False
     early_oob: bool = False
     proxy_objects: list[Any] = field(default_factory=list)
-    uploaded_blobs: dict[int, bytes] = field(default_factory=dict)
     attempts: list[float] = field(default_factory=list)
-    false_aborts: int = 0
+    slow_aborts: int = 0
 
 
 def _seed_task_row(task_id: str, account_id: int, target_peer_id: int) -> None:
@@ -482,7 +501,14 @@ def _classify_early_close_hit(
 def _classify_sizing_hit(mode: str, sizing_logs: dict[str, list[dict[str, Any]]]) -> tuple[str, str]:
     if mode == "off":
         return "control", "sizing_off"
-    if sizing_logs["applied"]:
+    if mode == "apply" and any(
+        advice.get("sizing") == "apply"
+        and advice["volume"] == split["volume"]
+        and advice.get("suggested_parts") == split["applied_parts"]
+        and split["applied_parts"] > 1
+        for advice in sizing_logs["advice"]
+        for split in sizing_logs["applied"]
+    ):
         return "hit", "applied"
     if sizing_logs["advice"]:
         meaningful = [
@@ -537,25 +563,26 @@ def _compute_early_close_stats(
     )
     keep_b = int(candidates[0].get("keep_B") or 0) if candidates else 0
     conf_b = int(candidates[0].get("confirmed_B") or 0) if candidates else 0
-    no_oob = not telemetry.early_oob
+    no_oob = bool(telemetry.early_file_ids) and not telemetry.early_oob
     distinct_reopen = (
-        bool(telemetry.early_file_id)
-        and bool(telemetry.reopen_file_ids)
-        and all(fid != telemetry.early_file_id for fid in telemetry.reopen_file_ids)
+        bool(telemetry.early_file_ids)
+        and len(telemetry.reopen_file_ids) >= len(telemetry.early_file_ids)
+        and len(set(telemetry.file_ids)) == len(telemetry.file_ids)
     )
     return len(candidates), committed, reason, cand_s, keep_b, conf_b, no_oob, distinct_reopen
 
 
-def _collect_plan_stats_from_plan(plan: dict[str, Any] | None) -> tuple[int, int, float, int]:
+def _collect_plan_stats_from_plan(plan: dict[str, Any] | None) -> tuple[int, int, float, int, int]:
     if not plan:
-        return 0, 0, 0.0, 0
+        return 0, 0, 0.0, 0, 0
     vols = plan["volumes"]
     parents = {v["parent"] for v in vols if v["parent"]}
     leaves_list = [v for v in vols if v["key"] not in parents]
-    secondary = sum(1 for v in leaves_list if v["key"].count(".") >= 2)
+    # Count split parents once regardless of fanout. This includes early-close splits.
+    nested = sum(1 for v in vols if v["key"] in parents and v["parent"])
     gaps_count = sum(1 for v in leaves_list if v.get("gap"))
     undelivered = sum(float(v["spec"]["duration_sec"]) for v in leaves_list if not v.get("message"))
-    return len(leaves_list), gaps_count, round(undelivered, 6), secondary
+    return len(leaves_list), gaps_count, round(undelivered, 6), len(parents), nested
 
 
 def _snapshot_plan(task_id: str, file_id: str) -> dict[str, Any] | None:
@@ -566,20 +593,52 @@ def _snapshot_plan(task_id: str, file_id: str) -> dict[str, Any] | None:
     return copy.deepcopy(plan) if plan else None
 
 
-def _record_stream_telemetry(telemetry: _RunTelemetry, uploader: Any, kw: dict[str, Any]) -> None:
+def _parts_match_boundary(events: list[RpcEvent], keep: int) -> bool:
+    """Check every attempted wire span, plus full ACK coverage including the tail."""
+    count = math.ceil(keep / pipe_mod.PART_SIZE)
+    confirmed = set()
+    for ev in events:
+        if ev.server_outcome == "not_sent":
+            continue
+        idx = ev.part_index
+        if idx is None or not 0 <= idx < count:
+            return False
+        expected = min(pipe_mod.PART_SIZE, keep - idx * pipe_mod.PART_SIZE)
+        if ev.payload_bytes != expected or ev.total_parts not in (None, -1, count):
+            return False
+        if ev.server_outcome == "succeeded_on_server":
+            if idx == count - 1 and ev.total_parts == -1:
+                return False
+            confirmed.add(idx)
+    return count > 0 and len(confirmed) == count
+
+
+def _record_stream_telemetry(
+    telemetry: _RunTelemetry,
+    uploader: Any,
+    kw: dict[str, Any],
+    events: list[RpcEvent],
+    boundary: tuple[int, float] | None,
+) -> None:
     if uploader._proc is not None:
-        telemetry.proc_ids.add(id(uploader._proc))
+        telemetry.proc_ids.add(uploader._proc.pid)
     telemetry.file_ids.append(int(uploader.file_id))
     if uploader.continuous is not None:
         telemetry.continuous_used = True
     if uploader.early and uploader.early.closed:
         telemetry.early_committed = True
-        telemetry.early_file_id = int(uploader.file_id)
-        telemetry.early_emitted_bytes = int(uploader.total_emitted_bytes)
+        telemetry.early_file_ids.append(int(uploader.file_id))
+        keep, when = boundary or (0, 0.0)
         cap = int(kw.get("max_part_bytes") or 0)
-        telemetry.early_max_part_bytes = cap
-        if cap and uploader.total_emitted_bytes > cap:
+        if (cap and keep > cap) or uploader.total_emitted_bytes != keep or not _parts_match_boundary(events, keep):
             telemetry.early_oob = True
+        telemetry.premium_wait_before_commit |= any(
+            ev.interception == "inject_flood_premium_wait_1s"
+            and ev.ts_mono < when
+            and ev.local_outcome == "error:FloodPremiumWaitError"
+            and ev.server_outcome == "not_sent"
+            for ev in events
+        )
     if uploader.early and uploader.early.expected:
         telemetry.reopen_file_ids.append(int(uploader.file_id))
 
@@ -588,11 +647,21 @@ def _record_stream_telemetry(telemetry: _RunTelemetry, uploader: Any, kw: dict[s
 def _instrument_uploaders(
     telemetry: _RunTelemetry,
     *,
+    interceptor: RpcInterceptor,
     forced_cuts: list[float] | None,
     forced_blind: bool,
     on_before_stream: Callable[[Any, dict[str, Any]], None] | None,
     max_part_bytes_override: int | None,
 ):
+    boundaries: dict[int, tuple[int, float]] = {}
+    orig_consider = BoundaryReader.consider
+
+    def consider(reader, run, sample, size, upcoming, limit, reserve):
+        accepted = orig_consider(reader, run, sample, size, upcoming, limit, reserve)
+        if accepted:
+            boundaries[id(reader.policy)] = (size, time.monotonic())
+        return accepted
+
     orig_stream = pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram
     orig_init_proxy = fmp4_mod.Fmp4SplitChannel.init_proxy
     orig_plan = fmp4_mod.Fmp4SplitChannel.plan_volumes
@@ -629,26 +698,27 @@ def _instrument_uploaders(
         telemetry.attempts.append(float(kw.get("start_sec", 0.0)))
         if max_part_bytes_override is not None and not (uploader.early and uploader.early.expected):
             kw["max_part_bytes"] = max_part_bytes_override
-        if on_before_stream is not None:
-            on_before_stream(uploader, kw)
+        events = interceptor.media_parts.setdefault(int(uploader.file_id), [])
         try:
+            if on_before_stream is not None:
+                on_before_stream(uploader, kw)
             res = await orig_stream(uploader, *args, **kw)
-            _record_stream_telemetry(telemetry, uploader, kw)
+            _record_stream_telemetry(telemetry, uploader, kw, events, boundaries.pop(id(uploader.early), None))
             return res
-        except BaseException:
-            if uploader._proc is not None:
-                telemetry.proc_ids.add(id(uploader._proc))
+        except SlowVolumeError:
+            telemetry.slow_aborts += 1
             raise
+        finally:
+            if uploader._proc is not None:
+                telemetry.proc_ids.add(uploader._proc.pid)
 
-    pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram = wrapped_stream  # type: ignore[method-assign]
-    fmp4_mod.Fmp4SplitChannel.init_proxy = wrapped_init_proxy  # type: ignore[method-assign]
-    fmp4_mod.Fmp4SplitChannel.plan_volumes = wrapped_plan  # type: ignore[method-assign]
-    try:
+    with (
+        patch.object(BoundaryReader, "consider", consider),
+        patch.object(pipe_mod.ZeroDiskFmp4StreamUploader, "stream_to_telegram", wrapped_stream),
+        patch.object(fmp4_mod.Fmp4SplitChannel, "init_proxy", wrapped_init_proxy),
+        patch.object(fmp4_mod.Fmp4SplitChannel, "plan_volumes", wrapped_plan),
+    ):
         yield
-    finally:
-        pipe_mod.ZeroDiskFmp4StreamUploader.stream_to_telegram = orig_stream  # type: ignore[method-assign]
-        fmp4_mod.Fmp4SplitChannel.init_proxy = orig_init_proxy  # type: ignore[method-assign]
-        fmp4_mod.Fmp4SplitChannel.plan_volumes = orig_plan  # type: ignore[method-assign]
 
 
 def _make_publish_context(
@@ -703,12 +773,16 @@ async def _execute_publish_phase(
             notes.append("paused_after_first_volume")
         row = TaskQueueRepository.get_by_id(task_id)
         vols_mid = (row["params"]["volume_plans"][file_id]["volumes"]) if row else []
-        pause_preserved = any(v.get("message") for v in vols_mid)
+        prior = {v["key"]: v["message"] for v in vols_mid if v.get("message")}
         if disable_continuous_on_resume:
             settings.PIKPAK_FMP4_CONTINUOUS = False
             notes.append("continuous_disabled_on_resume")
         res_ctx = _make_publish_context(task_id, account_id, target_peer_id)
-        return await engine._publish_fmp4_split_item(client, item, eff_threshold, res_ctx), None, pause_preserved
+        result = await engine._publish_fmp4_split_item(client, item, eff_threshold, res_ctx)
+        after = (_snapshot_plan(task_id, file_id) or {}).get("volumes", [])
+        receipts = {v["key"]: v.get("message") for v in after}
+        preserved = bool(prior) and all(receipts.get(key) == msg for key, msg in prior.items())
+        return result, None, preserved and "paused_after_first_volume" in notes
 
     if sparse_state[0]:
         first_outcome = await engine._publish_fmp4_split_item(client, item, eff_threshold, ctx)
@@ -747,7 +821,8 @@ def _assemble_record(
     tracks: str,
     network_profile: str,
     switches: dict[str, Any],
-    artificial_fault: bool,
+    interventions: list[str],
+    quality_requested: bool,
     sample_sha: str,
     sample_size: int,
     eff_threshold: int,
@@ -767,12 +842,13 @@ def _assemble_record(
     rss_samples: list[int],
     notes: list[str],
 ) -> VolumeScenarioRecord:
-    t_logs = parse_fmp4_transfer_logs(raw_logs)
     s_logs = parse_fmp4_sizing_logs(raw_logs)
     e_logs = parse_fmp4_early_close_logs(raw_logs)
     c_fallbacks = parse_fmp4_continuous_logs(raw_logs)
     p_logs = parse_fmp4_proxy_logs(raw_logs)
-    planned_parts, gaps_cnt, undelivered_s, secondary_splits = _collect_plan_stats_from_plan(plan_snapshot)
+    planned_parts, gaps_cnt, undelivered_s, secondary_splits, nested_splits = _collect_plan_stats_from_plan(
+        plan_snapshot
+    )
     hit_status, fallback_reason = _classify_hit_status(
         switches=switches,
         early_logs=e_logs,
@@ -795,9 +871,22 @@ def _assemble_record(
         src_ranges = int(srv_stats["requests"])
         proxy_served = src_bytes
     unused_b = sum(int(p.get("unused_B") or 0) for p in p_logs)
-    sent_b = sum(int(r.get("sent_B") or 0) for r in t_logs)
-    ack_b = sum(int(r.get("ack_B") or 0) for r in t_logs)
-    ok_all = audit.ok and gaps_cnt == 0 and (quality_dict is None or quality_dict["ok"])
+    volumes = (plan_snapshot or {}).get("volumes", [])
+    parents = {v["parent"] for v in volumes}
+    expected = {v["key"] for v in volumes if v["key"] not in parents and v.get("message")}
+    ok_all = (
+        len(expected) == planned_parts
+        and expected == set(audit.delivered_volumes)
+        and audit.ok
+        and not audit.duplicate_count
+        and not audit.untracked_ids
+        and planned_parts == delivered_count >= 2
+        and not gaps_cnt
+        and undelivered_s == 0
+        and (not quality_requested or quality_dict is not None)
+        and (quality_dict is None or quality_dict["ok"])
+    )
+    artificial_fault = bool(interventions)
     return VolumeScenarioRecord(
         scenario_id=scenario_id,
         group=group,
@@ -810,6 +899,11 @@ def _assemble_record(
         hit_status=hit_status,
         fallback_reason=fallback_reason,
         artificial_fault=artificial_fault,
+        interventions=interventions,
+        quality_requested=quality_requested,
+        expired_403_count=srv_stats["expired_403_count"],
+        fresh_requests=srv_stats["fresh_requests"],
+        premium_wait_before_commit=telemetry.premium_wait_before_commit,
         interception_points=list(rpc_summary.interception_points),
         sample_sha256=sample_sha,
         sample_size_bytes=sample_size,
@@ -820,8 +914,10 @@ def _assemble_record(
         delivered_parts=delivered_count,
         undelivered_s=undelivered_s,
         gaps=gaps_cnt,
+        nested_splits=nested_splits,
         secondary_splits=secondary_splits,
-        false_aborts=telemetry.false_aborts,
+        sizing_modes=[entry["sizing"] for entry in s_logs["advice"]],
+        false_aborts=telemetry.slow_aborts if ("jitter" in network_profile or "near_tail" in network_profile) else 0,
         ffmpeg_starts=len(telemetry.proc_ids),
         continuous_shared=telemetry.continuous_used,
         source_range_requests=src_ranges,
@@ -829,8 +925,8 @@ def _assemble_record(
         source_repeat_bytes=src_repeat,
         proxy_served_bytes=proxy_served,
         unused_prefetch_bytes=unused_b,
-        upload_sent_bytes=sent_b,
-        upload_confirmed_bytes=ack_b,
+        upload_sent_bytes=rpc_summary.raw_part_sent_bytes,
+        upload_confirmed_bytes=rpc_summary.raw_part_confirmed_bytes,
         verification_download_bytes=dl_bytes,
         wire_bytes=None,
         early_close_candidates=e_cands,
@@ -884,20 +980,26 @@ async def _audit_and_verify_delivery(
         watermark=target_wm,
         expected_keys=delivered_keys,
     )
-    if trial is not None:
+    quality = None
+    digest = ""
+    dl_bytes = 0
+    if verify_quality and audit.ok and delivered_keys:
+        blobs, dl_bytes = await _download_delivered_volumes(
+            reader, msgs, inv, str(target_peer_id), live_download=live_mode
+        )
+        if len(blobs) == len(delivered_keys) and {key for key, _ in blobs} == delivered_keys:
+            report = verify_volume_sequence_quality(
+                blobs,
+                sample_path,
+                expect_audio_tracks=expect_audio_tracks,
+                audio_transcoded=audio_transcoded,
+                check_exact_video_frames=check_exact_video_frames,
+                check_exact_video_packets=check_exact_video_packets,
+            )
+            quality, digest = report.to_public_dict(), report.delivery_sha256
+    if trial is not None and audit.ok and (not verify_quality or (quality and quality["ok"])):
         trial.confirm([r for r in inv.rows if r.kind in ("message", "card") and r.peer == str(target_peer_id)], msgs)
-    if not (verify_quality and audit.ok and delivered_keys):
-        return audit, len(delivered_keys), None, "", 0
-    blobs, dl_bytes = await _download_delivered_volumes(reader, msgs, inv, str(target_peer_id), live_download=live_mode)
-    q_report = verify_volume_sequence_quality(
-        blobs,
-        sample_path,
-        expect_audio_tracks=expect_audio_tracks,
-        audio_transcoded=audio_transcoded,
-        check_exact_video_frames=check_exact_video_frames,
-        check_exact_video_packets=check_exact_video_packets,
-    )
-    return audit, len(delivered_keys), q_report.to_public_dict(), q_report.delivery_sha256, dl_bytes
+    return audit, len(delivered_keys), quality, digest, dl_bytes
 
 
 async def run_volume_scenario(
@@ -949,7 +1051,6 @@ async def run_volume_scenario(
     _seed_task_row(task_id, account_id, target_peer_id)
 
     sender_id = int((await client.get_me()).id)
-    live_mode = evidence_tier != "offline_simulated"
     reader = reader_client if reader_client is not None else client
     telemetry, rss_samples, notes = _RunTelemetry(), [], []
     paused_once, sparse_state = [False], [bool(sparse_fail_starts)]
@@ -1006,6 +1107,7 @@ async def run_volume_scenario(
                 stack.enter_context(
                     _instrument_uploaders(
                         telemetry,
+                        interceptor=interceptor,
                         forced_cuts=forced_cuts,
                         forced_blind=forced_blind,
                         on_before_stream=before_stream_hook,
@@ -1048,22 +1150,31 @@ async def run_volume_scenario(
         sample_path=sample_path,
         target_wm=target_wm,
         trial=trial,
-        live_mode=live_mode,
+        live_mode=evidence_tier != "offline_simulated",
         verify_quality=verify_quality,
         expect_audio_tracks=expect_audio_tracks,
         audio_transcoded=audio_transcoded,
         check_exact_video_frames=check_exact_video_frames,
         check_exact_video_packets=check_exact_video_packets,
     )
-    artificial = bool(
-        rpc_rules
-        or rate_limit_bps
-        or expire_on_request
-        or throttle_on_requests
-        or pause_after_first_volume
-        or sparse_fail_starts
-        or on_before_stream
-    )
+    interventions = [
+        name
+        for name, active in (
+            ("rpc_rule", rpc_rules),
+            ("rate_limit", rate_limit_bps),
+            ("jitter", jitter_schedule),
+            ("expired_link", expire_on_request),
+            ("throttle", throttle_on_requests),
+            ("pause", pause_after_first_volume),
+            ("sparse_timeout", sparse_fail_starts),
+            ("stream_hook", on_before_stream),
+            ("virtual_time", "virtual" in network_profile or "jitter" in network_profile),
+            ("forced_cuts", forced_cuts),
+            ("blind", forced_blind),
+            ("part_cap", max_part_bytes_override is not None),
+        )
+        if active
+    ]
     return _assemble_record(
         scenario_id=scenario_id,
         group=group,
@@ -1073,7 +1184,8 @@ async def run_volume_scenario(
         tracks=tracks,
         network_profile=network_profile,
         switches=switches,
-        artificial_fault=artificial,
+        interventions=interventions,
+        quality_requested=verify_quality,
         sample_sha=sample_sha,
         sample_size=sample_size,
         eff_threshold=eff_threshold,
@@ -1265,6 +1377,9 @@ def make_virtual_slow_sizing_hook(
         if budget is None:
             return
         triggered[0] = True
+        # Keep the shared sizing decision, isolate all synthetic counters even on abort.
+        budget = copy.copy(budget)
+        budget._samples = budget._samples.copy()
         dur = max(1.0, float(budget.duration))
         max_b = int(kw.get("max_part_bytes") or 100 * 1024**2)
         est_size = max(1024 * 1024, int(max_b * 0.55))
@@ -1281,12 +1396,6 @@ def make_virtual_slow_sizing_hook(
             budget.emitted = int(est_size * (media / dur))
             budget.confirmed = max(0, budget.emitted - min(pipe_mod.PART_SIZE, max(1024, budget.emitted // 200)))
             budget.check(base + t)
-        # Restore zero media/confirmed counters so actual real streaming proceeds cleanly if not aborted.
-        budget.media_s = 0.0
-        budget.emitted = 0
-        budget.confirmed = 0
-        budget.first_part = None
-        budget.started = None
 
     return hook
 
@@ -1307,13 +1416,15 @@ def patch_virtual_early_close_time_pressure():
         budget = reader.budget
         base = time.monotonic() - 350.0
         budget.started = budget.first_part = base
-        for t in range(0, 351, 5):
-            budget.media_s = t / 500.0
-            budget.emitted = int(t * 1000)
-            budget.confirmed = max(0, budget.emitted - 500)
-            budget.check(base + t)
-        budget.media_s = 0.0
-        budget.confirmed = 0
+        original = budget.media_s, budget.emitted, budget.confirmed
+        try:
+            for t in range(0, 351, 5):
+                budget.media_s = t / 500.0
+                budget.emitted = int(t * 1000)
+                budget.confirmed = max(0, budget.emitted - 500)
+                budget.check(base + t)
+        finally:
+            budget.media_s, budget.emitted, budget.confirmed = original
 
     BoundaryReader.init = patched_init  # type: ignore[method-assign]
     try:
@@ -1338,6 +1449,8 @@ def build_volumes_summary(
         by_tier[tier] = by_tier.get(tier, 0) + 1
         cont = str(rec.get("container") or "unknown")
         by_container[cont] = by_container.get(cont, 0) + 1
+        if rec.get("outcome") != "pass":
+            continue
         if rec.get("hit_status") == "hit":
             hits += 1
         elif rec.get("hit_status") == "fallback":

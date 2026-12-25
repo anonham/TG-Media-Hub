@@ -313,6 +313,8 @@ class RpcInterceptor:
         self._client_cls = client_cls
         self._hook_client_call = hook_client_call
         self.events: list[RpcEvent] = []
+        # Private join only. SaveFilePart is also used for small fMP4 videos.
+        self.media_parts: dict[int, list[RpcEvent]] = {}
         self.server_msg_ids: list[int] = []
         self.server_doc_ids: list[int] = []
         self.first_raw_part_mono: float | None = None
@@ -568,6 +570,9 @@ class RpcInterceptor:
     def _handle_single_send(self, sender: Any, orig_send: Any, request: Any, ordered: bool) -> Any:
         inner = _unwrap_request(request)
         category, part_index, total_parts, payload_bytes = classify_request(inner, in_repair=_IN_REPAIR.get())
+        media = self.media_parts.get(getattr(inner, "file_id", None)) if part_index is not None else None
+        if media is not None and category == "thumb_part":
+            category = "raw_part"
         peer_id = _extract_request_peer_id(inner)
         channel_role = self._channel_role(peer_id)
         self._seq += 1
@@ -597,6 +602,8 @@ class RpcInterceptor:
             self.send_ids.add(inner.random_id)
             self.peer_send_ids[channel_role].add(inner.random_id)
         self.events.append(event)
+        if media is not None:
+            media.append(event)
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)
         if matched is not None:
             return self._apply_fault(matched, event, sender, orig_send, request, inner, ordered)

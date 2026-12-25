@@ -144,8 +144,10 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 - 复用与扩展组件：
   - `tests/e2e_live/harness/media_quality.py`：面向下载或捕获的 fMP4 分卷校验 `sidx`、`mfhd=1`、`tfdt=0`、`ffprobe` 流结构、`ffmpeg -xerror` 全量解码、前/中/尾随机拖动、跨卷视频帧/包哈希连续性以及音轨覆盖、非静音 RMS 与音画预滚。
   - `tests/e2e_live/harness/volume_acceptance.py` 与 `tests/e2e_live/harness/volumes_expectations.py`：离线与实网共用全栈场景运行器（D1–D12）与独立不变量断言；对应离线回归见 `tests/core/test_volumes_acceptance_offline.py`。
-- `test_volumes_production_artifact_compare`（Track 1）以未注入源码服务对照四组配置（`baseline_fanout0_off`、`candidate_fanout3_observe`、`candidate_fanout3_early_close`、`candidate_fanout3_continuous`），可通过进程变量 `E2E_VOLUMES_SAMPLE`（指定隔离远端样本如 `volumes.ts` / `volumes-audio.ts`，`auto_cleanup_mode=none`）、`E2E_VOLUMES_ARMS`（子集分组控制每轮流量上限）与 `E2E_VOLUMES_VERIFY_DOWNLOADS=1`（对末组下载原始 `Document` 验真）控制范围。启用 `E2E_LIVE_KEEP_MSGS=true` 时仅保留末组交付消息供人工客户端抽测，其余各组均自动清理至零残余。
-- 故障注入组（Track 2：`test_volumes_fault_layout_and_sizing`、`test_volumes_fault_early_close`、`test_volumes_fault_continuous_and_playback`）覆盖多卷切分/卷数建议（D1–D3）、容量/时间/`FloodPremiumWaitError` 提前收卷与回退（D4–D7）、连续顺读/盲切对齐/暂停禁用恢复/稀疏补卷（D8–D9）、TS/MP4/MKV 实网原件解码拖动及 AAC 重叠相加反例（D10–D12）。
+- Track 1 的 `test_volumes_production_artifact_compare` 运行未插桩源码服务。`E2E_VOLUMES_SAMPLE` 指定隔离样本，自动源清理保持关闭。`E2E_VOLUMES_ARMS` 未设置时运行全部组，可指定 `baseline_fanout0_off`、`candidate_fanout3_observe`、`candidate_fanout3_early_close`、`candidate_fanout3_continuous` 的子集。空值、重复项和未知组会在传输前被拒绝。单组选取只保存单组证据。多组比较要求远端样本元数据摘要与大小一致，摘要不代表文件内容哈希。
+- `E2E_VOLUMES_VERIFY_DOWNLOADS=1` 会回拉末组每一卷原始 Document。卷号集合、数量或媒体检查异常时保留失败证据，停止确认与自动清理。`E2E_LIVE_KEEP_MSGS=true` 只对末组生效。单卷解码通过不能证明整段音画连续，序列验证另查每轨起止相对视频的有符号偏移和总覆盖。
+- Track 2 的 D1–D2 覆盖切分、预测、抖动和换链，D4–D7 覆盖提前收卷和回退，D8–D11 覆盖连续顺读、恢复和播放。D3 为离线降级检查，D12 在本机验证两种 B 帧布局的 AAC 反例。强制边界、尺寸上限、虚拟时钟与故障注入均记录为人为干预。`secondary_splits` 按实际拆分的父卷计数，包含提前收卷，`nested_splits` 仅统计非根父卷。
+- D6 使用约 24 MB 的合成 TS 让保留前缀超过 10 MiB 缓存阈值。必须捕获同一文件在选定边界前的 Premium 等待以及已确认分片。实网重跑前请重新核算本轮流量与时间预算，原有审批和限额保持不变。
 - 生产开关默认值维持不变（`PIKPAK_FMP4_SPLIT_FANOUT=0`、`PIKPAK_FMP4_SIZING=observe`、`PIKPAK_FMP4_EARLY_CLOSE=off`、`PIKPAK_FMP4_CONTINUOUS=false`）。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）

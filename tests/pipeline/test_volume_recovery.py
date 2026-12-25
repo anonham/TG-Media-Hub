@@ -89,6 +89,9 @@ def case(monkeypatch, fast_breathing):
     from app.config import settings
 
     monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", False)
+    # Pin v1 binary-split baseline in shared fixture; v2 fanout/continuous tests override explicitly.
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 0)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_CONTINUOUS", False)
     Repo.create(
         "task",
         "pikpak_publish",

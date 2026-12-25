@@ -611,6 +611,33 @@ class VolumePublisher:
             return result
         raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
+    async def _probe_blind_right_cut(self, key: str, source: str, lo: float, hi: float) -> float | None:
+        proxy = self.ch.proxy
+        for attempt in range(2):
+            _raise_if_control_signal(self.ctx)
+            if proxy:
+                proxy.read_error = None
+                proxy.set_backpressure(True)
+            try:
+                return await probe_keyframe_before(source, lo, hi)
+            except (TimeoutError, OSError) as exc:
+                if attempt == 0:
+                    logger.warning(
+                        "fMP4 volume=%s 盲切右边界关键帧探测瞬态失败 (%s)，复用热缓存重试一次",
+                        key,
+                        type(exc).__name__,
+                    )
+                    continue
+                raise RetryableTaskError("远端盲切边界关键帧探测超时，已暂缓当前卷以避免边界错位") from exc
+            except UnsafeCut as exc:
+                if proxy and proxy.read_error:
+                    raise wrap_pikpak_failure(proxy.read_error) from exc
+                raise
+            finally:
+                if proxy:
+                    await proxy.end_read()
+        return None
+
     async def align_blind_right_edge(self, v: Record, advice: Advice | None = None) -> None:
         """Snap an untouched blind join right of ``v`` to a real keyframe before splitting ``v``."""
         if (
@@ -633,15 +660,7 @@ class VolumePublisher:
         source = url if isinstance(url, str) else url[0]
         hi = float(v["spec"]["end_sec"])
         lo = max(float(v["spec"]["start_sec"]) + MIN_SECONDS, hi - min(float(v["spec"]["duration_sec"]) / 4, 18.0))
-        proxy = self.ch.proxy
-        if proxy:
-            proxy.read_error = None
-            proxy.set_backpressure(True)
-        try:
-            cut = await probe_keyframe_before(source, lo, hi)
-        finally:
-            if proxy:
-                await proxy.end_read()
+        cut = await self._probe_blind_right_cut(v["key"], source, lo, hi)
         if cut is None:
             return
         _raise_if_control_signal(self.ctx)
@@ -656,14 +675,14 @@ class VolumePublisher:
         count = 2 if v["parent"] else self.plan.get("fanout", 2)
         if advice and advice.cuts:
             count = len(advice.cuts) + 1
-        await self.align_blind_right_edge(v, advice)
-        if not predictive and not v.get("needs_cut"):
-            # Only a definitive failure (including exhausted missing-part repair)
-            # can retire an input. An uncertain assembly never reaches here.
-            drop_input(v)
-            v["needs_cut"] = True
-            await self.save()
         try:
+            await self.align_blind_right_edge(v, advice)
+            if not predictive and not v.get("needs_cut"):
+                # Only a definitive failure (including exhausted missing-part repair)
+                # can retire an input. An uncertain assembly never reaches here.
+                drop_input(v)
+                v["needs_cut"] = True
+                await self.save()
             check_capacity(self.plan, v, count)
             cuts = list(advice.cuts) if advice and advice.cuts else await self.cuts(v, count)
             children = replacement(self.plan, v, cuts)

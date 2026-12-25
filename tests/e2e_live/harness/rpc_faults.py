@@ -92,12 +92,16 @@ class FaultRule:
     only_peer_id: int | None = None
     caption_contains: str | None = None
     file_id_predicate: Callable[[int], bool] | None = None
+    only_request_types: tuple[type, ...] = ()
+    request_predicate: Callable[[Any], bool] | None = None
     label: str = ""
     _matched: int = field(default=0, init=False, repr=False)
 
     def matches(self, category: str, req: Any) -> bool:
         if (
             category != self.category
+            or (self.only_request_types and not isinstance(req, self.only_request_types))
+            or (self.request_predicate is not None and not self.request_predicate(req))
             or (self.part_indices and getattr(req, "file_part", None) not in self.part_indices)
             or (self.only_file_id is not None and getattr(req, "file_id", None) != self.only_file_id)
             or (self.only_peer_id is not None and _extract_request_peer_id(req) != self.only_peer_id)

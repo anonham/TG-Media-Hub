@@ -13,6 +13,7 @@ import pytest
 from . import env_gate, pikpak_probe, publish_submission, scratch_env, server_proc
 from . import tg_reader as tg_reader_mod
 from .api_client import LiveApiClient
+from .batch_expectations import check_batch_service_arm
 from .delivery_journal import Trials
 from .receipts import inventory_for
 from .recovery_expectations import check_service_arm
@@ -28,7 +29,9 @@ from .reporting import (
 from .round_cleanup import Scope
 from .round_context import forbidden_secrets
 from .target_verify import (
+    ExpectedFile,
     download_original_document,
+    verify_batch,
     verify_original_document_bytes,
     verify_stage_messages,
     verify_target_messages,
@@ -585,4 +588,366 @@ async def run_volumes_production_arm(
         await trials.cleanup(reader, keep=keep_flag)
         cfg.budget.phase = "scenario"
         result["kept_messages"] = keep_flag
+        return result
+
+
+def _authorized_batch_samples(api: Any, remote_dir: str, sample_names: list[str] | None) -> list[dict[str, Any]]:
+    state = pikpak_probe.auth_state(api)
+    if state == "not_bound":
+        pytest.skip("Isolated PikPak authentication unavailable")
+    folder = pikpak_probe.resolve_remote_folder(api, remote_dir)
+    if not folder:
+        if state != "logged_in":
+            pytest.skip("Isolated PikPak authentication unavailable")
+        raise RuntimeError("Expected a dedicated non-root sample folder")
+    items = [i for i in pikpak_probe.list_remote_page(api, folder) if not i.get("is_dir")]
+    if sample_names:
+        by_name = {i.get("name"): i for i in items}
+        missing = [n for n in sample_names if n not in by_name]
+        if missing:
+            raise RuntimeError(f"Missing authorized batch remote samples: {missing}")
+        return [{**by_name[n], "parent_id": folder} for n in sample_names]
+    if not items:
+        raise RuntimeError("Expected at least one authorized sample in remote directory")
+    return [{**i, "parent_id": folder} for i in sorted(items, key=lambda x: str(x.get("name") or ""))]
+
+
+def _batch_identity(samples: list[dict[str, Any]]) -> str:
+    rows = [[s.get(k) for k in ("file_id", "parent_id", "name", "size_bytes", "hash", "md5_checksum")] for s in samples]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode()).hexdigest()
+
+
+def _reserve_batch_sources(
+    cfg: Any, server: Any, db: Path, account: int, samples: list[dict[str, Any]]
+) -> tuple[int, int]:
+    import math
+    from contextlib import closing
+
+    from e2e_live.harness.db_readonly import connect_ro
+
+    with closing(connect_ro(db)) as conn:
+        (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
+    tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
+    limit_mib = int(server.child_env_snapshot[tier])
+    threshold = limit_mib * 1024**2 * 975 // 1000
+    est_msgs = 0
+    est_edits = 0
+    for chosen in samples:
+        size = int(chosen.get("size_bytes") or 0)
+        est_roots = max(2, math.ceil(size / max(1, int(threshold * 0.90)))) if size > threshold else 1
+        est_msgs += est_roots * 2 + 1
+        est_edits += est_roots
+    cfg.budget.reserve_batch(samples, messages=est_msgs, edits=est_edits)
+    return limit_mib, threshold
+
+
+@asynccontextmanager
+async def _isolated_batch_server(
+    cfg: Any,
+    host: str,
+    flags: dict[str, str],
+    scratch_root: Path,
+    *,
+    artifact_mode: str = "source",
+    python_exe: str | Path | None = None,
+    docker_image_ref: str = "",
+    docker_image_digest: str = "",
+):
+    if not flags or env_gate.capture_mode() or cfg.budget.arm_bytes <= 0:
+        raise ValueError("Explicit, uninstrumented service arm required")
+    with scratch_env.managed_scratch(scratch_root, cfg["target"], seed_pikpak=True) as scratch:
+        reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
+        port = server_proc.find_free_port(host)
+        server: Any
+        if artifact_mode == "docker":
+            from .formal_artifact import DockerCandidateServer
+
+            if not docker_image_ref or not docker_image_digest:
+                raise ValueError("Docker formal artifact arm requires verified image ref and digest")
+            server = DockerCandidateServer(
+                docker_image_ref,
+                docker_image_digest,
+                scratch,
+                port,
+                host,
+                feature_flags=flags,
+                domain=cfg["domain"],
+            )
+        else:
+            server = server_proc.LiveServer(
+                scratch,
+                port,
+                host,
+                feature_flags=flags,
+                domain=cfg["domain"],
+                python_exe=python_exe,
+                direct_run_py=(artifact_mode == "nodev_source"),
+            )
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(asyncio.timeout(cfg.budget.remaining()))
+            stack.push_async_callback(tg_reader_mod.bounded_close, reader.aclose)
+            stack.callback(server.stop)
+            await reader.connect()
+            target_entity = await reader.resolve_chat(cfg["target"])
+            stage_entity = await reader.resolve_chat(cfg["stage"]) if cfg["stage"] else None
+            target_wm = await reader.max_message_id(target_entity)
+            stage_wm = await reader.max_message_id(stage_entity) if stage_entity is not None else 0
+            cfg.budget.reserve()
+            server.start()
+            server.wait_ready(timeout=min(300.0, cfg.budget.remaining()))
+            api = LiveApiClient(server.base_url, headers=server.headers, remaining=cfg.budget.remaining)
+            stack.callback(api.close)
+            cfg.budget.reserve()
+            db = scratch / "tg_service.db"
+            account = scratch_env.verified_account(db)
+            yield server, api, db, account, reader, target_entity, stage_entity, target_wm, stage_wm
+
+
+def _build_batch_publish_payload(account: int, target: str, samples: list[dict[str, Any]]) -> dict[str, Any]:
+    remote_files = []
+    for sample in samples:
+        entry: dict[str, Any] = {
+            "file_id": sample["file_id"],
+            "name": sample["name"],
+            "is_dir": False,
+            "size_bytes": sample.get("size_bytes") or 0,
+            "parent_id": sample["parent_id"],
+        }
+        for opt_key in ("duration_s", "width", "height"):
+            if sample.get(opt_key) is not None:
+                entry[opt_key] = sample[opt_key]
+        remote_files.append(entry)
+    return {
+        "account_id": account,
+        "remote_files": remote_files,
+        "target_channel": target,
+        "split_strategy": "fmp4_universal",
+        "oversize_policy": "split",
+        "auto_cleanup_mode": "none",
+        "force_republish": True,
+        "upload_concurrency": 4,
+        "upload_in_flight_per_connection": 2,
+        "send_delay_seconds": 0.5,
+        "send_placeholder_card": False,
+    }
+
+
+async def _verify_batch_downloaded_volumes(
+    reader: Any,
+    msgs: list[Any],
+    inv: Any,
+    target_peer: str,
+    samples: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], int]:
+    """Download every delivered original Document once and run per-volume + per-file audio/container checks."""
+    import tempfile
+
+    from .media_quality import _probe_single_volume
+
+    name_by_fid = {str(s["file_id"]): str(s["name"]) for s in samples}
+    by_id = {int(m.id): m for m in msgs if getattr(m, "id", 0)}
+    vol_rows = sorted(
+        [r for r in inv.rows if r.kind == "message" and r.peer == target_peer],
+        key=lambda r: (r.file_id, tuple(int(x) for x in r.volume.split("."))),
+    )
+    checks: list[dict[str, Any]] = []
+    per_file: dict[str, dict[str, Any]] = {}
+    dl_bytes = 0
+    with tempfile.TemporaryDirectory(prefix="tg_batch_dl_verify_") as td:
+        tmp = Path(td)
+        for idx, row in enumerate(vol_rows):
+            msg = by_id.get(row.mid)
+            if msg is None or getattr(msg, "document", None) is None:
+                continue
+            blob = await download_original_document(reader._client, msg)
+            dl_bytes += len(blob)
+            integrity = verify_original_document_bytes(blob, volume=row.volume, check_ffmpeg=True)
+            entry = integrity.to_public_dict()
+            entry["file_name"] = name_by_fid.get(row.file_id, row.file_id)
+            expect_audio = 1 if entry.get("audio_codec") else 0
+            vq, _frames, _pkts = _probe_single_volume(
+                tmp, idx, row.volume, blob, expect_audio_tracks=expect_audio, include_packets=False
+            )
+            entry["has_sidx"] = vq.has_sidx
+            entry["mfhd_seq"] = vq.mfhd_seq
+            entry["tfdt_start"] = vq.tfdt_start
+            entry["video_frames"] = vq.video_frames
+            entry["audio_covered_s"] = vq.audio_covered_s
+            entry["av_start_offset_s"] = vq.av_start_offset_s
+            entry["av_end_offset_s"] = vq.av_end_offset_s
+            entry["audio_rms_nonzero"] = vq.audio_rms_nonzero
+            checks.append(entry)
+            bucket = per_file.setdefault(
+                entry["file_name"],
+                {
+                    "volumes": [],
+                    "total_duration_s": 0.0,
+                    "total_video_frames": 0,
+                    "audio_covered_s": 0.0,
+                    "audio_rms_all_nonzero": True,
+                    "all_ok": True,
+                },
+            )
+            bucket["volumes"].append(row.volume)
+            bucket["total_duration_s"] = round(bucket["total_duration_s"] + vq.duration_s, 3)
+            bucket["total_video_frames"] += vq.video_frames
+            if vq.audio_covered_s:
+                bucket["audio_covered_s"] = round(bucket["audio_covered_s"] + vq.audio_covered_s[0], 3)
+                bucket["audio_rms_all_nonzero"] = bucket["audio_rms_all_nonzero"] and all(vq.audio_rms_nonzero)
+            bucket["all_ok"] = bucket["all_ok"] and entry["ok"] and vq.ok
+    return checks, per_file, dl_bytes
+
+
+def _collect_delivered_map(inv: Any, target: str) -> dict[str, list[str]]:
+    delivered_map: dict[str, list[str]] = {}
+    for row in inv.rows:
+        if row.kind == "message" and row.peer == target and row.file_id:
+            delivered_map.setdefault(row.file_id, []).append(row.volume)
+    return {fid: sorted(vols, key=lambda k: tuple(int(x) for x in k.split("."))) for fid, vols in delivered_map.items()}
+
+
+def _public_delivered_map(delivered_map: dict[str, list[str]], samples: list[dict[str, Any]]) -> dict[str, list[str]]:
+    name_by_fid = {str(s["file_id"]): str(s["name"]) for s in samples}
+    return {name_by_fid.get(fid, fid): vols for fid, vols in delivered_map.items()}
+
+
+async def run_batch_production_arm(
+    cfg: Any,
+    host: str,
+    arm_name: str,
+    flags: dict[str, str],
+    evidence: Path,
+    scratch_root: Path,
+    *,
+    sample_names: list[str] | None = None,
+    artifact_mode: str = "source",
+    python_exe: str | Path | None = None,
+    docker_image_ref: str = "",
+    docker_image_digest: str = "",
+    verify_downloads: bool = False,
+    keep_messages: bool | None = None,
+) -> dict[str, Any]:
+    """Track 1 uninstrumented formal/source mixed-batch service arm for #105."""
+    if cfg["domain"] != "batch":
+        raise ValueError("Batch comparison domain required")
+    async with _isolated_batch_server(
+        cfg,
+        host,
+        flags,
+        scratch_root,
+        artifact_mode=artifact_mode,
+        python_exe=python_exe,
+        docker_image_ref=docker_image_ref,
+        docker_image_digest=docker_image_digest,
+    ) as (server, api, db, account, reader, target_entity, stage_entity, watermark, stage_watermark):
+        samples = _authorized_batch_samples(api, cfg["pikpak_dir"], sample_names)
+        limit_mib, threshold = _reserve_batch_sources(cfg, server, db, account, samples)
+        t0 = time.monotonic()
+        payload = _build_batch_publish_payload(account, cfg["target"], samples)
+        trials = Trials(evidence, db, cfg["target"], cfg["sender"], stage=cfg["stage"])
+        trial = publish_submission.submit(
+            api, server, trials, watermark, payload, cfg.budget, stage_watermark=stage_watermark
+        )
+        task_id = trial.scope.task
+
+        def check_usage() -> None:
+            if hasattr(server, "sample_rss"):
+                server.sample_rss()
+            if server.log_path.is_file():
+                logs = parse_fmp4_transfer_logs(server.log_path.read_text(encoding="utf-8", errors="ignore"))
+                cfg.budget.check_arm(logs)
+
+        final = api.wait_terminal(task_id, timeout=min(3600.0, cfg.budget.remaining()), checkpoint=check_usage)
+        elapsed = time.monotonic() - t0
+        stage_before, reclaimed_count, stage_after = _reclaim_service_stages(api, task_id)
+        server.stop()
+
+        inv = inventory_for(db, task_id)
+        msgs = await reader.collect_messages_after(target_entity, watermark)
+        stage_msgs = (
+            await reader.collect_messages_after(stage_entity, stage_watermark) if stage_entity is not None else []
+        )
+        delivered_map = _collect_delivered_map(inv, cfg["target"])
+        expected = {
+            s["file_id"]: ExpectedFile(name=str(s["name"]), keys=frozenset(delivered_map.get(s["file_id"], ())))
+            for s in samples
+        }
+        scope = Scope(evidence.name, task_id, account, cfg["sender"], cfg["target"], cfg["stage"])
+        audits = verify_batch(msgs, inv, scope, expected, watermark=watermark)
+        stage_audit = (
+            verify_stage_messages(
+                stage_msgs,
+                inv,
+                scope,
+                watermark=stage_watermark,
+                expected_keys={r.volume for r in inv.rows if r.kind == "stage"},
+            )
+            if cfg["stage"]
+            else {"visible": 0, "held": 0, "dependency": False}
+        )
+        media_checks, per_file_media, verification_dl_bytes = (
+            await _verify_batch_downloaded_volumes(reader, msgs, inv, cfg["target"], samples)
+            if verify_downloads
+            else ([], {}, 0)
+        )
+        raw_log = server.log_path.read_text(encoding="utf-8", errors="ignore") if server.log_path.is_file() else ""
+        telemetry = _extract_volumes_arm_telemetry(raw_log)
+        parsed_logs = telemetry["transfer_logs"]
+        mode_label = {
+            "docker": "formal-candidate-docker",
+            "nodev_source": "formal-candidate-nodev-source",
+            "source": "uninstrumented-source",
+        }.get(artifact_mode, "uninstrumented-source")
+        result: dict[str, Any] = {
+            "arm": arm_name,
+            "mode": mode_label,
+            "production_dependencies_verified": artifact_mode in ("docker", "nodev_source"),
+            "docker_image_digest": docker_image_digest or None,
+            "evidence_tier": "formal_artifact" if artifact_mode in ("docker", "nodev_source") else "real_observed",
+            "batch_identity_sha256": _batch_identity(samples),
+            "sample_count": len(samples),
+            "sample_total_bytes": sum(int(s.get("size_bytes") or 0) for s in samples),
+            "limit_mib": limit_mib,
+            "threshold_bytes": threshold,
+            "switches": dict(flags),
+            "task_status": final.get("status"),
+            "elapsed_seconds": round(elapsed, 3),
+            "batch_audit_ok": True,
+            "duplicate_count": sum(a["duplicate_count"] for a in audits),
+            "delivered_map": _public_delivered_map(delivered_map, samples),
+            "batch_audits": audits,
+            "stage_audit": {
+                **stage_audit,
+                "records_before_reclaim": len(stage_before),
+                "reclaimed_via_service": reclaimed_count,
+                "records_after_reclaim": len(stage_after),
+                "residual_stage_messages": len(stage_msgs),
+            },
+            "verify_downloads": verify_downloads,
+            "media_checks": media_checks,
+            "per_file_media_quality": per_file_media,
+            "verification_download_bytes": verification_dl_bytes,
+            "process_peak_rss_bytes": getattr(server, "peak_rss_bytes", 0) or None,
+            **telemetry,
+        }
+        if parsed_logs:
+            result["metrics"] = transfer_totals(parsed_logs, verification_bytes=verification_dl_bytes)
+        write_sanitized_report(evidence / f"{arm_name}.json", result, forbidden_secrets(cfg))
+        cfg.budget.check_arm(parsed_logs)
+        keep_flag = env_gate.keep_messages() if keep_messages is None else bool(keep_messages)
+        result["kept_messages"] = keep_flag
+        check_batch_service_arm(result)
+        target_rows = [r for r in inv.rows if r.kind in ("message", "card") and r.peer == cfg["target"]]
+        trial.confirm(
+            target_rows,
+            msgs,
+            service=True,
+            stage_reclaimed=bool(reclaimed_count),
+            stage_rows=[r for r in inv.rows if r.kind == "stage"],
+            stage_msgs=stage_msgs,
+        )
+        cfg.budget.reserve()
+        cfg.budget.phase = "cleanup"
+        await trials.cleanup(reader, keep=keep_flag)
+        cfg.budget.phase = "scenario"
         return result

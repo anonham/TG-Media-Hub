@@ -148,7 +148,19 @@ uv run pytest tests/core/test_acceptance_domains.py tests/core/test_prep_offline
 - `E2E_VOLUMES_VERIFY_DOWNLOADS=1` 会回拉末组每一卷原始 Document。卷号集合、数量或媒体检查异常时保留失败证据，停止确认与自动清理。`E2E_LIVE_KEEP_MSGS=true` 只对末组生效。单卷解码通过不能证明整段音画连续，序列验证另查每轨起止相对视频的有符号偏移和总覆盖。
 - Track 2 的 D1–D2 覆盖切分、预测、抖动和换链，D4–D7 覆盖提前收卷和回退，D8–D11 覆盖连续顺读、恢复和播放。D3 为离线降级检查，D12 在本机验证两种 B 帧布局的 AAC 反例。强制边界、尺寸上限、虚拟时钟与故障注入均记录为人为干预。`secondary_splits` 按实际拆分的父卷计数，包含提前收卷，`nested_splits` 仅统计非根父卷。
 - D6 使用约 24 MB 的合成 TS 让保留前缀超过 10 MiB 缓存阈值。必须捕获同一文件在选定边界前的 Premium 等待以及已确认分片。实网重跑前请重新核算本轮流量与时间预算，原有审批和限额保持不变。
-- 生产开关默认值维持不变（`PIKPAK_FMP4_SPLIT_FANOUT=0`、`PIKPAK_FMP4_SIZING=observe`、`PIKPAK_FMP4_EARLY_CLOSE=off`、`PIKPAK_FMP4_CONTINUOUS=false`）。
+- `#104` 阶段保持生产默认值不变；最终默认启用策略已由 `#105` 汇总并经用户批准调整为方案 A（见下文）。
+
+### 混合批次恢复、正式产物复验与逐项启用决策（#105）实测套件
+
+- 入口为 `tests/e2e_live/test_mixed_batch.py`，双重门禁控制（必须同时设置进程级 `E2E_LIVE=1`、`E2E_BATCH_APPROVED=1`、`--e2e-config` 以及双独立私密广播频道 `E2E_LIVE_TARGET_CHAT` / `E2E_STAGE_CHANNEL`），普通 CI 与 xdist 默认跳过。
+- 复用与新增组件：
+  - `tests/e2e_live/harness/mixed_batch.py`、`mixed_batch_support.py`、`batch_expectations.py`：离线与实网共用全栈综合演练（E1–E7），覆盖同任务混合文件独立结算与精确「只补缺卷」（E1）、原位编辑拒绝与目录未完成保护及未知回执对账（E2）、取消任务保留已发消息与证据不足不误结算（E3）、局部故障隔离 vs 权限/配额/全局限流/风控暂停（E4）、全 7 开关开启建档后全部关闭并重连兼容恢复且 0 新建暂存（E5）、`archive`/`delete` 清理重试零重传与 `clear_finished` 保护（E6）、三类异构媒体组合开关 A/B 对照（E7）。离线全栈回归见 `tests/core/test_mixed_batch_offline.py`。
+  - `tests/e2e_live/harness/formal_artifact.py` 与 `traffic_eval.py`：支持 `--no-dev` 纯生产依赖隔离环境（`E2E_BATCH_ARTIFACT_MODE=nodev_source`）及未修改 Docker 镜像（`E2E_BATCH_ARTIFACT_MODE=docker` + `E2E_BATCH_DOCKER_IMAGE` + `scripts/check_production.py --image-tar` 逐层审计）；统一净流量总账与 7+1 逐项启用决策校验器（强制分离 `pikpak_source_bytes` / `proxy_served_bytes` / `tg_upload_requested_bytes` / `tg_upload_confirmed_bytes` / `verification_download_bytes` / `wire_bytes=null`，严禁合并 `sent_B` 与 `ack_B`，严禁 `PIKPAK_FMP4_STAGING` 默认启用）。
+- 本轮已授权实测摘要（基线提交 `7bdc603` + 盲切冷探超时 fail-closed 修复）：
+  - **Track 2（真实双频道故障注入，E1–E7）**：7/7 通过，0 重复消息、0 暂存残留、0 未决项；E7 异构 3 文件对照下，`FANOUT=3 + CONTINUOUS=true` 使回环源读降 `6.33%`、重复读降 `52.09%`、FFmpeg 启动降 `30.0%`（`10 → 7`）。
+  - **Track 1（正式产物 `--no-dev` 纯生产依赖隔离 venv，`run.py` + `TG_RUNTIME_DIR`，3 个隔离 PikPak 样本 `staging.mp4`、`volumes.ts`、`volumes-audio.ts` = `78,406,073 B`，`limit_mib=14`，`auto_cleanup_mode=none`）**：两组完整交付指纹一致（8/8 分卷，0 失败尝试、0 重复、0 暂存残留）；`candidate_recommended`（`FANOUT=3, CONTINUOUS=true`）总耗时 `669.500s` vs 基线 `683.375s`（`-2.03%`），PikPak 源读 `78,406,073 B` vs `78,429,143 B`（`repeat=0, unused=0`），代理重复服务字节总降 `24.25%`（`168,751,115 → 127,824,791 B`；其中 `volumes.ts` 由 `70,566,844` 降至 `27,140,996 B`，`-61.54%`，FFmpeg `3 → 1`），TG 请求净荷 `112,107,824 B` vs `112,427,521 B`（`-0.28%`），TG 确认净荷 `77,277,429 B` vs `77,279,241 B`，验证回下 `77,277,429 B` 单列，`wire_bytes=null`，进程峰值 RSS `202.78 MiB` vs `198.66 MiB`（`+2.07%`）；8/8 原件 `Document` 回下校验全部通过（`sidx=True, mfhd=1, tfdt=0`），`volumes-audio.ts` 音频覆盖达 `32.000s / 32.000s`（全卷 `rms_nonzero=True`）。
+  - **方案 A 最终启用决策**：默认启用 `PIKPAK_FMP4_SPLIT_FANOUT=3` 与 `PIKPAK_FMP4_CONTINUOUS=true`；维持 `PIKPAK_FMP4_SIZING=observe`、`PIKPAK_FMP4_EARLY_CLOSE=off`、`PIKPAK_FMP4_REUSE_INPUT=false`、`PIKPAK_FMP4_PREFIX_REPAIR=false`、`PIKPAK_FMP4_STAGING=false`（永不默认启用）。
+  - **显式记录的未覆盖缺口**：本轮仅验收 `--no-dev` 纯生产依赖源码产物，Docker 镜像构建与 `--image-tar` 实机未运行；NIC/TCP 层 `wire_bytes` 未采集（记为 `null`）；`#102` 长延迟/自然缺块、`#103` 自然超长等待引用过期、`#104` 自然长时慢流触发 `sizing=apply`/`early_close=apply` 以及三端 Telegram 客户端主观盲听（H-01/H-02/H-03）仍未在本轮自然复现。
 
 ## 切片族样本制备（E2E-LIVE-06 ~ 17 前置）
 

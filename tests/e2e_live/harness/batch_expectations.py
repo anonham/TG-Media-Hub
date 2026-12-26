@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .traffic_eval import BASE_RECOVERY_KEY, CAPABILITY_KEYS
+from .batch_delivery import check_plan_scope, e7_fingerprint
+from .traffic_eval import BASE_RECOVERY_KEY, CAPABILITY_KEYS, DeliveryArmAccounting, compare_delivery_arms
 
 
 def _require(code: str, ok: bool, msg: str) -> None:
@@ -21,7 +22,9 @@ def check_batch_scenario(rec: dict[str, Any]) -> None:
         raise AssertionError(f"Unknown mixed-batch scenario {sid}")
     code = match[1]
 
-    _require(code, rec["outcome"] == "pass", f"scenario failed: {rec.get('errors')}")
+    failed_checks = [key for key, value in rec.get("checks", {}).items() if value is not True]
+    _require(code, rec["outcome"] == "pass", f"scenario failed: {failed_checks or rec.get('errors')}")
+    _require(code, rec.get("batch_audit_ok") is True, "final verify_batch failed")
     _require(code, rec["target_duplicate_count"] == 0, "duplicate target messages observed")
     _require(code, rec["stage_residual_messages"] == 0, "residual staging messages after teardown")
     _require(code, rec["unresolved_items"] == 0, "unresolved ledger items remained")
@@ -49,13 +52,15 @@ def _check_e1_mixed_lifecycle(code: str, rec: dict[str, Any], stages: dict[str, 
     for stage_name in (
         "pre_fault",
         "post_fault",
-        "post_restart",
+        "post_reconnect",
         "post_retry_missing",
         "post_settlement",
         "post_cleanup",
     ):
         _require(code, stage_name in stages, f"missing stage snapshot {stage_name}")
     pf = stages["post_fault"]
+    after = stages["post_reconnect"]
+    _require(code, after.get("client_reconnected") is True and pf.items() <= after.items(), "lost state on reconnect")
     _require(
         code,
         set(pf["settled_files"]) == {"file_ok", "file_later"} and pf["open_plan_files"] == ["file_mid"],
@@ -85,7 +90,6 @@ def _check_e1_mixed_lifecycle(code: str, rec: dict[str, Any], stages: dict[str, 
         and pc["stage_reclaimed"] is True,
         "cleanup retry must not re-send video and must clear pending cleanup + stage",
     )
-    _require(code, rec["batch_audit_ok"] is True, "final verify_batch failed")
 
 
 def _check_e2_edge_deliveries(code: str, rec: dict[str, Any]) -> None:
@@ -96,7 +100,6 @@ def _check_e2_edge_deliveries(code: str, rec: dict[str, Any]) -> None:
     _require(code, checks.get("unfinished_dir_retry_zero_video_uploads") is True, "directory retry re-uploaded videos")
     _require(code, checks.get("unknown_receipt_blocked_retry_missing") is True, "pending receipt allowed retry_missing")
     _require(code, checks.get("unknown_receipt_reconciled_zero_dup") is True, "unknown receipt created duplicate")
-    _require(code, rec["batch_audit_ok"] is True, "final verify_batch failed")
 
 
 def _check_e3_cancel_and_incomplete(code: str, rec: dict[str, Any], stages: dict[str, Any]) -> None:
@@ -107,7 +110,6 @@ def _check_e3_cancel_and_incomplete(code: str, rec: dict[str, Any], stages: dict
     _require(code, checks.get("post_cancel_retry_skipped_settled_file") is True, "post-cancel retry re-sent file_ok")
     _require(code, checks.get("post_cancel_retry_skipped_delivered_vol") is True, "post-cancel retry re-sent vol 1")
     _require(code, "post_cancel" in stages and "post_settlement" in stages, "missing cancel/settlement stages")
-    _require(code, rec["batch_audit_ok"] is True, "final verify_batch failed")
 
 
 def _check_e4_local_vs_global(code: str, rec: dict[str, Any]) -> None:
@@ -124,7 +126,12 @@ def _check_e4_local_vs_global(code: str, rec: dict[str, Any]) -> None:
 
 def _check_e5_switch_off_rollback(code: str, rec: dict[str, Any]) -> None:
     checks = rec["checks"]
-    _require(code, checks.get("all_switches_disabled_before_restart") is True, "switches were not turned off")
+    _require(code, checks.get("all_switches_disabled_before_reconnect") is True, "switches were not turned off")
+    _require(code, checks.get("pending_before_reconnect") is True, "no pending send before reconnect")
+    before = rec["stages"]["post_phase1_all_on"]["delivery_scope"]
+    after = rec["stages"]["post_phase2_all_off"]["delivery_scope"]
+    check_plan_scope(code, before)
+    _require(code, before == after, "rollback changed the saved boundaries")
     _require(code, checks.get("saved_v2_fanout_recovered") is True, "saved v2 fanout layout failed recovery")
     _require(code, checks.get("saved_early_close_boundary_verified") is True, "saved early boundary failed recovery")
     _require(
@@ -134,7 +141,6 @@ def _check_e5_switch_off_rollback(code: str, rec: dict[str, Any]) -> None:
     _require(code, checks.get("zero_new_stage_posts_after_disable") is True, "new stage created while disabled")
     _require(code, checks.get("saved_assembly_held_and_released") is True, "saved assembly auto-ran with reuse off")
     _require(code, checks.get("late_receipt_reconciled") is True, "late receipt failed after switch-off")
-    _require(code, rec["batch_audit_ok"] is True, "final verify_batch failed")
 
 
 def _check_e6_cleanup_retry_modes(code: str, rec: dict[str, Any]) -> None:
@@ -150,21 +156,63 @@ def _check_e6_cleanup_retry_modes(code: str, rec: dict[str, Any]) -> None:
 def _check_e7_combined_comparison(code: str, rec: dict[str, Any]) -> None:
     arms = rec.get("comparison_arms") or []
     deltas = rec.get("comparisons") or []
-    _require(code, len(arms) >= 2 and len(deltas) >= 1, "missing baseline/candidate combined comparison")
-    fingerprints = {arm["delivery_fingerprint"] for arm in arms}
-    _require(code, len(fingerprints) == 1, "combined comparison arms delivered different scopes")
+    names = ["baseline_all_off", "candidate_fanout3_continuous", "candidate_combined_opt"]
+    _require(code, [a["arm"] for a in arms] == names and len(deltas) == 2, "missing baseline/candidate comparison")
+    _require(code, set(rec["stages"]) == set(names), "missing per-arm evidence")
+    baseline = DeliveryArmAccounting(**arms[0])
     for arm in arms:
-        _require(code, arm["complete"] is True and arm["undelivered_s"] == 0.0, f"incomplete arm {arm['arm']}")
-        _require(code, arm["duplicate_messages"] == 0, f"duplicate messages in arm {arm['arm']}")
-    for delta in deltas:
-        inv = delta.get("accounting_invariants") or {}
+        stage = rec["stages"][arm["arm"]]
+        fingerprint = e7_fingerprint(stage.get("source_sha256") or {}, stage.get("delivery_scope") or {})
+        _require(code, arm["delivery_fingerprint"] == fingerprint == baseline.delivery_fingerprint, "scope mismatch")
+        _require(code, stage["task_status"] == "completed", "batch not settled")
         _require(
             code,
-            inv.get("requested_and_confirmed_kept_separate") is True
-            and inv.get("verification_download_segregated") is True
-            and inv.get("failed_attempts_included") is True,
-            "traffic delta violated accounting invariants",
+            arm["sample_count"] == 3 and arm["visible_messages"] == stage["visible_messages"] == 9,
+            "incomplete fixture delivery",
         )
+        _require(code, arm["complete"] is True and arm["undelivered_s"] == 0.0, f"incomplete arm {arm['arm']}")
+        _require(code, arm["duplicate_messages"] == 0, f"duplicate messages in arm {arm['arm']}")
+        _require(
+            code,
+            arm["attempts"] is not None
+            and arm["failed_attempts"] is not None
+            and 0 <= arm["failed_attempts"] < arm["attempts"],
+            "missing upload attempts",
+        )
+        _require(code, 0 < arm["tg_upload_confirmed_bytes"] <= arm["tg_upload_requested_bytes"], "missing video ACKs")
+    for candidate, delta in zip(arms[1:], deltas, strict=True):
+        expected = compare_delivery_arms(baseline, DeliveryArmAccounting(**candidate))
+        _require(code, delta == expected, "traffic delta violated accounting invariants")
+
+
+def _check_downloaded_batch(arm: dict[str, Any]) -> None:
+    delivered = arm["delivered_map"]
+    manifest = arm.get("source_manifest") or {}
+    checks = arm.get("media_checks") or []
+    quality = arm.get("per_file_media_quality") or {}
+    pairs = [(mc.get("file_name"), mc.get("volume")) for mc in checks]
+    expected = [(name, key) for name, keys in delivered.items() for key in keys]
+    if (
+        not expected
+        or set(pairs) != set(expected)
+        or len(pairs) != len(set(expected))
+        or any(mc.get("ok") is not True for mc in checks)
+        or quality.keys() != delivered.keys()
+        or manifest.keys() != delivered.keys()
+        or arm.get("coverage_verified") is not True
+    ):
+        raise AssertionError(f"Batch service arm {arm['arm']} failed downloaded media verification")
+    for name, report in quality.items():
+        if (
+            not delivered[name]
+            or report.get("volumes") != delivered[name]
+            or report.get("source_sha256") != manifest[name]
+            or report.get("all_ok") is not True
+            or report.get("duration_ok") is not True
+            or report.get("video_frames_exact_match") is not True
+            or report.get("audio_coverage_ok") is not True
+        ):
+            raise AssertionError(f"Batch service arm {arm['arm']} lacks complete source coverage")
 
 
 def check_batch_service_arm(arm: dict[str, Any]) -> None:
@@ -176,13 +224,20 @@ def check_batch_service_arm(arm: dict[str, Any]) -> None:
     stage = arm.get("stage_audit") or {}
     if not arm.get("kept_messages") and stage.get("residual_stage_messages", 0) != 0:
         raise AssertionError(f"Batch service arm {name} retained staging messages")
-    if arm.get("verify_downloads"):
-        checks = arm.get("media_checks") or []
-        if not checks or any(mc.get("ok") is not True for mc in checks):
-            raise AssertionError(f"Batch service arm {name} failed downloaded media verification")
+    layouts = arm.get("manifest_layouts") or {}
+    delivered = arm["delivered_map"]
+    if any(sorted(delivered.get(file, ())) != sorted(keys) for file, keys in layouts.items()):
+        raise AssertionError("Batch service arm delivered mismatched volume keys")
+    if arm.get("verify_downloads") is True:
+        _check_downloaded_batch(arm)
+    elif arm.get("source_manifest") and layouts.keys() != delivered.keys():
+        raise AssertionError("Batch service arm lacks independent volume keys")
+    elif arm.get("coverage_verified") or arm.get("media_checks") or arm.get("verification_download_bytes"):
+        raise AssertionError("Unexpected media evidence without download authorization")
 
 
-def check_batch_service_comparison(arms: list[dict[str, Any]]) -> None:
+def check_batch_service_comparison(arms: list[dict[str, Any]]) -> bool:
+    """Validate observation scope. Only full content comparison permits a net-benefit verdict."""
     if len(arms) < 2 or len({a["arm"] for a in arms}) != len(arms):
         raise AssertionError("Batch service comparison requires distinct baseline and candidate arms")
     for arm in arms:
@@ -190,9 +245,13 @@ def check_batch_service_comparison(arms: list[dict[str, Any]]) -> None:
     identities = {arm.get("batch_identity_sha256") for arm in arms}
     if len(identities) != 1 or not next(iter(identities)):
         raise AssertionError("Batch service arms did not run on the identical remote batch identity")
-    delivered = {tuple(sorted((fid, tuple(vols)) for fid, vols in arm["delivered_map"].items())) for arm in arms}
-    if len(delivered) != 1:
-        raise AssertionError("Batch service arms delivered mismatched file/volume scopes")
+    files = arms[0]["delivered_map"].keys()
+    if not files or any(arm["delivered_map"].keys() != files for arm in arms):
+        raise AssertionError("Batch service arms delivered mismatched file scopes")
+    manifest = arms[0].get("source_manifest")
+    if any(arm.get("source_manifest") != manifest for arm in arms):
+        raise AssertionError("Batch service arms used different source originals")
+    return all(arm.get("coverage_verified") is True for arm in arms)
 
 
 def check_enablement_matrix(matrix: dict[str, Any]) -> None:

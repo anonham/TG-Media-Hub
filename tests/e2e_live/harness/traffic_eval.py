@@ -11,6 +11,7 @@ Enforces #85/#105 measurement rules:
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -45,8 +46,8 @@ class DeliveryArmAccounting:
     # PikPak side (application/proxy counters)
     pikpak_source_bytes: int = 0
     pikpak_repeated_bytes: int = 0
-    pikpak_unused_prefetch_bytes: int = 0
-    proxy_served_bytes: int = 0
+    pikpak_unused_prefetch_bytes: int | None = None
+    proxy_served_bytes: int | None = None
     # Telegram side (NEVER add requested + confirmed together!)
     tg_upload_requested_bytes: int = 0  # sent_B (incl. retries & repair_B) + thumb_B
     tg_upload_confirmed_bytes: int = 0  # ack_B (observation only)
@@ -58,9 +59,9 @@ class DeliveryArmAccounting:
     wire_bytes: int | None = None
     # Quality & operational metrics
     elapsed_seconds: float = 0.0
-    false_aborts: int = 0
-    attempts: int = 0
-    failed_attempts: int = 0
+    false_aborts: int | None = None
+    attempts: int | None = None
+    failed_attempts: int | None = None
     visible_messages: int = 0
     duplicate_messages: int = 0
     manual_interventions: int = 0
@@ -73,8 +74,8 @@ class DeliveryArmAccounting:
 
 def compute_side_delta(baseline: int | float, candidate: int | float) -> dict[str, Any]:
     """Return absolute delta, saved amount, denominator, and relative change (candidate - baseline) / baseline."""
-    if baseline < 0 or candidate < 0:
-        raise ValueError("Negative traffic or counter value is invalid")
+    if not all(math.isfinite(v) and v >= 0 for v in (baseline, candidate)):
+        raise ValueError("Traffic and counter values must be finite and nonnegative")
     delta = candidate - baseline
     saved = baseline - candidate
     rel = (delta / baseline) if baseline > 0 else None
@@ -90,12 +91,18 @@ def compute_side_delta(baseline: int | float, candidate: int | float) -> dict[st
     }
 
 
+def _optional_delta(baseline: int | None, candidate: int | None) -> dict[str, Any] | None:
+    if baseline is None or candidate is None:
+        return None
+    return compute_side_delta(baseline, candidate)
+
+
 def _validate_comparable_arms(baseline: DeliveryArmAccounting, candidate: DeliveryArmAccounting) -> None:
     if not baseline.complete or not candidate.complete:
         raise ValueError("Cannot compare incomplete delivery arms; reduced delivery never counts as savings")
-    if baseline.undelivered_s > 0.0 or candidate.undelivered_s > 0.0:
-        raise ValueError("Cannot count savings when undelivered duration > 0")
-    if baseline.duplicate_messages > 0 or candidate.duplicate_messages > 0:
+    if baseline.undelivered_s != 0.0 or candidate.undelivered_s != 0.0:
+        raise ValueError("Cannot count savings unless undelivered duration is zero")
+    if baseline.duplicate_messages != 0 or candidate.duplicate_messages != 0:
         raise ValueError("Cannot count savings when duplicate messages occurred")
     if baseline.mode != candidate.mode:
         raise ValueError("Cannot mix different observation modes in one net-traffic delta")
@@ -111,7 +118,11 @@ def compare_delivery_arms(
     *,
     applicable_sample_ratio: float | None = None,
 ) -> dict[str, Any]:
-    """Compute segregated PikPak & Telegram absolute/relative deltas for identical complete delivery scope."""
+    """Compute deltas for identical complete delivery scope.
+
+    Supply applicable_sample_ratio only when extrapolating a measured subset
+    to a broader population. A whole-batch delta already includes fallback files.
+    """
     _validate_comparable_arms(baseline, candidate)
     if applicable_sample_ratio is not None and not 0.0 <= applicable_sample_ratio <= 1.0:
         raise ValueError("applicable_sample_ratio must be in [0.0, 1.0]")
@@ -119,10 +130,10 @@ def compare_delivery_arms(
     pikpak = {
         "source_bytes": compute_side_delta(baseline.pikpak_source_bytes, candidate.pikpak_source_bytes),
         "repeated_bytes": compute_side_delta(baseline.pikpak_repeated_bytes, candidate.pikpak_repeated_bytes),
-        "unused_prefetch_bytes": compute_side_delta(
+        "unused_prefetch_bytes": _optional_delta(
             baseline.pikpak_unused_prefetch_bytes, candidate.pikpak_unused_prefetch_bytes
         ),
-        "proxy_served_bytes": compute_side_delta(baseline.proxy_served_bytes, candidate.proxy_served_bytes),
+        "proxy_served_bytes": _optional_delta(baseline.proxy_served_bytes, candidate.proxy_served_bytes),
     }
     telegram = {
         "upload_requested_bytes": compute_side_delta(
@@ -185,8 +196,9 @@ def compare_delivery_arms(
         "wire_traffic": wire,
         "operational": {
             "elapsed_seconds": compute_side_delta(baseline.elapsed_seconds, candidate.elapsed_seconds),
-            "false_aborts": compute_side_delta(baseline.false_aborts, candidate.false_aborts),
-            "failed_attempts": compute_side_delta(baseline.failed_attempts, candidate.failed_attempts),
+            "false_aborts": _optional_delta(baseline.false_aborts, candidate.false_aborts),
+            "attempts": _optional_delta(baseline.attempts, candidate.attempts),
+            "failed_attempts": _optional_delta(baseline.failed_attempts, candidate.failed_attempts),
             "visible_messages": compute_side_delta(baseline.visible_messages, candidate.visible_messages),
             "manual_interventions": compute_side_delta(baseline.manual_interventions, candidate.manual_interventions),
             "peak_rss_bytes": {
@@ -203,7 +215,7 @@ def compare_delivery_arms(
         "accounting_invariants": {
             "requested_and_confirmed_kept_separate": True,
             "verification_download_segregated": True,
-            "failed_attempts_included": True,
+            "failed_attempts_included": baseline.failed_attempts is not None and candidate.failed_attempts is not None,
         },
     }
 

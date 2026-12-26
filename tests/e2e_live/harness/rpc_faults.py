@@ -124,12 +124,17 @@ class RpcSummary:
     raw_part_wire_retries: int = 0
     raw_part_sent_bytes: int = 0
     raw_part_confirmed_bytes: int = 0
+    raw_part_retransmit_bytes: int = 0
     repair_part_rpcs: int = 0
     repair_part_wire_retries: int = 0
     repair_part_sent_bytes: int = 0
     repair_part_confirmed_bytes: int = 0
+    repair_part_retransmit_bytes: int = 0
     thumb_part_rpcs: int = 0
+    thumb_part_wire_retries: int = 0
     thumb_part_sent_bytes: int = 0
+    thumb_part_confirmed_bytes: int = 0
+    thumb_part_retransmit_bytes: int = 0
     poster_upload_rpcs: int = 0
     assembly_rpcs: int = 0
     assembly_wire_retries: int = 0
@@ -155,6 +160,31 @@ class RpcSummary:
     dropped_responses: int = 0
     interception_points: list[str] = field(default_factory=list)
     server_errors: list[str] = field(default_factory=list)
+
+    @property
+    def upload_requested_bytes(self) -> int:
+        return self.raw_part_sent_bytes + self.repair_part_sent_bytes + self.thumb_part_sent_bytes
+
+    @property
+    def media_confirmed_bytes(self) -> int:
+        """Successful video requests only. Thumbnail acknowledgements are a separate counter."""
+        return self.raw_part_confirmed_bytes + self.repair_part_confirmed_bytes
+
+    @property
+    def upload_retransmit_bytes(self) -> int:
+        return self.raw_part_retransmit_bytes + self.repair_part_retransmit_bytes + self.thumb_part_retransmit_bytes
+
+    @property
+    def wire_retries(self) -> int:
+        return (
+            self.raw_part_wire_retries
+            + self.repair_part_wire_retries
+            + self.thumb_part_wire_retries
+            + self.assembly_wire_retries
+            + self.send_wire_retries
+            + self.edit_wire_retries
+            + self.delete_wire_retries
+        )
 
     def to_public_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -184,7 +214,7 @@ def classify_request(req: Any, *, in_repair: bool = False) -> tuple[str, int | N
             len(inner.bytes or b""),
         )
     if isinstance(inner, functions.upload.SaveFilePartRequest):
-        return "thumb_part", int(inner.file_part), None, len(inner.bytes or b"")
+        return ("repair_part" if in_repair else "thumb_part"), int(inner.file_part), None, len(inner.bytes or b"")
     if isinstance(inner, functions.messages.UploadMediaRequest):
         kind = "poster_upload" if isinstance(inner.media, types.InputMediaUploadedPhoto) else "assembly"
         return kind, None, None, 0
@@ -241,17 +271,15 @@ def _accumulate_part_event(out: RpcSummary, ev: RpcEvent, prefix: str) -> None:
     setattr(out, f"{prefix}_sent_bytes", getattr(out, f"{prefix}_sent_bytes") + ev.payload_bytes)
     if ev.wire_attempt > 1:
         setattr(out, f"{prefix}_wire_retries", getattr(out, f"{prefix}_wire_retries") + 1)
+        setattr(out, f"{prefix}_retransmit_bytes", getattr(out, f"{prefix}_retransmit_bytes") + ev.payload_bytes)
     if ev.server_outcome == "succeeded_on_server":
         setattr(out, f"{prefix}_confirmed_bytes", getattr(out, f"{prefix}_confirmed_bytes") + ev.payload_bytes)
 
 
 def _accumulate_sent_event(out: RpcSummary, ev: RpcEvent) -> None:
     out.total_wire_rpcs += 1
-    if ev.category in ("raw_part", "repair_part"):
+    if ev.category in ("raw_part", "repair_part", "thumb_part"):
         _accumulate_part_event(out, ev, ev.category)
-    elif ev.category == "thumb_part":
-        out.thumb_part_rpcs += 1
-        out.thumb_part_sent_bytes += ev.payload_bytes
     elif ev.category in _RETRYABLE_COUNTER_MAP:
         rpc_attr, retry_attr = _RETRYABLE_COUNTER_MAP[ev.category]
         setattr(out, rpc_attr, getattr(out, rpc_attr) + 1)
@@ -326,7 +354,9 @@ class RpcInterceptor:
         self._seq = 0
         self._logical_seq = 0
         self._logical_attempts: dict[int, int] = {}
-        self._seen_parts: set[tuple[int, int]] = set()
+        # Keep upload IDs private. A retry can be a fresh Telethon call, while a
+        # batch of distinct parts can share a single logical call.
+        self._part_attempts: dict[tuple[str, int, int], list[RpcEvent]] = {}
         self._orig_send: Any = None
         self._orig_call: Any = None
         self._orig_repair: Any = None
@@ -387,20 +417,16 @@ class RpcInterceptor:
         self._tasks.clear()
         self._active = False
 
-    def _next_attempt(self, category: str, req: Any) -> tuple[int, int]:
+    def _next_attempt(self, prior_parts: list[RpcEvent] | None) -> tuple[int, int]:
         op_id = _LOGICAL_OP.get()
-        if op_id:
-            attempt = self._logical_attempts.get(op_id, 0) + 1
-            self._logical_attempts[op_id] = attempt
-            return op_id, attempt
-        self._logical_seq += 1
-        op_id = self._logical_seq
-        if category == "raw_part":
-            key = (int(getattr(req, "file_id", 0)), int(getattr(req, "file_part", -1)))
-            attempt = 2 if key in self._seen_parts else 1
-            self._seen_parts.add(key)
-            return op_id, attempt
-        return op_id, 1
+        if not op_id:
+            self._logical_seq += 1
+            op_id = self._logical_seq
+        if prior_parts is not None:
+            return op_id, 1 + sum(ev.server_outcome != "not_sent" for ev in prior_parts)
+        attempt = self._logical_attempts.get(op_id, 0) + 1
+        self._logical_attempts[op_id] = attempt
+        return op_id, attempt
 
     def _record_result_ids(self, result: Any, event: RpcEvent, peer_id: int | None = None) -> None:
         mids, dids = _extract_server_ids(result)
@@ -580,7 +606,12 @@ class RpcInterceptor:
         peer_id = _extract_request_peer_id(inner)
         channel_role = self._channel_role(peer_id)
         self._seq += 1
-        op_id, attempt = self._next_attempt(category, inner)
+        prior_parts = (
+            self._part_attempts.setdefault((category, int(inner.file_id), part_index), [])
+            if part_index is not None
+            else None
+        )
+        op_id, attempt = self._next_attempt(prior_parts)
         now = time.monotonic()
         if category == "raw_part":
             if self.first_raw_part_mono is None:
@@ -606,6 +637,8 @@ class RpcInterceptor:
             self.send_ids.add(inner.random_id)
             self.peer_send_ids[channel_role].add(inner.random_id)
         self.events.append(event)
+        if prior_parts is not None:
+            prior_parts.append(event)
         if media is not None:
             media.append(event)
         matched = next((rule for rule in self.rules if rule.matches(category, inner)), None)

@@ -22,13 +22,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
+from unittest.mock import patch
 
 from aiohttp import web
 
 from app.config import settings
+from app.core.fmp4_pipe_uploader import ZeroDiskFmp4StreamUploader
 from app.core.pikpak.taxonomy import PikPakArchiveMoveError, PikPakNotFoundError
 from app.core.pipeline.cleanup import PikPakDeleteCleanupStrategy, PikPakStructuredArchiveStrategy
 from app.core.pipeline.engines.pikpak import engine as pikpak_engine_mod
+from app.core.pipeline.engines.pikpak.volume_publish import VolumePublisher
 from app.core.pipeline.interfaces import NotificationStrategy
 from app.core.pipeline.models import PublishBatch, PublishContext, PublishResult
 from app.db import volume_staging
@@ -42,6 +45,7 @@ from .delivery_journal import Trial
 from .range_source import _MIME, _record_span
 from .receipts import inventory_for
 from .round_cleanup import Scope
+from .rpc_faults import RpcInterceptor
 from .target_verify import ExpectedFile, verify_batch, verify_stage_messages
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,59 @@ class MultiFileRangeStats:
             "total_requests": self.total_requests,
             "per_file": {fid: dict(vals) for fid, vals in self.per_file.items()},
         }
+
+
+@dataclass
+class InjectedTelemetry:
+    """Capture plan proofs before settlement and count actual uploader invocations."""
+
+    plans: dict[str, Any] = field(default_factory=dict)
+    proxy: dict[str, dict[str, int]] = field(default_factory=dict)
+    attempts: int = 0
+    failed_attempts: int = 0
+
+    def proxy_total(self, key: str, files: dict[str, Path]) -> int | None:
+        if self.proxy.keys() != files.keys():
+            return None
+        return sum(counters[key] for counters in self.proxy.values())
+
+
+@contextmanager
+def observe_injected_delivery(interceptor: RpcInterceptor):
+    """Join media file IDs privately before the first SaveFilePart RPC."""
+    telemetry = InjectedTelemetry()
+    stream = ZeroDiskFmp4StreamUploader.stream_to_telegram
+    run = VolumePublisher.run
+    close = pikpak_engine_mod.Fmp4SplitChannel.aclose
+
+    async def tracked_stream(uploader: Any, *args: Any, **kwargs: Any) -> Any:
+        interceptor.media_parts.setdefault(int(uploader.file_id), [])
+        telemetry.attempts += 1
+        try:
+            return await stream(uploader, *args, **kwargs)
+        except BaseException:
+            telemetry.failed_attempts += 1
+            raise
+
+    async def tracked_publish(publisher: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await run(publisher, *args, **kwargs)
+        telemetry.plans[publisher.item.item_id] = publisher.plan
+        return result
+
+    async def tracked_close(channel: Any) -> None:
+        proxy = channel.proxy
+        await close(channel)
+        if proxy is not None:
+            counters = telemetry.proxy.setdefault(channel.item.item_id, {"served_B": 0, "unused_B": 0})
+            counters["served_B"] += proxy.bytes_served
+            counters["unused_B"] += proxy.wasted_bytes + proxy.unused_bytes
+
+    with (
+        patch.object(ZeroDiskFmp4StreamUploader, "stream_to_telegram", tracked_stream),
+        patch.object(VolumePublisher, "run", tracked_publish),
+        patch.object(pikpak_engine_mod.Fmp4SplitChannel, "aclose", tracked_close),
+    ):
+        yield telemetry
 
 
 @asynccontextmanager

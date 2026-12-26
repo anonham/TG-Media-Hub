@@ -36,6 +36,10 @@ def feature_env(domain, flags):
     if any(key not in allowed or value not in allowed[key] for key, value in flags.items()):
         raise ValueError("Disallowed experiment switch or value")
     result = dict(flags)
+    if domain in {"recovery", "staging"}:
+        # Keep B/C independent of later rollout defaults, including the layout being budgeted.
+        result.setdefault("PIKPAK_FMP4_SPLIT_FANOUT", "0")
+        result["PIKPAK_FMP4_CONTINUOUS"] = "false"
     if flags.get("PIKPAK_FMP4_STAGING") == "true":
         sender = os.environ.get("E2E_SENDER", "")
         target = env_gate.require_channel(env_gate.target_chat() or "")

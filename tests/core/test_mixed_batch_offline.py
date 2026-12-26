@@ -139,6 +139,10 @@ async def test_e5_switch_off_rollback_compat_offline(offline_batch_samples) -> N
     server, client = _make_dual_client(enforce_refs=True)
 
     async def reconnect() -> FakeTelethonClient:
+        assert settings.PIKPAK_FMP4_SPLIT_FANOUT == 0
+        assert settings.PIKPAK_FMP4_SIZING == settings.PIKPAK_FMP4_EARLY_CLOSE == "off"
+        assert not (settings.PIKPAK_FMP4_CONTINUOUS or settings.PIKPAK_FMP4_REUSE_INPUT)
+        assert not (settings.PIKPAK_FMP4_STAGING or settings.PIKPAK_FMP4_PREFIX_REPAIR)
         return FakeTelethonClient(server, sender_id=SENDER_ID)
 
     rec = await run_e5_switch_off_rollback(
@@ -189,6 +193,19 @@ async def test_e7_combined_switches_ab_comparison_offline(offline_batch_samples)
     )
     summary = build_batch_summary([pub])
     assert summary["passed"] == 1 and summary["total_duplicates"] == 0
+    for arm in pub["comparison_arms"]:
+        stage = pub["stages"][arm["arm"]]
+        counters = stage["proxy_per_file"]
+        assert set(counters) == {"file_mp4", "file_ts", "file_mkv"}
+        assert arm["proxy_served_bytes"] == sum(c["served_B"] for c in counters.values())
+        assert arm["pikpak_unused_prefetch_bytes"] == sum(c["unused_B"] for c in counters.values())
+        assert arm["tg_upload_confirmed_bytes"] == stage["rpc"]["raw_part_confirmed_bytes"] > 0
+    assert all(delta["weighted_overall_benefit"] is None for delta in pub["comparisons"])
+    with pytest.raises(AssertionError, match="missing baseline"):
+        check_batch_scenario({**pub, "comparison_arms": pub["comparison_arms"][:-1]})
+    pub["stages"]["baseline_all_off"]["delivery_scope"]["file_mp4"][0]["end_sec"] -= 1
+    with pytest.raises(AssertionError, match="discontinuous"):
+        check_batch_scenario(pub)
 
 
 def test_traffic_eval_invariants_and_decision_matrix() -> None:
@@ -342,6 +359,8 @@ def test_formal_artifact_helpers_and_docker_server_contract(tmp_path, monkeypatc
 
 
 def test_batch_approval_gate_and_service_comparison_checks(monkeypatch) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.setattr(env_gate, "is_enabled", lambda: True)
     monkeypatch.setenv("E2E_BATCH_APPROVED", "1")
     monkeypatch.setenv("E2E_SENDER", "72")
@@ -353,6 +372,8 @@ def test_batch_approval_gate_and_service_comparison_checks(monkeypatch) -> None:
     with pytest.raises(ValueError, match="Distinct staging channel"):
         round_context.require_approval("batch")
 
+
+def test_batch_comparison_needs_identical_source_scope() -> None:
     arm_a = {
         "arm": "baseline_all_off",
         "task_status": "completed",
@@ -363,7 +384,7 @@ def test_batch_approval_gate_and_service_comparison_checks(monkeypatch) -> None:
         "delivered_map": {"f1": ["1", "2"], "f2": ["1", "2"]},
     }
     arm_b = {**arm_a, "arm": "candidate_recommended"}
-    check_batch_service_comparison([arm_a, arm_b])
+    assert check_batch_service_comparison([arm_a, arm_b]) is False
     with pytest.raises(AssertionError, match="mismatched"):
         check_batch_service_comparison([arm_a, {**arm_b, "delivered_map": {"f1": ["1"]}}])
     with pytest.raises(AssertionError, match="identical remote batch identity"):

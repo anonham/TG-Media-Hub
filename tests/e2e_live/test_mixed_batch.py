@@ -20,6 +20,7 @@ from telethon import TelegramClient
 
 from e2e_live.harness import env_gate
 from e2e_live.harness import tg_reader as tg_reader_mod
+from e2e_live.harness.batch_coverage import load_batch_manifest
 from e2e_live.harness.batch_expectations import check_batch_scenario, check_batch_service_comparison
 from e2e_live.harness.formal_artifact import prepare_nodev_venv, verify_docker_image_archive
 from e2e_live.harness.mixed_batch import (
@@ -80,7 +81,7 @@ async def test_batch_fault_mixed_lifecycle_and_recovery(batch_config, batch_samp
         async def reconnect_sender() -> TelegramClient:
             nonlocal sender
             await tg_reader_mod.bounded_close(sender.disconnect)
-            sender = await open_sender(scratch, cfg, model="tg-hub-batch-sender-restarted")
+            sender = await open_sender(scratch, cfg, model="tg-hub-batch-sender-reconnected")
             senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
             return sender
 
@@ -126,7 +127,7 @@ async def test_batch_fault_global_vs_local_and_rollback(batch_config, batch_samp
         async def reconnect_sender() -> TelegramClient:
             nonlocal sender
             await tg_reader_mod.bounded_close(sender.disconnect)
-            sender = await open_sender(scratch, cfg, model="tg-hub-batch-rollback-restarted")
+            sender = await open_sender(scratch, cfg, model="tg-hub-batch-rollback-reconnected")
             senders.push_async_callback(tg_reader_mod.bounded_close, sender.disconnect)
             return sender
 
@@ -232,7 +233,10 @@ async def test_batch_production_artifact_compare(batch_config) -> None:
     - ``E2E_BATCH_ARTIFACT_MODE=docker`` + ``E2E_BATCH_DOCKER_IMAGE=<ref>``: audits image archive via
       ``scripts/check_production.py`` and runs unmodified candidate container with container RSS sampling.
     - ``E2E_BATCH_ARTIFACT_MODE=nodev_source``: builds/verifies isolated ``--no-dev`` venv and launches ``run.py``.
-    - ``E2E_BATCH_SAMPLES=a.mp4,b.ts``: optional explicit remote basename subset inside ``E2E_LIVE_PIKPAK_REMOTE_DIR``.
+    - ``E2E_BATCH_MANIFEST``: absolute JSON file alongside the approved local synthetic originals.
+    - ``E2E_BATCH_SAMPLES=a.mp4,b.ts``: optional explicit basename subset of that manifest.
+    - ``E2E_BATCH_VERIFY_DOWNLOADS=1`` verifies candidate Documents. Baseline downloads additionally require
+      ``E2E_BATCH_VERIFY_BASELINE_DOWNLOADS=1``. Each unverified arm requires independent manifest volume keys.
     """
     cfg = batch_config
     if cfg.budget.arm_bytes <= 0 or env_gate.capture_mode():
@@ -244,6 +248,16 @@ async def test_batch_production_artifact_compare(batch_config) -> None:
     artifact_mode = os.environ.get("E2E_BATCH_ARTIFACT_MODE", "source").strip().lower() or "source"
     if artifact_mode not in ("source", "nodev_source", "docker"):
         raise ValueError("Invalid E2E_BATCH_ARTIFACT_MODE")
+    raw_samples = os.environ.get("E2E_BATCH_SAMPLES", "").strip()
+    sample_names = [s.strip() for s in raw_samples.split(",")] if raw_samples else None
+    downloads = set()
+    if os.environ.get("E2E_BATCH_VERIFY_DOWNLOADS", "").strip() == "1":
+        downloads.add("candidate_recommended")
+        if os.environ.get("E2E_BATCH_VERIFY_BASELINE_DOWNLOADS", "").strip() == "1":
+            downloads.add("baseline_all_off")
+    manifest = load_batch_manifest(
+        Path(os.environ.get("E2E_BATCH_MANIFEST", "").strip()), sample_names, downloads=downloads
+    )
 
     python_exe: Path | None = None
     image_ref = os.environ.get("E2E_BATCH_DOCKER_IMAGE", "").strip()
@@ -253,15 +267,11 @@ async def test_batch_production_artifact_compare(batch_config) -> None:
     elif artifact_mode == "docker":
         if not image_ref:
             raise ValueError("E2E_BATCH_DOCKER_IMAGE required when E2E_BATCH_ARTIFACT_MODE=docker")
-        tar_path = env_gate.REPO_ROOT / "tests/tmp/candidate_image_audit.tar"
+        tar_path = evidence / "candidate_image_audit.tar"
         try:
             image_digest = verify_docker_image_archive(image_ref, tar_path)
         finally:
             tar_path.unlink(missing_ok=True)
-
-    raw_samples = os.environ.get("E2E_BATCH_SAMPLES", "").strip()
-    sample_names = [s.strip() for s in raw_samples.split(",") if s.strip()] or None
-    verify_dl = os.environ.get("E2E_BATCH_VERIFY_DOWNLOADS", "").strip() == "1"
 
     arms = (
         (
@@ -303,16 +313,17 @@ async def test_batch_production_artifact_compare(batch_config) -> None:
                     flags,
                     evidence,
                     evidence / f"scratch_prod_{name}",
-                    sample_names=sample_names,
+                    manifest=manifest,
+                    sample_names=list(manifest),
                     artifact_mode=artifact_mode,
                     python_exe=python_exe,
                     docker_image_ref=image_ref,
                     docker_image_digest=image_digest,
-                    verify_downloads=verify_dl and idx == len(arms) - 1,
+                    verify_downloads=name in downloads,
                     keep_messages=keep_last and idx == len(arms) - 1,
                 )
             )
-    check_batch_service_comparison(arm_reports)
+    coverage_verified = check_batch_service_comparison(arm_reports)
     write_sanitized_report(
         evidence / "batch_source_comparison.json",
         {
@@ -320,6 +331,7 @@ async def test_batch_production_artifact_compare(batch_config) -> None:
             "artifact_mode": artifact_mode,
             "docker_image_digest": image_digest or None,
             "arms": arm_reports,
+            "delivery_comparison": "verified" if coverage_verified else "unverified",
             "summary": build_batch_summary([], service_arms=arm_reports),
         },
         forbidden_secrets(cfg),

@@ -10,7 +10,6 @@ Runs identical production pipeline and repository logic in both:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import subprocess
 import time
@@ -23,7 +22,7 @@ from unittest.mock import patch
 
 import psutil
 from fastapi import HTTPException
-from telethon import errors
+from telethon import errors, functions
 
 from app.config import settings
 from app.core import fmp4_pipe_uploader as pipe_mod
@@ -43,6 +42,7 @@ from app.models.task import StageAction
 from app.services import pikpak_cleanup_service, private_stage_service
 from app.services.task_lifecycle_service import TaskLifecycleService
 
+from .batch_delivery import e7_fingerprint, expected_batch, plan_scope
 from .delivery_journal import Trial
 from .env_gate import isolated_env
 from .mixed_batch_support import (
@@ -60,12 +60,13 @@ from .mixed_batch_support import (
     make_engine,
     make_remote_file_rows,
     multi_file_range_server,
+    observe_injected_delivery,
     reclaim_all_task_stages,
     snapshot_task_state,
 )
 from .rpc_faults import FaultRule, RpcInterceptor
 from .synthetic_media import generate_synthetic_video
-from .target_verify import ExpectedFile, download_original_document, verify_original_document_bytes
+from .target_verify import download_original_document, verify_original_document_bytes
 from .traffic_eval import DeliveryArmAccounting, compare_delivery_arms
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,8 @@ class BatchScenarioRecord:
     unresolved_items: int = 0
     source_bytes_served: int = 0
     source_repeated_bytes: int = 0
+    proxy_served_bytes: int | None = None
+    proxy_unused_prefetch_bytes: int | None = None
     upload_sent_bytes: int = 0
     upload_confirmed_bytes: int = 0
     verification_download_bytes: int = 0
@@ -198,17 +201,6 @@ def _wrap_stream_volume(hook: Callable[..., Awaitable[Any]]):
 
     with patch.object(vp_mod, "stream_fmp4_volume", wrapped):
         yield
-
-
-def _expected_files_from_task(task_id: str, files: dict[str, Path]) -> dict[str, ExpectedFile]:
-    task = TaskQueueRepository.get_by_id(task_id) or {}
-    hist = (task.get("params") or {}).get("volume_history") or {}
-    out: dict[str, ExpectedFile] = {}
-    for fid, path in files.items():
-        mapping = (hist.get(fid) or {}).get("messages") or {}
-        vol_keys = frozenset(k for k, rec in mapping.items() if rec.get("message"))
-        out[fid] = ExpectedFile(name=path.name, keys=vol_keys, token=None)
-    return out
 
 
 def _create_batch_task(
@@ -393,7 +385,7 @@ async def run_e1_mixed_lifecycle(
     verify_download: bool = False,
 ) -> BatchScenarioRecord:
     """E1: 3-file mixed batch lifecycle — independent settlement, middle gap + staging,
-    restart, missing-only repair with ref refresh, atomic settlement, and cleanup retry.
+    client reconnect, missing-only repair with ref refresh, atomic settlement, and cleanup retry.
     """
     t0 = time.monotonic()
     active_client, read_client = client, reader_client or client
@@ -425,6 +417,7 @@ async def run_e1_mixed_lifecycle(
             bind_all_fmp4_settings(switches),
             bind_batch_client_manager(account_id, lambda: active_client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
             _wrap_stream_volume(stream_hook),
         ):
             with ic:
@@ -443,7 +436,10 @@ async def run_e1_mixed_lifecycle(
             stages["post_fault"] = snapshot_task_state(task_id, cloud=cloud)
             if reconnect_client_fn is not None:
                 active_client = await reconnect_client_fn()
-            stages["post_restart"] = snapshot_task_state(task_id, cloud=cloud)
+            stages["post_reconnect"] = {
+                **snapshot_task_state(task_id, cloud=cloud),
+                "client_reconnected": reconnect_client_fn is not None,
+            }
 
             await TaskLifecycleService.retry_task(task_id, sched=build_stub_scheduler(), missing_only=True)
             TaskQueueRepository.update_status(task_id, "running")
@@ -485,7 +481,7 @@ async def run_e1_mixed_lifecycle(
                 task_id, stage_peer_id, cloud, ic
             )
 
-    expected = _expected_files_from_task(task_id, files)
+    expected = expected_batch("E1", files)
     audit_ok, audits, stage_audit, target_msgs, _stage_msgs = await audit_and_confirm_batch_trial(
         task_id=task_id,
         target_peer_id=target_peer_id,
@@ -528,8 +524,10 @@ async def run_e1_mixed_lifecycle(
         unresolved_items=len([r for r in list_stage_records(task_id) if r.get("pending_cleanup")]),
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         verification_download_bytes=dl_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=peak_rss,
@@ -689,6 +687,7 @@ async def run_e2_edge_deliveries(
             bind_all_fmp4_settings(switches),
             bind_batch_client_manager(account_id, lambda: client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
             _wrap_stream_volume(stream_hook),
         ):
             # Fail final 2/2 directory edit on file_b so file_b finishes Run 1 with unfinished_directories.
@@ -748,7 +747,7 @@ async def run_e2_edge_deliveries(
     checks["unfinished_dir_retry_zero_video_uploads"] = (post_r3.raw_part_rpcs - pre_r3.raw_part_rpcs) == 0
     checks["unknown_receipt_reconciled_zero_dup"] = (post_r3.target_send_rpcs - pre_r3.target_send_rpcs) == 0
 
-    expected = _expected_files_from_task(task_id, files)
+    expected = expected_batch("E2", files)
     audit_ok, audits, stage_audit, _tmsgs, _smsgs = await audit_and_confirm_batch_trial(
         task_id=task_id,
         target_peer_id=target_peer_id,
@@ -783,8 +782,10 @@ async def run_e2_edge_deliveries(
         unresolved_items=0,
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=_sample_process_rss_bytes(),
         elapsed_seconds=round(time.monotonic() - t0, 3),
@@ -858,6 +859,7 @@ async def run_e3_cancel_and_incomplete(
             bind_all_fmp4_settings(switches),
             bind_batch_client_manager(account_id, lambda: client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
             _wrap_stream_volume(stream_hook),
         ):
             with ic:
@@ -906,7 +908,7 @@ async def run_e3_cancel_and_incomplete(
     checks["post_cancel_retry_skipped_settled_file"] = all(fid != "file_ok" for fid, _ in retry_streams)
     checks["post_cancel_retry_skipped_delivered_vol"] = ("file_mid", "1") not in retry_streams
 
-    expected = _expected_files_from_task(task_id, files)
+    expected = expected_batch("E3", files)
     audit_ok, audits, stage_audit, _tmsgs, _smsgs = await audit_and_confirm_batch_trial(
         task_id=task_id,
         target_peer_id=target_peer_id,
@@ -939,8 +941,10 @@ async def run_e3_cancel_and_incomplete(
         unresolved_items=0,
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=_sample_process_rss_bytes(),
         elapsed_seconds=round(time.monotonic() - t0, 3),
@@ -1037,7 +1041,7 @@ async def _run_e4_single_global_fault(
         read_client=read_client,
         target_wm=cur_twm,
         stage_wm=cur_swm,
-        expected_files=_expected_files_from_task(g_tid, files),
+        expected_files=expected_batch("E4", files),
         trial=g_trial,
     )
 
@@ -1082,6 +1086,7 @@ async def run_e4_local_vs_global(
             bind_all_fmp4_settings(switches),
             bind_batch_client_manager(account_id, lambda: client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
         ):
             # Part A: Local volume failure -> file_later still succeeds!
             cur_twm = await _current_wm(read_client, target_peer_id, target_wm)
@@ -1141,7 +1146,7 @@ async def run_e4_local_vs_global(
                 read_client=read_client,
                 target_wm=cur_twm,
                 stage_wm=cur_swm,
-                expected_files=_expected_files_from_task(local_tid, files),
+                expected_files=expected_batch("E4", files),
                 trial=local_trial,
             )
 
@@ -1193,8 +1198,10 @@ async def run_e4_local_vs_global(
         unresolved_items=0,
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=_sample_process_rss_bytes(),
         elapsed_seconds=round(time.monotonic() - t0, 3),
@@ -1209,6 +1216,43 @@ async def _current_wm(read_client: Any, peer_id: int, fallback: int) -> int:
     return int(msgs[0].id) if msgs and getattr(msgs[0], "id", 0) else fallback
 
 
+def _same_early_boundaries(saved: dict[str, Any], recovered: dict[str, Any]) -> bool:
+    before = {v["key"]: v["boundary"] for v in saved["volumes"] if v.get("boundary")}
+    after = {v["key"]: v["boundary"] for v in recovered["volumes"] if v.get("boundary")}
+    return before.keys() == {"1.1", "1.2"} and before == after
+
+
+def _all_switches_off() -> bool:
+    return (
+        settings.PIKPAK_FMP4_SPLIT_FANOUT == 0
+        and settings.PIKPAK_FMP4_SIZING == "off"
+        and settings.PIKPAK_FMP4_EARLY_CLOSE == "off"
+        and not settings.PIKPAK_FMP4_CONTINUOUS
+        and not settings.PIKPAK_FMP4_REUSE_INPUT
+        and not settings.PIKPAK_FMP4_PREFIX_REPAIR
+        and not settings.PIKPAK_FMP4_STAGING
+    )
+
+
+def _e5_recovery_checks(
+    saved: dict[str, Any],
+    recovered: dict[str, Any],
+    streams: list[tuple[str, str, bool]],
+) -> dict[str, bool]:
+    """Confirm the saved split, exact boundaries and per-volume fallback after rollback."""
+    return {
+        "saved_early_close_boundary_verified": (
+            saved["file_ts"]["identity"].get("early_version") == 1
+            and _same_early_boundaries(saved["file_ts"], recovered["file_ts"])
+        ),
+        "saved_continuous_plan_recovered_per_vol": (
+            saved["file_ts"]["identity"].get("continuous_version") == 1
+            and [(key, cont) for fid, key, cont in streams if fid == "file_ts"] == [("1.2", False)]
+        ),
+        "saved_v2_fanout_recovered": saved["file_mp4"].get("fanout") == recovered["file_mp4"].get("fanout") == 3,
+    }
+
+
 async def _run_e5_phase2_all_off(
     *,
     task_id: str,
@@ -1221,17 +1265,11 @@ async def _run_e5_phase2_all_off(
     threshold: int,
     ic: RpcInterceptor,
     stage_sends_before_off: int,
+    held_ids: set[int],
     checks: dict[str, bool],
 ) -> set[int]:
-    checks["all_switches_disabled_before_restart"] = (
-        settings.PIKPAK_FMP4_SPLIT_FANOUT == 0
-        and settings.PIKPAK_FMP4_SIZING == "off"
-        and settings.PIKPAK_FMP4_EARLY_CLOSE == "off"
-        and not settings.PIKPAK_FMP4_CONTINUOUS
-        and not settings.PIKPAK_FMP4_REUSE_INPUT
-        and not settings.PIKPAK_FMP4_PREFIX_REPAIR
-        and not settings.PIKPAK_FMP4_STAGING
-    )
+    if not _all_switches_off():
+        raise AssertionError("E5: recovery requires all switches off after reconnect")
     await TaskLifecycleService.retry_task(task_id, sched=build_stub_scheduler(), missing_only=False)
     TaskQueueRepository.update_status(task_id, "running")
     pre_asm_2a = ic.summary().assembly_rpcs
@@ -1253,7 +1291,9 @@ async def _run_e5_phase2_all_off(
     mp4_plan_2a = (t_2a.get("params") or {}).get("volume_plans", {}).get("file_mp4", {})
     v_12 = next(v for v in mp4_plan_2a["volumes"] if v["key"] == "1.2")
     v_2 = next(v for v in mp4_plan_2a["volumes"] if v["key"] == "2")
-    checks["late_receipt_reconciled"] = bool(v_2.get("message")) and not v_2.get("pending")
+    checks["late_receipt_reconciled"] = (
+        checks["pending_before_reconnect"] and bool(v_2.get("message")) and not v_2.get("pending")
+    )
     held_no_auto = bool(v_12.get("assembly")) and (post_asm_2a == pre_asm_2a)
     released = TaskQueueRepository.release_assembly(task_id, "file_mp4", "1.2", t_2a["updated_at"])
     checks["saved_assembly_held_and_released"] = held_no_auto and released
@@ -1284,11 +1324,13 @@ async def _run_e5_phase2_all_off(
             cleanup_strategy=DisposablePikPakCloud(list(files)).make_archive_strategy(),
             auto_cleanup_mode="none",
         )
-    refreshed_after_off = any(int(r.get("refreshes") or 0) >= 1 for r in list_stage_records(task_id))
+    refreshed_after_off = any(r["source"] in held_ids and r["refreshes"] >= 1 for r in list_stage_records(task_id))
     ic.rules.clear()
     with ic:
         reclaimed_ids = await reclaim_all_task_stages(task_id)
-    checks["saved_stage_refreshed_and_reclaimed"] = refreshed_after_off and len(reclaimed_ids) >= 1
+    checks["saved_stage_refreshed_and_reclaimed"] = (
+        refreshed_after_off and len(held_ids) == 2 and reclaimed_ids == held_ids
+    )
     checks["zero_new_stage_posts_after_disable"] = ic.summary().stage_send_rpcs == stage_sends_before_off
     return reclaimed_ids
 
@@ -1308,6 +1350,8 @@ def _make_e5_stream_hook(state: dict[str, Any], ts_size: int, threshold: int) ->
             elif fid == "file_mp4" and vkey == "1.3" and not state["mp4_13_fail"]:
                 state["mp4_13_fail"] = True
                 raise PikPakPublishRetryableError("transient", "e5 hold mp4 1.3")
+        else:
+            state["recovery_streams"].append((fid, vkey, kwargs.get("continuous") is not None))
         return await orig(*args, **kwargs)
 
     return stream_hook
@@ -1329,7 +1373,7 @@ async def run_e5_switch_off_rollback(
 ) -> BatchScenarioRecord:
     """E5: Save v2 fanout=3, early-close boundary, continuous plan, private staging,
     assembly checkpoint, and unknown receipt with all switches ON; then disable ALL 7
-    experimental switches, reconnect/restart, and prove complete recovery + zero new stage posts.
+    experimental switches, reconnect the client, and prove complete recovery + zero new stage posts.
     """
     t0 = time.monotonic()
     active_client = client
@@ -1368,6 +1412,7 @@ async def run_e5_switch_off_rollback(
         "ts_12_fail": False,
         "mp4_v1_split": False,
         "mp4_13_fail": False,
+        "recovery_streams": [],
     }
     stages: dict[str, Any] = {"pre_fault": snapshot_task_state(task_id)}
     checks: dict[str, bool] = {}
@@ -1377,6 +1422,7 @@ async def run_e5_switch_off_rollback(
         with (
             bind_batch_client_manager(account_id, lambda: active_client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
             _wrap_stream_volume(stream_hook),
         ):
             # Phase 1: ALL experimental switches ON.
@@ -1403,7 +1449,9 @@ async def run_e5_switch_off_rollback(
                         category="readback",
                         action="fail_before_send",
                         only_peer_id=target_peer_id,
-                        match_calls=(1, 2),
+                        # Directory cards are read back earlier via GetMessages.
+                        # Only suppress reconciliation of the dropped send receipt.
+                        only_request_types=(functions.messages.GetHistoryRequest,),
                         label="e5_defer_reconcile_mp4_v2",
                     ),
                 ]
@@ -1423,21 +1471,22 @@ async def run_e5_switch_off_rollback(
                 )
             stages["post_phase1_all_on"] = snapshot_task_state(task_id)
             p1_plans = ((TaskQueueRepository.get_by_id(task_id) or {}).get("params") or {}).get("volume_plans") or {}
-            checks["saved_early_close_boundary_verified"] = p1_plans["file_ts"]["identity"].get(
-                "early_version"
-            ) == 1 and any("boundary" in v for v in p1_plans["file_ts"]["volumes"])
-            checks["saved_continuous_plan_recovered_per_vol"] = (
-                p1_plans["file_ts"]["identity"].get("continuous_version") == 1
+            saved_scope = plan_scope("E5", p1_plans, settled=False)
+            stages["post_phase1_all_on"]["delivery_scope"] = saved_scope
+            checks["pending_before_reconnect"] = any(
+                v["key"] == "2" and v.get("pending") for v in p1_plans["file_mp4"]["volumes"]
             )
-            checks["saved_v2_fanout_recovered"] = p1_plans["file_mp4"].get("fanout") == 3
+            held_ids = {r["source"] for r in list_stage_records(task_id) if r["phase"] == "held"}
             stage_sends_before_off = ic.summary().stage_send_rpcs
 
             # Phase 2: Turn ALL experimental switches OFF and reconnect!
             state["phase"] = 2
-            if reconnect_client_fn is not None:
-                active_client = await reconnect_client_fn()
             ic.rules.clear()
             with bind_all_fmp4_settings(all_off):
+                if reconnect_client_fn is None or not _all_switches_off():
+                    raise AssertionError("E5: must disable all switches before reconnecting the client")
+                active_client = await reconnect_client_fn()
+                checks["all_switches_disabled_before_reconnect"] = True
                 e5_reclaimed_ids = await _run_e5_phase2_all_off(
                     task_id=task_id,
                     files=files,
@@ -1449,11 +1498,14 @@ async def run_e5_switch_off_rollback(
                     threshold=threshold,
                     ic=ic,
                     stage_sends_before_off=stage_sends_before_off,
+                    held_ids=held_ids,
                     checks=checks,
                 )
             stages["post_phase2_all_off"] = snapshot_task_state(task_id)
+            stages["post_phase2_all_off"]["delivery_scope"] = plan_scope("E5", telemetry.plans)
+            checks.update(_e5_recovery_checks(p1_plans, telemetry.plans, state["recovery_streams"]))
 
-    expected = _expected_files_from_task(task_id, files)
+    expected = expected_batch("E5", files)
     hist_e5 = ((TaskQueueRepository.get_by_id(task_id) or {}).get("params") or {}).get("volume_history") or {}
     mp4_msgs = (hist_e5.get("file_mp4") or {}).get("messages") or {}
     e5_repaired = {
@@ -1493,8 +1545,10 @@ async def run_e5_switch_off_rollback(
         unresolved_items=len([r for r in list_stage_records(task_id) if r.get("pending_cleanup")]),
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=_sample_process_rss_bytes(),
         elapsed_seconds=round(time.monotonic() - t0, 3),
@@ -1604,7 +1658,7 @@ async def _run_e6_single_mode(
         read_client=read_client,
         target_wm=cur_twm,
         stage_wm=cur_swm,
-        expected_files=_expected_files_from_task(tid, files),
+        expected_files=expected_batch("E6", files),
         trial=m_trial,
     )
 
@@ -1642,6 +1696,7 @@ async def run_e6_cleanup_retry_modes(
             bind_all_fmp4_settings(switches),
             bind_batch_client_manager(account_id, lambda: client),
             _patch_forced_cuts(cuts),
+            observe_injected_delivery(ic) as telemetry,
         ):
             for mode in ("archive", "delete"):
                 await _run_e6_single_mode(
@@ -1683,14 +1738,20 @@ async def run_e6_cleanup_retry_modes(
         unresolved_items=0,
         source_bytes_served=range_stats.total_served_bytes,
         source_repeated_bytes=range_stats.total_repeated_bytes,
-        upload_sent_bytes=int(rpc_summary.raw_part_sent_bytes + rpc_summary.thumb_part_sent_bytes),
-        upload_confirmed_bytes=int(rpc_summary.raw_part_confirmed_bytes),
+        proxy_served_bytes=telemetry.proxy_total("served_B", files),
+        proxy_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+        upload_sent_bytes=rpc_summary.upload_requested_bytes,
+        upload_confirmed_bytes=rpc_summary.media_confirmed_bytes,
         wire_bytes=None,
         sampled_peak_rss_bytes=_sample_process_rss_bytes(),
         elapsed_seconds=round(time.monotonic() - t0, 3),
         rpc=rpc_summary.to_public_dict(),
         outcome="pass" if all(checks.values()) else "fail",
     )
+
+
+def _measured_total(counters: list[int | None]) -> int | None:
+    return None if None in counters else sum(n for n in counters if n is not None)
 
 
 async def run_e7_combined_comparison(
@@ -1720,7 +1781,6 @@ async def run_e7_combined_comparison(
         "file_mkv": samples["mkv_ac3"],
     }
     shas = {fid: file_sha256(p) for fid, p in files.items()}
-    fingerprint = hashlib.sha256("|".join(f"{fid}:{shas[fid]}" for fid in sorted(files)).encode("utf-8")).hexdigest()
     threshold = int(min(p.stat().st_size for p in files.values()) * 0.65)
     cuts = {fid: [0.0, 4.0, 8.0, 12.0] for fid in files}
 
@@ -1738,10 +1798,6 @@ async def run_e7_combined_comparison(
 
     arms_accounting: list[DeliveryArmAccounting] = []
     stages: dict[str, Any] = {}
-    total_src = 0
-    total_rep = 0
-    total_sent = 0
-    total_ack = 0
 
     for arm_name, sw in arm_profiles:
         cur_twm = await _current_wm(read_client, target_peer_id, target_wm)
@@ -1770,6 +1826,7 @@ async def run_e7_combined_comparison(
                 bind_all_fmp4_settings(sw),
                 bind_batch_client_manager(account_id, lambda: client),
                 _patch_forced_cuts(cuts),
+                observe_injected_delivery(ic) as telemetry,
                 patch.object(asyncio, "create_subprocess_exec", count_ffmpeg),
                 ic,
             ):
@@ -1786,7 +1843,11 @@ async def run_e7_combined_comparison(
                     auto_cleanup_mode="none",
                 )
         arm_elapsed = round(time.monotonic() - arm_t0, 3)
-        expected = _expected_files_from_task(tid, files)
+        scope = plan_scope("E7", telemetry.plans)
+        settled = snapshot_task_state(tid)
+        if settled["task_status"] != "completed" or set(settled["settled_files"]) != files.keys():
+            raise AssertionError(f"E7: incomplete settlement for {arm_name}")
+        expected = expected_batch("E7", files)
         audit_ok, audits, _stage_audit, _tmsgs, _smsgs = await audit_and_confirm_batch_trial(
             task_id=tid,
             target_peer_id=target_peer_id,
@@ -1808,45 +1869,42 @@ async def run_e7_combined_comparison(
             switches=sw.to_public_dict(),
             sample_count=len(files),
             complete=audit_ok,
-            delivery_fingerprint=fingerprint,
+            delivery_fingerprint=e7_fingerprint(shas, scope),
             undelivered_s=0.0,
             pikpak_source_bytes=range_stats.total_served_bytes,
             pikpak_repeated_bytes=range_stats.total_repeated_bytes,
-            pikpak_unused_prefetch_bytes=0,
-            proxy_served_bytes=range_stats.total_served_bytes,
-            tg_upload_requested_bytes=int(rpc_sum.raw_part_sent_bytes + rpc_sum.thumb_part_sent_bytes),
-            tg_upload_confirmed_bytes=int(rpc_sum.raw_part_confirmed_bytes),
-            tg_retransmit_bytes=max(0, int(rpc_sum.raw_part_sent_bytes - rpc_sum.raw_part_confirmed_bytes)),
-            tg_repair_bytes=int(rpc_sum.repair_part_sent_bytes),
-            tg_extra_rpcs=int(rpc_sum.raw_part_wire_retries + rpc_sum.send_wire_retries),
+            pikpak_unused_prefetch_bytes=telemetry.proxy_total("unused_B", files),
+            proxy_served_bytes=telemetry.proxy_total("served_B", files),
+            tg_upload_requested_bytes=rpc_sum.upload_requested_bytes,
+            tg_upload_confirmed_bytes=rpc_sum.media_confirmed_bytes,
+            tg_retransmit_bytes=rpc_sum.upload_retransmit_bytes,
+            tg_repair_bytes=rpc_sum.repair_part_sent_bytes,
+            tg_extra_rpcs=rpc_sum.wire_retries,
             verification_download_bytes=0,
             wire_bytes=None,
             elapsed_seconds=arm_elapsed,
-            false_aborts=0,
-            attempts=ffmpeg_starts,
-            failed_attempts=0,
+            attempts=telemetry.attempts,
+            failed_attempts=telemetry.failed_attempts,
             visible_messages=sum(a["visible_messages"] for a in audits),
             duplicate_messages=sum(a["duplicate_count"] for a in audits),
             manual_interventions=0,
             peak_rss_bytes=_sample_process_rss_bytes(),
-            notes=[f"ffmpeg_starts={ffmpeg_starts}", f"per_file_served={range_stats.to_public_dict()['per_file']}"],
+            notes=["Audited receipts and planned spans only. Original documents were not downloaded."],
         )
         arms_accounting.append(arm_acc)
         stages[arm_name] = {
+            "task_status": settled["task_status"],
+            "delivery_scope": scope,
+            "source_sha256": shas,
+            "proxy_per_file": telemetry.proxy,
+            "rpc": rpc_sum.to_public_dict(),
             "ffmpeg_starts": ffmpeg_starts,
             "range_stats": range_stats.to_public_dict(),
             "visible_messages": arm_acc.visible_messages,
         }
-        total_src += arm_acc.pikpak_source_bytes
-        total_rep += arm_acc.pikpak_repeated_bytes
-        total_sent += arm_acc.tg_upload_requested_bytes
-        total_ack += arm_acc.tg_upload_confirmed_bytes
 
     baseline = arms_accounting[0]
-    comparisons = [
-        compare_delivery_arms(baseline, cand, applicable_sample_ratio=round(1.0 / len(files), 4))
-        for cand in arms_accounting[1:]
-    ]
+    comparisons = [compare_delivery_arms(baseline, cand) for cand in arms_accounting[1:]]
     return BatchScenarioRecord(
         scenario_id="E7_combined_switches_ab_comparison",
         group="combined_comparison",
@@ -1863,10 +1921,12 @@ async def run_e7_combined_comparison(
         target_duplicate_count=sum(a.duplicate_messages for a in arms_accounting),
         stage_residual_messages=0,
         unresolved_items=0,
-        source_bytes_served=total_src,
-        source_repeated_bytes=total_rep,
-        upload_sent_bytes=total_sent,
-        upload_confirmed_bytes=total_ack,
+        source_bytes_served=sum(a.pikpak_source_bytes for a in arms_accounting),
+        source_repeated_bytes=sum(a.pikpak_repeated_bytes for a in arms_accounting),
+        proxy_served_bytes=_measured_total([a.proxy_served_bytes for a in arms_accounting]),
+        proxy_unused_prefetch_bytes=_measured_total([a.pikpak_unused_prefetch_bytes for a in arms_accounting]),
+        upload_sent_bytes=sum(a.tg_upload_requested_bytes for a in arms_accounting),
+        upload_confirmed_bytes=sum(a.tg_upload_confirmed_bytes for a in arms_accounting),
         wire_bytes=None,
         sampled_peak_rss_bytes=max((a.peak_rss_bytes or 0) for a in arms_accounting),
         elapsed_seconds=round(time.monotonic() - t0, 3),

@@ -74,8 +74,8 @@ async def probe_keyframe_before(url: str, low: float, high: float, *, timeout_s:
     raises ``TimeoutError`` / ``OSError`` on transient transport errors and ``UnsafeCut``
     when the window contains no verifiable keyframe.
     """
-    if high <= low:
-        return None
+    if high < low:
+        raise UnsafeCut("盲切边界关键帧探测区间无效")
     try:
         async with asyncio.timeout(timeout_s):
             header = await _probe(url, "-show_entries", "format=start_time")

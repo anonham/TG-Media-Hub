@@ -265,7 +265,7 @@ class Replay:
         cap = len(self.data) // 2 if self.scenario == "early" else len(self.data) * 2
         return await self.case.engine._publish_fmp4_split_item(self.case.client, item, cap, ctx)
 
-    async def run(self, data):
+    async def run(self, data, *, expect_gap=False):
         self.data = data
         app = web.Application()
         app.router.add_get("/{link}", self.serve)
@@ -293,6 +293,8 @@ class Replay:
                 self.case.ctx.volume_repair = params()["volume_repair"]
                 self.case.ctx.repair_id = params()["volume_repair_id"]
             result = await self.publish()
+            if expect_gap:
+                return result
             assert len(result.message_ids) == 3 and not result.missing_volumes
             self.message_ids = result.message_ids
             if self.scenario == "cancel":
@@ -302,6 +304,7 @@ class Replay:
             count = len(self.proxies), len(self.case.client.requests)
             assert (await self.publish()).message_ids == result.message_ids
             assert count == (len(self.proxies), len(self.case.client.requests))
+            return result
 
     def delivered_files(self):
         messages = self.case.client.messages
@@ -595,9 +598,10 @@ async def test_blind_join_probe_unsafe_cut_records_gap_cleanly(queue_case, tmp_p
 
     monkeypatch.setattr(vp_mod, "probe_keyframe_before", always_unsafe)
     fail_replay = Replay(queue_case, monkeypatch, ".ts", False, "blind")
-    with pytest.raises(AssertionError):
-        await fail_replay.run(data)
+    result = await fail_replay.run(data, expect_gap=True)
     plan_nodes = nodes()
+    assert "1" in result.missing_volumes
+    assert set(result.missing_volumes) == {key for key, node in plan_nodes.items() if node.get("gap")}
     assert plan_nodes["1"].get("gap") and not plan_nodes["1"].get("message")
 
 

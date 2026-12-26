@@ -678,8 +678,10 @@ async def _isolated_batch_server(
 ):
     if not flags or env_gate.capture_mode() or cfg.budget.arm_bytes <= 0:
         raise ValueError("Explicit, uninstrumented service arm required")
-    with scratch_env.managed_scratch(scratch_root, cfg["target"], seed_pikpak=True) as scratch:
-        reader = tg_reader_mod.TgReader(scratch / "reader.session", cfg["api_id"], cfg["api_hash"])
+    with scratch_env.managed_scratch(
+        scratch_root, cfg["target"], seed_pikpak=True, separate_reader=artifact_mode == "docker"
+    ) as scratch:
+        reader = tg_reader_mod.TgReader(scratch_env.reader_session(scratch), cfg["api_id"], cfg["api_hash"])
         port = server_proc.find_free_port(host)
         server: Any
         if artifact_mode == "docker":

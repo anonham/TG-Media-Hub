@@ -6,7 +6,7 @@
 
 ## 1. 推荐部署方式：Docker Compose
 
-PikPak 分卷发布请保留同一份 SQLite 数据库和原发送账号。经 `#85`/`#105` 真实验收与用户确认（方案 A），生产默认启用两项低风险且具备明确收益的能力：**`PIKPAK_FMP4_SPLIT_FANOUT=3`**（新建队列 fMP4 计划采用 v2 多子卷布局，首次局部切分 3 份）与 **`PIKPAK_FMP4_CONTINUOUS=true`**（仅对分页代理下的无音轨闭合 GOP H.264 TS 共享单次 FFmpeg 顺读会话；带音轨 TS、MP4、MKV 等不匹配布局自动安全回退原逐卷路径）。在 `--no-dev` 纯生产依赖隔离环境的 3 样本对照中，方案 A 峰值进程 RSS 约 `203 MiB`（相对全关基线 `199 MiB` 增量约 `+4.3 MB` / `+2.1%`），无音轨 TS 代理重复读取下降 `61.54%`（FFmpeg 启动 `3 → 1`）。
+PikPak 分卷发布请保留同一份 SQLite 数据库和原发送账号。方案 A 默认启用两项能力。**`PIKPAK_FMP4_SPLIT_FANOUT=3`**（新建队列 fMP4 计划采用 v2 多子卷布局，首次局部切分 3 份）与 **`PIKPAK_FMP4_CONTINUOUS=true`**（仅对分页代理下的无音轨闭合 GOP H.264 TS 共享单次 FFmpeg 顺读会话；带音轨 TS、MP4、MKV 等不匹配布局自动安全回退原逐卷路径）。在 `--no-dev` 纯生产依赖隔离环境的 3 样本对照中，方案 A 峰值进程 RSS 约 `203 MiB`（相对全关基线 `199 MiB` 增量约 `+4.3 MB` / `+2.1%`），无音轨 TS 本地代理服务字节下降 `61.54%`（FFmpeg 启动 `3 → 1`），该样本的 PikPak 源读未变。两组均未触发子卷切分，只有候选组下载验片。
 
 其余五项开关维持保守默认值：`PIKPAK_FMP4_SIZING=observe`（仅记录卷数建议，不发起额外探测，未在自然长时慢流获实证前不默认 `apply`）、`PIKPAK_FMP4_EARLY_CLOSE=off`（未在自然慢流触发前保持关闭）、`PIKPAK_FMP4_REUSE_INPUT=false`、`PIKPAK_FMP4_PREFIX_REPAIR=false`（受限于 `#102` 尚未收集自然缺块/长等待实证，维持关闭）以及 `PIKPAK_FMP4_STAGING=false`（仅作显式可选能力，永不默认启用）。部署时按锁文件安装 `psutil`，供进程内存采样使用。
 

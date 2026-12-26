@@ -327,6 +327,9 @@ def test_formal_artifact_helpers_and_docker_server_contract(tmp_path, monkeypatc
 
     scratch = tmp_path / "scratch"
     scratch_env.new_database(scratch)
+    monkeypatch.setattr(formal_artifact, "_local_docker_env", lambda: {"DOCKER_HOST": "unix:///fake"})
+    monkeypatch.setattr(formal_artifact, "_prepare_mount", lambda *_args: None)
+    monkeypatch.setattr(formal_artifact.evidence, "replace_record", lambda path, record: path.touch())
     calls: list[list[str]] = []
 
     def fake_run(cmd, **_kw):
@@ -335,7 +338,7 @@ def test_formal_artifact_helpers_and_docker_server_contract(tmp_path, monkeypatc
             return NS(returncode=0, stdout="210.0MiB / 1.5GiB\n", stderr="")
         if cmd[:2] == ["docker", "logs"]:
             return NS(returncode=0, stdout=b"fMP4 proxy source_B=10 ranges=1\n", stderr=b"")
-        return NS(returncode=0, stdout="container-id\n", stderr="")
+        return NS(returncode=0, stdout="b" * 64 if cmd[1] == "create" else "", stderr="")
 
     with patch.object(subprocess, "run", side_effect=fake_run):
         srv = formal_artifact.DockerCandidateServer(
@@ -353,7 +356,9 @@ def test_formal_artifact_helpers_and_docker_server_contract(tmp_path, monkeypatc
         assert srv.peak_rss_bytes == 210 * 1024**2
         assert "fMP4 proxy" in srv.log_path.read_text(encoding="utf-8")
         run_cmd = calls[0]
-        assert run_cmd[:3] == ["docker", "run", "-d"]
+        assert run_cmd[:3] == ["docker", "create", "--pull=never"]
+        assert run_cmd[-1] == "sha256:" + "a" * 64
+        assert calls[1] == ["docker", "start", "b" * 64]
         assert "127.0.0.1:18500:8500" in run_cmd
         assert "no-new-privileges:true" in run_cmd
 

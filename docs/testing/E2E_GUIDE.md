@@ -90,7 +90,9 @@ Telegram 恢复（#102）已提供受控实测套件 `tests/e2e_live/test_telegr
 
 动态分卷、提前收卷、连续顺读与播放质量（#104）已提供受控实测套件 `tests/e2e_live/test_volumes_acceptance.py`（需显式 `E2E_LIVE=1`、`E2E_VOLUMES_APPROVED=1` 与 `--e2e-config`）与离线全栈回归 `tests/core/test_volumes_acceptance_offline.py`。未注入源码服务对照（支持 `volumes.ts` 与 `volumes-audio.ts` 双样本）与故障注入矩阵（D1–D12）分列记录源读、代理服务字节、上传确认、早收命中、连续顺读、原件 `ffprobe`/`ffmpeg -xerror` 拖动及音轨覆盖，并与 H-01/H-02/H-03 实机客户端抽测互补。
 
-混合批次综合故障演练、正式产物复验与逐项启用决策（#105）已提供受控实测套件 `tests/e2e_live/test_mixed_batch.py`（需显式 `E2E_LIVE=1`、`E2E_BATCH_APPROVED=1`、`--e2e-config` 与双独立私密频道，支持 `E2E_BATCH_ARTIFACT_MODE=nodev_source|docker|source`、`E2E_BATCH_SAMPLES` 与 `E2E_BATCH_VERIFY_DOWNLOADS=1`）及离线全栈回归 `tests/core/test_mixed_batch_offline.py`。经授权的 Track 2 综合演练（E1–E7 全部通过，0 重复消息、0 暂存残留、0 未决项）与 Track 1 `--no-dev` 纯生产依赖隔离对照（3 个真实 PikPak 样本，8/8 分卷全量原件回下验证通过，含 `volumes-audio.ts` 32.000s 完整音轨覆盖；注：Docker 镜像 `--image-tar` 实机未在本轮执行，NIC 链路 `wire_bytes=null` 未采集）已完成净流量评估与逐项决策，获准采用方案 A 默认启用 `PIKPAK_FMP4_SPLIT_FANOUT=3` 与 `PIKPAK_FMP4_CONTINUOUS=true`，其余五项开关维持保守默认值（`SIZING=observe`、`EARLY_CLOSE=off`、`REUSE_INPUT=false`、`PREFIX_REPAIR=false`、`STAGING=false`）。详细数据与未覆盖缺口见 [混合批次验收说明](../../tests/e2e_live/README.md)。
+#105 的混合批次套件见 `tests/e2e_live/test_mixed_batch.py`。真实运行需逐轮授权、`E2E_LIVE=1`、`E2E_BATCH_APPROVED=1`、`--e2e-config` 和双独立私密频道。Track 1 还需 `E2E_BATCH_MANIFEST` 指向附有合成原件的本地清单，基线与候选组下载分开授权。新规则只经离线验证。详见[混合批次验收说明](../../tests/e2e_live/README.md#track-1-样本与下载范围)。
+
+历史 Track 1 的两组各有 8 卷回执，只有候选组下载了全部原件。无音轨 TS 的本地代理服务量下降 61.54%，该文件的 PikPak 源读未变。未验证两组内容等价、Docker 镜像和网卡流量。Track 2 的 E1–E7 场景断言通过，E-G2 自动清理停止，后续按账本清理才确认双频道零残留。E1、E5 仅覆盖同进程内客户端重连。方案 A 的两个默认开关与其余五项设置保持不变。
 
 ### 2.3 测试沙箱隔离红线
 测试套件由 `tests/conftest.py` 严格沙箱化：全量运行 `uv run pytest` 后，`data/` 与根目录不得产生任何新增的 `.session`、`.db`、`-wal` 或临时下载文件。

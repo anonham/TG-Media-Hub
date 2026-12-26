@@ -737,7 +737,13 @@ async def run_streaming_fmp4_scenario(
     trial: Trial | None = None,
 ) -> tuple[ScenarioRecord, str]:
     """Run real VolumePublisher + ZeroDiskFmp4StreamUploader against loopback synthetic media."""
-    orig_flags = (settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING)
+    orig_flags = (
+        settings.PIKPAK_FMP4_PREFIX_REPAIR,
+        settings.PIKPAK_FMP4_REUSE_INPUT,
+        settings.PIKPAK_FMP4_STAGING,
+        settings.PIKPAK_FMP4_SPLIT_FANOUT,
+        settings.PIKPAK_FMP4_CONTINUOUS,
+    )
     state = _StreamRunState()
     t0 = time.monotonic()
     orig_plan_volumes = fmp4_mod.Fmp4SplitChannel.plan_volumes
@@ -745,6 +751,8 @@ async def run_streaming_fmp4_scenario(
         settings.PIKPAK_FMP4_PREFIX_REPAIR = prefix_repair
         settings.PIKPAK_FMP4_REUSE_INPUT = reuse_input
         settings.PIKPAK_FMP4_STAGING = False
+        settings.PIKPAK_FMP4_SPLIT_FANOUT = 0
+        settings.PIKPAK_FMP4_CONTINUOUS = False
 
         sample_bytes = await asyncio.to_thread(sample_path.read_bytes)
         sample_size, sample_sha = len(sample_bytes), hashlib.sha256(sample_bytes).hexdigest()
@@ -813,7 +821,13 @@ async def run_streaming_fmp4_scenario(
                 state.single_send_id = len(ic.send_ids) == 1
     finally:
         fmp4_mod.Fmp4SplitChannel.plan_volumes = orig_plan_volumes  # type: ignore[method-assign]
-        settings.PIKPAK_FMP4_PREFIX_REPAIR, settings.PIKPAK_FMP4_REUSE_INPUT, settings.PIKPAK_FMP4_STAGING = orig_flags
+        (
+            settings.PIKPAK_FMP4_PREFIX_REPAIR,
+            settings.PIKPAK_FMP4_REUSE_INPUT,
+            settings.PIKPAK_FMP4_STAGING,
+            settings.PIKPAK_FMP4_SPLIT_FANOUT,
+            settings.PIKPAK_FMP4_CONTINUOUS,
+        ) = orig_flags
 
     elapsed = time.monotonic() - t0
     # Count verification edits and retries against the same budget, with no injected faults.

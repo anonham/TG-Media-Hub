@@ -67,16 +67,21 @@ async def probe_cut_candidates(url: str, start: float, end: float) -> list[float
     raise UnsafeCut("父卷内没有可靠的关键帧切点")
 
 
-async def probe_keyframe_before(url: str, low: float, high: float) -> float | None:
-    """Find the latest video keyframe in ``[low, high)``, or ``None`` if ``high`` is already aligned."""
-    if high <= low:
-        return None
+async def probe_keyframe_before(url: str, low: float, high: float, *, timeout_s: float = 45.0) -> float | None:
+    """Find the latest video keyframe in ``[low, high)``, or ``None`` if ``high`` is already aligned.
+
+    Never conflates probe timeouts/IO errors or empty keyframe scans with an aligned cut:
+    raises ``TimeoutError`` / ``OSError`` on transient transport errors and ``UnsafeCut``
+    when the window contains no verifiable keyframe.
+    """
+    if high < low:
+        raise UnsafeCut("盲切边界关键帧探测区间无效")
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(timeout_s):
             header = await _probe(url, "-show_entries", "format=start_time")
             offset = float(header["format"]["start_time"])
             if not math.isfinite(offset):
-                return None
+                raise UnsafeCut("无法验证盲切边界视频起始时间")
             parsed = await _probe(
                 url,
                 "-read_intervals",
@@ -91,12 +96,16 @@ async def probe_keyframe_before(url: str, low: float, high: float) -> float | No
             for packet in parsed["packets"]
             if "K" in packet["flags"] and "pts_time" in packet
         ]
-    except (OSError, TimeoutError, ValueError, KeyError, TypeError, UnsafeCut):
-        return None
+    except (TimeoutError, OSError, UnsafeCut):
+        raise
+    except (ValueError, KeyError, TypeError) as exc:
+        raise UnsafeCut("无法解析盲切边界关键帧探测结果") from exc
     if any(abs(p - high) <= 0.0005 for p in pts):
         return None
     eligible = [p for p in pts if low <= p < high - 0.0005]
-    return max(eligible) if eligible else None
+    if not eligible:
+        raise UnsafeCut("盲切边界前未找到可对齐的关键帧")
+    return max(eligible)
 
 
 async def _probe(url: str, *options: str) -> dict[str, Any]:

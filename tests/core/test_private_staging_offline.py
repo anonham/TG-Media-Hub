@@ -945,7 +945,8 @@ async def test_staging_production_arm_dual_watermark_and_reclaim_offline(
     log_path = tmp_path / "server_stdout.log"
     log_path.write_text(
         "fMP4 part=1 result=ok source_B=1000 sent_B=900 ack_B=900 repair_B=0 thumb_B=0 evicted_unused_B=0\n"
-        "fMP4 part=2 result=ok source_B=1000 sent_B=900 ack_B=900 repair_B=0 thumb_B=0 evicted_unused_B=0\n",
+        "fMP4 part=2 result=ok source_B=1000 sent_B=900 ack_B=900 repair_B=0 thumb_B=0 evicted_unused_B=0\n"
+        "fMP4 proxy source_B=2300 ranges=3 served_B=3100 unused_B=0 source_repeat_B=0\n",
         encoding="utf-8",
     )
     target_msgs = [

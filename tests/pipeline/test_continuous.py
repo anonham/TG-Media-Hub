@@ -265,7 +265,7 @@ class Replay:
         cap = len(self.data) // 2 if self.scenario == "early" else len(self.data) * 2
         return await self.case.engine._publish_fmp4_split_item(self.case.client, item, cap, ctx)
 
-    async def run(self, data):
+    async def run(self, data, *, expect_gap=False):
         self.data = data
         app = web.Application()
         app.router.add_get("/{link}", self.serve)
@@ -293,6 +293,8 @@ class Replay:
                 self.case.ctx.volume_repair = params()["volume_repair"]
                 self.case.ctx.repair_id = params()["volume_repair_id"]
             result = await self.publish()
+            if expect_gap:
+                return result
             assert len(result.message_ids) == 3 and not result.missing_volumes
             self.message_ids = result.message_ids
             if self.scenario == "cancel":
@@ -302,6 +304,7 @@ class Replay:
             count = len(self.proxies), len(self.case.client.requests)
             assert (await self.publish()).message_ids == result.message_ids
             assert count == (len(self.proxies), len(self.case.client.requests))
+            return result
 
     def delivered_files(self):
         messages = self.case.client.messages
@@ -540,6 +543,66 @@ async def test_blind_joins_move_before_upload(queue_case, tmp_path, monkeypatch)
             {"1": a, "2": b},
         )
     verify(path, replay.report(True, 0, 0))
+
+
+async def test_blind_join_probe_retries_once_on_cold_timeout(queue_case, tmp_path, monkeypatch):
+    from app.core import volume_timing
+    from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
+
+    path = tmp_path / "cold_blind.ts"
+    data = sample(path, bf=0)
+    orig_probe = volume_timing.probe_keyframe_before
+    calls = 0
+
+    async def flaky_probe(url: str, low: float, high: float, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError("cold CDN probe timeout")
+        return await orig_probe(url, low, high, **kw)
+
+    monkeypatch.setattr(vp_mod, "probe_keyframe_before", flaky_probe)
+    replay = Replay(queue_case, monkeypatch, ".ts", False, "blind")
+    await replay.run(data)
+    assert calls >= 2
+    roots = list(nodes().values())
+    assert [v["spec"]["start_sec"] for v in roots] == [0, 4, 8]
+
+
+async def test_blind_join_probe_fails_closed_on_persistent_timeout(queue_case, tmp_path, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
+    from app.core.scheduler import RetryableTaskError
+
+    path = tmp_path / "timeout_blind.ts"
+    data = sample(path, bf=0)
+
+    async def always_timeout(_url: str, _low: float, _high: float, **_kw):
+        raise TimeoutError("persistent CDN probe timeout")
+
+    monkeypatch.setattr(vp_mod, "probe_keyframe_before", always_timeout)
+    fail_replay = Replay(queue_case, monkeypatch, ".ts", False, "blind")
+    with pytest.raises(RetryableTaskError, match="盲切边界关键帧探测超时"):
+        await fail_replay.run(data)
+    assert not queue_case.client.messages
+
+
+async def test_blind_join_probe_unsafe_cut_records_gap_cleanly(queue_case, tmp_path, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
+    from app.volume_ranges import UnsafeCut
+
+    path = tmp_path / "unsafe_blind.ts"
+    data = sample(path, bf=0)
+
+    async def always_unsafe(_url: str, _low: float, _high: float, **_kw):
+        raise UnsafeCut("盲切边界前未找到可对齐的关键帧")
+
+    monkeypatch.setattr(vp_mod, "probe_keyframe_before", always_unsafe)
+    fail_replay = Replay(queue_case, monkeypatch, ".ts", False, "blind")
+    result = await fail_replay.run(data, expect_gap=True)
+    plan_nodes = nodes()
+    assert "1" in result.missing_volumes
+    assert set(result.missing_volumes) == {key for key, node in plan_nodes.items() if node.get("gap")}
+    assert plan_nodes["1"].get("gap") and not plan_nodes["1"].get("message")
 
 
 async def test_multitrack_keeps_per_volume_audio(queue_case, tmp_path, monkeypatch):

@@ -240,6 +240,13 @@ async def staging_fault_group(cfg, monkeypatch, label, group):
             cfg.budget.phase = "scenario"
 
 
+@asynccontextmanager
+async def batch_fault_group(cfg, monkeypatch, label, group):
+    """Dual-channel mixed-batch fault group for #105 with segregated target/stage ledgers."""
+    async with staging_fault_group(cfg, monkeypatch, label, group) as resources:
+        yield resources
+
+
 def _seed_test_account(db_path: Path, *, account_id: int, sender_id: int) -> None:
     import sqlite3
     from contextlib import closing

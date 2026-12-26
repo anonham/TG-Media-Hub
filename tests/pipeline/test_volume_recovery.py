@@ -89,6 +89,9 @@ def case(monkeypatch, fast_breathing):
     from app.config import settings
 
     monkeypatch.setattr(settings, "PIKPAK_FMP4_REUSE_INPUT", False)
+    # Pin v1 binary-split baseline in shared fixture; v2 fanout/continuous tests override explicitly.
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_SPLIT_FANOUT", 0)
+    monkeypatch.setattr(settings, "PIKPAK_FMP4_CONTINUOUS", False)
     Repo.create(
         "task",
         "pikpak_publish",
@@ -2159,6 +2162,71 @@ def multi(case, monkeypatch):
 
 def nodes():
     return {v["key"]: v for v in params()["volume_plans"]["f"]["volumes"]}
+
+
+async def test_required_split_survives_probe_timeout_and_realigns_before_retry(multi, monkeypatch):
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+
+    # Blind join on an oversized root. The first two roots already have durable receipts.
+    plans = [Fmp4PartPlan(i, 5, (i - 1) * 8, i * 8, 8, "old.mp4", is_blind=i == 4) for i in range(1, 6)]
+    monkeypatch.setattr(eng.Fmp4SplitChannel, "plan_volumes", lambda *_: plans)
+    probe = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), 23.0])
+    monkeypatch.setattr(vp, "probe_keyframe_before", probe)
+    with pytest.raises(RetryableTaskError, match="盲切边界"):
+        await multi.run()
+    saved = nodes()
+    assert saved["3"]["needs_cut"] is True and "gap" not in saved["3"]
+    assert multi.reads == ["part001", "part002", "part003"]
+    assert not (await multi.run()).missing_volumes
+    assert multi.reads.count("part003") == 1
+    assert probe.await_count == 3
+    final = nodes()
+    assert final["3"]["spec"]["end_sec"] == final["4"]["spec"]["start_sec"] == 23.0
+    assert "needs_cut" not in final["3"] and final["3.3"]["message"]
+    assert [final[k] for k in ("1", "2")] == [saved[k] for k in ("1", "2")]
+
+
+@pytest.mark.parametrize("fault", ["once", "persistent", "throttled", "partial"])
+async def test_blind_proxy_retry_respects_global_errors_and_preserves_join(case, monkeypatch, fault):
+    from app.core.pikpak.taxonomy import PikPakPublishThrottledError
+    from app.core.pipeline.engines.pikpak import volume_publish as vp
+    from app.core.stream_chunk_provider import ChunkFetchTransientError, PikPakThrottledError
+
+    proxy = Obj(read_error=None, set_backpressure=Mock(), end_read=AsyncMock())
+    publisher = vp.VolumePublisher(Obj(context=case.ctx, item=Obj(item_id="f"), proxy=proxy), None, None, None)
+    calls = 0
+
+    async def probe(*_args):
+        nonlocal calls
+        calls += 1
+        assert proxy.read_error is None
+        if fault == "throttled":
+            proxy.read_error = PikPakThrottledError("cooldown", retry_after=60)
+            raise TimeoutError
+        if calls == 1 or fault == "persistent":
+            proxy.read_error = ChunkFetchTransientError("interrupted")
+            if fault == "partial":
+                return None
+            raise UnsafeCut("short read")
+        return 7.0
+
+    monkeypatch.setattr(vp, "probe_keyframe_before", probe)
+    if fault in ("once", "partial"):
+        assert await publisher._probe_blind_right_cut("1", "mock", 6, 8) == 7
+    else:
+        error = PikPakPublishThrottledError if fault == "throttled" else RetryableTaskError
+        with pytest.raises(error):
+            await publisher._probe_blind_right_cut("1", "mock", 6, 8)
+    assert calls == proxy.end_read.await_count == (1 if fault == "throttled" else 2)
+
+
+@pytest.mark.parametrize("header", [None, {"start_time": "nan"}, {"start_time": "0"}])
+async def test_blind_probe_needs_verified_keyframe(monkeypatch, header):
+    from app.core import volume_timing
+
+    monkeypatch.setattr(volume_timing, "_probe", AsyncMock(side_effect=[{"format": header}, {"packets": []}]))
+    with pytest.raises(UnsafeCut):
+        await volume_timing.probe_keyframe_before("mock", 1, 1)
 
 
 @pytest.fixture

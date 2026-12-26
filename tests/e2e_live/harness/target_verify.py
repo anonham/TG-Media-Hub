@@ -365,7 +365,14 @@ class ExpectedFile:
 
 
 def verify_batch(
-    msgs, inventory: Inventory, scope: Scope, expected: dict[str, ExpectedFile], *, watermark: int, edits=()
+    msgs,
+    inventory: Inventory,
+    scope: Scope,
+    expected: dict[str, ExpectedFile],
+    *,
+    watermark: int,
+    edits=(),
+    repaired=(),
 ):
     """Bind repeated volume numbers to their file. Require an independent complete manifest."""
     rows = [r for r in inventory.rows if r.kind in {"message", "card"}]
@@ -399,6 +406,7 @@ def verify_batch(
             expected_keys=set(spec.keys),
             watermark=watermark,
             edits=edits,
+            repaired=repaired,
         )
         if not audit.ok:
             raise AssertionError("File delivery differs from manifest")

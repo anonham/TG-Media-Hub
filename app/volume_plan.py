@@ -183,11 +183,20 @@ def discard_media(volume: Record) -> None:
         volume.pop(key, None)
 
 
+def can_align_root(v: Record, *, splitting: bool = False) -> bool:
+    """A split intent on the left is not an upload or a receipt. Keep it across the join CAS."""
+    allowed = {"key", "parent", "spec", "cues", "cue"}
+    if splitting and v.get("needs_cut") is True:
+        allowed.add("needs_cut")
+    return not v["parent"] and v.keys() <= allowed
+
+
 def align_roots(left: Record, right: Record, cut: float) -> tuple[Record, Record]:
     """Move an estimated join once, before either root has any saved work."""
     a, b = left["spec"], right["spec"]
     if (
-        any(v["parent"] or v.keys() - {"key", "parent", "spec", "cues", "cue"} for v in (left, right))
+        not can_align_root(left, splitting=True)
+        or not can_align_root(right)
         or not b["is_blind"]
         or a["part_index"] + 1 != b["part_index"]
         or a["end_sec"] != b["start_sec"]

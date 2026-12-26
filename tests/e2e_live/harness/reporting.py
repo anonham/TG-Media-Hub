@@ -257,6 +257,37 @@ def transfer_totals(logs, *, verification_bytes=0):
     )
 
 
+def service_totals(report, *, expected_files, expected_volumes, verification_bytes=0):
+    """Use full-file proxy counters, including probes made outside transfer attempts."""
+    proxies = report["proxy_logs"]
+    parts = report["transfer_logs"]
+    if (
+        not expected_files
+        or not expected_volumes
+        or len(proxies) != expected_files
+        or sum(row.get("result") == "ok" for row in parts) < expected_volumes
+        or any(
+            type(row.get(k)) is not int or row[k] < 0
+            for row in proxies
+            for k in ("source_B", "served_B", "unused_B", "ranges")
+        )
+    ):
+        raise ValueError("Incomplete service transfer measurements")
+    totals = transfer_totals(parts, verification_bytes=verification_bytes)
+    # With sizing off, the provider never starts its range tracker. Its initial 0 is not evidence.
+    if report["switches"].get("PIKPAK_FMP4_SIZING") == "off":
+        for row in proxies:
+            row["source_repeat_B"] = None
+    repeats = [row.get("source_repeat_B") for row in proxies]
+    totals.update(
+        source_bytes=sum(row["source_B"] for row in proxies),
+        proxy_served_bytes=sum(row["served_B"] for row in proxies),
+        unused_bytes=sum(row["unused_B"] for row in proxies),
+        repeated_bytes=sum(repeats) if all(type(v) is int and v >= 0 for v in repeats) else None,
+    )
+    return totals
+
+
 def compare_payloads(baseline, candidate):
     """Caller supplies the same verified source/quality/delivery fingerprint for both arms."""
     if (

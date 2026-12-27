@@ -2220,6 +2220,16 @@ async def test_blind_proxy_retry_respects_global_errors_and_preserves_join(case,
     assert calls == proxy.end_read.await_count == (1 if fault == "throttled" else 2)
 
 
+async def test_blind_probe_rejects_reversed_window_before_read(monkeypatch):
+    from app.core import volume_timing
+
+    probe = AsyncMock()
+    monkeypatch.setattr(volume_timing, "_probe", probe)
+    with pytest.raises(UnsafeCut, match="探测区间无效"):
+        await volume_timing.probe_keyframe_before("mock", low=2, high=1)
+    probe.assert_not_called()
+
+
 @pytest.mark.parametrize("header", [None, {"start_time": "nan"}, {"start_time": "0"}])
 async def test_blind_probe_needs_verified_keyframe(monkeypatch, header):
     from app.core import volume_timing

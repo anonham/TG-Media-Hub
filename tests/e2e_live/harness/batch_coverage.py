@@ -23,8 +23,12 @@ class BatchReference:
     layouts: dict[str, frozenset[str]]
     duration_s: float
     frames: tuple[str, ...]
-    audio_tracks: int
+    audio_covered_s: tuple[float, ...]
     offsets: tuple[list[float], list[float]]
+
+    @property
+    def audio_tracks(self) -> int:
+        return len(self.audio_covered_s)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -66,11 +70,11 @@ def _load_reference(root: Path, name: str, spec: Any, downloads: set[str]) -> Ba
         raise ValueError("Local batch original SHA-256 mismatch")
     info = media_quality._ffprobe_streams_and_packets(path, include_packets=False, audio_timing=True)
     duration = float(info["format"]["duration"])
-    tracks = sum(s["codec_type"] == "audio" for s in info["streams"])
+    audio = media_quality.source_audio_coverage(path, info)
     frames = tuple(media_quality._decode_video_frame_hashes(path))
-    if not frames or not math.isfinite(duration) or duration <= 0 or any(len(v) != tracks for v in info["offsets"]):
+    if not frames or not math.isfinite(duration) or duration <= 0 or any(len(v) != len(audio) for v in info["offsets"]):
         raise ValueError("Incomplete local batch original")
-    return BatchReference(digest, path.stat().st_size, layouts, duration, frames, tracks, info["offsets"])
+    return BatchReference(digest, path.stat().st_size, layouts, duration, frames, audio, info["offsets"])
 
 
 def load_batch_manifest(
@@ -131,15 +135,10 @@ def summarize_coverage(
     duration = sum(v.duration_s for v in volumes)
     tolerance = max(0.25, 0.08 * len(volumes))
     tracks = ref.audio_tracks
-    audio_totals = [sum(v.audio_covered_s[t] for v in volumes if t < len(v.audio_covered_s)) for t in range(tracks)]
+    audio_totals, audio_errors = media_quality.compare_audio_coverage(ref.audio_covered_s, volumes, tracks)
     rms_ok = all(len(v.audio_rms_nonzero) == tracks and all(v.audio_rms_nonzero) for v in volumes)
     offsets_ok = not media_quality._check_audio_offsets({"offsets": ref.offsets}, volumes, tracks)
-    audio_ok = (
-        rms_ok
-        and offsets_ok
-        and all(len(v.audio_covered_s) == tracks for v in volumes)
-        and all(abs(seconds - ref.duration_s) <= tolerance for seconds in audio_totals)
-    )
+    audio_ok = rms_ok and offsets_ok and not audio_errors
     frames_ok = tuple(frames) == ref.frames
     duration_ok = abs(duration - ref.duration_s) <= tolerance
     return {
@@ -152,8 +151,9 @@ def summarize_coverage(
         "total_video_frames": len(frames),
         "video_frames_exact_match": frames_ok,
         "audio_tracks_expected": tracks,
-        "audio_covered_s": round(audio_totals[0], 6) if tracks else 0.0,
-        "audio_total_covered_s": [round(value, 6) for value in audio_totals],
+        "audio_covered_s": audio_totals[0] if tracks else 0.0,
+        "source_audio_covered_s": list(ref.audio_covered_s),
+        "audio_total_covered_s": audio_totals,
         "audio_rms_all_nonzero": rms_ok,
         "audio_offsets_ok": offsets_ok,
         "audio_coverage_ok": audio_ok,

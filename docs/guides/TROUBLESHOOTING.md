@@ -209,5 +209,6 @@ docker compose restart
 - **回执待核对**。先检查原目标、卷号、媒体和文案标记。找到正确消息可登记 ID 后恢复。确认原请求没有生效才选「未送达」。映射冲突时，只有登记准确的消息 ID 并通过原目标回读才能确认。「未送达」无法解除冲突。原卡已被改动或无法确认时，请保留记录，不要删除任务重新发布。
 - **缺卷**。只补缺卷会跳过组装待处理的卷。仍有消息待核对时，先完成对账。已送达的视频不会因目录更新失败而重新上传。
 - **MPEG-TS 盲切边界探测冷超时保护**。在 PikPak CDN 冷启动或网络抖动期间，TS 盲切右侧关键帧对齐探测（`probe_keyframe_before`）单次超时为 45 秒；超时或 I/O 异常时会借助已预热的代理页缓存自动重试一次，若仍失败则按 fail-closed 原则抛出可重试错误暂停本卷（绝不将超时误判为“已对齐”而发出落在 GOP 中间的坏边界），待网络恢复后点「重试」或「只补缺卷」即可安全续跑。
-- **默认分卷开关回退（`PIKPAK_FMP4_SPLIT_FANOUT` / `PIKPAK_FMP4_CONTINUOUS`）**。若在特定媒体或环境中怀疑多子卷布局或 TS 连续顺读引入异常，可在 `.env` 将 `PIKPAK_FMP4_CONTINUOUS=false` 和/或 `PIKPAK_FMP4_SPLIT_FANOUT=0`，然后执行 `docker compose up -d`（切勿用 `restart`）或重启裸机进程立即回退，同时保留原 SQLite 数据库与源文件。存量已创建的计划仍由同版本程序按既有范围与边界证据安全恢复，请勿降级到不支持 v2 布局的旧版本。
+- **默认分卷开关回退（`PIKPAK_FMP4_SPLIT_FANOUT` / `PIKPAK_FMP4_CONTINUOUS`）**。若在特定媒体或环境中怀疑多子卷布局或 TS 连续顺读引入异常，可在 `.env` 将 `PIKPAK_FMP4_CONTINUOUS=false` 和/或 `PIKPAK_FMP4_SPLIT_FANOUT=0`，然后执行 `docker compose up -d`（切勿用 `restart`）或重启裸机进程立即回退，同时保留原 SQLite 数据库、发送账号与源文件。扇出设置只影响新计划，存量计划按已保存的布局恢复。
+- **盲切探测中断后需要降级**。若主卷已保存 `needs_cut=true`，相邻主卷的盲切边界可能仍待校正。即使旧程序支持 v2 布局，`7bdc603` 仍可能跳过这一步，影响 v1 二分和 v2 多子卷。先在当前版本重试并核对已发回执，待未结算计划完成后再降级。不要手动清除标记或用旧备份覆盖新回执。
 - **私有暂存停用与积压回收**。若曾显式启用 `PIKPAK_FMP4_STAGING=true` 后需停用，将开关改回 `false` 并重建容器即可立即停止新建暂存消息；存量暂存记录不受影响，可在任务补齐确认后通过 `GET /api/tasks/staging/records` 与 `POST /api/tasks/staging/review`（`cleanup=true`）独立完成回收，无需重传视频或重做源清理。

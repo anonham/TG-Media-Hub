@@ -1,5 +1,6 @@
 """Track 1 comparison without a service, remote file or Telegram connection."""
 
+import hashlib
 import json
 import subprocess
 from dataclasses import replace
@@ -7,7 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 import pytest
-from e2e_live.harness import batch_coverage, env_gate, service_arm
+from e2e_live.harness import batch_coverage, env_gate, media_quality, service_arm
 from e2e_live.harness.batch_expectations import check_batch_service_arm, check_batch_service_comparison
 from e2e_live.harness.media_quality import VolumeQuality
 from e2e_live.harness.synthetic_media import generate_synthetic_video
@@ -129,7 +130,7 @@ async def test_downloaded_documents_checked_against_local_original(original, var
 
 
 def _arm(name, keys):
-    ref = batch_coverage.BatchReference("a" * 64, 100, {}, 6.0, tuple("abcdef"), 1, ([0.0], [0.0]))
+    ref = batch_coverage.BatchReference("a" * 64, 100, {}, 6.0, tuple("abcdef"), (6.0,), ([0.0], [0.0]))
     duration = 6.0 / len(keys)
     volumes = [
         VolumeQuality(
@@ -202,3 +203,90 @@ def test_different_layouts_need_equal_content_and_full_downloads_for_comparison(
         assert report["all_ok"] is False
         with pytest.raises(AssertionError, match="source coverage"):
             check_batch_service_arm({**candidate, "per_file_media_quality": {NAME: report}})
+
+
+def test_unequal_source_track_lengths_in_both_acceptance_suites(tmp_path):
+    path = tmp_path / NAME
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=8:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=44100:duration=1.4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+frag_keyframe+empty_moov+delay_moov+global_sidx+default_base_moof",
+            str(path),
+        ],
+        env=env_gate.isolated_env(),
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    data = path.read_bytes()
+    manifest = tmp_path / "batch.json"
+    manifest.write_text(json.dumps({NAME: {"sha256": hashlib.sha256(data).hexdigest()}}), encoding="utf-8")
+    ref = batch_coverage.load_batch_manifest(manifest, None, downloads={BASE, CANDIDATE})[NAME]
+    assert ref.audio_covered_s == pytest.approx((2.0, 1.4), abs=0.05)
+    sequence = media_quality.verify_volume_sequence_quality([("1", data)], path, expect_audio_tracks=2)
+    assert sequence.ok, sequence.to_public_dict()
+    assert sequence.source_audio_covered_s == sequence.audio_total_covered_s == list(ref.audio_covered_s)
+    result = batch_coverage.summarize_coverage(ref, sequence.volumes, list(ref.frames), True)
+    assert result["all_ok"] and result["source_audio_covered_s"] == sequence.source_audio_covered_s
+
+
+@pytest.mark.parametrize("last_coverage", [1.5, 2.5, 3.0])
+def test_multivolume_audio_uses_each_source_track_as_its_baseline(last_coverage):
+    _, ref, volumes = _arm(BASE, ["1", "2"])
+    ref = replace(ref, audio_covered_s=(6.0, 5.5), offsets=([0.0, 0.0], [0.0, -0.5]))
+    for i, volume in enumerate(volumes):
+        volume.audio_codecs = ["aac", "aac"]
+        volume.audio_covered_s = [3.0, 3.0 if i == 0 else last_coverage]
+        volume.audio_rms_nonzero = [True, True]
+        volume.av_start_offset_s = [0.0, 0.0]
+        volume.av_end_offset_s = [0.0, 0.0 if i == 0 else -0.5]
+    report = batch_coverage.summarize_coverage(ref, volumes, list(ref.frames), True)
+    assert report["duration_ok"] and report["audio_offsets_ok"] and report["audio_rms_all_nonzero"]
+    assert report["audio_total_covered_s"] == [6.0, 3.0 + last_coverage]
+    assert report["all_ok"] == report["audio_coverage_ok"] == (last_coverage == 2.5)
+
+
+@pytest.mark.parametrize("measured", [[], [0.0], [float("nan")]])
+def test_missing_source_audio_measurement_refuses_fallback_to_container_duration(original, monkeypatch, measured):
+    path, _, _ = original
+    monkeypatch.setattr(media_quality, "_measure_audio_tracks", lambda *_: ([], measured, []))
+    with pytest.raises(ValueError, match="Incomplete source audio"):
+        batch_coverage.load_batch_manifest(path.parent / "batch.json", [NAME], downloads={CANDIDATE})
+
+
+def test_original_audio_coverage_deducts_only_preroll(tmp_path, monkeypatch):
+    streams = [
+        {"codec_type": "video", "start_time": "1.0"},
+        {"codec_type": "audio", "start_time": "0.875", "sample_rate": "8000"},
+        {"codec_type": "audio", "start_time": "1.250", "sample_rate": "8000"},
+    ]
+    pcm = NS(returncode=0, stdout=b"\x01\x00" * 8000)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pcm)
+    assert media_quality.source_audio_coverage(tmp_path / NAME, {"streams": streams}) == (0.875, 1.0)

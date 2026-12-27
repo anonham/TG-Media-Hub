@@ -60,7 +60,14 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def offline_samples(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return generate_matrix_samples(tmp_path_factory.mktemp("volumes_offline_samples"), live=False)
+    root = tmp_path_factory.mktemp("volumes_offline_samples")
+
+    class Samples(dict[str, Path]):
+        def __missing__(self, key: str) -> Path:
+            self[key] = generate_matrix_samples(root, only=key)[key]
+            return self[key]
+
+    return Samples()
 
 
 @pytest.fixture
@@ -279,19 +286,12 @@ async def test_flood_premium_wait_does_not_taint_transfer_budget_cooldown(monkey
     assert budget.close_reason(time.monotonic(), 1000, 500, 1200) == "tainted"
 
 
-@pytest.mark.asyncio
-async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
-    tmp_path: Path, isolated_env_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Opt-7: Large HD IDR (>256 KiB / >512 KiB PART_SIZE) succeeds; blind TS UnsupportedContinuous leaves 0 gaps."""
+@pytest.fixture(scope="module")
+def large_idr_ts(tmp_path_factory):
     import subprocess
 
-    from app.core import fmp4_continuous
-    from app.core.iso_bmff import early_close as iso_early_close
-
-    large_idr_ts = tmp_path / "large_idr.ts"
-    await asyncio.to_thread(
-        subprocess.run,
+    large_idr_ts = tmp_path_factory.mktemp("idr") / "large_idr.ts"
+    subprocess.run(
         [
             "ffmpeg",
             "-y",
@@ -322,8 +322,7 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
         check=True,
     )
     packet_info = json.loads(
-        await asyncio.to_thread(
-            subprocess.check_output,
+        subprocess.check_output(
             [
                 "ffprobe",
                 "-v",
@@ -343,8 +342,11 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
     )
     first_pkt_size = int(packet_info["packets"][0]["size"])
     assert first_pkt_size > pipe_mod.PART_SIZE  # strictly > 512 KiB PART_SIZE (and > old 256 KiB cap)
+    return large_idr_ts
 
-    # 7A: Both CONTINUOUS=true (blind-cut alignment) and EARLY_CLOSE=apply succeed on >512 KiB IDR!
+
+@pytest.mark.asyncio
+async def test_opt7_large_idr_continuous_blind(large_idr_ts, isolated_env_db):
     _, c_cont = _fake_client()
     rec_cont = (
         await run_volume_scenario(
@@ -374,6 +376,9 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
     assert rec_cont["delivered_parts"] == 3 and rec_cont["gaps"] == 0
     assert rec_cont["quality_report"]["ok"] is True
 
+
+@pytest.mark.asyncio
+async def test_opt7_large_idr_early_close(large_idr_ts, isolated_env_db):
     _, c_ec = _fake_client()
     rec_ec = (
         await run_volume_scenario(
@@ -401,6 +406,12 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
     assert rec_ec["hit_status"] == "hit"
     assert rec_ec["early_close_committed"] is True
     assert rec_ec["gaps"] == 0 and rec_ec["quality_report"]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_opt7_large_idr_and_blind_continuous_fallback_offline(large_idr_ts, isolated_env_db, monkeypatch):
+    from app.core import fmp4_continuous
+    from app.core.iso_bmff import early_close as iso_early_close
 
     # 7B: realign untouched joins and require full coverage after standalone fallback.
     monkeypatch.setattr(iso_early_close, "MAX_ACCESS_UNIT", 256 * 1024)
@@ -443,13 +454,9 @@ async def test_opt7_large_idr_and_blind_continuous_fallback_offline(
 
 
 @pytest.mark.asyncio
-async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
-    offline_samples: dict[str, Path], isolated_env_db: Path
-) -> None:
-    """D1-D3: Compare fanout 0/off vs 3/observe vs 3/apply on slow TS-audio (#67), MP4, MKV, jitter & link refresh."""
+async def test_d1_ts_audio_sizing_modes(offline_samples, isolated_env_db):
+    """Compare fanout 0/off vs 3/observe vs 3/apply on slow TS-audio (#67)."""
     ts_audio = offline_samples["ts_audio_bf"]
-    mp4_audio = offline_samples["mp4_audio_bf"]
-    mkv_ac3 = offline_samples["mkv_ac3"]
 
     # D1: Slow audio-bearing TS (#67 flagship comparison!)
     d1_results: dict[str, dict] = {}
@@ -505,8 +512,10 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
     assert d1_results["D1c_ts_audio_fanout3_apply_slow"]["delivered_parts"] == 2
     assert d1_results["D1c_ts_audio_fanout3_apply_slow"]["fallback_reason"] == "no_safe_cut"
 
-    # D2: Indexed MP4 (H.264+AAC+B-frames) slow sizing: apply aborts at 390s with exact 3-way split,
-    # while short-jitter & near-tail do NOT false-abort, and MKV link refresh (403) recovers cleanly!
+
+@pytest.mark.asyncio
+async def test_d2_indexed_mp4_apply_slow(offline_samples, isolated_env_db):
+    mp4_audio = offline_samples["mp4_audio_bf"]
     _, mp4_client = _fake_client()
     d2_apply = (
         await run_volume_scenario(
@@ -537,6 +546,10 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         check_volumes_scenario({**d2_apply, "hit_status": "control"})
     assert d2_apply["hit_status"] == "hit" and d2_apply["applied_parts"][0] == 3
 
+
+@pytest.mark.asyncio
+async def test_d2_short_jitter_does_not_abort(offline_samples, isolated_env_db):
+    mp4_audio = offline_samples["mp4_audio_bf"]
     _, jitter_client = _fake_client()
     d2_jitter = (
         await run_volume_scenario(
@@ -566,6 +579,10 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
         check_volumes_scenario({**d2_jitter, "false_aborts": 1})
     assert d2_jitter["delivered_parts"] == 2 and not d2_jitter["applied_parts"]
 
+
+@pytest.mark.asyncio
+async def test_d2_mkv_ac3_link_refresh(offline_samples, isolated_env_db):
+    mkv_ac3 = offline_samples["mkv_ac3"]
     _, mkv_client = _fake_client()
     d2_mkv = (
         await run_volume_scenario(
@@ -598,7 +615,10 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
     with pytest.raises(AssertionError, match="refresh"):
         check_volumes_scenario({**d2_mkv, "expired_403_count": 0})
 
-    # D3: FANOUT=0 + SIZING=apply must downgrade to observe (no predictive 3-way split!).
+
+@pytest.mark.asyncio
+async def test_d3_fanout_zero_downgrades_to_observe(offline_samples, isolated_env_db):
+    mp4_audio = offline_samples["mp4_audio_bf"]
     _, guard_client = _fake_client()
     d3_guard = (
         await run_volume_scenario(
@@ -630,10 +650,8 @@ async def test_d1_d2_d3_layout_and_sizing_matrix_offline(
 
 
 @pytest.mark.asyncio
-async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str, Path], isolated_env_db: Path) -> None:
-    """D4-D7: Early close off/observe/apply on 1s-GOP & 2s-GOP audio-free TS, time pressure, FloodPremium, fallbacks."""
+async def test_d4_early_close_modes(offline_samples, isolated_env_db):
     ts_1s = offline_samples["ts_no_audio_1s"]
-    ts_2s = offline_samples["ts_no_audio_2s"]
     cap_1s = int(ts_1s.stat().st_size * 0.55)
 
     # D4: off vs observe vs apply on 1s-GOP TS (validating Opt-1 + Opt-2 end-to-end!)
@@ -678,7 +696,10 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
     assert d4_recs["apply"]["ffmpeg_starts"] < d4_recs["off"]["ffmpeg_starts"]
     assert d4_recs["apply"]["upload_sent_bytes"] < d4_recs["off"]["upload_sent_bytes"]
 
-    # Also verify 2s-GOP TS apply
+
+@pytest.mark.asyncio
+async def test_d4_early_close_two_second_gop(offline_samples, isolated_env_db):
+    ts_2s = offline_samples["ts_no_audio_2s"]
     _, c_2s = _fake_client()
     d4_2s = (
         await run_volume_scenario(
@@ -708,7 +729,10 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
     with pytest.raises(AssertionError, match="failed to commit"):
         check_volumes_scenario({**d4_2s, "early_close_committed": False})
 
-    # D5: Time-pressure early close ('slow' warning without hitting byte cap)
+
+@pytest.mark.asyncio
+async def test_d5_early_close_time_pressure(offline_samples, isolated_env_db):
+    ts_1s = offline_samples["ts_no_audio_1s"]
     _, c_time = _fake_client()
     with patch_virtual_early_close_time_pressure():
         d5 = (
@@ -736,7 +760,9 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
         ).to_public_dict()
     check_volumes_scenario(d5)
 
-    # D6: FloodPremiumWaitError during upload must NOT taint early_close (validating Opt-3!)
+
+@pytest.mark.asyncio
+async def test_d6_flood_premium_does_not_taint_early_close(offline_samples, isolated_env_db):
     _, c_fp = _fake_client()
     fp_rule = FaultRule(
         category="raw_part",
@@ -781,41 +807,24 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
         with pytest.raises(AssertionError):
             check_volumes_scenario({**d6, key: value})
 
-    # D7: Unsupported layouts (audio TS, HEVC TS, VFR TS, open-GOP MP4) safely fall back!
-    for sid, key, cont, tracks_lbl, audio_n, use_time in (
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sid", "key", "cont", "tracks_lbl", "audio_n", "use_time"),
+    [
         ("D7a_ts_audio_bf_early_fallback", "ts_audio_bf", "ts", "h264+aac+bf2", 1, False),
         ("D7b_ts_hevc_early_fallback", "ts_hevc", "ts", "hevc_only", 0, False),
         ("D7c_ts_vfr_early_fallback", "ts_vfr", "ts", "h264_vfr", 0, True),
         ("D7d_mp4_open_gop_early_fallback", "mp4_open_gop", "mp4", "h264_open_gop", 0, True),
-    ):
-        sample = offline_samples[key]
-        _, c_fb = _fake_client()
-        if use_time:
-            with patch_virtual_early_close_time_pressure():
-                rec = (
-                    await run_volume_scenario(
-                        scenario_id=sid,
-                        group="early_close",
-                        focus="early_close",
-                        client=c_fb,
-                        target_peer_id=PEER_ID,
-                        sample_path=sample,
-                        evidence_tier="offline_simulated",
-                        container=cont,
-                        tracks=tracks_lbl,
-                        network_profile="time_pressure_virtual",
-                        fanout=2,
-                        early_close="apply",
-                        forced_cuts=[0.0, 6.0, 12.0],
-                        max_part_bytes_override=sample.stat().st_size * 4,
-                        verify_quality=False,
-                        expect_audio_tracks=audio_n,
-                        sender_cls=FakeMtprotoSender,
-                        client_cls=FakeTelethonClient,
-                        hook_client_call=False,
-                    )
-                ).to_public_dict()
-        else:
+    ],
+)
+async def test_d7_unsupported_layout_falls_back(
+    offline_samples, isolated_env_db, sid, key, cont, tracks_lbl, audio_n, use_time
+):
+    sample = offline_samples[key]
+    _, c_fb = _fake_client()
+    if use_time:
+        with patch_virtual_early_close_time_pressure():
             rec = (
                 await run_volume_scenario(
                     scenario_id=sid,
@@ -827,11 +836,11 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
                     evidence_tier="offline_simulated",
                     container=cont,
                     tracks=tracks_lbl,
-                    network_profile="size_pressure",
+                    network_profile="time_pressure_virtual",
                     fanout=2,
                     early_close="apply",
-                    forced_cuts=[0.0, 12.0],
-                    max_part_bytes_override=int(sample.stat().st_size * 0.60),
+                    forced_cuts=[0.0, 6.0, 12.0],
+                    max_part_bytes_override=sample.stat().st_size * 4,
                     verify_quality=False,
                     expect_audio_tracks=audio_n,
                     sender_cls=FakeMtprotoSender,
@@ -839,14 +848,36 @@ async def test_d4_d5_d6_d7_early_close_matrix_offline(offline_samples: dict[str,
                     hook_client_call=False,
                 )
             ).to_public_dict()
-        check_volumes_scenario(rec)
+    else:
+        rec = (
+            await run_volume_scenario(
+                scenario_id=sid,
+                group="early_close",
+                focus="early_close",
+                client=c_fb,
+                target_peer_id=PEER_ID,
+                sample_path=sample,
+                evidence_tier="offline_simulated",
+                container=cont,
+                tracks=tracks_lbl,
+                network_profile="size_pressure",
+                fanout=2,
+                early_close="apply",
+                forced_cuts=[0.0, 12.0],
+                max_part_bytes_override=int(sample.stat().st_size * 0.60),
+                verify_quality=False,
+                expect_audio_tracks=audio_n,
+                sender_cls=FakeMtprotoSender,
+                client_cls=FakeTelethonClient,
+                hook_client_call=False,
+            )
+        ).to_public_dict()
+    check_volumes_scenario(rec)
 
 
 @pytest.mark.asyncio
-async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
-    offline_samples: dict[str, Path], isolated_env_db: Path
-) -> None:
-    """D8-D12: Continuous read false/true, blind align, pause/sparse, fallbacks, full quality & AAC counterexample."""
+async def test_d8_continuous_read_comparison(offline_samples: dict[str, Path], isolated_env_db: Path) -> None:
+    """Compare the same delivery with continuous read disabled, aligned, and blind."""
     ts_1s = offline_samples["ts_no_audio_1s"]
 
     # D8: continuous=false vs true (aligned + blind)
@@ -918,19 +949,34 @@ async def test_d8_d9_d10_d11_d12_continuous_and_playback_matrix_offline(
     )
     assert delta["source_bytes"]["saved"] >= 0
 
-    # D9: Pause + disable continuous + resume AND sparse retry-missing (zero re-read of middle volume)
-    for blind in (False, True):
-        d9_pause = await _pause_resume(ts_1s, blind)
-        check_volumes_scenario(d9_pause)
-        assert d9_pause["pause_preserved_prior_volume"] is True
-        assert d9_pause["quality_report"]["video_frames_exact_match"] is True
-        assert d9_pause["quality_report"]["video_packets_exact_match"] is True
+    summary = build_volumes_summary(list(d8.values()))
+    assert summary["failed"] == 0 and summary["optimization_hits"] >= 1
+    assert_report_sanitized(summary, [str(PEER_ID), str(SENDER_ID)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blind", [False, True])
+async def test_d9_pause_disable_and_resume(offline_samples, isolated_env_db, blind):
+    d9_pause = await _pause_resume(offline_samples["ts_no_audio_1s"], blind)
+    check_volumes_scenario(d9_pause)
+    assert d9_pause["pause_preserved_prior_volume"] is True
+    assert d9_pause["quality_report"]["video_frames_exact_match"] is True
+    assert d9_pause["quality_report"]["video_packets_exact_match"] is True
+    summary = build_volumes_summary([d9_pause])
+    assert summary["failed"] == 0
+    assert_report_sanitized(summary, [str(PEER_ID), str(SENDER_ID)])
+
+
+@pytest.mark.asyncio
+async def test_d9_sparse_repair(offline_samples, isolated_env_db):
     _, c_sparse = _fake_client()
-    d9_sparse = await _sparse(ts_1s, c_sparse)
+    d9_sparse = await _sparse(offline_samples["ts_no_audio_1s"], c_sparse)
     check_volumes_scenario(d9_sparse)
     with pytest.raises(AssertionError, match="sparse"):
         check_volumes_scenario({**d9_sparse, "sparse_skipped_delivered_middle": False})
-    await _playback(offline_samples, d8, d9_pause, d9_sparse)
+    summary = build_volumes_summary([d9_sparse])
+    assert summary["failed"] == 0
+    assert_report_sanitized(summary, [str(PEER_ID), str(SENDER_ID)])
 
 
 async def _pause_resume(ts_1s, blind):
@@ -988,10 +1034,10 @@ async def _sparse(ts_1s, c_sparse):
     ).to_public_dict()
 
 
-async def _playback(offline_samples, d8, d9_pause, d9_sparse):
-
+@pytest.mark.asyncio
+async def test_d10_d11_d12_playback_and_fallbacks(offline_samples, isolated_env_db):
     # D10 & D11: Fallback on MP4, MKV, audio TS, multitrack TS, HEVC TS + full playback/audio quality matrix!
-    all_records = [d8["D8a_ts_continuous_false"], d8["D8b_ts_continuous_true_aligned"], d9_pause, d9_sparse]
+    all_records = []
     for sid, key, cont, tracks_lbl, audio_n, transcoded, exact_frames, exact_pkts in (
         ("D10a_mp4_audio_continuous_fallback", "mp4_audio_bf", "mp4", "h264+aac+bf2", 1, False, False, False),
         ("D10b_mkv_ac3_continuous_fallback", "mkv_ac3", "mkv", "h264+ac3_to_aac+bf2", 1, True, False, False),
@@ -1037,8 +1083,20 @@ async def _playback(offline_samples, d8, d9_pause, d9_sparse):
         check_aac_counterexample({**aac_check, "bf_3": {}})
 
     summary = build_volumes_summary(all_records, aac_check=aac_check)
-    assert summary["failed"] == 0 and summary["optimization_hits"] >= 1 and summary["safe_fallbacks"] >= 4
+    assert summary["failed"] == 0 and summary["safe_fallbacks"] >= 4
     assert_report_sanitized(summary, [str(PEER_ID), str(SENDER_ID)])
+
+
+def test_mixed_volume_summary_counts_hits_and_fallbacks_independently():
+    # D8-D11 run on separate workers. Exercise their combined counters in one report too.
+    records = [
+        {"outcome": "pass", "hit_status": status, "container": container}
+        for status, container in [("control", "ts"), ("hit", "ts"), ("fallback", "mp4"), ("fallback", "mkv")]
+    ]
+    summary = build_volumes_summary(records)
+    assert summary["passed"] == 4 and summary["failed"] == 0
+    assert summary["optimization_hits"] == 1 and summary["safe_fallbacks"] == 2
+    assert summary["by_container"] == {"ts": 2, "mp4": 1, "mkv": 1}
 
 
 # ---------------------------------------------------------------------------

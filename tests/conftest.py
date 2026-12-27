@@ -1,9 +1,10 @@
 import io
 import logging
 import os
-import shutil
 import sys
+import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from e2e_live.harness import env_gate
+from fixture_cleanup import remove_test_tree
 
 # app.config reads dotenv and creates directories at import time, including in spawned interpreters.
 _RUN_DIR = Path(_TESTS_DIR) / ".tmp" / f"run_{uuid.uuid4().hex}"
@@ -125,7 +127,7 @@ def pytest_sessionfinish(session, exitstatus):
 
     shutdown_logging()
     logging.shutdown()
-    shutil.rmtree(_RUN_DIR, ignore_errors=True)
+    remove_test_tree(_RUN_DIR)
 
 
 @pytest.fixture
@@ -146,19 +148,10 @@ def tmp_dir():
     注意: 不用 tempfile.mkdtemp, 其在 Windows 上会给子目录设置严格 ACL,
     在受限沙箱环境中后续无法写入; os.makedirs 创建的目录继承父目录 ACL。
     """
-    import gc
-    import time
-
     path = os.path.join(_RUN_DIR, f"test_{uuid.uuid4().hex[:12]}")
     os.makedirs(path)
     yield path
-    gc.collect()
-    for _ in range(3):
-        try:
-            shutil.rmtree(path, ignore_errors=False)
-            break
-        except Exception:
-            time.sleep(0.05)
+    remove_test_tree(path)
 
 
 @pytest.fixture(autouse=True)
@@ -195,10 +188,8 @@ def setup_test_db(request, tmp_dir, monkeypatch):
     # E2E 捕获模式: 默认关 (回归保障), 捕获目录沙箱化 (即便误开也不污染真实 data/)
     monkeypatch.setattr(settings, "E2E_CAPTURE_MODE", False)
     monkeypatch.setattr(settings, "E2E_CAPTURE_DIR", os.path.join(tmp_dir, "e2e_capture"))
-    os.makedirs(settings.DATA_DIR, exist_ok=True)
-    os.makedirs(settings.DOWNLOAD_DIR, exist_ok=True)
-    os.makedirs(settings.PIKPAK_META_DIR, exist_ok=True)
-    os.makedirs(settings.E2E_CAPTURE_DIR, exist_ok=True)
+    for directory in (settings.DATA_DIR, settings.DOWNLOAD_DIR, settings.PIKPAK_META_DIR, settings.E2E_CAPTURE_DIR):
+        os.makedirs(directory, exist_ok=True)
 
     test_db_path = os.path.join(tmp_dir, "test_tg_service.db")
     monkeypatch.setattr(settings, "DB_PATH", test_db_path)
@@ -213,8 +204,6 @@ def setup_test_db(request, tmp_dir, monkeypatch):
     yield test_db_path
     # 0. 等待调度器派发的执行器协程在沙箱 DB_PATH 上收尾 (有界 ~1s): 这些协程内经
     #    asyncio.to_thread 落地的 DB 写不归写池管辖, 若在 DB_PATH 复原后才执行会写进真实 data/tg_service.db
-    import time
-
     for _ in range(20):
         if not task_scheduler._running_tasks:
             break
@@ -267,6 +256,7 @@ def sandbox_telethon_sessions(tmp_dir, monkeypatch, request):
     """允许本用例的临时会话和 E2E 夹具已创建的 scratch 副本。"""
     import telethon
     from e2e_live.harness.scratch_env import is_leased_session
+    from telethon.sessions import SQLiteSession
 
     roots = [Path(tmp_dir).resolve()]
     roots.extend(
@@ -275,6 +265,16 @@ def sandbox_telethon_sessions(tmp_dir, monkeypatch, request):
         if fixture in request.fixturenames
     )
     orig_init = telethon.TelegramClient.__init__
+    orig_session_init = SQLiteSession.__init__
+
+    def track_session(session, *args, **kwargs):
+        orig_session_init(session, *args, **kwargs)
+        # Login handover can replace a mock client's session without constructing
+        # another TelegramClient. Close only SQLite handles owned by this test.
+        if session.filename != ":memory:":
+            path = Path(session.filename).resolve()
+            if any(path.is_relative_to(root) for root in roots):
+                sessions.callback(session.close)
 
     def patched_init(self, session, *args, **kwargs):
         if isinstance(session, (str, os.PathLike)) and session:
@@ -287,7 +287,10 @@ def sandbox_telethon_sessions(tmp_dir, monkeypatch, request):
             session = str(path)
         return orig_init(self, session, *args, **kwargs)
 
-    monkeypatch.setattr(telethon.TelegramClient, "__init__", patched_init)
+    with ExitStack() as sessions:
+        monkeypatch.setattr(SQLiteSession, "__init__", track_session)
+        monkeypatch.setattr(telethon.TelegramClient, "__init__", patched_init)
+        yield
 
 
 @pytest.fixture(autouse=True)

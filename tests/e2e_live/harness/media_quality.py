@@ -15,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -467,6 +468,31 @@ def _check_audio_offsets(
     return errors
 
 
+@dataclass(frozen=True)
+class _SourceReference:
+    info: dict[str, Any]
+    audio: tuple[float, ...]
+    frames: tuple[str, ...]
+    packets: tuple[str, ...]
+
+
+def _read_source(path: Path, audio_timing: bool, frames: bool, packets: bool) -> _SourceReference:
+    info = _ffprobe_streams_and_packets(path, include_packets=False, audio_timing=audio_timing)
+    audio = source_audio_coverage(path, info)
+    video_frames = tuple(_decode_video_frame_hashes(path)) if frames else ()
+    video_packets = ()
+    if packets:
+        with tempfile.TemporaryDirectory(prefix="tg_vol_source_") as td:
+            video_packets = tuple(_reference_video_packets(Path(td), path))
+    return _SourceReference(info, audio, video_frames, video_packets)
+
+
+@lru_cache(maxsize=16)
+def _offline_source(path: Path, digest: bytes, audio_timing: bool, frames: bool, packets: bool) -> _SourceReference:
+    # The digest invalidates a regenerated sample even if its path and size are unchanged.
+    return _read_source(path, audio_timing, frames, packets)
+
+
 def verify_volume_sequence_quality(
     volume_blobs: list[tuple[str, bytes]],
     source_path: Path,
@@ -475,21 +501,24 @@ def verify_volume_sequence_quality(
     audio_transcoded: bool = False,
     check_exact_video_frames: bool = True,
     check_exact_video_packets: bool = True,
+    reuse_offline_source: bool = False,
 ) -> SequenceQualityReport:
     """Verify independent playback, random seeks, frame/packet continuity, and audio coverage."""
     errors: list[str] = []
     if not volume_blobs:
         raise ValueError("At least one volume payload is required")
+    checks = (expect_audio_tracks > 0, check_exact_video_frames, check_exact_video_packets)
+    if reuse_offline_source:
+        with source_path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").digest()
+        source = _offline_source(source_path, digest, *checks)
+    else:
+        source = _read_source(source_path, *checks)
+    src_dur = float((source.info.get("format") or {}).get("duration") or 0.0)
+
+    # Always decode and probe each delivered volume, including repeated deliveries.
     with tempfile.TemporaryDirectory(prefix="tg_vol_quality_") as td:
         tmp = Path(td)
-        src_info = _ffprobe_streams_and_packets(
-            source_path, include_packets=False, audio_timing=expect_audio_tracks > 0
-        )
-        src_dur = float((src_info.get("format") or {}).get("duration") or 0.0)
-        source_audio = source_audio_coverage(source_path, src_info)
-        src_frames = _decode_video_frame_hashes(source_path) if check_exact_video_frames else []
-        src_pkts = _reference_video_packets(tmp, source_path) if check_exact_video_packets else []
-
         vol_reports: list[VolumeQuality] = []
         concat_frames: list[str] = []
         concat_pkts: list[str] = []
@@ -510,17 +539,17 @@ def verify_volume_sequence_quality(
             if vq.av_preroll_s:
                 max_preroll = max(max_preroll, *vq.av_preroll_s)
 
-    frames_match = (concat_frames == src_frames) if check_exact_video_frames else None
-    pkts_match = (concat_pkts == src_pkts) if check_exact_video_packets else None
+    frames_match = (tuple(concat_frames) == source.frames) if check_exact_video_frames else None
+    pkts_match = (tuple(concat_pkts) == source.packets) if check_exact_video_packets else None
     if frames_match is False:
-        errors.append(f"decoded video frames differ from source ({len(concat_frames)} vs {len(src_frames)})")
+        errors.append(f"decoded video frames differ from source ({len(concat_frames)} vs {len(source.frames)})")
     if pkts_match is False:
-        errors.append(f"video packet hashes differ from source ({len(concat_pkts)} vs {len(src_pkts)})")
+        errors.append(f"video packet hashes differ from source ({len(concat_pkts)} vs {len(source.packets)})")
 
     total_dur = round(sum(v.duration_s for v in vol_reports), 6)
-    audio_totals, audio_errors = compare_audio_coverage(source_audio, vol_reports, expect_audio_tracks)
+    audio_totals, audio_errors = compare_audio_coverage(source.audio, vol_reports, expect_audio_tracks)
     if expect_audio_tracks > 0:
-        audio_errors.extend(_check_audio_offsets(src_info, vol_reports, expect_audio_tracks))
+        audio_errors.extend(_check_audio_offsets(source.info, vol_reports, expect_audio_tracks))
         if any(not ok for v in vol_reports for ok in v.audio_rms_nonzero):
             audio_errors.append("silent/empty audio track observed")
     errors.extend(audio_errors)
@@ -532,13 +561,13 @@ def verify_volume_sequence_quality(
         total_bytes=sum(v.size_bytes for v in vol_reports),
         total_duration_s=total_dur,
         source_duration_s=round(src_dur, 6),
-        source_video_frames=len(src_frames),
+        source_video_frames=len(source.frames),
         concat_video_frames=len(concat_frames),
         video_frames_exact_match=frames_match,
         video_packets_exact_match=pkts_match,
         audio_tracks_expected=expect_audio_tracks,
         audio_transcoded=audio_transcoded,
-        source_audio_covered_s=list(source_audio),
+        source_audio_covered_s=list(source.audio),
         audio_total_covered_s=audio_totals,
         audio_coverage_ok=not audio_errors,
         audio_max_preroll_s=round(max_preroll, 6),

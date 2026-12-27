@@ -115,10 +115,13 @@ def test_lint_bare_except_directory_walk_failure(tmp_path, monkeypatch, capfd):
             raise PermissionError(13, "controlled traversal failure", str(blocked))
         return scandir(path)
 
-    monkeypatch.setattr(mod, "TARGET_PATHS", [str(tmp_path)])
-    monkeypatch.setattr(mod.os, "scandir", deny_blocked)
-    with pytest.raises(SystemExit) as error:
-        mod.main([])
+    # POSIX rmtree passes a directory fd to os.scandir during fixture teardown.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(mod, "TARGET_PATHS", [str(tmp_path)])
+        scoped.setattr(mod.os, "scandir", deny_blocked)
+        with pytest.raises(SystemExit) as error:
+            mod.main([])
+    assert os.scandir is scandir
     assert error.value.code == 2
     stderr = capfd.readouterr().err
     assert str(blocked) in stderr

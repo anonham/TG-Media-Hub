@@ -5,9 +5,12 @@ import json
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 from collections import defaultdict
+from functools import cache, lru_cache
 from itertools import pairwise
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import psutil
@@ -34,25 +37,49 @@ def ffmpeg(*args):
     return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", *map(str, args)], timeout=30)
 
 
-def sample(path, gop=50, bf=0):
-    ffmpeg(
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=s=384x216:r=25:d=12",
-        "-c:v",
-        "libx264",
-        "-bf",
-        bf,
-        "-g",
-        gop,
-        "-sc_threshold",
-        0,
-        "-preset",
-        "ultrafast",
-        path,
-    )
-    return path.read_bytes()
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    """Encode each distinct input once per worker. Each case gets a private copy."""
+
+    @cache
+    def encode(suffix, gop, bf):
+        path = tmp_path_factory.mktemp("replay") / ("source" + suffix)
+        ffmpeg(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=384x216:r=25:d=12",
+            "-c:v",
+            "libx264",
+            "-bf",
+            bf,
+            "-g",
+            gop,
+            "-sc_threshold",
+            0,
+            "-preset",
+            "ultrafast",
+            path,
+        )
+        return path.read_bytes()
+
+    def write(path, gop=50, bf=0):
+        data = encode(path.suffix, gop, bf)
+        path.write_bytes(data)
+        return data
+
+    return write
+
+
+@lru_cache(maxsize=8)
+def _reference_hashes(suffix, data):
+    """Key expected hashes by the original bytes, never by the delivered volumes."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / ("source" + suffix)
+        path.write_bytes(data)
+        reference = path.with_name("ref.mp4")
+        ffmpeg("-i", path, "-c:v", "copy", reference)
+        return frames(path), packets(reference)[1]
 
 
 def frames(path, *options):
@@ -83,8 +110,7 @@ def packets(path):
 
 
 def verify(path, files):
-    reference = path.with_name("ref.mp4")
-    ffmpeg("-i", path, "-c:v", "copy", reference)
+    expected_frames, expected_packets = _reference_hashes(path.suffix, path.read_bytes())
     decoded, copied = [], []
     for i, data in enumerate(files):
         part = path.with_name(f"part{i}.mp4")
@@ -98,8 +124,8 @@ def verify(path, files):
         pictures = frames(part)
         assert frames(part, "-ss", "1") == pictures[25:]
         decoded.extend(pictures)
-    assert decoded == frames(path)
-    assert copied == packets(reference)[1]
+    assert decoded == expected_frames
+    assert copied == expected_packets
 
 
 async def peak_rss(samples):
@@ -360,7 +386,7 @@ class Replay:
         *((".ts", s) for s in ("normal", "slow", "refresh", "long", "cancel", "sparse", "early", "exit")),
     ],
 )
-async def test_replay(queue_case, tmp_path, monkeypatch, mode, ext, experiment):
+async def test_replay(queue_case, tmp_path, monkeypatch, mode, ext, experiment, sample):
     path = tmp_path / ("source" + ext)
     data = sample(path, 100 if experiment == "long" else 50)
     replay = Replay(queue_case, monkeypatch, ext, mode, experiment)
@@ -376,7 +402,7 @@ async def test_replay(queue_case, tmp_path, monkeypatch, mode, ext, experiment):
     verify(path, files)
 
 
-async def test_cancel_then_reopen_with_b_frames(queue_case, tmp_path, monkeypatch):
+async def test_cancel_then_reopen_with_b_frames(queue_case, tmp_path, monkeypatch, sample):
     path = tmp_path / "reordered.ts"
     replay = Replay(queue_case, monkeypatch, ".ts", True, "cancel")
     await replay.run(sample(path, bf=3))
@@ -475,8 +501,7 @@ async def test_long_run_retries_same_volume(queue_case, tmp_path, monkeypatch):
 
 
 def verify_fallback(path, files, durations):
-    reference = path.with_name("ref.mp4")
-    ffmpeg("-i", path, "-c:v", "copy", reference)
+    expected_frames, expected_packets = _reference_hashes(path.suffix, path.read_bytes())
     copied, decoded = [], []
     for i, (data, expected) in enumerate(zip(files, durations, strict=True)):
         part = path.with_name(f"out{i}.mp4")
@@ -485,8 +510,8 @@ def verify_fallback(path, files, durations):
         assert duration == pytest.approx(expected)
         copied.extend(hashes)
         decoded.extend(frames(part))
-    assert copied == packets(reference)[1]
-    assert decoded == frames(path)
+    assert copied == expected_packets
+    assert decoded == expected_frames
 
 
 @pytest.mark.parametrize("kind", ["jump", "idr"])
@@ -513,7 +538,7 @@ async def test_standalone_rejects_jump_or_unverifiable_proof(tmp_path, monkeypat
         )
 
 
-async def test_demand_waits_for_next_volume(queue_case, tmp_path, monkeypatch):
+async def test_demand_waits_for_next_volume(queue_case, tmp_path, monkeypatch, sample):
     from app.core.stream_readahead_proxy import LocalPagedRangeProxy
 
     monkeypatch.setattr(LocalPagedRangeProxy, "DEFAULT_PAGE_SIZE", 256 * 1024)
@@ -522,7 +547,7 @@ async def test_demand_waits_for_next_volume(queue_case, tmp_path, monkeypatch):
     assert replay.demand.done() and replay.attempts == [0, 4, 8]
 
 
-async def test_blind_joins_move_before_upload(queue_case, tmp_path, monkeypatch):
+async def test_blind_joins_move_before_upload(queue_case, tmp_path, monkeypatch, sample):
     from app.volume_plan import align_roots, check_alignment
 
     path = tmp_path / "unaligned.ts"
@@ -545,7 +570,7 @@ async def test_blind_joins_move_before_upload(queue_case, tmp_path, monkeypatch)
     verify(path, replay.report(True, 0, 0))
 
 
-async def test_blind_join_probe_retries_once_on_cold_timeout(queue_case, tmp_path, monkeypatch):
+async def test_blind_join_probe_retries_once_on_cold_timeout(queue_case, tmp_path, monkeypatch, sample):
     from app.core import volume_timing
     from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
 
@@ -569,7 +594,7 @@ async def test_blind_join_probe_retries_once_on_cold_timeout(queue_case, tmp_pat
     assert [v["spec"]["start_sec"] for v in roots] == [0, 4, 8]
 
 
-async def test_blind_join_probe_fails_closed_on_persistent_timeout(queue_case, tmp_path, monkeypatch):
+async def test_blind_join_probe_fails_closed_on_persistent_timeout(queue_case, tmp_path, monkeypatch, sample):
     from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
     from app.core.scheduler import RetryableTaskError
 
@@ -586,7 +611,7 @@ async def test_blind_join_probe_fails_closed_on_persistent_timeout(queue_case, t
     assert not queue_case.client.messages
 
 
-async def test_blind_join_probe_unsafe_cut_records_gap_cleanly(queue_case, tmp_path, monkeypatch):
+async def test_blind_join_probe_unsafe_cut_records_gap_cleanly(queue_case, tmp_path, monkeypatch, sample):
     from app.core.pipeline.engines.pikpak import volume_publish as vp_mod
     from app.volume_ranges import UnsafeCut
 
@@ -718,7 +743,7 @@ async def local_sequence(path, cuts, fault=None):
             assert reader.stderr.done()
 
 
-async def test_start_failure_preserves_original_error(tmp_path, monkeypatch):
+async def test_start_failure_preserves_original_error(tmp_path, monkeypatch, sample):
     path = tmp_path / "source.ts"
     sample(path)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("failed to launch")))
@@ -726,7 +751,7 @@ async def test_start_failure_preserves_original_error(tmp_path, monkeypatch):
         await local_sequence(path, [0, 4, 8, 12])
 
 
-async def test_concurrent_short_tail_and_rejected_discontinuities(tmp_path):
+async def test_concurrent_short_tail_and_rejected_discontinuities(tmp_path, sample):
     from app.volume_ranges import UnsafeCut
 
     path = tmp_path / "tiny.ts"

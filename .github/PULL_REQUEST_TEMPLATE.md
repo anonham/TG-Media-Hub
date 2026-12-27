@@ -15,7 +15,7 @@ Closes #
 
 ## 自查清单
 
-- [ ] `uv run pytest -q -n auto -m "not benchmark"` 全量通过（与 CI 门禁一致）
+- [ ] `uv run pytest -n 4 --maxschedchunk=2 -m "not benchmark" --cov=app` 全量通过，覆盖率达到 CI 门槛
 - [ ] 新增功能附带测试用例
 - [ ] 前端改动已通过 `pnpm run build` (产物输出 `../static`)
 - [ ] API 变更已同步 README「API 接口索引」, 环境变量变更已同步「环境变量配置说明」

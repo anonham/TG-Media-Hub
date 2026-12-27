@@ -35,10 +35,10 @@ uv run python run.py
 ## 运行测试
 
 ```bash
-uv run pytest -q -n auto -m "not benchmark"
+uv run pytest -n 4 --maxschedchunk=2 -m "not benchmark" --durations=30 --durations-min=1 --cov=app --cov-report=term --cov-report=xml
 ```
 
-> 与 CI 完全同构 (xdist 并行约 50s，串行约 8 分钟)。e2e_ui / e2e_live 门禁套件保持串行——有状态真实后端运行，xdist 会掩蔽事件环死锁。
+> CI 固定使用 4 个 worker，分小批调度耗时较长的媒体场景。日志会显示 worker 数和耗时至少 1 秒的前 30 个测试阶段。单独运行 e2e_ui / e2e_live 门禁套件时保持串行，有状态真实后端运行时 xdist 会掩蔽事件环死锁。
 
 - pytest 配置统一收拢至 `pyproject.toml`；`tests/conftest.py` 为每个用例创建独立临时 SQLite 数据库（隔离于 `tests/.tmp/` 沙箱），不会污染真实 `data/tg_service.db`。**严禁任何测试在仓库根目录遗留 `*.session`、`*.session-journal` 或 `*.db` 文件**。
 - 缺少 Telegram 凭证时 `import app.config` 不再报错 (缺失字段置 None/空列表), 但 pytest 全量用例需要凭证 (既有用例依赖默认凭证回退链): 请先完成上面的配置步骤, 或按 CI 的做法在环境变量注入哑凭证 (`TG_API_ID=1`、`TG_API_HASH=dummy`、`TG_BOT_TOKENS=1:dummy`、`API_KEY=testkey`)。凭证校验已延迟到启动期 (`run.py` / lifespan 调用 `Settings.validate_required`)。
@@ -52,7 +52,9 @@ uv run pytest -q -n auto -m "not benchmark"
 ## 提交前检查清单
 
 - [ ] 后端测试与规范守卫全量通过：
-  - `uv run pytest -q -n auto -m "not benchmark"`
+  - `uv run pytest -n 4 --maxschedchunk=2 -m "not benchmark" --cov=app`
+  - `uv run coverage report --include="app/core/pipeline/*" --fail-under=87`
+  - `uv run coverage report --fail-under=80`
   - `uv run python scripts/lint_ratchet.py`
   - `uv run ruff format --check .`
   - `uv run mypy`

@@ -8,7 +8,7 @@ import struct
 import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from e2e_live.harness import media_quality, range_source
@@ -106,6 +106,33 @@ def test_header_parser_uses_box_hierarchy_and_bounds():
         1 << 33,
     )
     assert media_quality._inspect_box_headers(sidx + fragment(struct.pack(">II", 1 << 24, 0))) == (True, 1, None)
+
+
+def test_only_unchanged_offline_sources_are_reused(tmp_path, monkeypatch):
+    source = tmp_path / "source.ts"
+    source.write_bytes(b"abc")
+    read = Mock(return_value=media_quality._SourceReference({}, (), ("frame",), ("packet",)))
+    volume = media_quality.VolumeQuality("1", 1, "digest", True, 1, 0, 1.0, "h264", [], 1, True, True)
+    probe = Mock(return_value=(volume, ["frame"], ["packet"]))
+    monkeypatch.setattr(media_quality, "_read_source", read)
+    monkeypatch.setattr(media_quality, "_probe_single_volume", probe)
+
+    def verify(data, **options):
+        return media_quality.verify_volume_sequence_quality([("1", data)], source, reuse_offline_source=True, **options)
+
+    assert verify(b"ok").ok
+    probe.return_value = (volume, ["bad"], ["bad"])
+    changed = verify(b"corrupt")
+    assert not changed.ok and not changed.video_frames_exact_match and not changed.video_packets_exact_match
+    assert read.call_count == 1 and probe.call_count == 2
+
+    source.write_bytes(b"def")
+    verify(b"other")
+    assert read.call_count == 2
+    verify(b"other", check_exact_video_packets=False)
+    assert read.call_count == 3
+    media_quality.verify_volume_sequence_quality([("1", b"other")], source)
+    assert read.call_count == 4
 
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg and ffprobe")

@@ -417,7 +417,7 @@ def test_publish_failures_filters_and_pagination(tmp_dir):
     """验证流式过滤下沉后: 多维过滤、分页、跨滚动归档倒序与畸形行容错行为与既有语义严格一致"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         test_file = safe_write_bytes(os.path.join(tmp_dir, "filter_case.mp4"), b"x" * 1024)
 
@@ -483,7 +483,7 @@ def test_publish_failures_filters_and_pagination(tmp_dir):
         assert [i["task_id"] for i in resp_p2.json()["items"]] == ["task_1", "arch_old"]
 
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 

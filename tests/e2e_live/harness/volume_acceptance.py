@@ -211,7 +211,7 @@ def make_synthetic_sample(
     return dest, dest.stat().st_size, _file_sha256(dest)
 
 
-def generate_matrix_samples(root: Path, *, live: bool = False) -> dict[str, Path]:
+def generate_matrix_samples(root: Path, *, live: bool = False, only: str | None = None) -> dict[str, Path]:
     """Build deterministic TS / MP4 / MKV samples (compact offline and budget-bounded live Track 2)."""
     w, h, br, dur = (640, 360, "1800k", 12) if live else (384, 216, "1800k", 12)
     specs: dict[str, dict[str, Any]] = {
@@ -316,6 +316,9 @@ def generate_matrix_samples(root: Path, *, live: bool = False) -> dict[str, Path
             extra_video_args=("-preset", "medium", "-x264-params", "open-gop=1"),
         ),
     }
+    # Offline workers only need the cases assigned to them. The live matrix still builds every input.
+    if only is not None:
+        specs = {only: specs[only]}
     out: dict[str, Path] = {}
     for key, kw in specs.items():
         name = kw.pop("name")
@@ -995,6 +998,7 @@ async def _audit_and_verify_delivery(
                 audio_transcoded=audio_transcoded,
                 check_exact_video_frames=check_exact_video_frames,
                 check_exact_video_packets=check_exact_video_packets,
+                reuse_offline_source=not live_mode,
             )
             quality, digest = report.to_public_dict(), report.delivery_sha256
     if trial is not None and audit.ok and (not verify_quality or (quality and quality["ok"])):

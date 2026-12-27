@@ -114,7 +114,12 @@ jobs:
         run: uv sync --frozen
 
       - name: Run tests with coverage
-        run: uv run pytest -q -n auto -m "not benchmark" --cov=app --cov-report=term --cov-report=xml
+        # Use all four hosted vCPUs even when psutil reports fewer physical cores.
+        # Small batches let xdist distribute adjacent, expensive FFmpeg scenarios.
+        run: >-
+          uv run pytest -n 4 --maxschedchunk=2 -m "not benchmark"
+          --durations=30 --durations-min=1
+          --cov=app --cov-report=term --cov-report=xml
 
       # pipeline 包覆盖率门槛 (基准 88%, 门槛 87 留 1pt 余量)。
       # 棘轮语义: 只升不降 —— 提升覆盖率后可上调本值; 回退即红。

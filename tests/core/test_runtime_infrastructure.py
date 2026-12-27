@@ -283,7 +283,7 @@ def test_publish_failures_backward_compatibility(tmp_dir):
     """验证向后兼容: 不传 log_filename 时默认写入 publish_failures.jsonl, 格式与行为零破坏"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         test_file = safe_write_bytes(os.path.join(tmp_dir, "compat.mp4"), b"test" * 100)
         FailureLogger.log_failure(
@@ -306,7 +306,7 @@ def test_publish_failures_backward_compatibility(tmp_dir):
         assert lines[0]["client"] == "Bot"
         assert lines[0]["type"] == "NETWORK_TIMEOUT"
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -314,7 +314,7 @@ def test_download_failures_logging_and_fields(tmp_dir):
     """验证下载失败日志写入独立 download_failures.jsonl 且字段结构完整"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         test_file = safe_write_bytes(os.path.join(tmp_dir, "dl_sample.mkv"), b"12345678" * 1024)
         FailureLogger.log_failure(
@@ -341,7 +341,7 @@ def test_download_failures_logging_and_fields(tmp_dir):
         assert "5 retries exhausted" in entry["reason"]
         assert "time" in entry
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -377,7 +377,7 @@ def test_audit_download_failures_api(tmp_dir):
     """验证 GET /api/audit/download-failures 支持结构化查询、倒序展示、分页与分类过滤"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         # 写入 3 条下载失败记录
         test_file = os.path.join(tmp_dir, "audit_test.mp4")
@@ -434,7 +434,7 @@ def test_audit_download_failures_api(tmp_dir):
         assert resp_chat.status_code == 200
         assert resp_chat.json()["total"] == 2
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -444,7 +444,7 @@ async def test_downloader_service_failure_integration(tmp_dir, monkeypatch):
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
     monkeypatch.setattr(settings, "DOWNLOAD_DIR", tmp_dir)
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         mock_client = AsyncMock()
         mock_msg = MagicMock()
@@ -490,7 +490,7 @@ async def test_downloader_service_failure_integration(tmp_dir, monkeypatch):
         assert lines[1]["size_mb"] == 1.0
         assert "不存在或为空" in lines[1]["reason"]
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -498,7 +498,7 @@ def test_audit_download_failures_null_size_mb_and_malformed(tmp_dir):
     """验证当日志中存在 null 的 size_mb 或损坏行时，审计接口不会抛 500 且返回安全默认值"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         dl_path = os.path.join(tmp_dir, "download_failures.jsonl")
         with open(dl_path, "w", encoding="utf-8") as f:
@@ -551,7 +551,7 @@ def test_audit_download_failures_null_size_mb_and_malformed(tmp_dir):
         assert data["items"][2]["task_id"] == "t1"
         assert data["items"][2]["size_mb"] == 10.0
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -559,7 +559,7 @@ def test_audit_download_failures_rotated_archives(tmp_dir):
     """验证审计接口能够跨滚动归档文件 (.1, .2) 查询并保持严格的最新记录在前"""
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
         base_path = os.path.join(tmp_dir, "download_failures.jsonl")
         arch_path = f"{base_path}.1"
@@ -607,7 +607,7 @@ def test_audit_download_failures_rotated_archives(tmp_dir):
         assert data["items"][0]["task_id"] == "new_1"
         assert data["items"][1]["task_id"] == "old_1"
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -616,7 +616,7 @@ def test_failure_logger_concurrent_threads(tmp_dir):
 
     old_log_dir = settings.LOG_DIR
     settings.LOG_DIR = tmp_dir
-    FailureLogger._loggers.clear()
+    FailureLogger.close_all()
     try:
 
         def log_task(idx):
@@ -641,7 +641,7 @@ def test_failure_logger_concurrent_threads(tmp_dir):
             lines = [json.loads(line.strip()) for line in f if line.strip()]
         assert len(lines) == 50
     finally:
-        FailureLogger._loggers.clear()
+        FailureLogger.close_all()
         settings.LOG_DIR = old_log_dir
 
 
@@ -958,8 +958,12 @@ async def test_queued_task_depth_accuracy_under_saturation():
     """验证当系统处于满载并发饱和状态时，queued_task_depth 仍准确刷新且不被批次大小截断"""
     from app.core.scheduler import task_scheduler
 
+    previous_tasks = task_scheduler._running_tasks
+    previous_depth = queued_task_depth._value.get()
+    previous_running = running_tasks._value.get()
     # 创建 60 个排队任务 (> batch_size=50)
     created_ids = []
+    mock_tasks = {f"running_mock_{k}": asyncio.create_task(asyncio.sleep(10)) for k in range(32)}
     try:
         for i in range(60):
             t_id = f"test_depth_task_{i}"
@@ -967,7 +971,7 @@ async def test_queued_task_depth_accuracy_under_saturation():
             created_ids.append(t_id)
 
         # 模拟 32 个满载任务已在 running 中，使 scheduler 触发并发饱和早退
-        task_scheduler._running_tasks = {f"running_mock_{k}": asyncio.create_task(asyncio.sleep(10)) for k in range(32)}
+        task_scheduler._running_tasks = mock_tasks
 
         # 执行一次调度循环 tick
         await task_scheduler._schedule_next_tasks()
@@ -975,11 +979,14 @@ async def test_queued_task_depth_accuracy_under_saturation():
         # 断言 queued_task_depth 不被截断为 50，而是准确反映真实的 60
         assert queued_task_depth._value.get() >= 60
 
-        # 取消 mock 任务
-        for t in task_scheduler._running_tasks.values():
-            t.cancel()
-        task_scheduler._running_tasks.clear()
     finally:
+        # The next test on this worker must not inherit the simulated saturation.
+        task_scheduler._running_tasks = previous_tasks
+        running_tasks.set(previous_running)
+        queued_task_depth.set(previous_depth)
+        for t in mock_tasks.values():
+            t.cancel()
+        await asyncio.gather(*mock_tasks.values(), return_exceptions=True)
         for t_id in created_ids:
             TaskQueueRepository.delete(t_id)
 

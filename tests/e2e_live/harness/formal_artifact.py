@@ -176,6 +176,7 @@ def inspect_docker_image_digest(image_ref: str, *, cli_env: dict[str, str] | Non
 def verify_docker_image_archive(image_ref: str, tar_dest: Path) -> str:
     """Export image via ``docker save`` and validate all layers using ``scripts/check_production.py``."""
     cli_env = _local_docker_env()
+    _require_compatible_uid(cli_env)
     digest = inspect_docker_image_digest(image_ref, cli_env=cli_env)
     tar_dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -207,49 +208,41 @@ def sample_container_rss_bytes(container_name: str, *, cli_env: dict[str, str] |
     return parse_docker_mem_bytes(res.stdout.strip())
 
 
-def _grant_runtime_access(data_dir: Path, host_uid: int) -> None:
-    """Grant initial runtime access. SQLite may subsequently restrict its sidecars to the image UID."""
-    for path in (data_dir, *data_dir.rglob("*")):
-        if path.is_symlink() or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1)):
-            raise ValueError("Unsafe entry in private Docker scratch")
-        if host_uid == 65532:
-            path.chmod(0o700 if path.is_dir() else 0o600)
-            continue
-        access = "rwx" if path.is_dir() else "rw-"
-        acl = f"u::{access},u:65532:{access},g::---,m::{access},o::---"
-        if path.is_dir():
-            acl += f",d:u::rwx,d:u:{host_uid}:rwx,d:u:65532:rwx,d:g::---,d:m::rwx,d:o::---"
-        try:
-            subprocess.run(["setfacl", "--set", acl, "--", str(path)], check=True, capture_output=True, timeout=10)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(
-                "Docker scratch requires POSIX ACLs and setfacl, or run the harness as UID 65532"
-            ) from exc
+def _require_compatible_uid(cli_env: dict[str, str]) -> None:
+    """The host must read the original WAL and receipt spool after the writer exits."""
+    if os.name == "nt":
+        return  # Docker Desktop maps the private Windows bind mount.
+    if not sys.platform.startswith("linux") or os.geteuid() != 65532:
+        raise RuntimeError("Docker acceptance requires native Linux UID 65532 or Windows Docker Desktop")
+    security = json.loads(
+        subprocess.run(
+            ["docker", "info", "--format", "{{json .SecurityOptions}}"],
+            env=cli_env,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        ).stdout
+    )
+    if not isinstance(security, list) or any(
+        not isinstance(option, str) or "userns" in option or "rootless" in option for option in security
+    ):
+        raise RuntimeError("Docker acceptance requires native UID mapping without rootless or userns remapping")
 
 
 def _prepare_mount(data_dir: Path, cli_env: dict[str, str]) -> None:
-    # The outer 0700 directory (or private Windows ACL) stays inaccessible to the container.
     evidence.check_directory(data_dir.parent)
     evidence.check_directory(data_dir)
     if data_dir.name != "runtime" or any(data_dir.glob("reader.session*")) or "," in str(data_dir):
         raise RuntimeError("Docker needs a dedicated runtime directory without the reader session or commas")
+    _require_compatible_uid(cli_env)
     if os.name == "nt":
-        # Docker Desktop maps the Windows user's private bind mount. wait_ready also
-        # checks the host sees the sender row written by the unmodified image.
         return
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError("Docker acceptance supports native Linux and Windows Docker Desktop bind mounts")
-    security = subprocess.run(
-        ["docker", "info", "--format", "{{json .SecurityOptions}}"],
-        env=cli_env,
-        check=True,
-        text=True,
-        capture_output=True,
-        timeout=15,
-    ).stdout
-    if "userns" in security or "rootless" in security:
-        raise RuntimeError("Docker acceptance requires native UID mapping without rootless or userns remapping")
-    _grant_runtime_access(data_dir, os.geteuid())
+    for path in (data_dir, *data_dir.rglob("*")):
+        info = path.lstat()
+        if info.st_uid != 65532 or path.is_symlink() or not (path.is_dir() or (path.is_file() and info.st_nlink == 1)):
+            raise ValueError("Unsafe entry or incompatible owner in private Docker scratch")
+        path.chmod(0o700 if path.is_dir() else 0o600)
 
 
 class DockerCandidateServer:

@@ -7,7 +7,6 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -131,6 +130,7 @@ def server(tmp_path, daemon):
 def test_local_image_id_is_both_audited_and_started_without_credentials_in_argv(tmp_path, server, daemon, monkeypatch):
     check = Mock()
     monkeypatch.setattr(check_production, "check_image", check)
+    monkeypatch.setattr(formal_artifact, "_require_compatible_uid", lambda _env: None)
     archive = tmp_path / "image.tar"
     assert formal_artifact.verify_docker_image_archive(TAG, archive) == IMAGE
     check.assert_called_once_with(archive)
@@ -336,22 +336,20 @@ def test_running_docker_reads_own_wal_for_readiness_budget_and_binding(tmp_path,
         server.read_rows(host_db, "SELECT 1")
 
 
-def test_linux_runtime_acl_does_not_grant_group_or_world_access(tmp_path, monkeypatch):
+@pytest.mark.parametrize("uid", [0, 1000, 10001])
+def test_linux_rejects_different_uid_before_export_or_launch(tmp_path, monkeypatch, uid):
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
-    session = runtime / "userbot_session.session"
-    session.touch(mode=0o600)
-    acl = Mock()
-    monkeypatch.setattr(subprocess, "run", acl)
-    formal_artifact._grant_runtime_access(runtime, 1000)
-    specs = {Path(c.args[0][-1]): c.args[0][2] for c in acl.call_args_list}
-    assert set(specs) == {runtime, session}
-    assert "d:u:1000:rwx" in specs[runtime] and "d:u:65532:rwx" in specs[runtime]
-    assert "u:65532:rw-" in specs[session]
-    assert all("g::---" in spec and "o::---" in spec for spec in specs.values())
-    acl.side_effect = FileNotFoundError
-    with pytest.raises(RuntimeError, match="setfacl"):
-        formal_artifact._grant_runtime_access(runtime, 1000)
+    query = Mock()
+    monkeypatch.setattr(subprocess, "run", query)
+    monkeypatch.setattr(formal_artifact, "_local_docker_env", dict)
+    monkeypatch.setattr(formal_artifact, "os", SimpleNamespace(name="posix", geteuid=lambda: uid))
+    monkeypatch.setattr(formal_artifact, "sys", SimpleNamespace(platform="linux"))
+    with pytest.raises(RuntimeError, match="UID 65532"):
+        formal_artifact.verify_docker_image_archive(TAG, tmp_path / "image.tar")
+    with pytest.raises(RuntimeError, match="UID 65532"):
+        formal_artifact._prepare_mount(runtime, {})
+    query.assert_not_called()
 
 
 @pytest.mark.parametrize("mapping", ["rootless", "userns"])
@@ -361,10 +359,8 @@ def test_mount_rejects_reader_or_unmapped_uid_before_changing_permissions(tmp_pa
     reader = runtime / "reader.session-wal"
     reader.touch(mode=0o600)
     query = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps([f"name={mapping}"])))
-    access = Mock()
-    monkeypatch.setattr(formal_artifact, "_grant_runtime_access", access)
     monkeypatch.setattr(subprocess, "run", query)
-    monkeypatch.setattr(formal_artifact, "os", SimpleNamespace(name="posix", geteuid=lambda: 1000))
+    monkeypatch.setattr(formal_artifact, "os", SimpleNamespace(name="posix", geteuid=lambda: 65532))
     monkeypatch.setattr(formal_artifact, "sys", SimpleNamespace(platform="linux"))
     with pytest.raises(RuntimeError, match="without the reader"):
         formal_artifact._prepare_mount(runtime, {})
@@ -372,10 +368,8 @@ def test_mount_rejects_reader_or_unmapped_uid_before_changing_permissions(tmp_pa
     reader.unlink()
     with pytest.raises(RuntimeError, match="UID mapping"):
         formal_artifact._prepare_mount(runtime, {})
-    access.assert_not_called()
     query.return_value.stdout = '["name=seccomp"]'
-    formal_artifact._prepare_mount(runtime, {})
-    access.assert_called_once_with(runtime, 1000)
+    formal_artifact._require_compatible_uid({})
 
 
 @pytest.mark.parametrize("unconfirmed", [False, True])

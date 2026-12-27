@@ -36,6 +36,10 @@ def feature_env(domain, flags):
     if any(key not in allowed or value not in allowed[key] for key, value in flags.items()):
         raise ValueError("Disallowed experiment switch or value")
     result = dict(flags)
+    if domain in {"recovery", "staging"}:
+        # Keep B/C independent of later rollout defaults, including the layout being budgeted.
+        result.setdefault("PIKPAK_FMP4_SPLIT_FANOUT", "0")
+        result["PIKPAK_FMP4_CONTINUOUS"] = "false"
     if flags.get("PIKPAK_FMP4_STAGING") == "true":
         sender = os.environ.get("E2E_SENDER", "")
         target = env_gate.require_channel(env_gate.target_chat() or "")
@@ -141,6 +145,8 @@ class LiveServer:
         *,
         feature_flags: Mapping[str, str] | None = None,
         domain: str = "recovery",
+        python_exe: str | Path | None = None,
+        direct_run_py: bool = False,
     ) -> None:
         address = env_gate.loopback_address(host)
         self.data_dir = data_dir
@@ -149,11 +155,32 @@ class LiveServer:
         self.headers: dict[str, str] = {}
         self.domain = domain
         self.feature_flags = dict(feature_flags) if feature_flags else None
+        self.python_exe = str(python_exe) if python_exe else sys.executable
+        self.direct_run_py = direct_run_py
         url_host = f"[{self.host}]" if address.version == 6 else self.host
         self.base_url = f"http://{url_host}:{port}"
         self.proc: subprocess.Popen[bytes] | None = None
         self.child_env_snapshot: dict[str, str] | None = None
         self.log_path = data_dir / _STDOUT_CAPTURE
+        self.peak_rss_bytes: int = 0
+
+    def sample_rss(self) -> int | None:
+        if self.proc is None or self.proc.poll() is not None:
+            return None
+        try:
+            import psutil
+
+            parent = psutil.Process(self.proc.pid)
+            total = int(parent.memory_info().rss)
+            for child in parent.children(recursive=True):
+                try:
+                    total += int(child.memory_info().rss)
+                except psutil.Error:
+                    continue
+            self.peak_rss_bytes = max(self.peak_rss_bytes, total)
+            return total
+        except Exception:
+            return None
 
     def start(self) -> None:
         scratch_env.check_empty(self.data_dir)
@@ -165,9 +192,21 @@ class LiveServer:
         if self.feature_flags:
             self.headers = _secure_arm(env)
         self.child_env_snapshot = {k: env[k] for k in ("DATA_DIR", "MAX_FILE_SIZE_MB", "PREMIUM_MAX_FILE_SIZE_MB")}
+        if self.direct_run_py:
+            import sqlite3
+            from contextlib import closing
+
+            with closing(sqlite3.connect(self.data_dir / "tg_service.db")) as db, db:
+                db.execute(
+                    "UPDATE system_settings SET value=?,updated_at=? WHERE key='default_target_channel'",
+                    (env["DEFAULT_TARGET_CHANNEL"], int(time.time())),
+                )
+            cmd = [self.python_exe, str(env_gate.REPO_ROOT / "run.py")]
+        else:
+            cmd = [self.python_exe, str(BOOTSTRAP_PATH), str(self.data_dir)]
         with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(
-                [sys.executable, str(BOOTSTRAP_PATH), str(self.data_dir)],
+                cmd,
                 cwd=str(env_gate.REPO_ROOT),
                 env=env,
                 stdout=log,

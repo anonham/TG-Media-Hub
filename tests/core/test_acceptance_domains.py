@@ -257,9 +257,9 @@ def test_dynamic_round_only_admits_two_leased_copies(tmp_path_factory, monkeypat
         monkeypatch.setenv(key, "1")
     monkeypatch.setenv("E2E_LIVE_KEEP_SCRATCH", "1")
 
-    def empty_sessions(folder, _private):
-        for name in ("userbot_session.session", "reader.session"):
-            SQLiteSession(str(folder / name)).close()
+    def empty_sessions(folder, _private, reader_copy):
+        for path in (folder / "userbot_session.session", reader_copy):
+            SQLiteSession(str(path)).close()
 
     monkeypatch.setattr(scratch_env, "_prepare", empty_sessions)
 
@@ -268,6 +268,7 @@ def test_dynamic_round_only_admits_two_leased_copies(tmp_path_factory, monkeypat
 
     with scratch_env.managed_scratch(dest, SCOPE.target):
         ctx = copy_context()
+        assert scratch_env.reader_session(dest) == dest / "reader.session"
         for name in ("userbot_session.session", "reader.session"):
             open_local(dest / name)
         for path in (dest / "other.session", private / "sender.session"):
@@ -277,6 +278,8 @@ def test_dynamic_round_only_admits_two_leased_copies(tmp_path_factory, monkeypat
         (dest / "reader.session").touch()
         with pytest.raises(ValueError, match="outside test sandbox"):
             open_local(dest / "reader.session")
+        with pytest.raises(RuntimeError, match="Missing leased reader session"):
+            scratch_env.reader_session(dest)
     for run in (ctx.run, copy_context().run):
         with pytest.raises(ValueError, match="outside test sandbox"):
             run(open_local, dest / "userbot_session.session")

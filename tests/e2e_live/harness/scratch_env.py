@@ -11,21 +11,32 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import env_gate
-from .db_readonly import connect_ro
+from .db_readonly import connect_ro, service_rows
 from .evidence import check_file, open_private_input, private_dir
 
 _leased: ContextVar[dict[Path, os.stat_result] | None] = ContextVar("leased_sessions", default=None)
+DOCKER_PENDING = "docker_cleanup_pending"
 
 
 @contextmanager
-def _allow_session_copies(dest: Path):
-    files = {p: p.lstat() for p in (dest / "userbot_session.session", dest / "reader.session")}
+def _allow_session_copies(dest: Path, reader: Path):
+    files = {p: p.lstat() for p in (dest / "userbot_session.session", reader)}
     token = _leased.set(files)
     try:
         yield dest
     finally:
         files.clear()  # Also revoke access in contexts copied by asyncio tasks.
         _leased.reset(token)
+
+
+def reader_session(dest: Path) -> Path:
+    """Resolve only the current lease's reader, which may live outside a Docker mount."""
+    files = _leased.get() or {}
+    if dest / "userbot_session.session" in files:
+        for path in (dest / "reader.session", dest.parent / "reader.session"):
+            if is_leased_session(path):
+                return path
+    raise RuntimeError("Missing leased reader session")
 
 
 def is_leased_session(path: Path) -> bool:
@@ -94,9 +105,7 @@ def snapshot_session(file: Path, target: Path):
         return rows[0][0]
 
 
-@contextmanager
-def managed_scratch(dest: Path, target: str, *, seed_pikpak=False):
-    """Legacy tests require two independently authorized, offline test seeds under one lease."""
+def _validated_seed_dir(dest: Path, target: str) -> Path:
     if not (env_gate.is_enabled() or env_gate.enabled("E2E_UI")):
         raise RuntimeError("Explicit test target required")
     target = env_gate.require_channel(target)
@@ -122,23 +131,40 @@ def managed_scratch(dest: Path, target: str, *, seed_pikpak=False):
         or not any(dest.resolve().is_relative_to(tests / name) for name in ("tmp", ".tmp"))
     ):
         raise ValueError("Unsafe test directory")
+    return private
+
+
+@contextmanager
+def managed_scratch(dest: Path, target: str, *, seed_pikpak=False, separate_reader=False):
+    """Legacy tests require two independently authorized, offline test seeds under one lease."""
+    private = _validated_seed_dir(dest, target)
     lock = private / "sessions.lock"
     lock.touch(exist_ok=False)
+    created = False
     try:
         dest.mkdir(parents=True, exist_ok=False, mode=0o700)
+        created = True
+        runtime = dest / "runtime" if separate_reader else dest
+        reader = dest / "reader.session"
         try:
-            _prepare(dest, private)
+            if separate_reader:
+                private_dir(dest)
+                private_dir(runtime, exclusive=True)
+            _prepare(runtime, private, reader)
             if seed_pikpak:
-                _snapshot_private_pikpak(private, dest)
+                _snapshot_private_pikpak(private, runtime)
         except BaseException:
             shutil.rmtree(dest)
             raise
-        with _allow_session_copies(dest):
-            yield dest
-        if not env_gate.keep_scratch() and not (dest / "retain").exists():
+        with _allow_session_copies(runtime, reader):
+            yield runtime
+        if separate_reader and (dest / DOCKER_PENDING).exists():
+            raise RuntimeError("Container removal unconfirmed; retaining scratch and session lock")
+        if not env_gate.keep_scratch() and not (runtime / "retain").exists():
             shutil.rmtree(dest)
     finally:
-        lock.unlink()
+        if not (created and separate_reader and (dest / DOCKER_PENDING).exists()):
+            lock.unlink()
 
 
 def _snapshot_private_pikpak(private: Path, dest: Path) -> None:
@@ -167,19 +193,18 @@ def _snapshot_private_pikpak(private: Path, dest: Path) -> None:
             shutil.copyfileobj(source, output, length=64 * 1024)
 
 
-def _prepare(dest: Path, private: Path):
+def _prepare(dest: Path, private: Path, reader_copy: Path):
     private_dir(dest)
     _initialize_database(dest)
     sender, reader = private / "sender.session", private / "reader.session"
     sender_key = snapshot_session(sender, dest / "userbot_session.session")
-    if sender_key == snapshot_session(reader, dest / "reader.session"):
+    if sender_key == snapshot_session(reader, reader_copy):
         raise RuntimeError("Reader and sender must not share authorization")
     check_empty(dest)
 
 
-def verified_account(db_path: Path) -> int:
-    with closing(connect_ro(db_path)) as db:
-        rows = db.execute("SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1").fetchall()
+def verified_account(db_path: Path, *, read_rows=service_rows) -> int:
+    rows = read_rows(db_path, "SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1")
     if len(rows) != 1 or str(rows[0][1]) != os.environ.get("E2E_SENDER") or not rows[0][1]:
         raise RuntimeError("Unexpected test sender")
     return rows[0][0]

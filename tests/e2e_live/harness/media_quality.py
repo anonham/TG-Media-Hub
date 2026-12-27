@@ -77,6 +77,7 @@ class SequenceQualityReport:
     video_packets_exact_match: bool | None
     audio_tracks_expected: int
     audio_transcoded: bool
+    source_audio_covered_s: list[float]
     audio_total_covered_s: list[float]
     audio_coverage_ok: bool
     audio_max_preroll_s: float
@@ -282,7 +283,13 @@ def _measure_audio_tracks(
     rms_ok: list[bool] = []
     for idx, stream in enumerate(audio_streams):
         a_start = float(stream.get("start_time") or 0.0)
-        sample_rate = int(stream.get("sample_rate") or 48000)
+        sample_rate = int(stream.get("sample_rate") or 0)
+        if sample_rate <= 0 or not math.isfinite(a_start) or not math.isfinite(video_start):
+            errors.append(f"audio track {idx} has invalid timing or sample rate")
+            prerolls.append(0.0)
+            covered.append(0.0)
+            rms_ok.append(False)
+            continue
         preroll = max(0.0, video_start - a_start)
         prerolls.append(round(preroll, 6))
         res = subprocess.run(
@@ -299,7 +306,7 @@ def _measure_audio_tracks(
             continue
         raw = res.stdout
         sample_count = len(raw) // 2
-        covered.append(round(sample_count / max(1, sample_rate) - preroll, 6))
+        covered.append(round(sample_count / sample_rate - preroll, 6))
         if sample_count > 0:
             step = max(1, sample_count // 2000)
             energy = sum(abs(struct.unpack_from("<h", raw, i * 2)[0]) for i in range(0, sample_count, step))
@@ -307,6 +314,41 @@ def _measure_audio_tracks(
         else:
             rms_ok.append(False)
     return prerolls, covered, rms_ok
+
+
+def source_audio_coverage(path: Path, info: dict[str, Any]) -> tuple[float, ...]:
+    """Measure each original track using the same decoded samples and preroll rule as each volume."""
+    streams = info["streams"]
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None:
+        raise ValueError("Missing source video stream")
+    errors: list[str] = []
+    _, covered, _ = _measure_audio_tracks(path, float(video.get("start_time") or 0.0), audio, errors)
+    if errors or len(covered) != len(audio) or any(not math.isfinite(t) or t <= 0 for t in covered):
+        raise ValueError("Incomplete source audio coverage")
+    return tuple(covered)
+
+
+def compare_audio_coverage(
+    source: tuple[float, ...], volumes: list[VolumeQuality], expect_audio_tracks: int
+) -> tuple[list[float], list[str]]:
+    """Compare corresponding tracks, including when the original ends early or starts late."""
+    totals = [0.0] * expect_audio_tracks
+    errors = []
+    if len(source) != expect_audio_tracks:
+        errors.append(f"expected {expect_audio_tracks} source audio tracks, got {len(source)}")
+    for volume in volumes:
+        if len(volume.audio_covered_s) != expect_audio_tracks:
+            errors.append(f"volume {volume.volume} audio track count mismatch")
+            continue
+        for idx, seconds in enumerate(volume.audio_covered_s):
+            totals[idx] += seconds
+    tolerance = max(0.25, 0.08 * len(volumes))
+    for idx, (actual, expected) in enumerate(zip(totals, source, strict=False)):
+        if not math.isfinite(actual) or abs(actual - expected) > tolerance:
+            errors.append(f"audio track {idx} coverage mismatch ({actual:.3f}s vs {expected:.3f}s)")
+    return [round(t, 6) for t in totals], errors
 
 
 def _probe_single_volume(
@@ -444,13 +486,13 @@ def verify_volume_sequence_quality(
             source_path, include_packets=False, audio_timing=expect_audio_tracks > 0
         )
         src_dur = float((src_info.get("format") or {}).get("duration") or 0.0)
+        source_audio = source_audio_coverage(source_path, src_info)
         src_frames = _decode_video_frame_hashes(source_path) if check_exact_video_frames else []
         src_pkts = _reference_video_packets(tmp, source_path) if check_exact_video_packets else []
 
         vol_reports: list[VolumeQuality] = []
         concat_frames: list[str] = []
         concat_pkts: list[str] = []
-        audio_totals = [0.0 for _ in range(expect_audio_tracks)]
         max_preroll = 0.0
 
         for idx, (vol_key, data) in enumerate(volume_blobs):
@@ -465,9 +507,6 @@ def verify_volume_sequence_quality(
             vol_reports.append(vq)
             concat_frames.extend(frames)
             concat_pkts.extend(pkts)
-            for t_idx, cov in enumerate(vq.audio_covered_s):
-                if t_idx < len(audio_totals):
-                    audio_totals[t_idx] += cov
             if vq.av_preroll_s:
                 max_preroll = max(max_preroll, *vq.av_preroll_s)
 
@@ -479,19 +518,12 @@ def verify_volume_sequence_quality(
         errors.append(f"video packet hashes differ from source ({len(concat_pkts)} vs {len(src_pkts)})")
 
     total_dur = round(sum(v.duration_s for v in vol_reports), 6)
-    audio_cov_ok = True
+    audio_totals, audio_errors = compare_audio_coverage(source_audio, vol_reports, expect_audio_tracks)
     if expect_audio_tracks > 0:
-        offset_errors = _check_audio_offsets(src_info, vol_reports, expect_audio_tracks)
-        errors.extend(offset_errors)
-        audio_cov_ok = not offset_errors
-        tol = max(0.25, 0.08 * len(vol_reports))
-        for t_idx, total_cov in enumerate(audio_totals):
-            if not math.isfinite(total_cov) or abs(total_cov - src_dur) > tol:
-                audio_cov_ok = False
-                errors.append(f"audio track {t_idx} coverage mismatch ({total_cov:.3f}s vs {src_dur:.3f}s)")
+        audio_errors.extend(_check_audio_offsets(src_info, vol_reports, expect_audio_tracks))
         if any(not ok for v in vol_reports for ok in v.audio_rms_nonzero):
-            audio_cov_ok = False
-            errors.append("silent/empty audio track observed")
+            audio_errors.append("silent/empty audio track observed")
+    errors.extend(audio_errors)
 
     fingerprint_src = "|".join(concat_frames) + f"|a={expect_audio_tracks}|transcoded={int(audio_transcoded)}"
     delivery_sha256 = hashlib.sha256(fingerprint_src.encode("ascii")).hexdigest()
@@ -506,8 +538,9 @@ def verify_volume_sequence_quality(
         video_packets_exact_match=pkts_match,
         audio_tracks_expected=expect_audio_tracks,
         audio_transcoded=audio_transcoded,
-        audio_total_covered_s=[round(x, 6) for x in audio_totals],
-        audio_coverage_ok=audio_cov_ok,
+        source_audio_covered_s=list(source_audio),
+        audio_total_covered_s=audio_totals,
+        audio_coverage_ok=not audio_errors,
         audio_max_preroll_s=round(max_preroll, 6),
         all_decodable=all(v.decodable for v in vol_reports),
         all_seekable=all(v.seek_points_ok for v in vol_reports),

@@ -128,6 +128,12 @@ def _optional_int(name: str) -> int | None:
         raise ValueError(f"配置 {name} 不是合法整数: {raw!r}") from None
 
 
+def _optional_int_default(name: str, default: int) -> int:
+    """读取整数配置: 缺失/空白返回 default; 提供但非法时保留 import 期快速失败"""
+    value = _optional_int(name)
+    return default if value is None else value
+
+
 class Settings:
     # Telegram API 凭证(从 .env / 环境变量读取, 不再硬编码进代码)
     # 缺失时置 None/空列表, import 期不报错 (fresh clone 无 .env 时 import/pytest 不崩)
@@ -323,13 +329,13 @@ class Settings:
     # PikPak 发布默认并发档 (稳健档: 2 通道 x 单连接 1 在途
     # 实测非 Premium 每 ~20MB 触发 FloodPremiumWaitError 15s 冷却 + 直链下行 0.24~0.64 MB/s 为链路瓶颈
     # 存量本地发布路径默认并发 UPLOAD_PARALLEL_CONNECTIONS=2 不动)
-    PIKPAK_FMP4_SPLIT_FANOUT: int = _optional_int("PIKPAK_FMP4_SPLIT_FANOUT") or 0
+    PIKPAK_FMP4_SPLIT_FANOUT: int = _optional_int_default("PIKPAK_FMP4_SPLIT_FANOUT", 3)
     if PIKPAK_FMP4_SPLIT_FANOUT not in (0, 2, 3, 4):
         raise ValueError("PIKPAK_FMP4_SPLIT_FANOUT 仅支持 0、2、3、4")
     PIKPAK_FMP4_STAGING: bool = os.getenv("PIKPAK_FMP4_STAGING", "false").lower() in ("true", "1", "yes")
     PIKPAK_FMP4_STAGE_SENDER: str = os.getenv("PIKPAK_FMP4_STAGE_SENDER", "").strip()
     PIKPAK_FMP4_STAGE_CHANNEL: str = os.getenv("PIKPAK_FMP4_STAGE_CHANNEL", "").strip()
-    PIKPAK_FMP4_CONTINUOUS: bool = os.getenv("PIKPAK_FMP4_CONTINUOUS", "false").lower() in ("true", "1", "yes")
+    PIKPAK_FMP4_CONTINUOUS: bool = os.getenv("PIKPAK_FMP4_CONTINUOUS", "true").lower() in ("true", "1", "yes")
     PIKPAK_FMP4_EARLY_CLOSE: str = os.getenv("PIKPAK_FMP4_EARLY_CLOSE", "off").strip().lower()
     if PIKPAK_FMP4_EARLY_CLOSE not in ("off", "observe", "apply"):
         raise ValueError("PIKPAK_FMP4_EARLY_CLOSE 仅支持 off、observe、apply")

@@ -3,6 +3,7 @@
 
 import sqlite3
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 _READONLY_HEADS = {"SELECT", "PRAGMA", "WITH", "EXPLAIN"}
@@ -22,6 +23,13 @@ def _assert_readonly(sql: str) -> None:
     head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
     if head not in _READONLY_HEADS:
         raise ValueError(f"live harness DB 通道仅允许只读查询 (F8), 收到: {head}")
+
+
+def service_rows(db_path: Path, sql: str, params: tuple = ()) -> list[tuple]:
+    """Read the original scratch database locally when no container owns the writer."""
+    _assert_readonly(sql)
+    with closing(connect_ro(db_path)) as db:
+        return db.execute(sql, params).fetchall()
 
 
 def fetch_all(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:

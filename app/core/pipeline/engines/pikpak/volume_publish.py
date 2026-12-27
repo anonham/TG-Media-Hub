@@ -59,6 +59,7 @@ from app.volume_plan import (
     Record,
     RevisionConflict,
     align_roots,
+    can_align_root,
     check_capacity,
     children_by_parent,
     coverage_errors,
@@ -611,13 +612,41 @@ class VolumePublisher:
             return result
         raise UnsafeCut("父卷内没有满足最小时长的完整关键帧切点组")
 
+    async def _probe_blind_right_cut(self, key: str, source: str, lo: float, hi: float) -> float | None:
+        proxy = self.ch.proxy
+        for attempt in range(2):
+            _raise_if_control_signal(self.ctx)
+            if proxy:
+                proxy.read_error = None
+                proxy.set_backpressure(True)
+            try:
+                cut = await probe_keyframe_before(source, lo, hi)
+                if proxy and proxy.read_error:
+                    # ffprobe may exit successfully after receiving only part of a response.
+                    raise UnsafeCut("盲切边界探测读取不完整")
+                return cut
+            except (OSError, UnsafeCut) as exc:
+                failure = wrap_pikpak_failure(proxy.read_error) if proxy and proxy.read_error else None
+                if failure is not None:
+                    if failure.category != "transient":
+                        raise failure from exc
+                elif isinstance(exc, UnsafeCut):
+                    raise
+                if attempt:
+                    # A gap/card would freeze this unverified join and prevent a retry from moving it.
+                    raise RetryableTaskError("远端盲切边界关键帧探测超时或读取失败，已暂缓当前卷") from (failure or exc)
+                logger.warning("fMP4 volume=%s 盲切右边界探测瞬态失败，复用热缓存重试一次", key)
+            finally:
+                if proxy:
+                    await proxy.end_read()
+        raise AssertionError("unreachable")
+
     async def align_blind_right_edge(self, v: Record, advice: Advice | None = None) -> None:
         """Snap an untouched blind join right of ``v`` to a real keyframe before splitting ``v``."""
         if (
             (advice and advice.cuts)
-            or v["parent"]
             or self.plan["identity"].get("timing_version") != 2
-            or (v.keys() - {"key", "parent", "spec", "cues", "cue"})
+            or not can_align_root(v, splitting=True)
         ):
             return
         roots = children_by_parent(self.plan)[""]
@@ -625,7 +654,7 @@ class VolumePublisher:
         if idx >= len(roots):
             return
         following = roots[idx]
-        if not following["spec"].get("is_blind") or (following.keys() - {"key", "parent", "spec", "cues", "cue"}):
+        if not following["spec"].get("is_blind") or not can_align_root(following):
             return
         if not self.started:
             await self.url()
@@ -633,15 +662,7 @@ class VolumePublisher:
         source = url if isinstance(url, str) else url[0]
         hi = float(v["spec"]["end_sec"])
         lo = max(float(v["spec"]["start_sec"]) + MIN_SECONDS, hi - min(float(v["spec"]["duration_sec"]) / 4, 18.0))
-        proxy = self.ch.proxy
-        if proxy:
-            proxy.read_error = None
-            proxy.set_backpressure(True)
-        try:
-            cut = await probe_keyframe_before(source, lo, hi)
-        finally:
-            if proxy:
-                await proxy.end_read()
+        cut = await self._probe_blind_right_cut(v["key"], source, min(lo, hi), hi)
         if cut is None:
             return
         _raise_if_control_signal(self.ctx)
@@ -652,18 +673,18 @@ class VolumePublisher:
         await self.save()
 
     async def split(self, v: Record, *, predictive: bool = False, advice: Advice | None = None) -> list[Record]:
+        if not predictive and not v.get("needs_cut"):
+            # A definitive failure must survive cancellation or a cold probe timeout.
+            # Uncertain assembly stays on its own recovery path.
+            drop_input(v)
+            v["needs_cut"] = True
+            await self.save()
         await self.stop_reader()
         count = 2 if v["parent"] else self.plan.get("fanout", 2)
         if advice and advice.cuts:
             count = len(advice.cuts) + 1
-        await self.align_blind_right_edge(v, advice)
-        if not predictive and not v.get("needs_cut"):
-            # Only a definitive failure (including exhausted missing-part repair)
-            # can retire an input. An uncertain assembly never reaches here.
-            drop_input(v)
-            v["needs_cut"] = True
-            await self.save()
         try:
+            await self.align_blind_right_edge(v, advice)
             check_capacity(self.plan, v, count)
             cuts = list(advice.cuts) if advice and advice.cuts else await self.cuts(v, count)
             children = replacement(self.plan, v, cuts)

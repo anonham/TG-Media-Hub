@@ -177,13 +177,27 @@ class Trial:
         raise ValueError("Foreign send peer outside trial scope")
 
     def _validate_stage_confirm(
-        self, s_rows: list[Receipt], s_msgs: list[Any], *, service: bool, setup: bool, reclaimed: bool
+        self,
+        s_rows: list[Receipt],
+        s_msgs: list[Any],
+        *,
+        service: bool,
+        setup: bool,
+        reclaimed: bool,
+        reclaimed_ids: set[int] | None = None,
     ) -> dict[int, Any]:
         s = self.scope
-        # Each fault scenario can reclaim one shared copy. Never let its
-        # success cover a second send or one that arrived after approval.
-        if reclaimed and (s_rows or len(self.observed_stage) > 1):
-            raise RuntimeError("Ambiguous stage retirement")
+        # Each single-file fault scenario can reclaim one shared copy; multi-file batches
+        # must pass the exact set of stage message IDs confirmed retired via review_stage.
+        if reclaimed:
+            if s_rows or s_msgs:
+                raise RuntimeError("Ambiguous stage retirement")
+            if reclaimed_ids is not None:
+                expected = set(reclaimed_ids)
+                if self.observed_stage != expected or any(mid <= self.stage_watermark for mid in expected):
+                    raise RuntimeError("Ambiguous stage retirement")
+            elif len(self.observed_stage) > 1:
+                raise RuntimeError("Ambiguous stage retirement")
         if not s_rows:
             if s_msgs or (self.observed_stage and not reclaimed):
                 raise RuntimeError("Unverified stage send retained")
@@ -221,6 +235,7 @@ class Trial:
         stage_rows: list[Receipt] | None = None,
         stage_msgs: list[Any] | None = None,
         stage_reclaimed: bool = False,
+        reclaimed_stage_ids: set[int] | None = None,
     ) -> None:
         s = self.scope
         by_id = {m.id: m for m in msgs}
@@ -243,7 +258,12 @@ class Trial:
                 raise RuntimeError("Unverified or foreign delivery")
         s_rows = list(stage_rows or [])
         s_by_id = self._validate_stage_confirm(
-            s_rows, list(stage_msgs or []), service=service, setup=setup, reclaimed=stage_reclaimed
+            s_rows,
+            list(stage_msgs or []),
+            service=service,
+            setup=setup,
+            reclaimed=stage_reclaimed,
+            reclaimed_ids=reclaimed_stage_ids,
         )
         if service:
             self.observed_stage.update(s_by_id)

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import env_gate
-from .db_readonly import connect_ro
+from .db_readonly import connect_ro, service_rows
 from .evidence import check_file, open_private_input, private_dir
 
 _leased: ContextVar[dict[Path, os.stat_result] | None] = ContextVar("leased_sessions", default=None)
@@ -203,9 +203,8 @@ def _prepare(dest: Path, private: Path, reader_copy: Path):
     check_empty(dest)
 
 
-def verified_account(db_path: Path) -> int:
-    with closing(connect_ro(db_path)) as db:
-        rows = db.execute("SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1").fetchall()
+def verified_account(db_path: Path, *, read_rows=service_rows) -> int:
+    rows = read_rows(db_path, "SELECT id,user_id FROM tg_accounts WHERE is_active=1 AND is_default=1")
     if len(rows) != 1 or str(rows[0][1]) != os.environ.get("E2E_SENDER") or not rows[0][1]:
         raise RuntimeError("Unexpected test sender")
     return rows[0][0]

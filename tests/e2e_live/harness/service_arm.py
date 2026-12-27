@@ -15,6 +15,7 @@ from . import tg_reader as tg_reader_mod
 from .api_client import LiveApiClient
 from .batch_coverage import BatchReference, check_remote_batch, expected_batch_files, summarize_coverage
 from .batch_expectations import check_batch_service_arm
+from .db_readonly import service_rows
 from .delivery_journal import Trials
 from .receipts import inventory_for
 from .recovery_expectations import check_service_arm
@@ -644,14 +645,16 @@ def _batch_identity(samples: list[dict[str, Any]]) -> str:
 
 
 def _reserve_batch_sources(
-    cfg: Any, server: Any, db: Path, account: int, samples: list[dict[str, Any]], flags: dict[str, str]
+    cfg: Any,
+    server: Any,
+    db: Path,
+    account: int,
+    samples: list[dict[str, Any]],
+    flags: dict[str, str],
+    *,
+    read_rows=service_rows,
 ) -> tuple[int, int]:
-    from contextlib import closing
-
-    from e2e_live.harness.db_readonly import connect_ro
-
-    with closing(connect_ro(db)) as conn:
-        (premium,) = conn.execute("SELECT is_premium FROM tg_accounts WHERE id=?", (account,)).fetchone()
+    [(premium,)] = read_rows(db, "SELECT is_premium FROM tg_accounts WHERE id=?", (account,))
     tier = "PREMIUM_MAX_FILE_SIZE_MB" if premium else "MAX_FILE_SIZE_MB"
     limit_mib = int(server.child_env_snapshot[tier])
     threshold = limit_mib * 1024**2 * 975 // 1000
@@ -724,7 +727,8 @@ async def _isolated_batch_server(
             stack.callback(api.close)
             cfg.budget.reserve()
             db = scratch / "tg_service.db"
-            account = scratch_env.verified_account(db)
+            read_rows = server.read_rows if artifact_mode == "docker" else service_rows
+            account = scratch_env.verified_account(db, read_rows=read_rows)
             yield server, api, db, account, reader, target_entity, stage_entity, target_wm, stage_wm
 
 
@@ -862,12 +866,13 @@ async def run_batch_production_arm(
         selected = list(manifest) if sample_names is None else sample_names
         samples = _authorized_batch_samples(api, cfg["pikpak_dir"], selected)
         check_remote_batch(samples, manifest, arm_name, verify_downloads)
-        limit_mib, threshold = _reserve_batch_sources(cfg, server, db, account, samples, flags)
+        read_rows = server.read_rows if artifact_mode == "docker" else service_rows
+        limit_mib, threshold = _reserve_batch_sources(cfg, server, db, account, samples, flags, read_rows=read_rows)
         t0 = time.monotonic()
         payload = _build_batch_publish_payload(account, cfg["target"], samples)
         trials = Trials(evidence, db, cfg["target"], cfg["sender"], stage=cfg["stage"])
         trial = publish_submission.submit(
-            api, server, trials, watermark, payload, cfg.budget, stage_watermark=stage_watermark
+            api, server, trials, watermark, payload, cfg.budget, stage_watermark=stage_watermark, read_rows=read_rows
         )
         task_id = trial.scope.task
 

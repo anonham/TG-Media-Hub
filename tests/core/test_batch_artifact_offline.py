@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from e2e_live.harness import env_gate, formal_artifact, scratch_env
+from e2e_live.harness import db_readonly, env_gate, formal_artifact, publish_submission, scratch_env, service_arm
+from e2e_live.harness.delivery_journal import Trials
 
 from scripts import check_production
 
@@ -49,6 +51,9 @@ def test_every_nodev_run_syncs_only_the_designated_environment(tmp_path, monkeyp
 
 class FakeDaemon:
     def __init__(self):
+        self.daemon_id = "daemon-1"
+        self.database = None
+        self.run_local = subprocess.run
         self.calls = []
         self.faults = set()
         self.exists = False
@@ -62,16 +67,27 @@ class FakeDaemon:
         if op == "create":
             self.exists = "delayed" not in self.faults
             self.env = kwargs["env"]
+            if "disconnected" in self.faults:
+                raise subprocess.CalledProcessError(1, cmd)
         if op == "logs":
             assert kwargs["stderr"] == subprocess.STDOUT
         if op == "stop":
             assert self.exists
         if op in self.faults:
             raise subprocess.TimeoutExpired(cmd, 1)
+        if op == "exec":
+            assert cmd[2:8] == ["-i", CONTAINER, "python", "-I", "-B", "-c"]
+            assert kwargs["env"]["DOCKER_HOST"] == "unix:///fake.sock"
+            assert "TG_API_HASH" not in kwargs["env"]
+            assert self.database is not None and self.exists
+            # Run just the isolated query against a synthetic SQLite WAL. No Docker subprocess.
+            script = cmd[-1].replace("file:/app/data/tg_service.db", self.database.as_uri())
+            return self.run_local([sys.executable, *cmd[5:-1], script], **{**kwargs, "env": env_gate.isolated_env()})
         if op == "rm":
             assert cmd[-1] == CONTAINER
             self.exists = False
         out = {
+            "info": self.daemon_id,
             "image": json.dumps(IMAGE),
             "create": CONTAINER,
             "start": CONTAINER,
@@ -163,19 +179,23 @@ def test_unacknowledged_creation_or_start_removes_only_owned_container(server, d
     daemon.faults.add(op)
     with pytest.raises(subprocess.TimeoutExpired):
         server.start()
-    create = daemon.calls[0]
+    create = next(cmd for cmd in daemon.calls if cmd[1] == "create")
     label = create[create.index("--label") + 1]
     assert not daemon.exists
-    assert daemon.calls[-2] == ["docker", "rm", "-f", CONTAINER]
-    assert daemon.calls[-1][-1] == f"label={label}"
+    assert daemon.calls[-3] == ["docker", "rm", "-f", CONTAINER]
+    assert daemon.calls[-2][-1] == f"label={label}"
 
 
-def test_create_timeout_keeps_lease_until_late_container_is_removed(server, daemon):
-    daemon.faults.update({"create", "delayed"})
+@pytest.mark.parametrize("failure", ["create", "disconnected"])
+def test_create_lost_response_keeps_lease_until_late_container_is_removed(server, daemon, failure):
+    daemon.faults.update({failure, "delayed"})
     marker = server.data_dir.parent / scratch_env.DOCKER_PENDING
     with pytest.raises(RuntimeError, match="creation unconfirmed"):
         server.start()
     assert marker.exists() and not any(cmd[1] == "rm" for cmd in daemon.calls)
+    pending = json.loads(marker.read_text())
+    assert pending["endpoint"] == "unix:///fake.sock" and pending["daemon_id"] == "daemon-1"
+    assert pending["phase"] == "creating" and pending["container_id"] is None
     daemon.exists = True
     server.stop()
     assert not marker.exists() and not daemon.exists
@@ -192,7 +212,7 @@ def test_shutdown_diagnostics_cannot_prevent_removal(server, daemon, op):
         with pytest.raises(subprocess.TimeoutExpired):
             server.stop()
     assert not daemon.exists
-    assert daemon.calls[-1][1] == "ps"
+    assert [cmd[1] for cmd in daemon.calls[-2:]] == ["ps", "info"]
 
 
 @pytest.mark.parametrize("op", ["rm", "ps"])
@@ -203,9 +223,117 @@ def test_daemon_must_confirm_removal_before_releasing_lease(server, daemon, op):
         server.stop()
     marker = server.data_dir.parent / scratch_env.DOCKER_PENDING
     assert marker.exists()
+    pending = json.loads(marker.read_text())
+    assert pending["phase"] == "removing" and pending["container_id"] == CONTAINER
     daemon.faults.clear()
     server.stop()
     assert not marker.exists() and not daemon.exists
+
+
+def test_private_marker_pins_daemon_before_create_and_id_before_start(server, daemon, monkeypatch):
+    recorded = []
+    write = formal_artifact.evidence.replace_record
+
+    def observe(path, record):
+        write(path, record)
+        recorded.append((json.loads(path.read_text()), [cmd[1] for cmd in daemon.calls]))
+
+    monkeypatch.setattr(formal_artifact.evidence, "replace_record", observe)
+    server.start()
+    creating, created, running = recorded
+    assert "create" not in creating[1] and creating[0]["container_id"] is None
+    assert "create" in created[1] and "start" not in created[1] and created[0]["phase"] == "created"
+    assert created[0]["container_id"] == CONTAINER
+    assert running[0] == dict(
+        endpoint="unix:///fake.sock",
+        daemon_id="daemon-1",
+        name=server.container_name,
+        label=server._owner,
+        phase="running",
+        container_id=CONTAINER,
+    )
+    assert "synthetic-api-hash" not in str(recorded)
+    daemon.daemon_id = "different-daemon"
+    with pytest.raises(RuntimeError, match="daemon changed"):
+        server.stop()
+    assert not any(cmd[1] in ("stop", "rm") for cmd in daemon.calls)
+    assert server._marker.exists()
+    daemon.daemon_id = "daemon-1"
+    server.stop()
+    assert not server._marker.exists()
+
+
+def test_empty_listing_on_replaced_daemon_cannot_release_lease(server, daemon, monkeypatch):
+    server.start()
+    query = server._owned_container
+
+    def switch_after_listing():
+        result = query()
+        daemon.daemon_id = "different-daemon"
+        return result
+
+    monkeypatch.setattr(server, "_owned_container", switch_after_listing)
+    with pytest.raises(RuntimeError, match="daemon changed"):
+        server.stop()
+    assert not daemon.exists and server._marker.exists()
+    monkeypatch.setattr(server, "_owned_container", query)
+    daemon.daemon_id = "daemon-1"
+    server.stop()
+    assert not server._marker.exists()
+
+
+def test_running_docker_reads_own_wal_for_readiness_budget_and_binding(tmp_path, server, daemon, monkeypatch):
+    daemon.database = tmp_path / "container.db"
+    host_db = server.data_dir / "tg_service.db"
+    server.start()
+    monkeypatch.setattr(formal_artifact.server_proc, "_probe_ready", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(db_readonly, "connect_ro", Mock(side_effect=PermissionError("no host WAL access")))
+    sample = dict(file_id="sample", name="video.mp4", size_bytes=100)
+    payload = dict(account_id=1, remote_files=[sample], target_channel=TARGET)
+    with closing(sqlite3.connect(daemon.database)) as db:
+        db.executescript(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+            "CREATE TABLE tg_accounts(id,user_id,is_premium,is_default,is_active);"
+            "CREATE TABLE task_queue(id,params_json,task_type,account_id);"
+            "INSERT INTO tg_accounts VALUES(1,72,1,1,1);"
+        )
+        assert daemon.database.with_suffix(".db-wal").exists()
+        server.wait_ready()
+        account = scratch_env.verified_account(host_db, read_rows=server.read_rows)
+        cfg = SimpleNamespace(budget=Mock())
+        flags = {"PIKPAK_FMP4_SPLIT_FANOUT": "3", "PIKPAK_FMP4_STAGING": "false"}
+        limit, _ = service_arm._reserve_batch_sources(
+            cfg, server, host_db, account, [sample], flags, read_rows=server.read_rows
+        )
+        assert limit == int(server.child_env_snapshot["PREMIUM_MAX_FILE_SIZE_MB"])
+
+        def post(*args, **kwargs):
+            db.execute("INSERT INTO task_queue VALUES('task',?,'pikpak_publish',1)", (json.dumps(payload),))
+            db.commit()
+            return Mock(json=lambda: {"task_id": "task"})
+
+        trials = Trials(tmp_path, host_db, TARGET, 72)
+        trial = publish_submission.submit(
+            SimpleNamespace(post=post),
+            server,
+            trials,
+            100,
+            payload,
+            SimpleNamespace(remaining=lambda: 10),
+            read_rows=server.read_rows,
+        )
+        assert trial.scope.task == "task" and trial.db == host_db
+        with pytest.raises(ValueError, match="SELECT"):
+            server.read_rows(host_db, "DELETE FROM task_queue")
+        with pytest.raises(RuntimeError, match="active Docker"):
+            server.read_rows(daemon.database, "SELECT 1")
+        assert server.read_rows(host_db, "SELECT * FROM pragma_query_only") == [(1,)]
+        monkeypatch.setenv("E2E_SENDER", "73")
+        with pytest.raises(RuntimeError, match="Unexpected test sender"):
+            server.wait_ready()
+    server.stop()
+    with pytest.raises(RuntimeError, match="active Docker"):
+        server.read_rows(host_db, "SELECT 1")
 
 
 def test_linux_runtime_acl_does_not_grant_group_or_world_access(tmp_path, monkeypatch):

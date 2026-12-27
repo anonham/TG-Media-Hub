@@ -22,6 +22,17 @@ from pathlib import Path
 
 from . import env_gate, evidence, scratch_env, server_proc
 
+# Only the image UID can reliably open WAL/SHM files after the service sets mode 0600.
+# Keep the SQL and parameters off the command line. No service imports, copied DB or HTTP test routes.
+_READ_SERVICE_DB = """
+import json, sqlite3, sys
+from contextlib import closing
+sql, params = json.load(sys.stdin)
+with closing(sqlite3.connect("file:/app/data/tg_service.db?mode=ro", uri=True, timeout=15)) as db:
+    db.execute("PRAGMA query_only = 1")
+    print(json.dumps(db.execute(sql, params).fetchall()))
+"""
+
 _PROBE_NO_DEV = (
     "import importlib.util, sys; "
     "bad = [p for p in ('pytest', 'playwright', 'httpx', 'tests') "
@@ -128,6 +139,20 @@ def _local_docker_env() -> dict[str, str]:
     return env
 
 
+def _daemon_id(cli_env: dict[str, str]) -> str:
+    daemon_id = subprocess.run(
+        ["docker", "info", "--format", "{{.ID}}"],
+        env=cli_env,
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    ).stdout.strip()
+    if not re.fullmatch(r"[A-Za-z0-9:-]{1,128}", daemon_id):
+        raise RuntimeError("Missing or invalid local Docker daemon ID")
+    return daemon_id
+
+
 def inspect_docker_image_digest(image_ref: str, *, cli_env: dict[str, str] | None = None) -> str:
     """Read immutable image ID/digest from local Docker daemon (never pulls)."""
     if not image_ref or image_ref.startswith("-"):
@@ -183,7 +208,7 @@ def sample_container_rss_bytes(container_name: str, *, cli_env: dict[str, str] |
 
 
 def _grant_runtime_access(data_dir: Path, host_uid: int) -> None:
-    """Limit access to the runner and image UID, including SQLite WAL/SHM files created later."""
+    """Grant initial runtime access. SQLite may subsequently restrict its sidecars to the image UID."""
     for path in (data_dir, *data_dir.rglob("*")):
         if path.is_symlink() or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1)):
             raise ValueError("Unsafe entry in private Docker scratch")
@@ -257,8 +282,8 @@ class DockerCandidateServer:
         self._owner = f"tg-media-hub.e2e={token}"
         self._container_id = ""
         self._cli_env: dict[str, str] = {}
+        self._daemon = ""
         self._cleanup_pending = False
-        self._creation_unknown = False
         self._marker = self.data_dir.parent / scratch_env.DOCKER_PENDING
         self.headers: dict[str, str] = {}
         url_host = f"[{self.host}]" if address.version == 6 else self.host
@@ -267,6 +292,23 @@ class DockerCandidateServer:
         self.child_env_snapshot: dict[str, str] | None = None
         self.peak_rss_bytes: int = 0
         self._running = False
+
+    def _check_daemon(self) -> None:
+        if _daemon_id(self._cli_env) != self._daemon:
+            raise RuntimeError("Docker daemon changed; retaining session lock and private scratch")
+
+    def _record_pending(self, phase: str) -> None:
+        evidence.replace_record(
+            self._marker,
+            {
+                "endpoint": self._cli_env["DOCKER_HOST"],
+                "daemon_id": self._daemon,
+                "label": self._owner,
+                "name": self.container_name,
+                "container_id": self._container_id or None,
+                "phase": phase,
+            },
+        )
 
     def _container_env(self) -> dict[str, str]:
         env = server_proc.child_env(
@@ -325,7 +367,8 @@ class DockerCandidateServer:
         for key in sorted(env):
             cmd.extend(["-e", key])
         cmd.append(self.image_digest)
-        evidence.replace_record(self._marker, {"label": self._owner, "name": self.container_name})
+        self._daemon = _daemon_id(self._cli_env)
+        self._record_pending("creating")
         self._cleanup_pending = True
         try:
             created = subprocess.run(
@@ -333,20 +376,39 @@ class DockerCandidateServer:
             )
             candidate = created.stdout.strip()
             if not re.fullmatch(r"[0-9a-f]{64}", candidate):
-                self._creation_unknown = True
                 raise RuntimeError("Missing Docker container ID")
             self._container_id = candidate
+            self._record_pending("created")
+            self._check_daemon()
             # Separate creation and start so even a lost launch response has a known owner and ID.
             subprocess.run(
                 ["docker", "start", candidate], env=self._cli_env, check=True, capture_output=True, timeout=60
             )
             self._running = True
-        except BaseException as exc:
-            if not self._container_id and isinstance(exc, (subprocess.TimeoutExpired, KeyboardInterrupt)):
-                # The daemon can finish creating the container after the client times out.
-                self._creation_unknown = True
+            self._record_pending("running")
+        except BaseException:
             self.stop()
             raise
+
+    def read_rows(self, db_path: Path, sql: str, params: tuple = ()) -> list[tuple]:
+        """Use the running image's own UID and live WAL for admission and submission checks."""
+        if not self._running or db_path.resolve() != self.data_dir / "tg_service.db":
+            raise RuntimeError("Expected the active Docker scratch database")
+        if not sql.startswith("SELECT "):
+            raise ValueError("Only SELECT is supported for Docker service checks")
+        self._check_daemon()
+        res = subprocess.run(
+            ["docker", "exec", "-i", self._container_id, "python", "-I", "-B", "-c", _READ_SERVICE_DB],
+            input=json.dumps([sql, params]).encode("ascii"),
+            env=self._cli_env,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        rows = json.loads(res.stdout)
+        if not isinstance(rows, list) or not all(isinstance(row, list) for row in rows):
+            raise RuntimeError("Invalid Docker query result")
+        return [tuple(row) for row in rows]
 
     def sample_rss(self) -> int | None:
         if not self._running:
@@ -368,7 +430,7 @@ class DockerCandidateServer:
                 timeout=min(5.0, max(0.1, deadline - time.monotonic())),
             ):
                 self.sample_rss()
-                scratch_env.verified_account(self.data_dir / "tg_service.db")
+                scratch_env.verified_account(self.data_dir / "tg_service.db", read_rows=self.read_rows)
                 return
             time.sleep(1.0)
         self.refresh_logs()
@@ -406,6 +468,7 @@ class DockerCandidateServer:
         return candidate
 
     def _remove(self, container_id: str) -> None:
+        self._check_daemon()
         if container_id:
             # The daemon may already have finished even if the client timed out.
             # Always query it again below before releasing the lease.
@@ -419,19 +482,23 @@ class DockerCandidateServer:
                 )
         if self._owned_container():
             raise RuntimeError("Docker removal unconfirmed; retaining session lock and private scratch")
+        self._check_daemon()
         self._marker.unlink(missing_ok=True)
-        self._running = self._cleanup_pending = self._creation_unknown = False
+        self._running = self._cleanup_pending = False
         self._container_id = ""
 
     def stop(self) -> None:
         if not self._cleanup_pending:
             return
+        self._check_daemon()
         if not self._container_id:
             self._container_id = self._owned_container()
         container_id = self._container_id
-        if not container_id and self._creation_unknown:
+        # A lost response (even a nonzero CLI exit) can precede completion at the daemon.
+        if not container_id:
             raise RuntimeError("Docker creation unconfirmed; retaining session lock and private scratch")
         try:
+            self._record_pending("removing")
             if self._running:
                 self.sample_rss()
                 subprocess.run(

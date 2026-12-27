@@ -328,6 +328,7 @@ def test_formal_artifact_helpers_and_docker_server_contract(tmp_path, monkeypatc
     scratch = tmp_path / "scratch"
     scratch_env.new_database(scratch)
     monkeypatch.setattr(formal_artifact, "_local_docker_env", lambda: {"DOCKER_HOST": "unix:///fake"})
+    monkeypatch.setattr(formal_artifact, "_daemon_id", lambda _env: "synthetic-daemon")
     monkeypatch.setattr(formal_artifact, "_prepare_mount", lambda *_args: None)
     monkeypatch.setattr(formal_artifact.evidence, "replace_record", lambda path, record: path.touch())
     calls: list[list[str]] = []

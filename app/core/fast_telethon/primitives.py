@@ -38,16 +38,16 @@ def _install_telethon_log_filter() -> None:
 _install_telethon_log_filter()
 
 
-class AdaptivePrefetchQueue(asyncio.Queue):
+class AdaptivePrefetchQueue[T](asyncio.Queue[T]):
     """自适应动态调谐预读队列 (32~64 块):
     根据当前在途与并发自适应计算缓冲队列容量，并支持容量扩大时平滑唤醒生产者。
     """
 
     _maxsize: int
-    _queue: collections.deque
-    _putters: collections.deque
+    _queue: collections.deque[T]
+    _putters: collections.deque[asyncio.Future[Any]]
 
-    def __init__(self, min_size: int = 32, max_size: int = 64):
+    def __init__(self, min_size: int = 32, max_size: int = 64) -> None:
         super().__init__(maxsize=min_size)
         self.min_size = min_size
         self.max_size = max_size

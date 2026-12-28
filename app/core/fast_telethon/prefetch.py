@@ -56,7 +56,7 @@ def _create_ring_buffer_if_enabled(chunk_provider: BaseChunkProvider | None) -> 
     return SlidingWindowRingBuffer(ring_mb * 1024 * 1024)
 
 
-def _drain_async_queue_nowait(q: asyncio.Queue) -> None:
+def _drain_async_queue_nowait[T](q: asyncio.Queue[T]) -> None:
     while not q.empty():
         try:
             q.get_nowait()
@@ -70,7 +70,7 @@ class _UploadPrefetchCoordinator:
     def __init__(
         self,
         *,
-        prefetch_queue: AdaptivePrefetchQueue,
+        prefetch_queue: AdaptivePrefetchQueue[tuple[int, bytes | None, float]],
         retry_queue: asyncio.Queue[tuple[int, bytes | None, float]],
         stop_event: asyncio.Event,
         part_failed_counts: dict[int, int],

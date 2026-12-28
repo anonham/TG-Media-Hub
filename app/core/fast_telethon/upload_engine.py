@@ -14,7 +14,7 @@ import random
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from typing import Any, cast
+from typing import Any
 
 from telethon import TelegramClient, types
 from telethon.errors import FloodError, FloodWaitError
@@ -220,10 +220,11 @@ class _UploadSessionState:
         self.fatal_error: BaseException | None = None
         self.last_part_error: BaseException | None = None
 
-        if chunk_provider is not None:
-            self.prefetch_queue = AdaptivePrefetchQueue(min_size=24, max_size=48)
-        else:
-            self.prefetch_queue = AdaptivePrefetchQueue(min_size=32, max_size=64)
+        self.prefetch_queue: AdaptivePrefetchQueue[tuple[int, bytes | None, float]] = (
+            AdaptivePrefetchQueue(min_size=24, max_size=48)
+            if chunk_provider is not None
+            else AdaptivePrefetchQueue(min_size=32, max_size=64)
+        )
         self.retry_queue: asyncio.Queue[tuple[int, bytes | None, float]] = asyncio.Queue()
         self.stop_event = asyncio.Event()
         self.prefetcher = _UploadPrefetchCoordinator(
@@ -448,8 +449,7 @@ class _UploadSessionState:
         with suppress(asyncio.QueueEmpty):
             return self.retry_queue.get_nowait()
         with suppress(asyncio.QueueEmpty):
-            # AdaptivePrefetchQueue 未参数化泛型 (asyncio.Queue[Any]): cast 显式收敛
-            return cast("tuple[int, bytes | None, float]", self.prefetch_queue.get_nowait())
+            return self.prefetch_queue.get_nowait()
         return None
 
     def _has_no_in_flight_work(self, in_flight_tasks: dict[int, asyncio.Task]) -> bool:
